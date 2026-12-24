@@ -5,10 +5,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Matches `rimless_topology::CanvasPointMm` wire schema (`{ "x": f32, "y": f32 }`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CanvasPointMm {
-    pub x_mm: f32,
-    pub y_mm: f32,
+    pub x: f32,
+    pub y: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,5 +115,55 @@ pub async fn send_ipc_request(path: &Path, request: &IpcRequest) -> io::Result<I
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response timed out"))??;
         serde_json::from_str(line.trim())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_request_json_matches_daemon_wire_contract() {
+        let req = IpcRequest::SetDisplayOrigin {
+            host_id: "mac-a".into(),
+            display_id: "cg-1".into(),
+            origin_mm: CanvasPointMm { x: 597.0, y: 12.5 },
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["method"], "set_display_origin");
+        assert_eq!(v["host_id"], "mac-a");
+        assert_eq!(v["display_id"], "cg-1");
+        assert_eq!(v["origin_mm"]["x"], 597.0);
+        assert_eq!(v["origin_mm"]["y"], 12.5);
+        assert!(v["origin_mm"].get("x_mm").is_none());
+
+        let status = serde_json::to_value(IpcRequest::Status).unwrap();
+        assert_eq!(status["method"], "status");
+
+        let sw = serde_json::to_value(IpcRequest::SwitchHost {
+            target_host_id: Some("win-b".into()),
+        })
+        .unwrap();
+        assert_eq!(sw["method"], "switch_host");
+        assert_eq!(sw["target_host_id"], "win-b");
+
+        let gm = serde_json::to_value(IpcRequest::SetGestureMode {
+            mode: "multitouch-dock".into(),
+        })
+        .unwrap();
+        assert_eq!(gm["method"], "set_gesture_mode");
+        assert_eq!(gm["mode"], "multitouch-dock");
+    }
+
+    #[test]
+    fn ipc_response_deserializes_daemon_snake_case_payloads() {
+        let ok: IpcResponse =
+            serde_json::from_str(r#"{"status":"ok","message":"updated","snapshot":{"host_id":"m1"}}"#)
+                .unwrap();
+        assert!(matches!(ok, IpcResponse::Ok { .. }));
+
+        let err: IpcResponse =
+            serde_json::from_str(r#"{"status":"error","message":"not found"}"#).unwrap();
+        assert!(matches!(err, IpcResponse::Error { .. }));
     }
 }

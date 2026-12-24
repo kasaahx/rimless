@@ -46,13 +46,13 @@ async fn set_cursor_lock(locked: Option<bool>) -> Result<serde_json::Value, Stri
 async fn set_display_origin(
     host_id: String,
     display_id: String,
-    x_mm: f32,
-    y_mm: f32,
+    x: f32,
+    y: f32,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetDisplayOrigin {
         host_id,
         display_id,
-        origin_mm: CanvasPointMm { x_mm, y_mm },
+        origin_mm: CanvasPointMm { x, y },
     })
     .await
 }

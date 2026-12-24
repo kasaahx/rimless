@@ -498,35 +498,14 @@ pub async fn run_peer_hub(
         }
 
         #[cfg(target_os = "macos")]
-        if opts.gesture_mode != GestureMode::Off {
-            let mt_mode = match opts.gesture_mode {
-                GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
-                GestureMode::Multitouch | GestureMode::Off => {
-                    MultitouchOutputMode::DiscreteShortcut
-                }
-            };
-            let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
-            if let Ok(handle) = start_multitouch_gestures(
-                mt_sync_tx,
-                mt_mode,
-                Arc::clone(&safety.multitouch_active),
-            ) {
-                _multitouch_handle = Some(handle);
-                tokio::task::spawn_blocking(move || {
-                    while let Ok(g) = mt_sync_rx.recv() {
-                        if mt_async_tx.blocking_send(g).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        } else {
-            drop(mt_async_tx);
+        {
+            _multitouch_handle =
+                spawn_multitouch_for_mode(opts.gesture_mode, &safety, &mt_async_tx);
         }
         #[cfg(not(target_os = "macos"))]
-        drop(mt_async_tx);
+        let _ = &mt_async_tx;
     } else {
-        drop(mt_async_tx);
+        let _ = &mt_async_tx;
     }
 
     let mut engine = KvmEngine::new_hub(
@@ -542,6 +521,7 @@ pub async fn run_peer_hub(
         cfg.mouse_wheel_scroll,
         cfg.trackpad_scroll,
     );
+    engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
     let mut next_conn_gen: u64 = 0;
@@ -832,8 +812,14 @@ pub async fn run_peer_hub(
                         }
                         IpcRequest::SetDisplayOrigin { host_id, display_id, origin_mm } => {
                             if engine.update_display_origin(&host_id, &display_id, origin_mm) {
-                                if let Some(peer_cfg) = cfg.trusted_peers.get_mut(&host_id) {
-                                    peer_cfg.display_origins_mm.insert(display_id.clone(), origin_mm);
+                                if host_id == local_info.host_id {
+                                    cfg.local_display_origins_mm
+                                        .insert(display_id.clone(), origin_mm);
+                                    let _ = cfg.save(&opts.config_path);
+                                } else if let Some(peer_cfg) = cfg.trusted_peers.get_mut(&host_id) {
+                                    peer_cfg
+                                        .display_origins_mm
+                                        .insert(display_id.clone(), origin_mm);
                                     let _ = cfg.save(&opts.config_path);
                                 }
                                 let snap = make_snapshot(&engine, &peers);
@@ -861,6 +847,13 @@ pub async fn run_peer_hub(
                             engine.set_gesture_mode(mode);
                             cfg.gesture_mode = mode;
                             let _ = cfg.save(&opts.config_path);
+                            #[cfg(target_os = "macos")]
+                            if opts.enable_kvm {
+                                // Drop previous MultitouchHandle first, then spawn fresh engine if active.
+                                _multitouch_handle = None;
+                                _multitouch_handle =
+                                    spawn_multitouch_for_mode(mode, &safety, &mt_async_tx);
+                            }
                             let snap = make_snapshot(&engine, &peers);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
@@ -1438,6 +1431,39 @@ async fn execute_hub_actions(
                     let _ = inj.inject_macos_raw_gesture(&bytes);
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_multitouch_for_mode(
+    mode: GestureMode,
+    safety: &CaptureSafety,
+    mt_async_tx: &mpsc::Sender<TrackpadGesture>,
+) -> Option<MultitouchHandle> {
+    if mode == GestureMode::Off {
+        return None;
+    }
+    let mt_mode = match mode {
+        GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
+        GestureMode::Multitouch | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
+    };
+    let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
+    match start_multitouch_gestures(mt_sync_tx, mt_mode, Arc::clone(&safety.multitouch_active)) {
+        Ok(handle) => {
+            let tx = mt_async_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                while let Ok(g) = mt_sync_rx.recv() {
+                    if tx.blocking_send(g).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "failed to start MultitouchSupport gesture engine");
+            None
         }
     }
 }

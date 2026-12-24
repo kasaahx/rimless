@@ -6,6 +6,7 @@ use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect};
 use thiserror::Error;
 
 mod clipboard;
+pub mod edid;
 mod safety;
 
 #[cfg(target_os = "macos")]

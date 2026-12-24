@@ -160,6 +160,20 @@ impl KvmEngine {
         }
     }
 
+    /// Applies persisted millimeter origin overrides for local displays onto the canvas.
+    pub fn apply_local_display_overrides(
+        &mut self,
+        overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) {
+        if !overrides.is_empty() {
+            self.graph.set_local_host_displays(
+                &self.local_host_id,
+                &self.local_displays,
+                overrides,
+            );
+        }
+    }
+
     /// Registers or updates a connected peer in the multi-host mesh and snaps its displays
     /// onto the unified physical millimeter canvas.
     #[allow(clippy::too_many_arguments)]

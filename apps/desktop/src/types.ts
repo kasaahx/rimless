@@ -15,15 +15,15 @@ export interface PhysicalSizeMm {
 }
 
 export interface CanvasPointMm {
-  x_mm: number;
-  y_mm: number;
+  x: number;
+  y: number;
 }
 
 export interface DisplayNode {
   host_id: string;
   display_id: string;
   name: string;
-  primary: boolean;
+  primary?: boolean;
   logical_rect: LogicalRect;
   dpi_scale: number;
   physical_mm: PhysicalSizeMm;

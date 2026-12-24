@@ -28,7 +28,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
-  const [livePositions, setLivePositions] = useState<Record<string, { x_mm: number; y_mm: number }>>({});
+  const [livePositions, setLivePositions] = useState<Record<string, { x: number; y: number }>>({});
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [zoomPad, setZoomPad] = useState<number>(130);
 
@@ -50,10 +50,10 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     let maxX = -Infinity;
     let maxY = -Infinity;
     for (const d of effectiveDisplays) {
-      minX = Math.min(minX, d.canvas_origin_mm.x_mm);
-      minY = Math.min(minY, d.canvas_origin_mm.y_mm);
-      maxX = Math.max(maxX, d.canvas_origin_mm.x_mm + d.physical_mm.width_mm);
-      maxY = Math.max(maxY, d.canvas_origin_mm.y_mm + d.physical_mm.height_mm);
+      minX = Math.min(minX, d.canvas_origin_mm.x);
+      minY = Math.min(minY, d.canvas_origin_mm.y);
+      maxX = Math.max(maxX, d.canvas_origin_mm.x + d.physical_mm.width_mm);
+      maxY = Math.max(maxY, d.canvas_origin_mm.y + d.physical_mm.height_mm);
     }
     const pad = zoomPad;
     const w = Math.max(600, maxX - minX + pad * 2);
@@ -85,8 +85,8 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     const key = `${node.host_id}:${node.display_id}`;
     setDraggingKey(key);
     setDragOffset({
-      dx: pt.x - node.canvas_origin_mm.x_mm,
-      dy: pt.y - node.canvas_origin_mm.y_mm,
+      dx: pt.x - node.canvas_origin_mm.x,
+      dy: pt.y - node.canvas_origin_mm.y,
     });
   };
 
@@ -101,7 +101,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     const snapped = snapDisplayPosition(node, proposedX, proposedY, others);
     setLivePositions((prev) => ({
       ...prev,
-      [draggingKey]: { x_mm: snapped.x_mm, y_mm: snapped.y_mm },
+      [draggingKey]: { x: snapped.x, y: snapped.y },
     }));
     setGuides(snapped.guides);
   };
@@ -115,7 +115,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     setDraggingKey(null);
     setGuides([]);
     if (pos) {
-      onCommitOrigin(hostId, displayId, pos.x_mm, pos.y_mm);
+      onCommitOrigin(hostId, displayId, pos.x, pos.y);
       setLivePositions((prev) => {
         const next = { ...prev };
         delete next[draggingKey];
@@ -222,8 +222,10 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             const isDragging = draggingKey === key;
             const isActiveHost = node.host_id === activeHostId;
             const isLocal = node.host_id === localHostId;
-            const { x_mm: x, y_mm: y } = node.canvas_origin_mm;
+            const { x, y } = node.canvas_origin_mm;
             const { width_mm: w, height_mm: h } = node.physical_mm;
+            const localBadge =
+              meta.os === "Windows" ? "(This PC)" : meta.os === "MacOS" ? "(This Mac)" : "(Local)";
 
             return (
               <g
@@ -276,7 +278,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   fontSize="14"
                   fontWeight="700"
                 >
-                  {meta.name} {isLocal ? "(This Mac)" : `· ${meta.os}`}
+                  {meta.name} {isLocal ? localBadge : `· ${meta.os}`}
                 </text>
 
                 {/* Center Display Label */}

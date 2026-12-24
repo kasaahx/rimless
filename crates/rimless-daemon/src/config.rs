@@ -172,6 +172,13 @@ fn default_pair_code() -> String {
     "123456".into()
 }
 
+/// Derives an unpredictable 6-digit pairing code from fresh X25519 key material
+/// so newly initialized machines do not silently expose a universal default code.
+fn generate_pair_code(seed: &[u8; 32]) -> String {
+    let val = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]) % 1_000_000;
+    format!("{val:06}")
+}
+
 /// Persisted metadata and layout preferences for a previously paired peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeerConfig {
@@ -211,6 +218,8 @@ pub struct DaemonConfig {
     pub trackpad_scroll: ScrollProfile,
     #[serde(default)]
     pub key_rules: KeyRuleConfig,
+    #[serde(default)]
+    pub local_display_origins_mm: HashMap<String, CanvasPointMm>,
     #[serde(default)]
     pub trusted_peers: HashMap<String, TrustedPeerConfig>,
 }
@@ -263,7 +272,7 @@ impl DaemonConfig {
             host_name,
             static_private_hex: encode_hex(kp.private_key()),
             static_public_hex: encode_hex(kp.public_key()),
-            pair_code: default_pair_code(),
+            pair_code: generate_pair_code(kp.public_key()),
             direction: PeerDirection::Bidirectional,
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
@@ -271,6 +280,7 @@ impl DaemonConfig {
             mouse_wheel_scroll: ScrollProfile::default(),
             trackpad_scroll: ScrollProfile::default(),
             key_rules: KeyRuleConfig::default(),
+            local_display_origins_mm: HashMap::new(),
             trusted_peers: HashMap::new(),
         };
         let _ = cfg.save(path);
@@ -284,6 +294,11 @@ impl DaemonConfig {
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| NetError::Io(std::io::Error::other(format!("serialize config: {e}"))))?;
         fs::write(path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -303,22 +318,42 @@ impl DaemonConfig {
         side: Edge,
         align: SeamAlign,
     ) {
+        let new_pub_hex = encode_hex(remote_static_key);
         let entry = self
             .trusted_peers
             .entry(peer_host_id.to_owned())
             .or_insert_with(|| TrustedPeerConfig {
                 host_name: peer_host_name.to_owned(),
-                public_key_hex: encode_hex(remote_static_key),
+                public_key_hex: new_pub_hex.clone(),
                 direction: self.direction,
                 side: Some(side),
                 align,
                 display_origins_mm: HashMap::new(),
                 last_addrs: Vec::new(),
             });
+        if entry.public_key_hex != new_pub_hex {
+            tracing::warn!(
+                peer = peer_host_id,
+                old_key = %entry.public_key_hex,
+                new_key = %new_pub_hex,
+                "TOFU WARNING: trusted peer static public key changed; verify SAS code visually"
+            );
+            eprintln!(
+                "SECURITY WARNING: Peer '{peer_host_id}' presented a different Noise static key than previously trusted! Verify the 6-digit SAS code."
+            );
+        }
         entry.host_name = peer_host_name.to_owned();
-        entry.public_key_hex = encode_hex(remote_static_key);
+        entry.public_key_hex = new_pub_hex;
         entry.side = Some(side);
         entry.align = align;
+    }
+
+    /// Returns persisted millimeter origin overrides for local host displays.
+    pub fn local_display_origin_overrides(&self) -> HashMap<(String, String), CanvasPointMm> {
+        self.local_display_origins_mm
+            .iter()
+            .map(|(display_id, origin)| ((self.host_id.clone(), display_id.clone()), *origin))
+            .collect()
     }
 
     /// Remembers a reachable IP endpoint (`ip:port`) for a paired peer so future restarts

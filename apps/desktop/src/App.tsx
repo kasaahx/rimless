@@ -83,7 +83,7 @@ export const App: React.FC = () => {
       ...prev,
       displays: prev.displays.map((d) =>
         d.host_id === hostId && d.display_id === displayId
-          ? { ...d, canvas_origin_mm: { x_mm: xMm, y_mm: yMm } }
+          ? { ...d, canvas_origin_mm: { x: xMm, y: yMm } }
           : d
       ),
     }));

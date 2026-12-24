@@ -8,8 +8,8 @@ export interface SnapGuide {
 }
 
 export interface SnapResult {
-  x_mm: number;
-  y_mm: number;
+  x: number;
+  y: number;
   guides: SnapGuide[];
 }
 
@@ -44,8 +44,8 @@ export function snapDisplayPosition(
   let yGuide: SnapGuide | null = null;
 
   for (const other of others) {
-    const ox0 = other.canvas_origin_mm.x_mm;
-    const oy0 = other.canvas_origin_mm.y_mm;
+    const ox0 = other.canvas_origin_mm.x;
+    const oy0 = other.canvas_origin_mm.y;
     const ow = other.physical_mm.width_mm;
     const oh = other.physical_mm.height_mm;
     const ox1 = ox0 + ow;
@@ -96,8 +96,8 @@ export function snapDisplayPosition(
   if (yGuide) guides.push(yGuide);
 
   return {
-    x_mm: Math.round(bestX * 10) / 10,
-    y_mm: Math.round(bestY * 10) / 10,
+    x: Math.round(bestX * 10) / 10,
+    y: Math.round(bestY * 10) / 10,
     guides,
   };
 }
@@ -114,13 +114,13 @@ export function findCrossHostSeams(displays: DisplayNode[], toleranceMm = 12): S
       const b = displays[j];
       if (a.host_id === b.host_id) continue;
 
-      const ax0 = a.canvas_origin_mm.x_mm;
-      const ay0 = a.canvas_origin_mm.y_mm;
+      const ax0 = a.canvas_origin_mm.x;
+      const ay0 = a.canvas_origin_mm.y;
       const ax1 = ax0 + a.physical_mm.width_mm;
       const ay1 = ay0 + a.physical_mm.height_mm;
 
-      const bx0 = b.canvas_origin_mm.x_mm;
-      const by0 = b.canvas_origin_mm.y_mm;
+      const bx0 = b.canvas_origin_mm.x;
+      const by0 = b.canvas_origin_mm.y;
       const bx1 = bx0 + b.physical_mm.width_mm;
       const by1 = by0 + b.physical_mm.height_mm;
 

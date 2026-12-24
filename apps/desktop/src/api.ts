@@ -88,7 +88,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       logical_rect: { x: -1440, y: -560, width: 1440, height: 2560 },
       dpi_scale: 2.0,
       physical_mm: { width_mm: 336, height_mm: 597 },
-      canvas_origin_mm: { x_mm: -336, y_mm: -130 },
+      canvas_origin_mm: { x: -336, y: -130 },
     },
     {
       host_id: "mac-studio-7a21c09e",
@@ -98,7 +98,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       logical_rect: { x: 0, y: 0, width: 2560, height: 1440 },
       dpi_scale: 2.0,
       physical_mm: { width_mm: 597, height_mm: 336 },
-      canvas_origin_mm: { x_mm: 0, y_mm: 0 },
+      canvas_origin_mm: { x: 0, y: 0 },
     },
     {
       host_id: "macbook-air-3f8b11a2",
@@ -108,7 +108,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       logical_rect: { x: 0, y: 0, width: 1470, height: 956 },
       dpi_scale: 2.0,
       physical_mm: { width_mm: 294, height_mm: 191 },
-      canvas_origin_mm: { x_mm: 0, y_mm: 336 },
+      canvas_origin_mm: { x: 0, y: 336 },
     },
     {
       host_id: "win-workstation-9c44e01b",
@@ -118,7 +118,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       logical_rect: { x: 0, y: 0, width: 2560, height: 1440 },
       dpi_scale: 1.5,
       physical_mm: { width_mm: 597, height_mm: 336 },
-      canvas_origin_mm: { x_mm: 597, y_mm: 0 },
+      canvas_origin_mm: { x: 597, y: 0 },
     },
   ],
 };
@@ -138,14 +138,14 @@ export async function setCursorLock(locked?: boolean | null): Promise<CommandRep
 export async function setDisplayOrigin(
   hostId: string,
   displayId: string,
-  xMm: number,
-  yMm: number
+  x: number,
+  y: number
 ): Promise<CommandReply> {
   return invoke<CommandReply>("set_display_origin", {
     hostId,
     displayId,
-    xMm,
-    yMm,
+    x,
+    y,
   });
 }
 

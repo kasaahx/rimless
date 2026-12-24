@@ -29,41 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
 };
 
+use crate::edid::parse_edid_physical_mm;
 use crate::{DriverError, Result};
 
 struct EdidLookup {
     friendly_name: Option<String>,
     physical_mm: Option<PhysicalSizeMm>,
-}
-
-/// Parses exact physical dimensions (mm) from a standard 128-byte VESA EDID block.
-/// Prefers the 12-bit Detailed Timing Descriptor (bytes 66..68), falling back to basic
-/// display parameters (bytes 21..22 in centimeters).
-fn parse_edid_physical_mm(edid: &[u8]) -> Option<PhysicalSizeMm> {
-    if edid.len() < 128 {
-        return None;
-    }
-    // Check Detailed Timing Descriptor #1 (offset 54) when pixel clock != 0.
-    let pixel_clock = u16::from_le_bytes([edid[54], edid[55]]);
-    if pixel_clock != 0 {
-        let h_mm = (edid[66] as u32) | (((edid[68] as u32) >> 4) << 8);
-        let v_mm = (edid[67] as u32) | (((edid[68] as u32) & 0x0f) << 8);
-        if (100..=3000).contains(&h_mm) && (80..=2000).contains(&v_mm) {
-            return Some(PhysicalSizeMm {
-                width_mm: h_mm as f32,
-                height_mm: v_mm as f32,
-            });
-        }
-    }
-    let h_cm = edid[21] as u32;
-    let v_cm = edid[22] as u32;
-    if h_cm > 0 && v_cm > 0 {
-        return Some(PhysicalSizeMm {
-            width_mm: (h_cm * 10) as f32,
-            height_mm: (v_cm * 10) as f32,
-        });
-    }
-    None
 }
 
 /// Reads the monitor's EDID blob from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...`
