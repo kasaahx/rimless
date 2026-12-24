@@ -4,3 +4,4 @@ pub mod gesture;
 pub mod hook;
 pub mod injector;
 pub mod keymap;
+pub mod multitouch;

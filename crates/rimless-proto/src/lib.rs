@@ -3,7 +3,8 @@ pub mod key;
 pub mod wire;
 
 pub use event::{
-    InputEvent, MouseButton, ScrollDelta, ScrollSource, SwipeDirection, TrackpadGesture,
+    GesturePhase, InputEvent, MouseButton, ScrollDelta, ScrollSource, SwipeAxis, SwipeDirection,
+    TrackpadGesture,
 };
 pub use key::{KeyCode, KeyState, Modifier, ModifierKey, NativeKeyCode, PhysicalKey};
 pub use wire::{

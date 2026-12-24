@@ -13,7 +13,8 @@ use rimless_proto::{
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor};
 use crate::macos::gesture::{
-    CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+    post_synthesized_dock_swipe, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+    CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
 use crate::macos::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
@@ -295,28 +296,38 @@ impl MacInjector {
     }
 
     fn inject_semantic_gesture(&mut self, gesture: TrackpadGesture) -> Result<()> {
-        let arrow = match gesture {
-            TrackpadGesture::DockSwipe { direction } => match direction {
-                // Natural macOS swipe: dragging left reveals the Space on the right (`Ctrl+Right`).
-                SwipeDirection::Left => KeyCode::ArrowRight,
-                SwipeDirection::Right => KeyCode::ArrowLeft,
-                SwipeDirection::Up => KeyCode::ArrowUp,
-                SwipeDirection::Down => KeyCode::ArrowDown,
-            },
-            TrackpadGesture::Magnify { .. } | TrackpadGesture::SmartMagnify => return Ok(()),
-        };
-
-        let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(arrow)) else {
-            return Ok(());
-        };
-        let flags = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagSecondaryFn;
-        for pressed in [true, false] {
-            let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
-                .map_err(|_| DriverError::Platform("new_keyboard_event(gesture) failed".into()))?;
-            cg.set_flags(flags);
-            Self::tag_and_post(cg);
+        match gesture {
+            TrackpadGesture::DockSwipeProgress {
+                axis,
+                phase,
+                delta,
+                progress,
+            } => post_synthesized_dock_swipe(axis, phase, delta, progress),
+            TrackpadGesture::DockSwipe { direction } => {
+                let arrow = match direction {
+                    // Natural macOS swipe: dragging left reveals the Space on the right (`Ctrl+Right`).
+                    SwipeDirection::Left => KeyCode::ArrowRight,
+                    SwipeDirection::Right => KeyCode::ArrowLeft,
+                    SwipeDirection::Up => KeyCode::ArrowUp,
+                    SwipeDirection::Down => KeyCode::ArrowDown,
+                };
+                let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(arrow)) else {
+                    return Ok(());
+                };
+                let flags =
+                    CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagSecondaryFn;
+                for pressed in [true, false] {
+                    let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
+                        .map_err(|_| {
+                            DriverError::Platform("new_keyboard_event(gesture) failed".into())
+                        })?;
+                    cg.set_flags(flags);
+                    Self::tag_and_post(cg);
+                }
+                Ok(())
+            }
+            TrackpadGesture::Magnify { .. } | TrackpadGesture::SmartMagnify => Ok(()),
         }
-        Ok(())
     }
 }
 

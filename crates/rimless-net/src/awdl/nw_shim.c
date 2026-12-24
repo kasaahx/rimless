@@ -179,7 +179,7 @@ static nw_parameters_t build_parameters(bool is_udp, bool include_p2p) {
             NW_PARAMETERS_DEFAULT_CONFIGURATION
         );
         if (params) {
-            nw_parameters_set_service_class(params, nw_service_class_signaling);
+            nw_parameters_set_service_class(params, nw_service_class_interactive_voice);
         }
     } else {
         params = nw_parameters_create_secure_tcp(

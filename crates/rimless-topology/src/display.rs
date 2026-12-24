@@ -46,6 +46,16 @@ impl DisplayNode {
         x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
     }
 
+    /// Logical pixels per physical millimeter for this display (used for cross-monitor
+    /// physical pointer speed parity).
+    pub fn px_per_mm(&self) -> f32 {
+        if self.physical_mm.width_mm > 1.0 && self.logical_rect.width > 0 {
+            self.logical_rect.width as f32 / self.physical_mm.width_mm
+        } else {
+            4.0
+        }
+    }
+
     /// Physical millimeter extents `(min_x, max_x, min_y, max_y)` on the canvas.
     pub fn bounds_mm(&self) -> (f32, f32, f32, f32) {
         let x0 = self.canvas_origin_mm.x;

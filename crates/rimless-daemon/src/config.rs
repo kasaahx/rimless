@@ -12,14 +12,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GestureMode {
-    /// Forward raw serialized macOS `NSEventTypeGesture (29)` frames (`CGEventCreateData`).
-    Native,
-    /// Convert detected 3/4-finger DockSwipes into macOS `Ctrl + Arrow` shortcuts.
-    Shortcut,
-    /// Do not forward experimental multi-finger gesture frames (default; 2-finger inertial
-    /// scrolling and browser back/forward remain active via `ScrollPhased`).
+    /// Do not manage 3-finger swipes (2-finger inertial scrolling & browser nav stay active).
     #[default]
     Off,
+    /// User-space `MultitouchSupport` 3-finger capture -> reliable `Ctrl + Arrow` shortcuts
+    /// routed to whichever Mac currently owns control (local or remote).
+    #[serde(alias = "shortcut")]
+    Multitouch,
+    /// User-space `MultitouchSupport` 3-finger continuous progress -> synthesized `DockSwipe`
+    /// frames routed to whichever Mac currently owns control (local or remote).
+    #[serde(alias = "native")]
+    MultitouchDock,
 }
 
 /// Control direction policy for a peer link.
@@ -120,6 +123,14 @@ impl Default for TransportPolicy {
     }
 }
 
+fn default_edge_push_px() -> f32 {
+    16.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Safety and ergonomics tuning parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
@@ -135,6 +146,14 @@ pub struct SafetyConfig {
     pub shake_to_recall: bool,
     /// Dead-corner margin (mm) suppressing accidental corner jumps.
     pub dead_corner_mm: f32,
+    /// Outward push distance (logical px) required at a screen seam before crossing
+    /// (prevents accidental jumps when clicking the Dock or Menu Bar; `0` = instant).
+    #[serde(default = "default_edge_push_px")]
+    pub edge_push_px: f32,
+    /// Automatically scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`
+    /// so equal physical hand motion travels equal physical millimeters on mixed-size monitors.
+    #[serde(default = "default_true")]
+    pub normalize_pointer_speed: bool,
 }
 
 impl Default for SafetyConfig {
@@ -146,6 +165,8 @@ impl Default for SafetyConfig {
             heartbeat_timeout_awdl_ms: 1_500,
             shake_to_recall: true,
             dead_corner_mm: 8.0,
+            edge_push_px: default_edge_push_px(),
+            normalize_pointer_speed: true,
         }
     }
 }

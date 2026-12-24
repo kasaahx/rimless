@@ -2,7 +2,7 @@ use rimless_driver::CapturedEvent;
 use rimless_pipeline::{
     KeyRuleConfig, KeyRuleEngine, ScrollPipeline, ScrollProfile, TargetScrollOutput,
 };
-use rimless_proto::{ControlFrame, Edge, InputEvent, OsKind, ScrollDelta};
+use rimless_proto::{ControlFrame, Edge, InputEvent, OsKind, ScrollDelta, TrackpadGesture};
 use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
 
 use crate::config::{GestureMode, PeerDirection};
@@ -64,6 +64,14 @@ pub struct KvmEngine {
     last_transition_ms: u64,
     /// Last local logical cursor coordinates right before crossing out to the remote peer.
     last_exit_pos: Option<(i32, i32)>,
+    /// Outward push distance (px) required at a seam before crossing (`0.0` = instant).
+    edge_push_px: f32,
+    edge_push_accum: f32,
+    edge_push_last_ms: u64,
+    edge_push_edge: Option<Edge>,
+    /// Whether to scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`.
+    normalize_pointer_speed: bool,
+    active_speed_ratio: f32,
     sent_guard: StuckKeyGuard,
     received_guard: StuckKeyGuard,
     shake_enabled: bool,
@@ -83,6 +91,8 @@ impl KvmEngine {
         gesture_mode: GestureMode,
         graph: DisplayGraph,
         shake_enabled: bool,
+        edge_push_px: f32,
+        normalize_pointer_speed: bool,
         key_rules: KeyRuleConfig,
         mouse_wheel_scroll: ScrollProfile,
         trackpad_scroll: ScrollProfile,
@@ -101,6 +111,12 @@ impl KvmEngine {
             next_epoch: 1,
             last_transition_ms: 0,
             last_exit_pos: None,
+            edge_push_px: edge_push_px.max(0.0),
+            edge_push_accum: 0.0,
+            edge_push_last_ms: 0,
+            edge_push_edge: None,
+            normalize_pointer_speed,
+            active_speed_ratio: 1.0,
             sent_guard: StuckKeyGuard::new(),
             received_guard: StuckKeyGuard::new(),
             shake_enabled,
@@ -146,16 +162,49 @@ impl KvmEngine {
                     self.graph
                         .check_crossing(&self.local_host_id, px, py, EDGE_THRESHOLD_PX)
                 else {
+                    self.edge_push_accum = 0.0;
+                    self.edge_push_edge = None;
                     return actions;
                 };
                 if crossing.target_host_id != self.remote_host_id {
+                    self.edge_push_accum = 0.0;
+                    self.edge_push_edge = None;
                     return actions;
                 }
                 if !moving_toward_edge(crossing.exit_edge, dx, dy) {
+                    self.edge_push_accum = 0.0;
+                    self.edge_push_edge = None;
                     return actions;
                 }
 
+                // Edge Push-Through pressure: prevents accidental hops when clicking Dock/Menu Bar.
+                if self.edge_push_px > 0.0 {
+                    if self.edge_push_edge != Some(crossing.exit_edge)
+                        || now_ms.saturating_sub(self.edge_push_last_ms) > 250
+                    {
+                        self.edge_push_accum = 0.0;
+                    }
+                    self.edge_push_edge = Some(crossing.exit_edge);
+                    self.edge_push_last_ms = now_ms;
+                    self.edge_push_accum += outward_delta(crossing.exit_edge, dx, dy);
+                    if self.edge_push_accum < self.edge_push_px {
+                        return actions;
+                    }
+                }
+                self.edge_push_accum = 0.0;
+                self.edge_push_edge = None;
+
                 let epoch = self.allocate_epoch();
+                self.active_speed_ratio = if self.normalize_pointer_speed {
+                    self.graph.pointer_speed_ratio(
+                        &self.local_host_id,
+                        &crossing.source_display_id,
+                        &self.remote_host_id,
+                        &crossing.target_display_id,
+                    )
+                } else {
+                    1.0
+                };
                 self.state = ControlState::Sending {
                     epoch,
                     remote_display_id: crossing.target_display_id.clone(),
@@ -191,9 +240,12 @@ impl KvmEngine {
                 }
 
                 let outbound = match captured.event {
-                    InputEvent::TrackpadGesture(_) if self.gesture_mode != GestureMode::Shortcut => {
-                        return actions;
-                    }
+                    // Multitouch gestures are routed via `on_multitouch_gesture` instead of CGEventTap.
+                    InputEvent::TrackpadGesture(_) => return actions,
+                    InputEvent::MouseMoveRel { dx, dy } => InputEvent::MouseMoveRel {
+                        dx: dx * self.active_speed_ratio,
+                        dy: dy * self.active_speed_ratio,
+                    },
                     InputEvent::Key { key, state } => {
                         let translated = self.key_engine.translate(key, state);
                         InputEvent::Key {
@@ -334,7 +386,7 @@ impl KvmEngine {
             }
             ControlFrame::MacOsRawGesture(bytes)
                 if matches!(self.state, ControlState::Receiving { .. })
-                    && self.gesture_mode == GestureMode::Native =>
+                    && self.gesture_mode == GestureMode::MultitouchDock =>
             {
                 actions.push(KvmAction::InjectRawMacOsGesture(bytes));
             }
@@ -476,6 +528,23 @@ impl KvmEngine {
         actions
     }
 
+    /// Routes a 3-finger gesture detected by `MultitouchSupport.framework` to whichever host
+    /// currently owns control: injects locally when `Local`, or forwards over UDP when `Sending`.
+    pub fn on_multitouch_gesture(&self, gesture: TrackpadGesture) -> Vec<KvmAction> {
+        if self.gesture_mode == GestureMode::Off {
+            return Vec::new();
+        }
+        match self.state {
+            ControlState::Local => vec![KvmAction::InjectLocalInput(
+                InputEvent::TrackpadGesture(gesture),
+            )],
+            ControlState::Sending { .. } => vec![KvmAction::SendUdpInput(
+                InputEvent::TrackpadGesture(gesture),
+            )],
+            ControlState::Receiving { .. } => Vec::new(),
+        }
+    }
+
     /// Handles emergency escape, heartbeat timeout, or disconnect: unconditionally returns to
     /// [`ControlState::Local`] and releases all held remote and locally-injected inputs.
     pub fn on_emergency_or_disconnect(&mut self, now_ms: u64) -> Vec<KvmAction> {
@@ -542,11 +611,15 @@ impl KvmEngine {
 }
 
 fn moving_toward_edge(edge: Edge, dx: f32, dy: f32) -> bool {
+    outward_delta(edge, dx, dy) > 0.0
+}
+
+fn outward_delta(edge: Edge, dx: f32, dy: f32) -> f32 {
     match edge {
-        Edge::Right => dx > 0.0,
-        Edge::Left => dx < 0.0,
-        Edge::Bottom => dy > 0.0,
-        Edge::Top => dy < 0.0,
+        Edge::Right => dx.max(0.0),
+        Edge::Left => (-dx).max(0.0),
+        Edge::Bottom => dy.max(0.0),
+        Edge::Top => (-dy).max(0.0),
     }
 }
 
@@ -605,8 +678,10 @@ mod tests {
             OsKind::MacOS,
             OsKind::MacOS,
             dir,
-            GestureMode::Native,
+            GestureMode::Multitouch,
             graph,
+            true,
+            0.0,
             true,
             KeyRuleConfig::default(),
             ScrollProfile::default(),
@@ -777,5 +852,91 @@ mod tests {
         }
         assert!(recalled);
         assert_eq!(*eng.state(), ControlState::Local);
+    }
+
+    #[test]
+    fn edge_push_through_blocks_light_bump_and_crosses_on_sustained_push() {
+        let local_d = vec![make_display("d1", 2560, 1440, 599.3, 340.2)];
+        let remote_d = vec![make_display("d2", 1710, 1107, 326.6, 211.4)];
+        let graph = DisplayGraph::build_adjacent_layout(
+            "mac-a",
+            &local_d,
+            "mac-b",
+            &remote_d,
+            Edge::Right,
+            &HashMap::new(),
+        );
+        let mut eng = KvmEngine::new(
+            "mac-a".into(),
+            "mac-b".into(),
+            OsKind::MacOS,
+            OsKind::MacOS,
+            PeerDirection::Bidirectional,
+            GestureMode::Multitouch,
+            graph,
+            true,
+            16.0, // require 16px outward push
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+
+        // Light 6px bump at edge must NOT cross yet.
+        let a1 = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 6.0, dy: 0.0 },
+                pointer_abs: Some((2559, 720)),
+            },
+            500,
+        );
+        assert!(a1.is_empty());
+        assert_eq!(*eng.state(), ControlState::Local);
+
+        // Continued 12px push (total 18px >= 16px) crosses cleanly!
+        let a2 = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 12.0, dy: 0.0 },
+                pointer_abs: Some((2559, 720)),
+            },
+            520,
+        );
+        assert!(eng.is_sending());
+        assert!(a2
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+
+        // Outgoing pointer delta is physically normalized from 27" (4.27 px/mm) to 15" (5.24 px/mm) -> ~1.226x!
+        let moved = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
+                pointer_abs: None,
+            },
+            530,
+        );
+        let sent_dx = moved
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendUdpInput(InputEvent::MouseMoveRel { dx, .. }) => Some(*dx),
+                _ => None,
+            })
+            .unwrap();
+        assert!((sent_dx - 12.26).abs() < 0.2, "expected ~12.26, got {sent_dx}");
+
+        // Multitouch 3-finger gesture routes remotely while Sending...
+        let g = TrackpadGesture::DockSwipe {
+            direction: rimless_proto::SwipeDirection::Up,
+        };
+        assert_eq!(
+            eng.on_multitouch_gesture(g),
+            vec![KvmAction::SendUdpInput(InputEvent::TrackpadGesture(g))]
+        );
+
+        // ...and routes locally once back in Local!
+        let _ = eng.on_emergency_or_disconnect(600);
+        assert_eq!(
+            eng.on_multitouch_gesture(g),
+            vec![KvmAction::InjectLocalInput(InputEvent::TrackpadGesture(g))]
+        );
     }
 }

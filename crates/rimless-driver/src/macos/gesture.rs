@@ -1,7 +1,9 @@
 use std::ffi::c_void;
 
 use core_graphics::event::{CGEventTapLocation, EventField};
-use rimless_proto::{SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG};
+use rimless_proto::{
+    GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
+};
 
 use crate::{DriverError, Result};
 
@@ -35,9 +37,12 @@ pub const MAX_RAW_GESTURE_BYTES: usize = 4096;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGEventCreate(source: *const c_void) -> *const c_void;
+    fn CGEventSetType(event: *mut c_void, ev_type: u32);
     fn CGEventCreateData(allocator: *const c_void, event: *const c_void) -> *const c_void;
     fn CGEventCreateFromData(allocator: *const c_void, data: *const c_void) -> *mut c_void;
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: *const c_void, field: u32) -> f64;
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
@@ -102,6 +107,66 @@ pub fn post_serialized_cg_event(bytes: &[u8]) -> Result<()> {
         );
         CGEventPost(CGEventTapLocation::HID, raw_ev);
         CFRelease(raw_ev as *const c_void);
+    }
+    Ok(())
+}
+
+/// Synthesizes a macOS `DockSwipe` (`CGEventType = 29`, `kIOHIDEventTypeDockSwipe = 23`)
+/// frame pair tagged with `RIMLESS_MAGIC_TAG` to drive continuous finger-following Spaces
+/// and Mission Control animations on macOS.
+pub fn post_synthesized_dock_swipe(
+    axis: SwipeAxis,
+    phase: GesturePhase,
+    delta: f32,
+    progress: f32,
+) -> Result<()> {
+    let phase_val = match phase {
+        GesturePhase::Began => GESTURE_PHASE_BEGAN,
+        GesturePhase::Changed => GESTURE_PHASE_CHANGED,
+        GesturePhase::Ended => GESTURE_PHASE_ENDED,
+        GesturePhase::Cancelled => GESTURE_PHASE_CANCELLED,
+    };
+    let motion_val = match axis {
+        SwipeAxis::Horizontal => GESTURE_MOTION_HORIZONTAL,
+        SwipeAxis::Vertical => GESTURE_MOTION_VERTICAL,
+    };
+
+    unsafe {
+        // Paired DockSwipe event structure used by macOS Dock / Mac Mouse Fix:
+        // Event 1: outer gesture envelope (`type = 29`, `field 110 = 23`, `phase`, `progress`, `motion`).
+        // Event 2: companion gesture notification (`type = 29`, `field 55 = 29`, `field 132 = phase`).
+        let ev1 = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev1.is_null() {
+            return Err(DriverError::Platform("CGEventCreate(dock_swipe) failed".into()));
+        }
+        CGEventSetType(ev1, CG_EVENT_TYPE_GESTURE);
+        CGEventSetIntegerValueField(ev1, GESTURE_FIELD_HID_TYPE, IOHID_EVENT_TYPE_DOCK_SWIPE);
+        CGEventSetIntegerValueField(ev1, GESTURE_FIELD_PHASE, phase_val);
+        CGEventSetIntegerValueField(ev1, GESTURE_FIELD_MOTION, motion_val);
+        CGEventSetDoubleValueField(ev1, GESTURE_FIELD_PROGRESS, progress as f64);
+        CGEventSetDoubleValueField(ev1, 124, delta as f64);
+        CGEventSetIntegerValueField(
+            ev1,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+
+        let ev2 = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if !ev2.is_null() {
+            CGEventSetType(ev2, CG_EVENT_TYPE_GESTURE);
+            CGEventSetIntegerValueField(ev2, 55, CG_EVENT_TYPE_GESTURE as i64);
+            CGEventSetIntegerValueField(ev2, GESTURE_FIELD_PHASE, phase_val);
+            CGEventSetIntegerValueField(
+                ev2,
+                EventField::EVENT_SOURCE_USER_DATA,
+                RIMLESS_MAGIC_TAG as i64,
+            );
+            CGEventPost(CGEventTapLocation::HID, ev2);
+            CFRelease(ev2 as *const c_void);
+        }
+
+        CGEventPost(CGEventTapLocation::HID, ev1);
+        CFRelease(ev1 as *const c_void);
     }
     Ok(())
 }

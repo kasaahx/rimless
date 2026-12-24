@@ -134,10 +134,20 @@ unsafe fn convert_event(
         },
         EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED
         | EV_OTHER_MOUSE_DRAGGED => {
-            let mut dx =
-                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32;
-            let mut dy =
-                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y) as f32;
+            // Prefer double-precision deltas to preserve smooth sub-pixel trackpad motion;
+            // fall back to integer delta when double field is zero.
+            let raw_dx = CGEventGetDoubleValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X);
+            let raw_dy = CGEventGetDoubleValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y);
+            let mut dx = if raw_dx != 0.0 {
+                raw_dx as f32
+            } else {
+                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32
+            };
+            let mut dy = if raw_dy != 0.0 {
+                raw_dy as f32
+            } else {
+                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y) as f32
+            };
             if recently_warped {
                 // Never compute fallback delta across a synthetic cursor warp, and suppress any
                 // impossible warp-jump spike macOS may attach to the first post-warp event.

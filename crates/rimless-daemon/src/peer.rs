@@ -3,6 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
+use rimless_driver::{
+    start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode,
+};
 use rimless_driver::{
     install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
     CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
@@ -12,7 +16,7 @@ use rimless_net::{
     DEFAULT_MAX_CLIPBOARD_BYTES,
 };
 use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
-use rimless_proto::{ControlFrame, Edge, InputEvent};
+use rimless_proto::{ControlFrame, Edge, InputEvent, TrackpadGesture};
 use rimless_topology::{CanvasPointMm, DisplayGraph, SeamAlign};
 use tokio::sync::{mpsc, Mutex, Notify};
 
@@ -127,12 +131,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
 
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
-    let (raw_gesture_sync_tx, raw_gesture_sync_rx) = crossbeam_channel::bounded::<Vec<u8>>(128);
-    let safety = if opts.gesture_mode == GestureMode::Native {
-        CaptureSafety::new(Arc::clone(&swallowing)).with_raw_gesture_channel(raw_gesture_sync_tx)
-    } else {
-        CaptureSafety::new(Arc::clone(&swallowing))
-    };
+    let safety = CaptureSafety::new(Arc::clone(&swallowing));
     if let Some(primary) = session
         .local_info
         .displays
@@ -145,7 +144,10 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         safety.set_cursor_anchor(ax, ay);
     }
     let mut _capture_handle: Option<CaptureHandle> = None;
+    #[cfg(target_os = "macos")]
+    let mut _multitouch_handle: Option<MultitouchHandle> = None;
     let (cap_async_tx, mut cap_async_rx) = mpsc::channel::<CapturedEvent>(1024);
+    let (mt_async_tx, mut mt_async_rx) = mpsc::channel::<TrackpadGesture>(256);
 
     if opts.enable_kvm {
         match InputInjector::new() {
@@ -181,8 +183,14 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     String::new()
                 };
                 println!(
-                    "KVM active: direction={:?}, gestures={:?}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
-                    opts.direction, opts.gesture_mode, opts.remote_side, watchdog_ms, auto_rel_msg
+                    "KVM active: direction={:?}, gestures={:?}, edge_push={:.0}px, speed_norm={}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
+                    opts.direction,
+                    opts.gesture_mode,
+                    opts.safety.edge_push_px,
+                    opts.safety.normalize_pointer_speed,
+                    opts.remote_side,
+                    watchdog_ms,
+                    auto_rel_msg
                 );
             }
             Err(err) => {
@@ -191,7 +199,40 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                 );
             }
         }
+
+        #[cfg(target_os = "macos")]
+        if opts.gesture_mode != GestureMode::Off {
+            let mt_mode = match opts.gesture_mode {
+                GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
+                GestureMode::Multitouch | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
+            };
+            let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
+            match start_multitouch_gestures(mt_sync_tx, mt_mode) {
+                Ok(handle) => {
+                    _multitouch_handle = Some(handle);
+                    tokio::task::spawn_blocking(move || {
+                        while let Ok(g) = mt_sync_rx.recv() {
+                            if mt_async_tx.blocking_send(g).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    println!(
+                        "Multitouch 3-finger engine active ({:?}); tip: set macOS Trackpad Mission Control / Spaces to 4 fingers so 3-finger swipes stay conflict-free.",
+                        opts.gesture_mode
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "MultitouchSupport 3-finger listener unavailable");
+                }
+            }
+        } else {
+            drop(mt_async_tx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(mt_async_tx);
     } else {
+        drop(mt_async_tx);
         println!("KVM input capture disabled (--no-kvm); running heartbeat & clipboard only.");
     }
 
@@ -204,6 +245,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         opts.gesture_mode,
         graph,
         opts.safety.shake_to_recall,
+        opts.safety.edge_push_px,
+        opts.safety.normalize_pointer_speed,
         opts.key_rules.clone(),
         opts.mouse_wheel_scroll,
         opts.trackpad_scroll,
@@ -212,31 +255,12 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     let (tx_frames, mut rx_frames) = mpsc::channel::<ControlFrame>(256);
     let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
 
-    // Forward captured raw macOS gesture frames (`CGEventCreateData`) to TCP control writer
-    // when native gesture passthrough is enabled.
-    if opts.enable_kvm && opts.gesture_mode == GestureMode::Native {
-        let g_tx = tx_frames.clone();
-        tokio::task::spawn_blocking(move || {
-            while let Ok(bytes) = raw_gesture_sync_rx.recv() {
-                if g_tx.blocking_send(ControlFrame::MacOsRawGesture(bytes)).is_err() {
-                    break;
-                }
-            }
-        });
-    } else {
-        drop(raw_gesture_sync_rx);
-    }
-
     let mut tcp_writer = session.tcp_writer;
     let mut tcp_reader = session.tcp_reader;
     let mut udp_receiver = session.udp_receiver;
 
-    // Coalesced encrypted UDP sender (1ms LAN / 2ms AWDL).
-    let coalesce_window = match session.transport {
-        TransportKind::Ip => Duration::from_micros(1_000),
-        #[cfg(target_os = "macos")]
-        TransportKind::Awdl => Duration::from_micros(2_000),
-    };
+    // 1ms coalesced encrypted UDP sender across both IP and AWDL (matches 120Hz ProMotion).
+    let coalesce_window = Duration::from_micros(1_000);
     let udp_sender_task = spawn_coalesced_sender(
         session.udp_sender,
         udp_out_rx,
@@ -409,6 +433,24 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     ).await;
                 }
             }
+            maybe_mt = mt_async_rx.recv(), if opts.enable_kvm && opts.gesture_mode != GestureMode::Off => {
+                let Some(gesture) = maybe_mt else {
+                    continue;
+                };
+                let actions = engine.on_multitouch_gesture(gesture);
+                execute_actions(
+                    actions,
+                    &safety,
+                    &hb_notify,
+                    watchdog_ms,
+                    opts.auto_release_secs,
+                    &mut injector,
+                    &tx_frames,
+                    &udp_out_tx,
+                    &mut cap_async_rx,
+                    &mut udp_in_rx,
+                ).await;
+            }
             maybe_cap = cap_async_rx.recv(), if opts.enable_kvm => {
                 let Some(captured) = maybe_cap else {
                     continue;
@@ -554,6 +596,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     safety.close_gesture_channel();
     restore_local_cursor();
     drop(_capture_handle);
+    #[cfg(target_os = "macos")]
+    drop(_multitouch_handle);
 
     heartbeat_task.abort();
     tcp_reader_task.abort();

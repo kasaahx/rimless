@@ -75,6 +75,38 @@ impl DisplayGraph {
         &self.displays
     }
 
+    /// Computes the physical pointer speed normalization multiplier when moving from
+    /// `source_display_id` on `source_host_id` to `target_display_id` on `target_host_id`
+    /// so equal physical hand motion travels equal physical millimeters on both screens.
+    pub fn pointer_speed_ratio(
+        &self,
+        source_host_id: &str,
+        source_display_id: &str,
+        target_host_id: &str,
+        target_display_id: &str,
+    ) -> f32 {
+        let src = self
+            .displays
+            .iter()
+            .find(|d| d.host_id == source_host_id && d.display_id == source_display_id);
+        let dst = self
+            .displays
+            .iter()
+            .find(|d| d.host_id == target_host_id && d.display_id == target_display_id);
+        match (src, dst) {
+            (Some(s), Some(t)) => {
+                let s_ppm = s.px_per_mm();
+                let t_ppm = t.px_per_mm();
+                if s_ppm > 0.1 && t_ppm > 0.1 {
+                    (t_ppm / s_ppm).clamp(0.5, 2.0)
+                } else {
+                    1.0
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
     pub fn find_display(&self, host_id: &str, x: i32, y: i32) -> Option<&DisplayNode> {
         self.displays
             .iter()

@@ -42,11 +42,34 @@ pub enum SwipeDirection {
     Down,
 }
 
-/// Semantic multi-finger trackpad gesture forwarded when using shortcut-mapped gestures.
+/// Primary axis of a continuous multi-finger swipe.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum SwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Lifecycle phase of a continuous multi-finger trackpad gesture.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum GesturePhase {
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+}
+
+/// Semantic multi-finger trackpad gesture forwarded over UDP.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TrackpadGesture {
-    /// Three/four-finger Mission Control / Spaces / App Exposé swipe.
+    /// Discrete three/four-finger Mission Control / Spaces / App Exposé swipe (`Ctrl+Arrow` mode).
     DockSwipe { direction: SwipeDirection },
+    /// Continuous real-time finger-following DockSwipe progress frame (`multitouch-dock` mode).
+    DockSwipeProgress {
+        axis: SwipeAxis,
+        phase: GesturePhase,
+        delta: f32,
+        progress: f32,
+    },
     /// Two-finger pinch-to-zoom incremental magnification delta.
     Magnify { delta: f32 },
     /// Two-finger double-tap smart magnify.

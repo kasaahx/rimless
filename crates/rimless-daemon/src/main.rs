@@ -77,20 +77,22 @@ impl From<CliAlign> for SeamAlign {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliGestureMode {
-    /// Forward raw macOS `NSEventTypeGesture (29)` frames (Spaces, Mission Control, Pinch).
-    Native,
-    /// Map 3/4-finger trackpad swipes to macOS `Ctrl + Arrow` shortcuts.
-    Shortcut,
-    /// Swallow local gestures while remote-controlling without forwarding them.
+    /// Disable managed 3-finger gestures (2-finger inertial scrolling & browser nav remain active).
     Off,
+    /// User-space MultitouchSupport 3-finger swipes -> reliable `Ctrl + Arrow` shortcuts on active Mac.
+    #[value(alias = "shortcut")]
+    Multitouch,
+    /// User-space MultitouchSupport 3-finger continuous progress -> synthesized `DockSwipe` frames on active Mac.
+    #[value(alias = "native")]
+    MultitouchDock,
 }
 
 impl From<CliGestureMode> for GestureMode {
     fn from(mode: CliGestureMode) -> Self {
         match mode {
-            CliGestureMode::Native => GestureMode::Native,
-            CliGestureMode::Shortcut => GestureMode::Shortcut,
             CliGestureMode::Off => GestureMode::Off,
+            CliGestureMode::Multitouch => GestureMode::Multitouch,
+            CliGestureMode::MultitouchDock => GestureMode::MultitouchDock,
         }
     }
 }
@@ -234,9 +236,15 @@ enum Commands {
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
-        /// Trackpad multi-finger gesture forwarding mode (`native`, `shortcut`, or `off`).
+        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
         #[arg(long, value_enum)]
         gesture_mode: Option<CliGestureMode>,
+        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `16`).
+        #[arg(long)]
+        edge_push_px: Option<f32>,
+        /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
+        #[arg(long)]
+        no_speed_norm: bool,
         /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
         #[arg(long, default_value_t = 0)]
         auto_release_secs: u64,
@@ -281,9 +289,15 @@ enum Commands {
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
-        /// Trackpad multi-finger gesture forwarding mode (`native`, `shortcut`, or `off`).
+        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
         #[arg(long, value_enum)]
         gesture_mode: Option<CliGestureMode>,
+        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `16`).
+        #[arg(long)]
+        edge_push_px: Option<f32>,
+        /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
+        #[arg(long)]
+        no_speed_norm: bool,
         /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
         #[arg(long, default_value_t = 0)]
         auto_release_secs: u64,
@@ -380,6 +394,8 @@ async fn main() {
             align,
             direction,
             gesture_mode,
+            edge_push_px,
+            no_speed_norm,
             auto_release_secs,
             no_kvm,
             clipboard_poll_ms,
@@ -399,6 +415,8 @@ async fn main() {
                 align.into(),
                 direction.map(Into::into),
                 gesture_mode.map(Into::into),
+                edge_push_px,
+                no_speed_norm,
                 auto_release_secs,
                 !no_kvm,
                 !no_clipboard,
@@ -422,6 +440,8 @@ async fn main() {
             align,
             direction,
             gesture_mode,
+            edge_push_px,
+            no_speed_norm,
             auto_release_secs,
             no_kvm,
             clipboard_poll_ms,
@@ -440,6 +460,8 @@ async fn main() {
                 align.into(),
                 direction.map(Into::into),
                 gesture_mode.map(Into::into),
+                edge_push_px,
+                no_speed_norm,
                 auto_release_secs,
                 !no_kvm,
                 !no_clipboard,
@@ -762,6 +784,8 @@ async fn run_serve(
     align: SeamAlign,
     direction_override: Option<PeerDirection>,
     gesture_mode_override: Option<GestureMode>,
+    edge_push_px_override: Option<f32>,
+    no_speed_norm: bool,
     auto_release_secs: u64,
     enable_kvm: bool,
     enable_clipboard: bool,
@@ -824,6 +848,14 @@ async fn run_serve(
             .unwrap_or(cfg.direction);
         let display_overrides = cfg.display_origin_overrides(&session.remote_info.host_id);
 
+        let mut safety_cfg = cfg.safety.clone();
+        if let Some(px) = edge_push_px_override {
+            safety_cfg.edge_push_px = px.max(0.0);
+        }
+        if no_speed_norm {
+            safety_cfg.normalize_pointer_speed = false;
+        }
+
         let opts = PeerRuntimeOptions {
             enable_kvm,
             enable_clipboard,
@@ -832,7 +864,7 @@ async fn run_serve(
             remote_align: align,
             direction: peer_dir,
             gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
-            safety: cfg.safety.clone(),
+            safety: safety_cfg,
             auto_release_secs,
             key_rules: cfg.key_rules.clone(),
             mouse_wheel_scroll: cfg.mouse_wheel_scroll,
@@ -861,6 +893,8 @@ async fn run_connect(
     align: SeamAlign,
     direction_override: Option<PeerDirection>,
     gesture_mode_override: Option<GestureMode>,
+    edge_push_px_override: Option<f32>,
+    no_speed_norm: bool,
     auto_release_secs: u64,
     enable_kvm: bool,
     enable_clipboard: bool,
@@ -928,6 +962,14 @@ async fn run_connect(
             .unwrap_or(cfg.direction);
         let display_overrides = cfg.display_origin_overrides(&session.remote_info.host_id);
 
+        let mut safety_cfg = cfg.safety.clone();
+        if let Some(px) = edge_push_px_override {
+            safety_cfg.edge_push_px = px.max(0.0);
+        }
+        if no_speed_norm {
+            safety_cfg.normalize_pointer_speed = false;
+        }
+
         let opts = PeerRuntimeOptions {
             enable_kvm,
             enable_clipboard,
@@ -936,7 +978,7 @@ async fn run_connect(
             remote_align: align,
             direction: peer_dir,
             gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
-            safety: cfg.safety.clone(),
+            safety: safety_cfg,
             auto_release_secs,
             key_rules: cfg.key_rules.clone(),
             mouse_wheel_scroll: cfg.mouse_wheel_scroll,

@@ -15,6 +15,10 @@ mod macos;
 mod windows;
 
 pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
+#[cfg(target_os = "macos")]
+pub use macos::multitouch::{
+    start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode, ThreeFingerSwipeEngine,
+};
 pub use safety::{
     install_cursor_panic_hook, monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker,
 };
