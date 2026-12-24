@@ -11,7 +11,10 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use crate::error::{NetError, Result};
 
 /// Bonjour service type advertised and browsed over macOS `Network.framework` P2P (AWDL).
-pub const AWDL_SERVICE_TYPE: &str = "_rimless._tcp";
+///
+/// Kept distinct from LAN mDNS (`_rimless._tcp`) so macOS AWDL listeners (which perform
+/// authenticated UDP punch-and-ACK) never collide with standard IP / Windows peers.
+pub const AWDL_SERVICE_TYPE: &str = "_rimless-awdl._tcp";
 
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 30;

@@ -16,6 +16,7 @@ const TXT_KEY_HOST_ID: &str = "id";
 const TXT_KEY_HOST_NAME: &str = "name";
 const TXT_KEY_OS: &str = "os";
 const TXT_KEY_UDP_PORT: &str = "udp";
+const TXT_KEY_TRANSPORT: &str = "tr";
 
 /// Metadata advertised by a local Rimless daemon over LAN mDNS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +79,7 @@ pub fn build_txt_properties(ad: &PeerAdvertisement) -> HashMap<String, String> {
     props.insert(TXT_KEY_HOST_ID.into(), ad.host_id.clone());
     props.insert(TXT_KEY_HOST_NAME.into(), ad.host_name.clone());
     props.insert(TXT_KEY_OS.into(), os_to_txt(ad.os).into());
+    props.insert(TXT_KEY_TRANSPORT.into(), "ip".into());
     if let Some(udp_port) = ad.udp_port {
         props.insert(TXT_KEY_UDP_PORT.into(), udp_port.to_string());
     }

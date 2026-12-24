@@ -18,6 +18,7 @@
     <array>
         <string>_rimless._tcp</string>
         <string>_rimless._udp</string>
+        <string>_rimless-awdl._tcp</string>
     </array>
 </dict>
 </plist>

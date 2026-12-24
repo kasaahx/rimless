@@ -71,6 +71,112 @@ impl DisplayGraph {
         self.displays.push(node);
     }
 
+    pub fn remove_host(&mut self, host_id: &str) {
+        self.displays.retain(|d| d.host_id != host_id);
+    }
+
+    /// Initializes the local host's displays onto the millimeter canvas at origin `(0, 0)`.
+    pub fn set_local_host_displays(
+        &mut self,
+        local_host_id: &str,
+        local_displays: &[DisplayDescriptor],
+        origin_overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) {
+        self.remove_host(local_host_id);
+        for mut node in layout_host_cluster(local_host_id, local_displays) {
+            if let Some(&override_mm) =
+                origin_overrides.get(&(node.host_id.clone(), node.display_id.clone()))
+            {
+                node.canvas_origin_mm = override_mm;
+            }
+            self.add_display(node);
+        }
+    }
+
+    /// Adds (or replaces) a remote peer's displays onto the existing multi-host canvas,
+    /// snapping flush against `remote_side` of the local host's anchor display (or applying
+    /// explicit per-display millimeter overrides from `origin_overrides`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_peer_displays(
+        &mut self,
+        local_host_id: &str,
+        local_descriptors: &[DisplayDescriptor],
+        remote_host_id: &str,
+        remote_displays: &[DisplayDescriptor],
+        remote_side: Edge,
+        align: SeamAlign,
+        origin_overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) {
+        self.remove_host(remote_host_id);
+        let local_nodes: Vec<DisplayNode> = self
+            .displays
+            .iter()
+            .filter(|d| d.host_id == local_host_id)
+            .cloned()
+            .collect();
+        let mut remote_nodes = layout_host_cluster(remote_host_id, remote_displays);
+
+        if let (Some(local_anchor), Some(remote_anchor)) = (
+            pick_anchor_bounds(&local_nodes, local_descriptors, remote_side),
+            pick_anchor_bounds(&remote_nodes, remote_displays, remote_side.opposite()),
+        ) {
+            let (lx0, lx1, ly0, ly1) = local_anchor;
+            let (rx0, rx1, ry0, ry1) = remote_anchor;
+            let l_cx = (lx0 + lx1) * 0.5;
+            let l_cy = (ly0 + ly1) * 0.5;
+            let r_cx = (rx0 + rx1) * 0.5;
+            let r_cy = (ry0 + ry1) * 0.5;
+
+            let (dx, dy) = match remote_side {
+                Edge::Right => {
+                    let y_shift = match align {
+                        SeamAlign::Center => l_cy - r_cy,
+                        SeamAlign::Start => ly0 - ry0,
+                        SeamAlign::End => ly1 - ry1,
+                    };
+                    (lx1 - rx0, y_shift)
+                }
+                Edge::Left => {
+                    let y_shift = match align {
+                        SeamAlign::Center => l_cy - r_cy,
+                        SeamAlign::Start => ly0 - ry0,
+                        SeamAlign::End => ly1 - ry1,
+                    };
+                    (lx0 - rx1, y_shift)
+                }
+                Edge::Bottom => {
+                    let x_shift = match align {
+                        SeamAlign::Center => l_cx - r_cx,
+                        SeamAlign::Start => lx0 - rx0,
+                        SeamAlign::End => lx1 - rx1,
+                    };
+                    (x_shift, ly1 - ry0)
+                }
+                Edge::Top => {
+                    let x_shift = match align {
+                        SeamAlign::Center => l_cx - r_cx,
+                        SeamAlign::Start => lx0 - rx0,
+                        SeamAlign::End => lx1 - rx1,
+                    };
+                    (x_shift, ly0 - ry1)
+                }
+            };
+            for node in &mut remote_nodes {
+                node.canvas_origin_mm.x += dx;
+                node.canvas_origin_mm.y += dy;
+            }
+        }
+
+        for mut node in remote_nodes {
+            if let Some(&override_mm) =
+                origin_overrides.get(&(node.host_id.clone(), node.display_id.clone()))
+            {
+                node.canvas_origin_mm = override_mm;
+            }
+            self.add_display(node);
+        }
+    }
+
     pub fn displays(&self) -> &[DisplayNode] {
         &self.displays
     }

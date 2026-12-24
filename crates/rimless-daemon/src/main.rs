@@ -1,9 +1,11 @@
 mod config;
 mod ipc;
 mod kvm;
+mod mesh;
 mod peer;
 mod transport;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -17,13 +19,13 @@ use rimless_net::{
 };
 use rimless_net::{
     discover_peers, run_bench_client, run_bench_server, run_loopback_bench, BenchConfig,
-    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, StaticKeypair,
+    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, PeerSession, StaticKeypair,
     TcpControlConfig,
 };
 use rimless_proto::Edge;
 use rimless_topology::{DisplayGraph, SeamAlign};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, TransportPreference};
@@ -31,6 +33,7 @@ use crate::ipc::{
     default_socket_path, send_ipc_request, DaemonStatusSnapshot, IpcCommand, IpcRequest,
     IpcResponse, IpcServer,
 };
+use crate::mesh::{run_peer_hub, spawn_symmetric_mesh_workers, HubOptions};
 use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
 use crate::transport::TransportManager;
 
@@ -127,6 +130,8 @@ impl From<CliDirection> for PeerDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ServiceRole {
+    /// Symmetric peer-to-peer mesh daemon (`rimless start`, recommended).
+    Start,
     Serve,
     Connect,
 }
@@ -152,6 +157,57 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Start the symmetric peer-to-peer Rimless mesh daemon (supports 2, 3, or N Macs & Windows PCs).
+    Start {
+        /// 6-digit pairing code shared across all machines in your desk mesh.
+        #[arg(long, default_value = "123456")]
+        pair_code: String,
+        /// Local TCP listen address for LAN IP peers (macOS & Windows).
+        #[arg(long, default_value = "0.0.0.0:24800")]
+        bind: String,
+        /// Optional explicit remote IP peers (`<ip:port>`) to dial directly alongside mDNS/AWDL.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+        /// Disable macOS AWDL P2P discovery & listener (`_rimless-awdl._tcp`).
+        #[arg(long)]
+        no_awdl: bool,
+        /// Disable LAN IP TCP/mDNS discovery & listener (`_rimless._tcp.local.`).
+        #[arg(long)]
+        no_lan: bool,
+        /// Override local host name reported in `Hello` and discovery metadata.
+        #[arg(long)]
+        host_name: Option<String>,
+        /// Default physical side for newly discovered peers not yet positioned in `config.json`.
+        #[arg(long, value_enum, default_value_t = CliSide::Right)]
+        side: CliSide,
+        /// Default seam alignment for newly discovered peers (`center`, `start`, or `end`).
+        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
+        align: CliAlign,
+        /// Control direction policy override (`bidirectional`, `send-only`, or `receive-only`).
+        #[arg(long, value_enum)]
+        direction: Option<CliDirection>,
+        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
+        #[arg(long, value_enum)]
+        gesture_mode: Option<CliGestureMode>,
+        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `6`).
+        #[arg(long)]
+        edge_push_px: Option<f32>,
+        /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
+        #[arg(long)]
+        no_speed_norm: bool,
+        /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
+        #[arg(long, default_value_t = 0)]
+        auto_release_secs: u64,
+        /// Disable keyboard/mouse capture & injection (heartbeat + clipboard only).
+        #[arg(long)]
+        no_kvm: bool,
+        /// Clipboard polling interval in milliseconds.
+        #[arg(long, default_value_t = 300)]
+        clipboard_poll_ms: u64,
+        /// Disable OS text & image clipboard synchronization.
+        #[arg(long)]
+        no_clipboard: bool,
+    },
     /// Print detected physical displays (EDID mm dimensions, logical bounds, DPI scale).
     Displays {
         /// Output machine-readable JSON.
@@ -166,8 +222,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Instantly switch active input focus between local and remote host on a running daemon.
-    Switch,
+    /// Instantly switch active input focus between local and connected hosts on a running daemon.
+    Switch {
+        /// Optional target `host_id` (omit to cycle Local -> Peer 1 -> Peer 2 -> Local).
+        target: Option<String>,
+    },
     /// Toggle or explicitly set Cursor Lock on a running daemon (`--on` / `--off`).
     Lock {
         /// Lock cursor to the local host (disables automatic edge crossing).
@@ -187,8 +246,8 @@ enum Commands {
     },
     /// Generate (or install with `--apply`) a macOS `launchd` LaunchAgent plist for auto-start.
     InstallService {
-        /// Daemon role (`serve` or `connect`).
-        #[arg(long, value_enum, default_value_t = ServiceRole::Serve)]
+        /// Daemon role (`start`, `serve`, or `connect`).
+        #[arg(long, value_enum, default_value_t = ServiceRole::Start)]
         role: ServiceRole,
         /// Transport backend (`auto`, `ip`, or `awdl`).
         #[arg(long, value_enum, default_value_t = CliTransport::Awdl)]
@@ -394,10 +453,62 @@ async fn main() {
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
+        Commands::Start {
+            pair_code,
+            bind,
+            peers,
+            no_awdl,
+            no_lan,
+            host_name,
+            side,
+            align,
+            direction,
+            gesture_mode,
+            edge_push_px,
+            no_speed_norm,
+            auto_release_secs,
+            no_kvm,
+            clipboard_poll_ms,
+            no_clipboard,
+        } => {
+            if let Err(err) = run_start(
+                &config_path,
+                &socket_path,
+                &pair_code,
+                &bind,
+                peers,
+                !no_awdl,
+                !no_lan,
+                host_name,
+                side.into(),
+                align.into(),
+                direction.map(Into::into),
+                gesture_mode.map(Into::into),
+                edge_push_px,
+                no_speed_norm,
+                auto_release_secs,
+                !no_kvm,
+                !no_clipboard,
+                Duration::from_millis(clipboard_poll_ms),
+            )
+            .await
+            {
+                eprintln!("mesh daemon failed: {err}");
+                std::process::exit(1);
+            }
+        }
         Commands::Displays { json } => run_displays(json),
         Commands::Config => run_show_config(&config_path),
         Commands::Status { json } => run_ipc_status(&socket_path, json).await,
-        Commands::Switch => run_ipc_simple(&socket_path, IpcRequest::SwitchHost).await,
+        Commands::Switch { target } => {
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::SwitchHost {
+                    target_host_id: target,
+                },
+            )
+            .await;
+        }
         Commands::Lock { on, off } => {
             let locked = if on {
                 Some(true)
@@ -974,8 +1085,6 @@ async fn run_serve(
                     .map(|p| p.direction)
             })
             .unwrap_or(cfg.direction);
-        let display_overrides = cfg.display_origin_overrides(&session.remote_info.host_id);
-
         let mut safety_cfg = cfg.safety.clone();
         if let Some(px) = edge_push_px_override {
             safety_cfg.edge_push_px = px.max(0.0);
@@ -997,13 +1106,9 @@ async fn run_serve(
             gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
             safety: safety_cfg,
             auto_release_secs,
-            key_rules: cfg.key_rules.clone(),
-            mouse_wheel_scroll: cfg.mouse_wheel_scroll,
-            trackpad_scroll: cfg.trackpad_scroll,
-            display_overrides,
         };
 
-        let outcome = run_peer_session(session, opts, &mut ipc_rx).await;
+        let outcome = run_peer_session(cfg.clone(), session, opts, &mut ipc_rx).await;
         if once || outcome == SessionOutcome::UserShutdown {
             return Ok(());
         }
@@ -1123,7 +1228,6 @@ async fn run_connect(
                     .map(|p| p.direction)
             })
             .unwrap_or(cfg.direction);
-        let display_overrides = cfg.display_origin_overrides(&session.remote_info.host_id);
 
         let mut safety_cfg = cfg.safety.clone();
         if let Some(px) = edge_push_px_override {
@@ -1146,13 +1250,9 @@ async fn run_connect(
             gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
             safety: safety_cfg,
             auto_release_secs,
-            key_rules: cfg.key_rules.clone(),
-            mouse_wheel_scroll: cfg.mouse_wheel_scroll,
-            trackpad_scroll: cfg.trackpad_scroll,
-            display_overrides,
         };
 
-        let outcome = run_peer_session(session, opts, &mut ipc_rx).await;
+        let outcome = run_peer_session(cfg.clone(), session, opts, &mut ipc_rx).await;
         if once || outcome == SessionOutcome::UserShutdown {
             return Ok(());
         }
@@ -1162,6 +1262,98 @@ async fn run_connect(
             _ = tokio::time::sleep(backoff) => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_start(
+    config_path: &Path,
+    socket_path: &Path,
+    pair_code: &str,
+    bind: &str,
+    direct_peers: Vec<String>,
+    enable_awdl: bool,
+    enable_lan: bool,
+    host_name: Option<String>,
+    default_side: Edge,
+    default_align: SeamAlign,
+    direction_override: Option<PeerDirection>,
+    gesture_mode_override: Option<GestureMode>,
+    edge_push_px_override: Option<f32>,
+    no_speed_norm: bool,
+    auto_release_secs: u64,
+    enable_kvm: bool,
+    enable_clipboard: bool,
+    clipboard_poll_interval: Duration,
+) -> rimless_net::Result<()> {
+    let cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
+    let keypair = cfg.keypair()?;
+    let fingerprint = keypair.fingerprint_hex();
+    let auth = PairingAuth::from_code(pair_code);
+    let local_info = build_local_peer_info(&cfg);
+    let daemon_started_at = Instant::now();
+
+    println!(
+        "Starting Rimless symmetric mesh daemon: '{}' [{}] ({:?})",
+        local_info.host_name, local_info.host_id, local_info.os
+    );
+
+    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(32);
+    let _ipc_server = match IpcServer::bind(socket_path.to_path_buf(), ipc_tx) {
+        Ok(srv) => {
+            println!("Local IPC listening on {}", socket_path.display());
+            Some(srv)
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
+            None
+        }
+    };
+
+    let (session_tx, session_rx) = mpsc::channel::<PeerSession>(16);
+    let connected_ids = Arc::new(Mutex::new(HashSet::new()));
+    let workers = spawn_symmetric_mesh_workers(
+        local_info.clone(),
+        keypair,
+        auth,
+        bind.to_owned(),
+        enable_awdl,
+        enable_lan,
+        direct_peers,
+        Arc::clone(&connected_ids),
+        session_tx,
+    )
+    .await?;
+
+    let mut safety_cfg = cfg.safety.clone();
+    if let Some(px) = edge_push_px_override {
+        safety_cfg.edge_push_px = px.max(0.0);
+    }
+    if no_speed_norm {
+        safety_cfg.normalize_pointer_speed = false;
+    }
+
+    let hub_opts = HubOptions {
+        config_path: config_path.to_path_buf(),
+        key_fingerprint: fingerprint,
+        daemon_started_at,
+        enable_kvm,
+        enable_clipboard,
+        clipboard_poll_interval,
+        default_side,
+        default_align,
+        direction_override,
+        gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
+        safety: safety_cfg,
+        auto_release_secs,
+        exit_on_last_disconnect: false,
+    };
+
+    let _ = run_peer_hub(cfg, local_info, hub_opts, connected_ids, session_rx, &mut ipc_rx).await;
+
+    for w in workers {
+        w.abort();
+    }
+    Ok(())
 }
 
 /// Handles IPC requests while the daemon is waiting for a peer connection.
@@ -1192,6 +1384,8 @@ fn handle_idle_ipc(
                 accessibility_trusted: rimless_driver::is_accessibility_trusted(),
                 connected: false,
                 remote_peer: None,
+                peers: Vec::new(),
+                active_target_host_id: None,
                 transport: None,
                 interface_name: None,
                 control_state: "local".into(),
@@ -1254,35 +1448,46 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                     snap.gesture_mode,
                     snap.edge_push_px,
                 );
-                if let Some(peer) = &snap.remote_peer {
-                    let iface = snap
-                        .interface_name
-                        .as_deref()
-                        .map(|i| format!(" ({i})"))
-                        .unwrap_or_default();
-                    let rtt = snap
-                        .last_heartbeat_rtt_us
-                        .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
-                        .unwrap_or_else(|| "-".into());
+                if !snap.peers.is_empty() {
+                    println!("Connected peers ({}):", snap.peers.len());
+                    for peer in &snap.peers {
+                        let iface = peer
+                            .interface_name
+                            .as_deref()
+                            .map(|i| format!(" ({i})"))
+                            .unwrap_or_default();
+                        let rtt = peer
+                            .last_heartbeat_rtt_us
+                            .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
+                            .unwrap_or_else(|| "-".into());
+                        let active = if snap.active_target_host_id.as_deref() == Some(peer.host_id.as_str()) {
+                            " *ACTIVE*"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "  - '{}' [{}] ({:?}) | link={}{} | SAS={} | rtt={} | udp tx/rx={}/{}{}",
+                            peer.host_name,
+                            peer.host_id,
+                            peer.os,
+                            peer.transport,
+                            iface,
+                            peer.sas_code,
+                            rtt,
+                            peer.udp_datagrams_sent,
+                            peer.udp_datagrams_received,
+                            active,
+                        );
+                    }
                     println!(
-                        "Peer: '{}' [{}] ({:?}) | link={}{} | SAS={} | heartbeat_rtt={}",
-                        peer.host_name,
-                        peer.host_id,
-                        peer.os,
-                        snap.transport.as_deref().unwrap_or("-"),
-                        iface,
-                        peer.sas_code,
-                        rtt,
-                    );
-                    println!(
-                        "UDP stats: sent={} recv={} replay_drops={} auth_failures={}",
+                        "UDP totals: sent={} recv={} replay_drops={} auth_failures={}",
                         snap.udp_datagrams_sent,
                         snap.udp_datagrams_received,
                         snap.udp_replay_drops,
                         snap.udp_auth_failures
                     );
                 } else {
-                    println!("Peer: not connected (waiting)");
+                    println!("Peers: none connected (listening & discovering)");
                 }
                 for d in &snap.displays {
                     let (x0, x1, y0, y1) = d.bounds_mm();
@@ -1459,13 +1664,20 @@ fn run_install_service(
         .display()
         .to_string();
     let role_str = match role {
+        ServiceRole::Start => "start",
         ServiceRole::Serve => "serve",
         ServiceRole::Connect => "connect",
     };
-    let transport_str = match transport {
-        CliTransport::Auto => "auto",
-        CliTransport::Ip => "ip",
-        CliTransport::Awdl => "awdl",
+    let transport_args = match role {
+        ServiceRole::Start => String::new(),
+        ServiceRole::Serve | ServiceRole::Connect => {
+            let transport_str = match transport {
+                CliTransport::Auto => "auto",
+                CliTransport::Ip => "ip",
+                CliTransport::Awdl => "awdl",
+            };
+            format!("        <string>--transport</string>\n        <string>{transport_str}</string>\n")
+        }
     };
     let side_str = match side {
         CliSide::Left => "left",
@@ -1495,9 +1707,7 @@ fn run_install_service(
     <array>
         <string>{exe}</string>
         <string>{role_str}</string>
-        <string>--transport</string>
-        <string>{transport_str}</string>
-        <string>--pair-code</string>
+{transport_args}        <string>--pair-code</string>
         <string>{pair_code}</string>
         <string>--side</string>
         <string>{side_str}</string>

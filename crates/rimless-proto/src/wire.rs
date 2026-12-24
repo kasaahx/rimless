@@ -112,6 +112,15 @@ pub enum ControlFrame {
         edge: Edge,
         offset_mm: f32,
     },
+    /// Multi-host relay handoff (A -> B -> C): informs the current sender (A) that the
+    /// cursor crossed off B's edge directly into a third host (C) at `(x, y)`.
+    Handoff {
+        epoch: u64,
+        target_host_id: String,
+        target_display_id: String,
+        x: i32,
+        y: i32,
+    },
     ForegroundAppChanged {
         app_id: String,
     },
