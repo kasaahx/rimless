@@ -12,7 +12,7 @@ pub struct CanvasPointMm {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "kebab-case")]
+#[serde(tag = "method", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
     SwitchHost {
@@ -33,11 +33,14 @@ pub enum IpcRequest {
     SetGestureMode {
         mode: String,
     },
+    SetKeyRules {
+        key_rules: serde_json::Value,
+    },
     Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rimless_pipeline::KeyRuleConfig;
 use rimless_proto::OsKind;
 use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,8 @@ pub struct DaemonStatusSnapshot {
     pub udp_replay_drops: u64,
     pub udp_auth_failures: u64,
     pub displays: Vec<DisplayNode>,
+    #[serde(default)]
+    pub key_rules: KeyRuleConfig,
     pub uptime_secs: u64,
 }
 
@@ -85,6 +88,8 @@ pub enum IpcRequest {
     SetEdgePushPx { px: f32 },
     /// Hot-update gesture forwarding mode (`off`, `multitouch`, `multitouch-dock`).
     SetGestureMode { mode: GestureMode },
+    /// Hot-update cross-OS modifier & shortcut/IME chord rules and persist to config.
+    SetKeyRules { key_rules: KeyRuleConfig },
     /// Gracefully shut down the running daemon.
     Shutdown,
 }

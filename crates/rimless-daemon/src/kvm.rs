@@ -260,6 +260,18 @@ impl KvmEngine {
         self.gesture_mode = mode;
     }
 
+    pub fn key_rules(&self) -> &KeyRuleConfig {
+        &self.key_rules
+    }
+
+    /// Hot-reloads key, modifier, and IME/shortcut chord rules across all connected peers.
+    pub fn set_key_rules(&mut self, rules: KeyRuleConfig) {
+        self.key_rules = rules.clone();
+        for ctx in self.peers.values_mut() {
+            ctx.key_engine.set_config(rules.clone());
+        }
+    }
+
     pub fn graph(&self) -> &DisplayGraph {
         &self.graph
     }
@@ -593,19 +605,29 @@ impl KvmEngine {
                     return actions;
                 };
 
+                if let InputEvent::Key { key, state } = captured.event {
+                    for (translated_key, translated_state) in
+                        ctx.key_engine.translate_events(key, state)
+                    {
+                        let ev = InputEvent::Key {
+                            key: translated_key,
+                            state: translated_state,
+                        };
+                        ctx.sent_guard.observe(&ev);
+                        actions.push(KvmAction::SendUdpInput {
+                            target_host_id: target_host_id.clone(),
+                            event: ev,
+                        });
+                    }
+                    return actions;
+                }
+
                 let outbound = match captured.event {
                     InputEvent::TrackpadGesture(_) => return actions,
                     InputEvent::MouseMoveRel { dx, dy } => InputEvent::MouseMoveRel {
                         dx: dx * self.active_speed_ratio,
                         dy: dy * self.active_speed_ratio,
                     },
-                    InputEvent::Key { key, state } => {
-                        let translated = ctx.key_engine.translate(key, state);
-                        InputEvent::Key {
-                            key: translated,
-                            state,
-                        }
-                    }
                     other => other,
                 };
                 ctx.sent_guard.observe(&outbound);

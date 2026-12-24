@@ -1,5 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CommandReply, DaemonStatusSnapshot, GestureMode } from "./types";
+import type { CommandReply, DaemonStatusSnapshot, GestureMode, KeyRuleConfig } from "./types";
+
+export const DEFAULT_KEY_RULES: KeyRuleConfig = {
+  physical_remaps: {},
+  mac_to_windows_remaps: {},
+  windows_to_mac_remaps: {},
+  swap_super_control_cross_os: true,
+  preserve_native_ctrl_apps: [
+    "windowsterminal",
+    "wt.exe",
+    "wezterm",
+    "alacritty",
+    "ghostty",
+    "iterm",
+    "terminal",
+    "code",
+    "cursor",
+  ],
+  chord_rules: [],
+};
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -29,6 +48,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   udp_replay_drops: 0,
   udp_auth_failures: 0,
   uptime_secs: 4215,
+  key_rules: DEFAULT_KEY_RULES,
   peers: [
     {
       host_id: "macbook-air-3f8b11a2",
@@ -135,6 +155,10 @@ export async function setEdgePushPx(px: number): Promise<CommandReply> {
 
 export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
   return invoke<CommandReply>("set_gesture_mode", { mode });
+}
+
+export async function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
+  return invoke<CommandReply>("set_key_rules", { keyRules });
 }
 
 export async function startMeshDaemon(pairCode?: string): Promise<string> {

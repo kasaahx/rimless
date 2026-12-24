@@ -68,6 +68,11 @@ async fn set_gesture_mode(mode: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn set_key_rules(key_rules: serde_json::Value) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetKeyRules { key_rules }).await
+}
+
+#[tauri::command]
 async fn stop_daemon() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::Shutdown).await
 }
@@ -227,6 +232,7 @@ fn main() {
             set_display_origin,
             set_edge_push_px,
             set_gesture_mode,
+            set_key_rules,
             start_daemon,
             stop_daemon,
             request_accessibility,

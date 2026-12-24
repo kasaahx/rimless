@@ -45,6 +45,44 @@ export interface RemotePeerSummary {
   udp_auth_failures: number;
 }
 
+export type DirectionScope =
+  | "any"
+  | "cross-os"
+  | "mac-to-windows"
+  | "windows-to-mac"
+  | "same-os";
+
+export interface ModMask {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  super_key: boolean;
+}
+
+export interface ChordSpec {
+  mods: ModMask;
+  key: string;
+}
+
+export interface ChordRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  direction: DirectionScope;
+  trigger: ChordSpec;
+  target: ChordSpec;
+  app_filter: string[];
+}
+
+export interface KeyRuleConfig {
+  physical_remaps: Record<string, string>;
+  mac_to_windows_remaps: Record<string, string>;
+  windows_to_mac_remaps: Record<string, string>;
+  swap_super_control_cross_os: boolean;
+  preserve_native_ctrl_apps: string[];
+  chord_rules: ChordRule[];
+}
+
 export interface DaemonStatusSnapshot {
   version: string;
   host_id: string;
@@ -70,6 +108,7 @@ export interface DaemonStatusSnapshot {
   udp_replay_drops: number;
   udp_auth_failures: number;
   displays: DisplayNode[];
+  key_rules?: KeyRuleConfig;
   uptime_secs: number;
 }
 

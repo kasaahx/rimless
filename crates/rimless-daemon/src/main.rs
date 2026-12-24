@@ -1462,6 +1462,7 @@ fn handle_idle_ipc(
                 udp_replay_drops: 0,
                 udp_auth_failures: 0,
                 displays: local_graph.displays().to_vec(),
+                key_rules: cfg.key_rules.clone(),
                 uptime_secs: started_at.elapsed().as_secs(),
             };
             let _ = cmd.reply.send(IpcResponse::Ok {

@@ -777,6 +777,7 @@ pub async fn run_peer_hub(
                             udp_replay_drops: total_replays,
                             udp_auth_failures: total_auth,
                             displays: eng.graph().displays().to_vec(),
+                            key_rules: eng.key_rules().clone(),
                             uptime_secs: opts.daemon_started_at.elapsed().as_secs(),
                         }
                     };
@@ -864,6 +865,16 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("gesture_mode={mode:?}")),
+                            });
+                        }
+                        IpcRequest::SetKeyRules { key_rules } => {
+                            engine.set_key_rules(key_rules.clone());
+                            cfg.key_rules = key_rules;
+                            let _ = cfg.save(&opts.config_path);
+                            let snap = make_snapshot(&engine, &peers);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some("updated key_rules".into()),
                             });
                         }
                         IpcRequest::Shutdown => {

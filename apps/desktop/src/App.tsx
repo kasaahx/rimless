@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRightLeft, Layers, RefreshCw, Rocket } from "lucide-react";
+import { ArrowRightLeft, Keyboard, Layers, LayoutGrid, RefreshCw, Rocket } from "lucide-react";
 import {
+  DEFAULT_KEY_RULES,
   DEMO_SNAPSHOT,
   fetchStatus,
   installAutostart,
@@ -10,21 +11,24 @@ import {
   setDisplayOrigin,
   setEdgePushPx,
   setGestureMode,
+  setKeyRules,
   startMeshDaemon,
   stopMeshDaemon,
   switchHost,
   uninstallAutostart,
 } from "./api";
 import { DisplayCanvas } from "./components/DisplayCanvas";
+import { KeymapPanel } from "./components/KeymapPanel";
 import { OnboardingBanner } from "./components/OnboardingBanner";
 import { PeersPanel } from "./components/PeersPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
-import type { DaemonStatusSnapshot, GestureMode, OsKind } from "./types";
+import type { DaemonStatusSnapshot, GestureMode, KeyRuleConfig, OsKind } from "./types";
 
 export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
   const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(DEMO_SNAPSHOT);
   const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
+  const [activeView, setActiveView] = useState<"desk" | "keymap">("desk");
   const [showSetup, setShowSetup] = useState<boolean>(false);
   const [dismissedSetup, setDismissedSetup] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -158,6 +162,21 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleKeyRulesUpdate = async (next: KeyRuleConfig, toastMsg?: string) => {
+    setSnapshot((prev) => ({ ...prev, key_rules: next }));
+    if (!inTauri) {
+      if (toastMsg) showToast(`Preview: ${toastMsg}`);
+      return;
+    }
+    try {
+      const res = await setKeyRules(next);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      if (toastMsg) showToast(toastMsg);
+    } catch (err) {
+      showToast(`Keymap update failed: ${String(err)}`);
+    }
+  };
+
   const handleStartDaemon = async (pairCode: string) => {
     if (!inTauri) {
       showToast(`Preview: would start daemon with pair code ${pairCode}`);
@@ -255,6 +274,34 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* View Switcher: Desk Layout vs Keymap & IME */}
+          <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-0.5">
+            <button
+              type="button"
+              onClick={() => setActiveView("desk")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                activeView === "desk"
+                  ? "bg-slate-800 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              Desk Layout
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView("keymap")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                activeView === "keymap"
+                  ? "bg-slate-800 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              Keymap & IME
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => {
@@ -302,35 +349,44 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Main Split Grid: 2D Millimeter Canvas + Right Inspector */}
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
-        <section className="lg:col-span-8 min-h-[460px]">
-          <DisplayCanvas
-            localHostId={snapshot.host_id}
-            activeHostId={activeHostId}
-            displays={snapshot.displays}
-            hostMeta={hostMeta}
-            onCommitOrigin={handleCommitOrigin}
-          />
-        </section>
+      {/* Main Workspace: Desk Layout OR Keymap & IME Studio */}
+      {activeView === "desk" ? (
+        <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
+          <section className="lg:col-span-8 min-h-[460px]">
+            <DisplayCanvas
+              localHostId={snapshot.host_id}
+              activeHostId={activeHostId}
+              displays={snapshot.displays}
+              hostMeta={hostMeta}
+              onCommitOrigin={handleCommitOrigin}
+            />
+          </section>
 
-        <aside className="lg:col-span-4 flex flex-col gap-4">
-          <PeersPanel
-            snapshot={snapshot}
-            daemonOnline={daemonOnline}
-            previewMode={!inTauri}
-            onSwitchHost={handleSwitchHost}
-            onStartDaemon={handleStartDaemon}
-            onStopDaemon={handleStopDaemon}
+          <aside className="lg:col-span-4 flex flex-col gap-4">
+            <PeersPanel
+              snapshot={snapshot}
+              daemonOnline={daemonOnline}
+              previewMode={!inTauri}
+              onSwitchHost={handleSwitchHost}
+              onStartDaemon={handleStartDaemon}
+              onStopDaemon={handleStopDaemon}
+            />
+            <SettingsPanel
+              snapshot={snapshot}
+              onToggleLock={handleToggleLock}
+              onEdgePushChange={handleEdgePushChange}
+              onGestureModeChange={handleGestureModeChange}
+            />
+          </aside>
+        </main>
+      ) : (
+        <main className="flex-1 min-h-0">
+          <KeymapPanel
+            keyRules={snapshot.key_rules ?? DEFAULT_KEY_RULES}
+            onUpdate={handleKeyRulesUpdate}
           />
-          <SettingsPanel
-            snapshot={snapshot}
-            onToggleLock={handleToggleLock}
-            onEdgePushChange={handleEdgePushChange}
-            onGestureModeChange={handleGestureModeChange}
-          />
-        </aside>
-      </main>
+        </main>
+      )}
 
       {/* Floating Toast */}
       {toast && (
