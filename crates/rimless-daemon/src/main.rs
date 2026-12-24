@@ -161,8 +161,8 @@ enum Commands {
         /// 6-digit pairing code shared across all machines in your desk mesh.
         #[arg(long, default_value = "123456")]
         pair_code: String,
-        /// Local TCP listen address for LAN IP peers (macOS & Windows).
-        #[arg(long, default_value = "0.0.0.0:24800")]
+        /// Local TCP listen address for LAN IP peers (macOS & Windows; defaults to 24820 to avoid Deskflow/Synergy 24800).
+        #[arg(long, default_value = "0.0.0.0:24820")]
         bind: String,
         /// Optional explicit remote IP peers (`<ip:port>`) to dial directly alongside mDNS/AWDL.
         #[arg(long = "peer")]

@@ -135,7 +135,7 @@ pub async fn spawn_symmetric_mesh_workers(
 
     // 1. LAN IP TCP listener + mDNS advertiser (`_rimless._tcp.local.`) — works across macOS & Windows!
     if enable_lan {
-        match TcpControlListener::bind(
+        let listener_res = match TcpControlListener::bind(
             &ip_bind_addr,
             keypair.clone(),
             auth.clone(),
@@ -143,6 +143,23 @@ pub async fn spawn_symmetric_mesh_workers(
         )
         .await
         {
+            Ok(l) => Ok(l),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    bind = %ip_bind_addr,
+                    "preferred mesh IP port unavailable (e.g. Deskflow/Synergy conflict); falling back to ephemeral port"
+                );
+                TcpControlListener::bind(
+                    "0.0.0.0:0",
+                    keypair.clone(),
+                    auth.clone(),
+                    TcpControlConfig::default(),
+                )
+                .await
+            }
+        };
+        match listener_res {
             Ok(listener) => {
                 let local_addr = listener.local_addr()?;
                 let ad = PeerAdvertisement::new(
@@ -197,7 +214,7 @@ pub async fn spawn_symmetric_mesh_workers(
                     let DiscoveryEvent::Found(peer) = ev else {
                         continue;
                     };
-                    if !should_initiate_dial(&info.host_id, &peer.host_id) {
+                    if peer.host_id == info.host_id {
                         continue;
                     }
                     // On macOS, prefer AWDL for macOS peers when AWDL is enabled (handles separate Wi-Fi);
@@ -212,28 +229,44 @@ pub async fn spawn_symmetric_mesh_workers(
                     if !dials.lock().await.insert(peer.host_id.clone()) {
                         continue;
                     }
-                    let Some(&ip) = peer.addresses.first() else {
-                        dials.lock().await.remove(&peer.host_id);
-                        continue;
-                    };
-                    let target = SocketAddr::new(ip, peer.tcp_port);
+                    let primary_dialer = should_initiate_dial(&info.host_id, &peer.host_id);
+                    let addrs = peer.addresses.clone();
+                    let tcp_port = peer.tcp_port;
                     let pid = peer.host_id.clone();
                     let tx2 = tx.clone();
                     let info2 = info.clone();
                     let kp2 = kp.clone();
                     let auth2 = auth_c.clone();
+                    let conn_ids2 = Arc::clone(&conn_ids);
                     let dials2 = Arc::clone(&dials);
                     tokio::spawn(async move {
-                        if let Ok(sess) = connect_peer(
-                            target,
-                            &kp2,
-                            &auth2,
-                            &TcpControlConfig::default(),
-                            info2,
-                        )
-                        .await
-                        {
-                            let _ = tx2.send(sess).await;
+                        // Primary dialer connects immediately; secondary waits 2.5s and only dials
+                        // as a fallback if still unconnected (solves one-sided OS firewalls!).
+                        if !primary_dialer {
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            if conn_ids2.lock().await.contains(&pid) {
+                                dials2.lock().await.remove(&pid);
+                                return;
+                            }
+                        }
+                        let dial_cfg = TcpControlConfig {
+                            handshake_timeout: Duration::from_secs(3),
+                            ..Default::default()
+                        };
+                        for ip in addrs {
+                            if ip.is_loopback() {
+                                continue;
+                            }
+                            if conn_ids2.lock().await.contains(&pid) {
+                                break;
+                            }
+                            let target = SocketAddr::new(ip, tcp_port);
+                            if let Ok(sess) =
+                                connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone()).await
+                            {
+                                let _ = tx2.send(sess).await;
+                                break;
+                            }
                         }
                         dials2.lock().await.remove(&pid);
                     });
