@@ -15,12 +15,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(target_os = "macos")]
 use rimless_net::{
     discover_awdl_peers, run_awdl_bench_client, run_awdl_bench_server, run_awdl_loopback_bench,
-    AwdlControlListener,
+    AwdlControlListener, StaticKeypair, TcpControlConfig,
 };
 use rimless_net::{
     discover_peers, run_bench_client, run_bench_server, run_loopback_bench, BenchConfig,
-    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, PeerSession, StaticKeypair,
-    TcpControlConfig,
+    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, PeerSession,
 };
 use rimless_proto::Edge;
 use rimless_topology::{DisplayGraph, SeamAlign};

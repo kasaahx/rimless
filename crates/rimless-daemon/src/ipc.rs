@@ -6,7 +6,9 @@ use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::{DaemonConfig, GestureMode, PeerDirection};
+#[cfg(not(windows))]
+use crate::config::DaemonConfig;
+use crate::config::{GestureMode, PeerDirection};
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +128,7 @@ pub fn default_socket_path() -> PathBuf {
 
 /// Local IPC server handle. Automatically removes Unix socket file and aborts listener on Drop.
 pub struct IpcServer {
+    #[allow(dead_code)]
     socket_path: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }

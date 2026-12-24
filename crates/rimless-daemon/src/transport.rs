@@ -39,6 +39,8 @@ impl TransportManager {
         service_name: Option<String>,
         advertise: bool,
     ) -> Result<ResolvedBackend> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &service_name;
         let candidates: Vec<TransportPreference> = match explicit_transport {
             Some(pref) => vec![pref],
             None => match self.policy.mode {

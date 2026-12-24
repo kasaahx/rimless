@@ -51,6 +51,8 @@ pub struct CaptureHandle {
     pub(crate) run_loop_raw: usize,
     #[cfg(target_os = "macos")]
     pub(crate) tap_port_raw: usize,
+    #[cfg(target_os = "windows")]
+    pub(crate) thread_id: u32,
 }
 
 impl CaptureHandle {
@@ -67,6 +69,8 @@ impl Drop for CaptureHandle {
         restore_local_cursor();
         #[cfg(target_os = "macos")]
         macos::hook::stop_capture_handle(self.run_loop_raw, self.tap_port_raw);
+        #[cfg(target_os = "windows")]
+        windows::hook::stop_capture_handle(self.thread_id);
     }
 }
 
@@ -124,7 +128,7 @@ impl InputInjector {
     }
 
     pub fn reset_modifiers(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.inner.reset_modifiers();
     }
 
@@ -203,12 +207,16 @@ pub fn start_capture_with_safety(
 pub fn hide_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::hide_cursor();
+    #[cfg(target_os = "windows")]
+    windows::cursor::hide_cursor();
 }
 
 /// Hides the stationary cursor on an inactive host without disassociating local mouse input.
 pub fn hide_inactive_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::hide_inactive_cursor();
+    #[cfg(target_os = "windows")]
+    windows::cursor::hide_inactive_cursor();
 }
 
 /// Fast OS clipboard change counter when available (avoids re-reading unchanged payloads).
@@ -217,31 +225,43 @@ pub fn clipboard_change_count() -> Option<i64> {
     {
         macos::pasteboard::clipboard_change_count()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::clipboard_change_count()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }
 }
 
-/// Reads a PNG image from the OS clipboard when present (macOS `public.png`).
+/// Reads a PNG image from the OS clipboard when present (macOS `public.png`, Windows `"PNG"`).
 pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
     #[cfg(target_os = "macos")]
     {
         macos::pasteboard::get_clipboard_image_png()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::get_clipboard_image_png()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Ok(None)
     }
 }
 
-/// Writes a PNG image to the OS clipboard (macOS `public.png`).
+/// Writes a PNG image to the OS clipboard (macOS `public.png`, Windows `"PNG"`).
 pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         macos::pasteboard::set_clipboard_image_png(png)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::set_clipboard_image_png(png)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = png;
         Ok(())
@@ -252,6 +272,8 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
 pub fn show_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::show_cursor();
+    #[cfg(target_os = "windows")]
+    windows::cursor::show_cursor();
 }
 
 /// Unconditionally restores local cursor association and visibility (alias for [`show_cursor`]).
@@ -263,6 +285,8 @@ pub fn restore_local_cursor() {
 pub fn ensure_cursor_visible() {
     #[cfg(target_os = "macos")]
     macos::cursor::ensure_cursor_visible();
+    #[cfg(target_os = "windows")]
+    windows::cursor::ensure_cursor_visible();
 }
 
 /// Warps the local cursor to logical coordinates `(x, y)`.

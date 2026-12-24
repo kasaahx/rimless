@@ -191,20 +191,21 @@ unsafe fn convert_event(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
                 ) as f32;
-                let dx = CGEventGetDoubleValueField(
+                // Standardize wire convention: positive dx scrolls right (matches Windows HWHEEL).
+                let dx = -(CGEventGetDoubleValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-                ) as f32;
+                ) as f32);
                 (ScrollSource::Trackpad, ScrollDelta::Pixel { dx, dy })
             } else {
                 let dy = CGEventGetIntegerValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
                 ) as f32;
-                let dx = CGEventGetIntegerValueField(
+                let dx = -(CGEventGetIntegerValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
-                ) as f32;
+                ) as f32);
                 (ScrollSource::MouseWheel, ScrollDelta::Line { dx, dy })
             };
 

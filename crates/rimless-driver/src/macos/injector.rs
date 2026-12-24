@@ -284,7 +284,8 @@ impl MacInjector {
                 (ScrollEventUnit::LINE, dx.round() as i32, dy.round() as i32)
             }
         };
-        let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, dx, 0)
+        // Wire convention has positive dx scrolling right; macOS AXIS_2 uses positive-left.
+        let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, -dx, 0)
             .map_err(|_| DriverError::Platform("new_scroll_event failed".into()))?;
         cg.set_flags(self.current_flags());
         if scroll_phase != 0 {

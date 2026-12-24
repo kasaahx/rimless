@@ -1,11 +1,22 @@
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
 
 use rimless_proto::{DisplayDescriptor, LogicalRect, PhysicalSizeMm};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT};
+use windows::core::HSTRING;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{CloseHandle, BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -20,13 +31,185 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::{DriverError, Result};
 
+struct EdidLookup {
+    friendly_name: Option<String>,
+    physical_mm: Option<PhysicalSizeMm>,
+}
+
+/// Parses exact physical dimensions (mm) from a standard 128-byte VESA EDID block.
+/// Prefers the 12-bit Detailed Timing Descriptor (bytes 66..68), falling back to basic
+/// display parameters (bytes 21..22 in centimeters).
+fn parse_edid_physical_mm(edid: &[u8]) -> Option<PhysicalSizeMm> {
+    if edid.len() < 128 {
+        return None;
+    }
+    // Check Detailed Timing Descriptor #1 (offset 54) when pixel clock != 0.
+    let pixel_clock = u16::from_le_bytes([edid[54], edid[55]]);
+    if pixel_clock != 0 {
+        let h_mm = (edid[66] as u32) | (((edid[68] as u32) >> 4) << 8);
+        let v_mm = (edid[67] as u32) | (((edid[68] as u32) & 0x0f) << 8);
+        if (100..=3000).contains(&h_mm) && (80..=2000).contains(&v_mm) {
+            return Some(PhysicalSizeMm {
+                width_mm: h_mm as f32,
+                height_mm: v_mm as f32,
+            });
+        }
+    }
+    let h_cm = edid[21] as u32;
+    let v_cm = edid[22] as u32;
+    if h_cm > 0 && v_cm > 0 {
+        return Some(PhysicalSizeMm {
+            width_mm: (h_cm * 10) as f32,
+            height_mm: (v_cm * 10) as f32,
+        });
+    }
+    None
+}
+
+/// Reads the monitor's EDID blob from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...`
+/// given the `\\?\DISPLAY#<vendor>#<instance>#{guid}` device interface path.
+fn read_edid_from_registry(monitor_device_path: &str) -> Option<PhysicalSizeMm> {
+    let trimmed = monitor_device_path.trim_start_matches(r"\\?\");
+    let parts: Vec<&str> = trimmed.split('#').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let subkey = format!(
+        r"SYSTEM\CurrentControlSet\Enum\{}\{}\{}\Device Parameters",
+        parts[0], parts[1], parts[2]
+    );
+    let mut hkey = HKEY::default();
+    let subkey_w = HSTRING::from(subkey);
+    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey_w, Some(0), KEY_READ, &mut hkey) };
+    if status.is_err() {
+        return None;
+    }
+
+    let val_name = HSTRING::from("EDID");
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as u32;
+    let query_ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if !query_ok || (len as usize) < 128 {
+        return None;
+    }
+    parse_edid_physical_mm(&buf[..len as usize])
+}
+
+/// Queries active Win32 DisplayConfig paths to map GDI device names (`\\.\DISPLAY1`)
+/// to friendly monitor names and real EDID physical dimensions.
+fn query_edid_map() -> HashMap<String, EdidLookup> {
+    let mut map = HashMap::new();
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+    }
+    .is_err()
+    {
+        return map;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+    }
+    .is_err()
+    {
+        return map;
+    }
+
+    for path in &paths[..num_paths as usize] {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != 0 {
+            continue;
+        }
+        let gdi_len = src_name
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src_name.viewGdiDeviceName.len());
+        let gdi_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..gdi_len]);
+
+        let mut tgt_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt_name.header) } != 0 {
+            continue;
+        }
+        let friendly_len = tgt_name
+            .monitorFriendlyDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(tgt_name.monitorFriendlyDeviceName.len());
+        let friendly_raw = String::from_utf16_lossy(&tgt_name.monitorFriendlyDeviceName[..friendly_len]);
+        let friendly_name = (!friendly_raw.is_empty()).then_some(friendly_raw);
+
+        let path_len = tgt_name
+            .monitorDevicePath
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(tgt_name.monitorDevicePath.len());
+        let dev_path = String::from_utf16_lossy(&tgt_name.monitorDevicePath[..path_len]);
+        let physical_mm = read_edid_from_registry(&dev_path);
+
+        map.insert(
+            gdi_name,
+            EdidLookup {
+                friendly_name,
+                physical_mm,
+            },
+        );
+    }
+    map
+}
+
+struct EnumContext {
+    displays: Vec<DisplayDescriptor>,
+    edid_map: HashMap<String, EdidLookup>,
+}
+
 unsafe extern "system" fn enum_monitor_cb(
     hmon: HMONITOR,
     _hdc: HDC,
     _rect: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
-    let displays = &mut *(lparam.0 as *mut Vec<DisplayDescriptor>);
+    let ctx = &mut *(lparam.0 as *mut EnumContext);
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
 
@@ -41,10 +224,6 @@ unsafe extern "system" fn enum_monitor_cb(
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         let dpi_scale = (dpi_x.max(96) as f32) / 96.0;
 
-        // Baseline physical mm estimate from per-monitor DPI (can be refined by EDID override).
-        let width_mm = (width as f32 / dpi_x.max(96) as f32) * 25.4;
-        let height_mm = (height as f32 / dpi_y.max(96) as f32) * 25.4;
-
         let end = info
             .szDevice
             .iter()
@@ -52,9 +231,18 @@ unsafe extern "system" fn enum_monitor_cb(
             .unwrap_or(info.szDevice.len());
         let dev_name = String::from_utf16_lossy(&info.szDevice[..end]);
 
-        displays.push(DisplayDescriptor {
-            display_id: dev_name.clone(),
-            name: dev_name,
+        let edid = ctx.edid_map.get(&dev_name);
+        let physical_mm = edid.and_then(|e| e.physical_mm).unwrap_or(PhysicalSizeMm {
+            width_mm: (width as f32 / dpi_x.max(96) as f32) * 25.4,
+            height_mm: (height as f32 / dpi_y.max(96) as f32) * 25.4,
+        });
+        let display_name = edid
+            .and_then(|e| e.friendly_name.clone())
+            .unwrap_or_else(|| dev_name.clone());
+
+        ctx.displays.push(DisplayDescriptor {
+            display_id: dev_name,
+            name: display_name,
             primary,
             logical_rect: LogicalRect {
                 x: rc.left,
@@ -63,10 +251,7 @@ unsafe extern "system" fn enum_monitor_cb(
                 height,
             },
             dpi_scale,
-            physical_mm: PhysicalSizeMm {
-                width_mm,
-                height_mm,
-            },
+            physical_mm,
         });
     }
     BOOL(1)
@@ -75,17 +260,20 @@ unsafe extern "system" fn enum_monitor_cb(
 pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mut displays: Vec<DisplayDescriptor> = Vec::new();
+        let mut ctx = EnumContext {
+            displays: Vec::new(),
+            edid_map: query_edid_map(),
+        };
         let ok = EnumDisplayMonitors(
             None,
             None,
             Some(enum_monitor_cb),
-            LPARAM(&mut displays as *mut Vec<DisplayDescriptor> as isize),
+            LPARAM(&mut ctx as *mut EnumContext as isize),
         );
         if !ok.as_bool() {
             return Err(DriverError::Platform("EnumDisplayMonitors failed".into()));
         }
-        Ok(displays)
+        Ok(ctx.displays)
     }
 }
 

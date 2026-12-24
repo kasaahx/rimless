@@ -1,24 +1,54 @@
+use std::collections::HashSet;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use rimless_proto::{InputEvent, KeyState, LogicalRect, MouseButton, ScrollDelta, RIMLESS_MAGIC_TAG};
+use rimless_proto::{
+    InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey, ScrollDelta,
+    SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
+};
+use tracing::warn;
 use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
 };
 
+use crate::safety::monotonic_now_ms;
 use crate::windows::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
+
+static LAST_UIPI_WARN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn warn_uipi_if_needed(kind: &str) {
+    let now = monotonic_now_ms();
+    let prev = LAST_UIPI_WARN_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 5_000 {
+        LAST_UIPI_WARN_MS.store(now, Ordering::Relaxed);
+        warn!(
+            kind,
+            "SendInput returned 0 — Windows UIPI likely blocked injection into an elevated (Administrator) foreground window. Run Rimless as Administrator to control elevated apps."
+        );
+    }
+}
 
 pub struct WinInjector {
     cursor_x: i32,
     cursor_y: i32,
+    rem_x: f32,
+    rem_y: f32,
     display_bounds: Vec<LogicalRect>,
+    held_keys: HashSet<PhysicalKey>,
 }
 
 impl WinInjector {
     pub fn new() -> Result<Self> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -26,7 +56,10 @@ impl WinInjector {
         Ok(Self {
             cursor_x: pt.x,
             cursor_y: pt.y,
+            rem_x: 0.0,
+            rem_y: 0.0,
             display_bounds: Vec::new(),
+            held_keys: HashSet::new(),
         })
     }
 
@@ -35,8 +68,11 @@ impl WinInjector {
     }
 
     pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
-        self.cursor_x = x;
-        self.cursor_y = y;
+        let (cx, cy) = self.clamp_to_displays(x, y);
+        self.cursor_x = cx;
+        self.cursor_y = cy;
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
     }
 
     pub fn cursor_pos(&self) -> (i32, i32) {
@@ -48,7 +84,70 @@ impl WinInjector {
         }
     }
 
-    fn send_key(scancode: u32, pressed: bool) -> Result<()> {
+    fn clamp_to_displays(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.display_bounds.is_empty() {
+            return (x, y);
+        }
+        for rect in &self.display_bounds {
+            let x_max = rect.x + (rect.width as i32) - 1;
+            let y_max = rect.y + (rect.height as i32) - 1;
+            if x >= rect.x && x <= x_max && y >= rect.y && y <= y_max {
+                return (x, y);
+            }
+        }
+        let mut best = (x, y);
+        let mut best_dist = i64::MAX;
+        for rect in &self.display_bounds {
+            let x_max = rect.x + (rect.width as i32) - 1;
+            let y_max = rect.y + (rect.height as i32) - 1;
+            let cx = x.clamp(rect.x, x_max);
+            let cy = y.clamp(rect.y, y_max);
+            let dx = (cx - x) as i64;
+            let dy = (cy - y) as i64;
+            let d = dx * dx + dy * dy;
+            if d < best_dist {
+                best_dist = d;
+                best = (cx, cy);
+            }
+        }
+        best
+    }
+
+    /// Releases every currently tracked held key on disconnect, escape, or control leave
+    /// so Windows never ends up with stuck `Ctrl`/`Alt`/`Shift`/`Win` modifiers.
+    pub fn reset_modifiers(&mut self) {
+        let to_release: Vec<PhysicalKey> = self.held_keys.drain().collect();
+        for key in to_release {
+            let _ = self.inject_key_raw(key, false);
+        }
+    }
+
+    fn send_vk(vk: VIRTUAL_KEY, pressed: bool) -> Result<()> {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = [INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: RIMLESS_MAGIC_TAG as usize,
+                },
+            },
+        }];
+        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        if sent != 1 {
+            warn_uipi_if_needed("keyboard-vk");
+            return Err(DriverError::Platform("SendInput(keyboard-vk) failed".into()));
+        }
+        Ok(())
+    }
+
+    fn send_scancode(scancode: u32, pressed: bool) -> Result<()> {
         let mut flags = KEYEVENTF_SCANCODE;
         if !pressed {
             flags |= KEYEVENTF_KEYUP;
@@ -71,7 +170,62 @@ impl WinInjector {
         }];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
         if sent != 1 {
+            warn_uipi_if_needed("keyboard-scancode");
             return Err(DriverError::Platform("SendInput(keyboard) failed".into()));
+        }
+        Ok(())
+    }
+
+    fn media_vk_for(key: PhysicalKey) -> Option<VIRTUAL_KEY> {
+        let PhysicalKey::Code(code) = key else {
+            return None;
+        };
+        match code {
+            KeyCode::AudioVolumeUp => Some(VK_VOLUME_UP),
+            KeyCode::AudioVolumeDown => Some(VK_VOLUME_DOWN),
+            KeyCode::AudioVolumeMute => Some(VK_VOLUME_MUTE),
+            KeyCode::MediaPlayPause => Some(VK_MEDIA_PLAY_PAUSE),
+            KeyCode::MediaStop => Some(VK_MEDIA_STOP),
+            KeyCode::MediaTrackNext => Some(VK_MEDIA_NEXT_TRACK),
+            KeyCode::MediaTrackPrevious => Some(VK_MEDIA_PREV_TRACK),
+            KeyCode::BrowserBack => Some(VK_BROWSER_BACK),
+            KeyCode::BrowserForward => Some(VK_BROWSER_FORWARD),
+            KeyCode::BrowserRefresh => Some(VK_BROWSER_REFRESH),
+            KeyCode::BrowserHome => Some(VK_BROWSER_HOME),
+            KeyCode::BrowserSearch => Some(VK_BROWSER_SEARCH),
+            _ => None,
+        }
+    }
+
+    fn inject_key_raw(&mut self, key: PhysicalKey, pressed: bool) -> Result<()> {
+        // CapsLock parity: macOS emits Pressed when CapsLock turns ON and Released when OFF.
+        // Sync directly against Windows' actual `VK_CAPITAL` toggle state to prevent inversion!
+        if key == PhysicalKey::Code(KeyCode::CapsLock) {
+            let currently_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+            if currently_on != pressed {
+                let _ = Self::send_vk(VK_CAPITAL, true);
+                let _ = Self::send_vk(VK_CAPITAL, false);
+            }
+            return Ok(());
+        }
+
+        // Media & browser keys require `wVk` on Windows so system OSD and players respond reliably.
+        if let Some(vk) = Self::media_vk_for(key) {
+            return Self::send_vk(vk, pressed);
+        }
+
+        if let Some(sc) = physical_key_to_scancode(key) {
+            Self::send_scancode(sc, pressed)?;
+        }
+        Ok(())
+    }
+
+    fn send_vk_chord(vks: &[VIRTUAL_KEY]) -> Result<()> {
+        for &vk in vks {
+            Self::send_vk(vk, true)?;
+        }
+        for &vk in vks.iter().rev() {
+            let _ = Self::send_vk(vk, false);
         }
         Ok(())
     }
@@ -92,23 +246,72 @@ impl WinInjector {
         }];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
         if sent != 1 {
+            warn_uipi_if_needed("mouse");
             return Err(DriverError::Platform("SendInput(mouse) failed".into()));
         }
         Ok(())
     }
 
+    fn inject_gesture(&mut self, gesture: TrackpadGesture) -> Result<()> {
+        match gesture {
+            TrackpadGesture::DockSwipe { direction } => match direction {
+                // Match macOS spatial muscle memory on Windows 10/11 Virtual Desktops & Task View.
+                SwipeDirection::Up => Self::send_vk_chord(&[VK_LWIN, VK_TAB]),
+                SwipeDirection::Down => Self::send_vk_chord(&[VK_LWIN, VK_D]),
+                SwipeDirection::Left => Self::send_vk_chord(&[VK_LWIN, VK_LCONTROL, VK_RIGHT]),
+                SwipeDirection::Right => Self::send_vk_chord(&[VK_LWIN, VK_LCONTROL, VK_LEFT]),
+            },
+            TrackpadGesture::NotificationCenter => Self::send_vk_chord(&[VK_LWIN, VK_N]),
+            TrackpadGesture::Magnify { delta } => {
+                if delta.abs() < 0.001 {
+                    return Ok(());
+                }
+                let wheel = if delta > 0.0 {
+                    WHEEL_DELTA as i32
+                } else {
+                    -(WHEEL_DELTA as i32)
+                };
+                Self::send_vk(VK_LCONTROL, true)?;
+                let res = Self::send_mouse(MOUSEEVENTF_WHEEL, wheel as u32, 0, 0);
+                let _ = Self::send_vk(VK_LCONTROL, false);
+                res
+            }
+            TrackpadGesture::DockSwipeProgress { .. } | TrackpadGesture::SmartMagnify => Ok(()),
+        }
+    }
+
     pub fn inject(&mut self, event: InputEvent) -> Result<()> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
-                Self::send_mouse(MOUSEEVENTF_MOVE, 0, dx.round() as i32, dy.round() as i32)?;
+                // Preserve sub-pixel fractional remainder across high-DPI / normalized deltas.
+                self.rem_x += dx;
+                self.rem_y += dy;
+                let step_x = self.rem_x.trunc() as i32;
+                let step_y = self.rem_y.trunc() as i32;
+                self.rem_x -= step_x as f32;
+                self.rem_y -= step_y as f32;
+                if step_x != 0 || step_y != 0 {
+                    Self::send_mouse(MOUSEEVENTF_MOVE, 0, step_x, step_y)?;
+                    let (cx, cy) = self.clamp_to_displays(self.cursor_x + step_x, self.cursor_y + step_y);
+                    self.cursor_x = cx;
+                    self.cursor_y = cy;
+                }
             }
             InputEvent::MouseMoveAbs { x, y } => {
+                let (cx, cy) = self.clamp_to_displays(x, y);
+                self.cursor_x = cx;
+                self.cursor_y = cy;
+                self.rem_x = 0.0;
+                self.rem_y = 0.0;
+
                 let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
                 let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
                 let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
                 let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-                let norm_x = (((x - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0).round() as i32;
-                let norm_y = (((y - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0).round() as i32;
+                let norm_x =
+                    (((cx - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0).round() as i32;
+                let norm_y =
+                    (((cy - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0).round() as i32;
                 Self::send_mouse(
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     0,
@@ -152,11 +355,16 @@ impl WinInjector {
                     Self::send_mouse(MOUSEEVENTF_WHEEL, wy as u32, 0, 0)?;
                 }
             }
-            InputEvent::TrackpadGesture(_) => {}
+            InputEvent::TrackpadGesture(gesture) => {
+                self.inject_gesture(gesture)?;
+            }
             InputEvent::Key { key, state } => {
-                if let Some(sc) = physical_key_to_scancode(key) {
-                    Self::send_key(sc, state.is_pressed())?;
+                if state.is_pressed() {
+                    self.held_keys.insert(key);
+                } else {
+                    self.held_keys.remove(&key);
                 }
+                self.inject_key_raw(key, state.is_pressed())?;
             }
         }
         Ok(())

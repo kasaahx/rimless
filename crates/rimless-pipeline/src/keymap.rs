@@ -90,16 +90,29 @@ impl KeyRuleEngine {
             code = remapped;
         }
 
-        // Stage 2 & 3: cross-OS semantic Super <-> Control swap unless foreground app is exempt.
+        // Stage 2 & 3: cross-OS semantic Super <-> Control mapping.
+        // - In regular apps (Chrome, Explorer, etc.): full bidirectional Super <-> Control swap.
+        // - In `preserve_native_ctrl_apps` (terminals & IDEs like Windows Terminal / VS Code / Cursor):
+        //   * Control stays Control so native `Ctrl+C` (SIGINT) and `Ctrl+D` always work!
+        //   * When sending from macOS -> Windows, Super (`Cmd`) STILL maps to `Control` so
+        //     `Cmd+C/V/S/P` works inside Windows VS Code / Cursor instead of opening Windows Search!
         let cross_os = self.source_os != self.target_os;
-        if cross_os && self.config.swap_super_control_cross_os && !self.is_ctrl_preserved_app() {
-            code = match code {
-                KeyCode::SuperLeft => KeyCode::ControlLeft,
-                KeyCode::SuperRight => KeyCode::ControlRight,
-                KeyCode::ControlLeft => KeyCode::SuperLeft,
-                KeyCode::ControlRight => KeyCode::SuperRight,
-                other => other,
-            };
+        if cross_os && self.config.swap_super_control_cross_os {
+            if !self.is_ctrl_preserved_app() {
+                code = match code {
+                    KeyCode::SuperLeft => KeyCode::ControlLeft,
+                    KeyCode::SuperRight => KeyCode::ControlRight,
+                    KeyCode::ControlLeft => KeyCode::SuperLeft,
+                    KeyCode::ControlRight => KeyCode::SuperRight,
+                    other => other,
+                };
+            } else if self.source_os == OsKind::MacOS && self.target_os == OsKind::Windows {
+                code = match code {
+                    KeyCode::SuperLeft => KeyCode::ControlLeft,
+                    KeyCode::SuperRight => KeyCode::ControlRight,
+                    other => other,
+                };
+            }
         }
 
         PhysicalKey::Code(code)
@@ -144,7 +157,8 @@ mod tests {
             PhysicalKey::Code(KeyCode::ControlLeft)
         );
 
-        // Windows Terminal: native Ctrl stays ControlLeft so Ctrl+C sends SIGINT!
+        // Windows Terminal / Cursor / VS Code: native Ctrl stays ControlLeft (Ctrl+C SIGINT),
+        // while Mac Cmd (`SuperLeft`) still maps to `ControlLeft` (Cmd+S/C/P works seamlessly!).
         engine.set_foreground_app(Some("WindowsTerminal.exe".into()));
         assert_eq!(
             engine.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
@@ -152,6 +166,14 @@ mod tests {
         );
         assert_eq!(
             engine.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
             PhysicalKey::Code(KeyCode::ControlLeft)
         );
     }

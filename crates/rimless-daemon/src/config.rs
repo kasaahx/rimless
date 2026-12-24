@@ -210,8 +210,17 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    /// Returns the default configuration file path (`~/.config/rimless/config.json`).
+    /// Returns the default configuration file path (`~/.config/rimless/config.json` on Unix,
+    /// `%APPDATA%\rimless\config.json` on Windows).
     pub fn default_path() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(not(target_os = "windows"))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| {
