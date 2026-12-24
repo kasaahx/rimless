@@ -19,6 +19,7 @@ use rimless_net::{
     MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, StaticKeypair, TcpControlConfig,
 };
 use rimless_proto::Edge;
+use rimless_topology::SeamAlign;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{DaemonConfig, PeerDirection, TransportPreference};
@@ -50,6 +51,26 @@ impl From<CliSide> for Edge {
             CliSide::Right => Edge::Right,
             CliSide::Top => Edge::Top,
             CliSide::Bottom => Edge::Bottom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAlign {
+    /// Center along the shared seam (default).
+    Center,
+    /// Align left edges (for `top`/`bottom`) or top edges (for `left`/`right`) flush.
+    Start,
+    /// Align right edges (for `top`/`bottom`) or bottom edges (for `left`/`right`) flush.
+    End,
+}
+
+impl From<CliAlign> for SeamAlign {
+    fn from(align: CliAlign) -> Self {
+        match align {
+            CliAlign::Center => SeamAlign::Center,
+            CliAlign::Start => SeamAlign::Start,
+            CliAlign::End => SeamAlign::End,
         }
     }
 }
@@ -187,6 +208,9 @@ enum Commands {
         /// Physical side of this host where the remote peer's display sits.
         #[arg(long, value_enum, default_value_t = CliSide::Right)]
         side: CliSide,
+        /// Seam alignment (`center`, `start` = left/top flush, `end` = right/bottom flush).
+        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
+        align: CliAlign,
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
@@ -228,6 +252,9 @@ enum Commands {
         /// Physical side of this host where the remote peer's display sits (defaults to `left` to match `serve --side right`).
         #[arg(long, value_enum, default_value_t = CliSide::Left)]
         side: CliSide,
+        /// Seam alignment (`center`, `start` = left/top flush, `end` = right/bottom flush).
+        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
+        align: CliAlign,
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
@@ -324,6 +351,7 @@ async fn main() {
             advertise,
             host_name,
             side,
+            align,
             direction,
             auto_release_secs,
             no_kvm,
@@ -341,6 +369,7 @@ async fn main() {
                 advertise,
                 host_name,
                 side.into(),
+                align.into(),
                 direction.map(Into::into),
                 auto_release_secs,
                 !no_kvm,
@@ -362,6 +391,7 @@ async fn main() {
             pair_code,
             host_name,
             side,
+            align,
             direction,
             auto_release_secs,
             no_kvm,
@@ -378,6 +408,7 @@ async fn main() {
                 &pair_code,
                 host_name,
                 side.into(),
+                align.into(),
                 direction.map(Into::into),
                 auto_release_secs,
                 !no_kvm,
@@ -698,6 +729,7 @@ async fn run_serve(
     advertise: bool,
     host_name: Option<String>,
     side: Edge,
+    align: SeamAlign,
     direction_override: Option<PeerDirection>,
     auto_release_secs: u64,
     enable_kvm: bool,
@@ -748,6 +780,7 @@ async fn run_serve(
             &session.remote_info.host_name,
             session.noise.remote_static_key(),
             side,
+            align,
         );
         let _ = cfg.save(config_path);
 
@@ -765,6 +798,7 @@ async fn run_serve(
             enable_clipboard,
             clipboard_poll_interval,
             remote_side: side,
+            remote_align: align,
             direction: peer_dir,
             safety: cfg.safety.clone(),
             auto_release_secs,
@@ -792,6 +826,7 @@ async fn run_connect(
     pair_code: &str,
     host_name: Option<String>,
     side: Edge,
+    align: SeamAlign,
     direction_override: Option<PeerDirection>,
     auto_release_secs: u64,
     enable_kvm: bool,
@@ -847,6 +882,7 @@ async fn run_connect(
             &session.remote_info.host_name,
             session.noise.remote_static_key(),
             side,
+            align,
         );
         let _ = cfg.save(config_path);
 
@@ -864,6 +900,7 @@ async fn run_connect(
             enable_clipboard,
             clipboard_poll_interval,
             remote_side: side,
+            remote_align: align,
             direction: peer_dir,
             safety: cfg.safety.clone(),
             auto_release_secs,

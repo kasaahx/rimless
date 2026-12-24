@@ -13,7 +13,7 @@ use rimless_net::{
 };
 use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
 use rimless_proto::{ControlFrame, Edge, InputEvent};
-use rimless_topology::{CanvasPointMm, DisplayGraph};
+use rimless_topology::{CanvasPointMm, DisplayGraph, SeamAlign};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::config::{DaemonConfig, PeerDirection, SafetyConfig};
@@ -33,6 +33,7 @@ pub struct PeerRuntimeOptions {
     pub enable_clipboard: bool,
     pub clipboard_poll_interval: Duration,
     pub remote_side: Edge,
+    pub remote_align: SeamAlign,
     pub direction: PeerDirection,
     pub safety: SafetyConfig,
     pub auto_release_secs: u64,
@@ -88,12 +89,13 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     };
 
     // Build unified physical-millimeter display topology.
-    let mut graph = DisplayGraph::build_adjacent_layout(
+    let mut graph = DisplayGraph::build_adjacent_layout_aligned(
         &session.local_info.host_id,
         &session.local_info.displays,
         &session.remote_info.host_id,
         &session.remote_info.displays,
         opts.remote_side,
+        opts.remote_align,
         &opts.display_overrides,
     );
     graph.dead_corner_mm = opts.safety.dead_corner_mm;

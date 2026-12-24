@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use rimless_net::{NetError, Result, StaticKeypair};
 use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
 use rimless_proto::Edge;
-use rimless_topology::CanvasPointMm;
+use rimless_topology::{CanvasPointMm, SeamAlign};
 use serde::{Deserialize, Serialize};
 
 /// Control direction policy for a peer link.
@@ -144,6 +144,8 @@ pub struct TrustedPeerConfig {
     pub direction: PeerDirection,
     pub side: Option<Edge>,
     #[serde(default)]
+    pub align: SeamAlign,
+    #[serde(default)]
     pub display_origins_mm: HashMap<String, CanvasPointMm>,
 }
 
@@ -248,6 +250,7 @@ impl DaemonConfig {
         peer_host_name: &str,
         remote_static_key: &[u8; 32],
         side: Edge,
+        align: SeamAlign,
     ) {
         let entry = self
             .trusted_peers
@@ -257,13 +260,13 @@ impl DaemonConfig {
                 public_key_hex: encode_hex(remote_static_key),
                 direction: self.direction,
                 side: Some(side),
+                align,
                 display_origins_mm: HashMap::new(),
             });
         entry.host_name = peer_host_name.to_owned();
         entry.public_key_hex = encode_hex(remote_static_key);
-        if entry.side.is_none() {
-            entry.side = Some(side);
-        }
+        entry.side = Some(side);
+        entry.align = align;
     }
 
     /// Collects any manual per-display millimeter origin overrides for `remote_host_id`.

@@ -5,6 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::display::{CanvasPointMm, DisplayNode};
 
+/// Alignment along the shared seam when placing a remote host adjacent to a local host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SeamAlign {
+    /// Center the remote anchor display along the shared seam (default).
+    #[default]
+    Center,
+    /// Align top edges (for `Left`/`Right`) or left edges (for `Top`/`Bottom`) flush.
+    Start,
+    /// Align bottom edges (for `Left`/`Right`) or right edges (for `Top`/`Bottom`) flush.
+    End,
+}
+
 /// Resolved cross-host transition target when the cursor crosses an outer edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossingTarget {
@@ -88,6 +101,28 @@ impl DisplayGraph {
         remote_side: Edge,
         origin_overrides: &HashMap<(String, String), CanvasPointMm>,
     ) -> Self {
+        Self::build_adjacent_layout_aligned(
+            local_host_id,
+            local_displays,
+            remote_host_id,
+            remote_displays,
+            remote_side,
+            SeamAlign::Center,
+            origin_overrides,
+        )
+    }
+
+    /// Like [`Self::build_adjacent_layout`] with explicit [`SeamAlign`] (`Start`, `Center`, `End`)
+    /// along the shared seam (e.g. `Edge::Bottom` + `SeamAlign::Start` aligns left edges flush).
+    pub fn build_adjacent_layout_aligned(
+        local_host_id: &str,
+        local_displays: &[DisplayDescriptor],
+        remote_host_id: &str,
+        remote_displays: &[DisplayDescriptor],
+        remote_side: Edge,
+        align: SeamAlign,
+        origin_overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) -> Self {
         let mut graph = Self::new();
         let local_nodes = layout_host_cluster(local_host_id, local_displays);
         let mut remote_nodes = layout_host_cluster(remote_host_id, remote_displays);
@@ -104,10 +139,38 @@ impl DisplayGraph {
             let r_cy = (ry0 + ry1) * 0.5;
 
             let (dx, dy) = match remote_side {
-                Edge::Right => (lx1 - rx0, l_cy - r_cy),
-                Edge::Left => (lx0 - rx1, l_cy - r_cy),
-                Edge::Bottom => (l_cx - r_cx, ly1 - ry0),
-                Edge::Top => (l_cx - r_cx, ly0 - ry1),
+                Edge::Right => {
+                    let y_shift = match align {
+                        SeamAlign::Center => l_cy - r_cy,
+                        SeamAlign::Start => ly0 - ry0,
+                        SeamAlign::End => ly1 - ry1,
+                    };
+                    (lx1 - rx0, y_shift)
+                }
+                Edge::Left => {
+                    let y_shift = match align {
+                        SeamAlign::Center => l_cy - r_cy,
+                        SeamAlign::Start => ly0 - ry0,
+                        SeamAlign::End => ly1 - ry1,
+                    };
+                    (lx0 - rx1, y_shift)
+                }
+                Edge::Bottom => {
+                    let x_shift = match align {
+                        SeamAlign::Center => l_cx - r_cx,
+                        SeamAlign::Start => lx0 - rx0,
+                        SeamAlign::End => lx1 - rx1,
+                    };
+                    (x_shift, ly1 - ry0)
+                }
+                Edge::Top => {
+                    let x_shift = match align {
+                        SeamAlign::Center => l_cx - r_cx,
+                        SeamAlign::Start => lx0 - rx0,
+                        SeamAlign::End => lx1 - rx1,
+                    };
+                    (x_shift, ly0 - ry1)
+                }
             };
             for node in &mut remote_nodes {
                 node.canvas_origin_mm.x += dx;
@@ -661,5 +724,49 @@ mod tests {
             .unwrap();
         assert!((ret_to_desk.0 - 1280).abs() <= 3);
         assert_eq!(ret_to_desk.1, graph_top.entry_inset_px);
+
+        // L-shaped dual-seam desk layout: MacBook below Main 27" (`Bottom + Start`), flush with
+        // BOTH Main 27"'s bottom edge AND Left Vertical 27"'s lower-right edge!
+        let graph_l_desk = DisplayGraph::build_adjacent_layout_aligned(
+            "desk",
+            &desk_displays,
+            "laptop",
+            &laptop_displays,
+            Edge::Bottom,
+            SeamAlign::Start,
+            &HashMap::new(),
+        );
+        let graph_l_laptop = DisplayGraph::build_adjacent_layout_aligned(
+            "laptop",
+            &laptop_displays,
+            "desk",
+            &desk_displays,
+            Edge::Top,
+            SeamAlign::Start,
+            &HashMap::new(),
+        );
+
+        // Seam 1: Main 27" Bottom (left side, x=640) <-> MacBook Top
+        let down = graph_l_desk.check_crossing("desk", 640, 1439, 2).unwrap();
+        assert_eq!(down.target_host_id, "laptop");
+        assert_eq!(down.entry_edge, Edge::Top);
+        let up = graph_l_laptop
+            .check_crossing("laptop", down.entry_x, 0, 2)
+            .unwrap();
+        assert_eq!(up.target_host_id, "desk");
+        assert_eq!(up.target_display_id, "cg-3");
+        assert!((up.entry_x - 640).abs() <= 3);
+
+        // Seam 2: Left Vertical 27" lower-right edge (x=-1, y=1700 -> y_mm ~ 400mm) <-> MacBook Left!
+        let side_in = graph_l_desk.check_crossing("desk", -1, 1700, 2).unwrap();
+        assert_eq!(side_in.target_host_id, "laptop");
+        assert_eq!(side_in.entry_edge, Edge::Left);
+        let side_back = graph_l_laptop
+            .check_crossing("laptop", 0, side_in.entry_y, 2)
+            .unwrap();
+        assert_eq!(side_back.target_host_id, "desk");
+        assert_eq!(side_back.target_display_id, "cg-1");
+        assert_eq!(side_back.entry_edge, Edge::Right);
+        assert!((side_back.entry_y - 1700).abs() <= 5);
     }
 }
