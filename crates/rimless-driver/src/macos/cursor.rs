@@ -78,6 +78,17 @@ pub fn hide_cursor() {
     }
 }
 
+/// Hides a stationary cursor on an inactive host WITHOUT disassociating the mouse so the
+/// unified desk displays only a single active cursor while physical local input stays free.
+pub fn hide_inactive_cursor() {
+    enable_background_cursor_control();
+    unsafe {
+        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+            let _ = CGDisplayHideCursor(CGMainDisplayID());
+        }
+    }
+}
+
 /// Re-associates mouse motion with the local cursor and balances any prior [`hide_cursor`].
 pub fn show_cursor() {
     enable_background_cursor_control();

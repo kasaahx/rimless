@@ -183,7 +183,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     String::new()
                 };
                 println!(
-                    "KVM active: direction={:?}, gestures={:?}, edge_push={:.0}px, speed_norm={}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
+                    "KVM active: direction={:?}, gestures={:?}, edge_push={:.0}px, speed_norm={}, remote_side={:?}, watchdog={}ms{}",
                     opts.direction,
                     opts.gesture_mode,
                     opts.safety.edge_push_px,
@@ -191,6 +191,9 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     opts.remote_side,
                     watchdog_ms,
                     auto_rel_msg
+                );
+                println!(
+                    "Hotkeys: switch_host=Ctrl+Option+Tab | cursor_lock=Ctrl+Option+L | emergency_escape=Ctrl+Option+Esc or 3x Esc"
                 );
             }
             Err(err) => {
@@ -277,6 +280,11 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
             tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
         {
             clipboard_sync.lock().await.seed_initial(&initial);
+        }
+        if let Ok(Ok(Some(initial_png))) =
+            tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
+        {
+            clipboard_sync.lock().await.seed_initial_image(&initial_png);
         }
     }
 
@@ -370,30 +378,50 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         None
     };
 
-    // 4. Optional local plain-text clipboard watcher task
+    // 4. Optional local text + PNG image clipboard watcher task (uses changeCount when available)
     let clip_task = if opts.enable_clipboard {
         let clip_tx = tx_frames.clone();
         let clip_state = Arc::clone(&clipboard_sync);
         let interval = opts.clipboard_poll_interval.max(Duration::from_millis(100));
         Some(tokio::spawn(async move {
+            let mut last_change_count = rimless_driver::clipboard_change_count();
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                let current =
-                    match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
-                        Ok(Ok(Some(text))) => text,
-                        Ok(Ok(None)) => continue,
-                        Ok(Err(err)) => {
-                            tracing::debug!(%err, "clipboard poll failed");
-                            continue;
+                let current_cc = rimless_driver::clipboard_change_count();
+                if current_cc.is_some() && current_cc == last_change_count {
+                    continue;
+                }
+                last_change_count = current_cc;
+
+                let maybe_text =
+                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await;
+                if let Ok(Ok(Some(text))) = maybe_text {
+                    let outbound = clip_state.lock().await.on_local_change(&text);
+                    if let Some(frame) = outbound {
+                        tracing::info!(bytes = text.len(), "syncing local clipboard text to peer");
+                        if clip_tx.send(frame).await.is_err() {
+                            break;
                         }
-                        Err(_) => break,
-                    };
-                let outbound = clip_state.lock().await.on_local_change(&current);
-                if let Some(frame) = outbound {
-                    tracing::info!(bytes = current.len(), "syncing local clipboard to peer");
-                    if clip_tx.send(frame).await.is_err() {
-                        break;
+                        continue;
+                    }
+                }
+
+                let maybe_png =
+                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await;
+                if let Ok(Ok(Some(png))) = maybe_png {
+                    let chunks = clip_state.lock().await.on_local_image_png(&png);
+                    if let Some(frames) = chunks {
+                        println!(
+                            "Syncing clipboard PNG image ({} KB in {} chunks)...",
+                            png.len().div_ceil(1024),
+                            frames.len()
+                        );
+                        for frame in frames {
+                            if clip_tx.send(frame).await.is_err() {
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -546,6 +574,24 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                             ControlFrame::ClipboardText(text) => {
                                 handle_remote_clipboard(text, &clipboard_sync, opts.enable_clipboard).await;
                             }
+                            ControlFrame::ClipboardImageChunk {
+                                transfer_id,
+                                chunk_index,
+                                total_chunks,
+                                mime,
+                                data,
+                            } => {
+                                handle_remote_clipboard_image_chunk(
+                                    transfer_id,
+                                    chunk_index,
+                                    total_chunks,
+                                    &mime,
+                                    &data,
+                                    &clipboard_sync,
+                                    opts.enable_clipboard,
+                                )
+                                .await;
+                            }
                             kvm_frame => {
                                 let actions = engine.on_remote_control(kvm_frame, now);
                                 execute_actions(
@@ -689,6 +735,19 @@ async fn execute_actions(
                 }
                 println!("<- Receiving control from remote peer at ({x}, {y})");
             }
+            KvmAction::HideInactiveCursor => {
+                rimless_driver::hide_inactive_cursor();
+            }
+            KvmAction::EnsureLocalCursorVisible => {
+                rimless_driver::ensure_cursor_visible();
+            }
+            KvmAction::NotifyCursorLockChanged(locked) => {
+                if locked {
+                    println!("Cursor LOCKED to local host (edge crossing paused; press Ctrl+Option+L to unlock)");
+                } else {
+                    println!("Cursor UNLOCKED (edge crossing active)");
+                }
+            }
             KvmAction::ResetLocalInjectorModifiers => {
                 if let Some(inj) = injector.as_mut() {
                     inj.reset_modifiers();
@@ -740,6 +799,43 @@ async fn handle_remote_clipboard(
             }
             Err(err) => {
                 tracing::warn!(%err, "clipboard write task failed");
+            }
+        }
+    }
+}
+
+async fn handle_remote_clipboard_image_chunk(
+    transfer_id: u32,
+    chunk_index: u32,
+    total_chunks: u32,
+    mime: &str,
+    data: &[u8],
+    clipboard_sync: &Arc<Mutex<ClipboardSync>>,
+    enable_clipboard: bool,
+) {
+    if !enable_clipboard {
+        return;
+    }
+    let maybe_png = clipboard_sync.lock().await.on_remote_image_chunk(
+        transfer_id,
+        chunk_index,
+        total_chunks,
+        mime,
+        data,
+    );
+    if let Some(png) = maybe_png {
+        let kb = png.len().div_ceil(1024);
+        match tokio::task::spawn_blocking(move || rimless_driver::set_clipboard_image_png(&png))
+            .await
+        {
+            Ok(Ok(())) => {
+                println!("Applied remote clipboard PNG image ({kb} KB)");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "failed to write remote clipboard PNG");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "clipboard PNG write task failed");
             }
         }
     }

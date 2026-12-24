@@ -117,6 +117,15 @@ pub enum ControlFrame {
     },
     ReleaseAllKeys,
     ClipboardText(String),
+    /// Chunked binary clipboard image transfer (e.g. `image/png`) sent over TCP so large
+    /// screenshots never block UDP input or exceed single-frame memory limits.
+    ClipboardImageChunk {
+        transfer_id: u32,
+        chunk_index: u32,
+        total_chunks: u32,
+        mime: String,
+        data: Vec<u8>,
+    },
     /// Serialized macOS `CGEventCreateData` payload for native `NSEventTypeGesture (29)`
     /// passthrough (3-finger Spaces / Mission Control / App Exposé / pinch-to-zoom).
     MacOsRawGesture(Vec<u8>),

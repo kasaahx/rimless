@@ -205,6 +205,49 @@ pub fn hide_cursor() {
     macos::cursor::hide_cursor();
 }
 
+/// Hides the stationary cursor on an inactive host without disassociating local mouse input.
+pub fn hide_inactive_cursor() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::hide_inactive_cursor();
+}
+
+/// Fast OS clipboard change counter when available (avoids re-reading unchanged payloads).
+pub fn clipboard_change_count() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::clipboard_change_count()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Reads a PNG image from the OS clipboard when present (macOS `public.png`).
+pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::get_clipboard_image_png()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+/// Writes a PNG image to the OS clipboard (macOS `public.png`).
+pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::set_clipboard_image_png(png)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = png;
+        Ok(())
+    }
+}
+
 /// Restores local cursor visibility and mouse-cursor association.
 pub fn show_cursor() {
     #[cfg(target_os = "macos")]

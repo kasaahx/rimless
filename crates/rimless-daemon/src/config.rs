@@ -124,7 +124,7 @@ impl Default for TransportPolicy {
 }
 
 fn default_edge_push_px() -> f32 {
-    16.0
+    6.0
 }
 
 fn default_true() -> bool {

@@ -2,7 +2,9 @@ use rimless_driver::CapturedEvent;
 use rimless_pipeline::{
     KeyRuleConfig, KeyRuleEngine, ScrollPipeline, ScrollProfile, TargetScrollOutput,
 };
-use rimless_proto::{ControlFrame, Edge, InputEvent, OsKind, ScrollDelta, TrackpadGesture};
+use rimless_proto::{
+    ControlFrame, Edge, InputEvent, KeyCode, OsKind, PhysicalKey, ScrollDelta, TrackpadGesture,
+};
 use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
 
 use crate::config::{GestureMode, PeerDirection};
@@ -44,12 +46,18 @@ pub enum KvmAction {
     },
     ExitRemoteSwallowing { warp_to: Option<(i32, i32)> },
     WarpLocalCursor(i32, i32),
+    HideInactiveCursor,
+    EnsureLocalCursorVisible,
+    NotifyCursorLockChanged(bool),
     ResetLocalInjectorModifiers,
     SendControl(ControlFrame),
     SendUdpInput(InputEvent),
     InjectLocalInput(InputEvent),
     InjectRawMacOsGesture(Vec<u8>),
 }
+
+const HOTKEY_MOD_CTRL: u8 = 1 << 0;
+const HOTKEY_MOD_ALT: u8 = 1 << 1;
 
 /// Pure, deterministic bidirectional KVM routing engine combining display topology,
 /// epoch tie-breaking, stuck-key guard, shake-to-recall, and key/scroll pipelines.
@@ -72,6 +80,12 @@ pub struct KvmEngine {
     /// Whether to scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`.
     normalize_pointer_speed: bool,
     active_speed_ratio: f32,
+    /// When `true`, automatic edge crossing is suppressed (`Ctrl+Option+L`).
+    cursor_locked: bool,
+    /// Tracks whether the local stationary cursor is currently hidden after handing control back.
+    inactive_cursor_hidden: bool,
+    /// Held physical Ctrl/Alt modifiers for daemon global hotkeys (`Ctrl+Option+Tab`, `Ctrl+Option+L`).
+    local_held_mods: u8,
     sent_guard: StuckKeyGuard,
     received_guard: StuckKeyGuard,
     shake_enabled: bool,
@@ -117,6 +131,9 @@ impl KvmEngine {
             edge_push_edge: None,
             normalize_pointer_speed,
             active_speed_ratio: 1.0,
+            cursor_locked: false,
+            inactive_cursor_hidden: false,
+            local_held_mods: 0,
             sent_guard: StuckKeyGuard::new(),
             received_guard: StuckKeyGuard::new(),
             shake_enabled,
@@ -144,9 +161,110 @@ impl KvmEngine {
     pub fn on_local_captured(&mut self, captured: CapturedEvent, now_ms: u64) -> Vec<KvmAction> {
         let mut actions = Vec::new();
 
+        // Update local modifier tracker & evaluate global convenience hotkeys:
+        // - `Ctrl + Option + L`: toggle Cursor Lock (suppresses edge crossing while keeping hotkeys)
+        // - `Ctrl + Option + Tab`: instant one-key host switch (Local <-> Sending)
+        if let InputEvent::Key {
+            key: PhysicalKey::Code(code),
+            state,
+        } = captured.event
+        {
+            match code {
+                KeyCode::ControlLeft | KeyCode::ControlRight => {
+                    if state.is_pressed() {
+                        self.local_held_mods |= HOTKEY_MOD_CTRL;
+                    } else {
+                        self.local_held_mods &= !HOTKEY_MOD_CTRL;
+                    }
+                }
+                KeyCode::AltLeft | KeyCode::AltRight => {
+                    if state.is_pressed() {
+                        self.local_held_mods |= HOTKEY_MOD_ALT;
+                    } else {
+                        self.local_held_mods &= !HOTKEY_MOD_ALT;
+                    }
+                }
+                KeyCode::KeyL
+                    if state.is_pressed()
+                        && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
+                            == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
+                {
+                    self.cursor_locked = !self.cursor_locked;
+                    self.edge_push_accum = 0.0;
+                    actions.push(KvmAction::NotifyCursorLockChanged(self.cursor_locked));
+                    return actions;
+                }
+                KeyCode::Tab
+                    if state.is_pressed()
+                        && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
+                            == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
+                {
+                    match self.state {
+                        ControlState::Local if self.direction.allows_outgoing() => {
+                            if let Some((remote_id, rx, ry)) = self.remote_primary_center() {
+                                let epoch = self.allocate_epoch();
+                                let from = captured
+                                    .pointer_abs
+                                    .or_else(|| self.local_center_fallback())
+                                    .unwrap_or((100, 100));
+                                let anchor = self.local_center_fallback().unwrap_or(from);
+                                self.active_speed_ratio = if self.normalize_pointer_speed {
+                                    self.local_primary_id()
+                                        .map(|lid| {
+                                            self.graph.pointer_speed_ratio(
+                                                &self.local_host_id,
+                                                &lid,
+                                                &self.remote_host_id,
+                                                &remote_id,
+                                            )
+                                        })
+                                        .unwrap_or(1.0)
+                                } else {
+                                    1.0
+                                };
+                                self.state = ControlState::Sending {
+                                    epoch,
+                                    remote_display_id: remote_id.clone(),
+                                };
+                                self.last_transition_ms = now_ms;
+                                self.last_exit_pos = Some(from);
+                                self.inactive_cursor_hidden = false;
+                                self.shake_detector.reset();
+                                self.key_engine.clear_in_flight();
+                                actions.push(KvmAction::EnterRemoteSwallowing {
+                                    anchor,
+                                    from,
+                                    to: (rx, ry),
+                                });
+                                actions.push(KvmAction::SendControl(ControlFrame::Enter {
+                                    epoch,
+                                    target_display_id: remote_id,
+                                    x: rx,
+                                    y: ry,
+                                }));
+                            }
+                        }
+                        ControlState::Sending { .. } => {
+                            let warp =
+                                self.last_exit_pos.or_else(|| self.local_center_fallback());
+                            self.finish_sending_to_local(now_ms, warp, &mut actions);
+                        }
+                        _ => {}
+                    }
+                    return actions;
+                }
+                _ => {}
+            }
+        }
+
         match self.state.clone() {
             ControlState::Local => {
-                if !self.direction.allows_outgoing() {
+                // Single active cursor: restore visibility immediately on any local physical input.
+                if self.inactive_cursor_hidden {
+                    self.inactive_cursor_hidden = false;
+                    actions.push(KvmAction::EnsureLocalCursorVisible);
+                }
+                if self.cursor_locked || !self.direction.allows_outgoing() {
                     return actions;
                 }
                 if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
@@ -180,7 +298,7 @@ impl KvmEngine {
                 // Edge Push-Through pressure: prevents accidental hops when clicking Dock/Menu Bar.
                 if self.edge_push_px > 0.0 {
                     if self.edge_push_edge != Some(crossing.exit_edge)
-                        || now_ms.saturating_sub(self.edge_push_last_ms) > 250
+                        || now_ms.saturating_sub(self.edge_push_last_ms) > 400
                     {
                         self.edge_push_accum = 0.0;
                     }
@@ -517,6 +635,10 @@ impl KvmEngine {
                 self.release_received_inputs(&mut actions);
                 self.state = ControlState::Local;
                 self.last_transition_ms = now_ms;
+                // Single active cursor: hide this host's stationary cursor once control returns
+                // to the remote sender (without disassociating local mouse input).
+                self.inactive_cursor_hidden = true;
+                actions.push(KvmAction::HideInactiveCursor);
                 actions.push(KvmAction::SendControl(ControlFrame::Leave {
                     epoch,
                     source_display_id: crossing.source_display_id,
@@ -603,6 +725,28 @@ impl KvmEngine {
             .find(|d| d.host_id == self.local_host_id)
             .map(|d| {
                 (
+                    d.logical_rect.x + (d.logical_rect.width as i32) / 2,
+                    d.logical_rect.y + (d.logical_rect.height as i32) / 2,
+                )
+            })
+    }
+
+    fn local_primary_id(&self) -> Option<String> {
+        self.graph
+            .displays()
+            .iter()
+            .find(|d| d.host_id == self.local_host_id)
+            .map(|d| d.display_id.clone())
+    }
+
+    fn remote_primary_center(&self) -> Option<(String, i32, i32)> {
+        self.graph
+            .displays()
+            .iter()
+            .find(|d| d.host_id == self.remote_host_id)
+            .map(|d| {
+                (
+                    d.display_id.clone(),
                     d.logical_rect.x + (d.logical_rect.width as i32) / 2,
                     d.logical_rect.y + (d.logical_rect.height as i32) / 2,
                 )
@@ -938,5 +1082,86 @@ mod tests {
             eng.on_multitouch_gesture(g),
             vec![KvmAction::InjectLocalInput(InputEvent::TrackpadGesture(g))]
         );
+    }
+
+    #[test]
+    fn hotkeys_toggle_cursor_lock_and_instant_host_switch() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+
+        // Press Ctrl + Option + L -> locks cursor on local host.
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::ControlLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+            },
+            400,
+        );
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::AltLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+            },
+            410,
+        );
+        let lock_acts = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyL),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+            },
+            420,
+        );
+        assert_eq!(lock_acts, vec![KvmAction::NotifyCursorLockChanged(true)]);
+
+        // Edge crossing is suppressed while locked.
+        let blocked = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        assert!(blocked.is_empty());
+        assert_eq!(*eng.state(), ControlState::Local);
+
+        // Ctrl + Option + Tab still switches hosts instantly!
+        let switch_out = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::Tab),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: Some((500, 500)),
+            },
+            520,
+        );
+        assert!(eng.is_sending());
+        assert!(switch_out
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+
+        // Pressing Ctrl + Option + Tab again snaps control right back to Local.
+        let switch_back = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::Tab),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+            },
+            600,
+        );
+        assert_eq!(*eng.state(), ControlState::Local);
+        assert!(switch_back
+            .iter()
+            .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. })));
     }
 }

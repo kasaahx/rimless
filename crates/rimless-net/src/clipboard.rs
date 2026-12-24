@@ -3,16 +3,31 @@ use sha2::{Digest, Sha256};
 
 /// Default maximum plain-text clipboard payload synchronized over TCP (1 MiB).
 pub const DEFAULT_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// Default maximum compressed PNG clipboard image payload synchronized over TCP (8 MiB).
+pub const DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size per [`ControlFrame::ClipboardImageChunk`] (32 KiB).
+pub const CLIPBOARD_IMAGE_CHUNK_BYTES: usize = 32 * 1024;
 
-/// Echo-suppressing plain-text clipboard synchronization state machine.
+#[derive(Debug, Clone)]
+struct PendingImageTransfer {
+    transfer_id: u32,
+    total_chunks: u32,
+    next_chunk: u32,
+    buffer: Vec<u8>,
+}
+
+/// Echo-suppressing plain-text and chunked PNG image clipboard synchronization state machine.
 ///
-/// Tracks the SHA-256 digest of the most recently synchronized text so that writing a
-/// remote clipboard update into the local OS clipboard does not trigger a feedback loop
-/// back to the peer.
+/// Tracks the SHA-256 digest of the most recently synchronized text and image so writing a
+/// remote clipboard update into the local OS clipboard never triggers an echo loop.
 #[derive(Debug, Clone)]
 pub struct ClipboardSync {
     max_bytes: usize,
+    max_image_bytes: usize,
     last_digest: Option<[u8; 32]>,
+    last_image_digest: Option<[u8; 32]>,
+    next_transfer_id: u32,
+    pending_image: Option<PendingImageTransfer>,
     sent_count: u64,
     received_count: u64,
     suppressed_count: u64,
@@ -28,11 +43,20 @@ impl ClipboardSync {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
+            max_image_bytes: DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES,
             last_digest: None,
+            last_image_digest: None,
+            next_transfer_id: 1,
+            pending_image: None,
             sent_count: 0,
             received_count: 0,
             suppressed_count: 0,
         }
+    }
+
+    pub fn with_max_image_bytes(mut self, max_image_bytes: usize) -> Self {
+        self.max_image_bytes = max_image_bytes;
+        self
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -51,24 +75,27 @@ impl ClipboardSync {
         self.suppressed_count
     }
 
-    /// Seeds the initial local clipboard value without emitting a sync frame so connecting
-    /// to a peer does not unexpectedly clobber the remote clipboard on startup.
+    /// Seeds the initial local clipboard text without emitting a sync frame.
     pub fn seed_initial(&mut self, text: &str) {
         if !text.is_empty() && text.len() <= self.max_bytes {
-            self.last_digest = Some(digest_text(text));
+            self.last_digest = Some(digest_bytes(text.as_bytes()));
         }
     }
 
-    /// Processes a newly observed local OS clipboard value.
-    ///
-    /// Returns `Some(ControlFrame::ClipboardText)` only when `text` is non-empty,
-    /// within `max_bytes`, and differs from the last synced value.
+    /// Seeds the initial local clipboard PNG image without emitting sync frames.
+    pub fn seed_initial_image(&mut self, png: &[u8]) {
+        if !png.is_empty() && png.len() <= self.max_image_bytes {
+            self.last_image_digest = Some(digest_bytes(png));
+        }
+    }
+
+    /// Processes a newly observed local OS clipboard text value.
     pub fn on_local_change(&mut self, text: &str) -> Option<ControlFrame> {
         if text.is_empty() || text.len() > self.max_bytes {
             self.suppressed_count += 1;
             return None;
         }
-        let digest = digest_text(text);
+        let digest = digest_bytes(text.as_bytes());
         if self.last_digest == Some(digest) {
             self.suppressed_count += 1;
             return None;
@@ -79,15 +106,12 @@ impl ClipboardSync {
     }
 
     /// Processes a `ControlFrame::ClipboardText` received from a remote peer.
-    ///
-    /// Returns `Some(String)` when the local OS clipboard should be updated. Subsequent
-    /// observations of the same text via [`Self::on_local_change`] are suppressed.
     pub fn on_remote_text(&mut self, text: &str) -> Option<String> {
         if text.is_empty() || text.len() > self.max_bytes {
             self.suppressed_count += 1;
             return None;
         }
-        let digest = digest_text(text);
+        let digest = digest_bytes(text.as_bytes());
         if self.last_digest == Some(digest) {
             self.suppressed_count += 1;
             return None;
@@ -96,10 +120,109 @@ impl ClipboardSync {
         self.received_count += 1;
         Some(text.to_owned())
     }
+
+    /// Processes a newly observed local OS PNG image and splits it into 32 KiB chunks.
+    pub fn on_local_image_png(&mut self, png: &[u8]) -> Option<Vec<ControlFrame>> {
+        if png.is_empty() || png.len() > self.max_image_bytes {
+            self.suppressed_count += 1;
+            return None;
+        }
+        let digest = digest_bytes(png);
+        if self.last_image_digest == Some(digest) {
+            self.suppressed_count += 1;
+            return None;
+        }
+        self.last_image_digest = Some(digest);
+        self.sent_count += 1;
+
+        let transfer_id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        let total_chunks = png.len().div_ceil(CLIPBOARD_IMAGE_CHUNK_BYTES) as u32;
+        let frames = png
+            .chunks(CLIPBOARD_IMAGE_CHUNK_BYTES)
+            .enumerate()
+            .map(|(idx, slice)| ControlFrame::ClipboardImageChunk {
+                transfer_id,
+                chunk_index: idx as u32,
+                total_chunks,
+                mime: "image/png".into(),
+                data: slice.to_vec(),
+            })
+            .collect();
+        Some(frames)
+    }
+
+    /// Reassembles incoming [`ControlFrame::ClipboardImageChunk`] frames.
+    ///
+    /// Returns `Some(png_bytes)` once the final chunk arrives and passes size & echo checks.
+    pub fn on_remote_image_chunk(
+        &mut self,
+        transfer_id: u32,
+        chunk_index: u32,
+        total_chunks: u32,
+        mime: &str,
+        data: &[u8],
+    ) -> Option<Vec<u8>> {
+        if mime != "image/png" || total_chunks == 0 || chunk_index >= total_chunks {
+            self.pending_image = None;
+            return None;
+        }
+        if chunk_index == 0 {
+            if data.len() > self.max_image_bytes {
+                self.pending_image = None;
+                return None;
+            }
+            let mut buffer = Vec::with_capacity(
+                (total_chunks as usize)
+                    .saturating_mul(CLIPBOARD_IMAGE_CHUNK_BYTES)
+                    .min(self.max_image_bytes),
+            );
+            buffer.extend_from_slice(data);
+            self.pending_image = Some(PendingImageTransfer {
+                transfer_id,
+                total_chunks,
+                next_chunk: 1,
+                buffer,
+            });
+        } else {
+            let pending = self.pending_image.as_mut()?;
+            if pending.transfer_id != transfer_id
+                || pending.total_chunks != total_chunks
+                || pending.next_chunk != chunk_index
+                || pending.buffer.len() + data.len() > self.max_image_bytes
+            {
+                self.pending_image = None;
+                return None;
+            }
+            pending.buffer.extend_from_slice(data);
+            pending.next_chunk += 1;
+        }
+
+        let complete = self
+            .pending_image
+            .as_ref()
+            .is_some_and(|p| p.next_chunk == p.total_chunks);
+        if !complete {
+            return None;
+        }
+
+        let png = self.pending_image.take()?.buffer;
+        if png.is_empty() || png.len() > self.max_image_bytes {
+            return None;
+        }
+        let digest = digest_bytes(&png);
+        if self.last_image_digest == Some(digest) {
+            self.suppressed_count += 1;
+            return None;
+        }
+        self.last_image_digest = Some(digest);
+        self.received_count += 1;
+        Some(png)
+    }
 }
 
-fn digest_text(text: &str) -> [u8; 32] {
-    Sha256::digest(text.as_bytes()).into()
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 #[cfg(test)]
@@ -114,23 +237,55 @@ mod tests {
         host_a.seed_initial("startup");
         assert!(host_a.on_local_change("startup").is_none());
 
-        // Host A copies new text -> sends frame
         let frame = host_a.on_local_change("hello from mac").unwrap();
         assert_eq!(frame, ControlFrame::ClipboardText("hello from mac".into()));
 
-        // Host B receives it -> applies to local clipboard
         let ControlFrame::ClipboardText(text) = frame else {
             unreachable!()
         };
         let applied = host_b.on_remote_text(&text).unwrap();
         assert_eq!(applied, "hello from mac");
 
-        // Host B's local watcher sees "hello from mac" -> MUST NOT echo back to A
         assert!(host_b.on_local_change(&applied).is_none());
 
-        // Oversized text is rejected cleanly
         let huge = "x".repeat(65);
         assert!(host_a.on_local_change(&huge).is_none());
         assert!(host_b.on_remote_text(&huge).is_none());
+    }
+
+    #[test]
+    fn chunks_and_reassembles_png_images_with_echo_suppression() {
+        let mut host_a = ClipboardSync::default().with_max_image_bytes(256 * 1024);
+        let mut host_b = ClipboardSync::default().with_max_image_bytes(256 * 1024);
+
+        // 80 KiB fake PNG -> 3 chunks (32 + 32 + 16 KiB)
+        let fake_png: Vec<u8> = (0..80 * 1024).map(|i| (i % 251) as u8).collect();
+        let chunks = host_a.on_local_image_png(&fake_png).unwrap();
+        assert_eq!(chunks.len(), 3);
+
+        let mut received = None;
+        for chunk in chunks {
+            if let ControlFrame::ClipboardImageChunk {
+                transfer_id,
+                chunk_index,
+                total_chunks,
+                mime,
+                data,
+            } = chunk
+            {
+                received = host_b.on_remote_image_chunk(
+                    transfer_id,
+                    chunk_index,
+                    total_chunks,
+                    &mime,
+                    &data,
+                );
+            }
+        }
+        let applied = received.expect("expected reassembled PNG");
+        assert_eq!(applied, fake_png);
+
+        // Re-observing applied PNG locally on host_b must NOT echo back to host_a.
+        assert!(host_b.on_local_image_png(&applied).is_none());
     }
 }

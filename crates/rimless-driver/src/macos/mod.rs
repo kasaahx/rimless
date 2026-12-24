@@ -5,3 +5,4 @@ pub mod hook;
 pub mod injector;
 pub mod keymap;
 pub mod multitouch;
+pub mod pasteboard;

@@ -1,0 +1,169 @@
+use std::ffi::{c_char, c_void};
+
+use crate::{DriverError, Result};
+
+#[link(name = "AppKit", kind = "framework")]
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const c_char) -> *const c_void;
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    fn objc_msgSend();
+}
+
+unsafe fn send_0_ptr(obj: *const c_void, sel: &std::ffi::CStr) -> *const c_void {
+    if obj.is_null() {
+        return std::ptr::null();
+    }
+    let s = sel_registerName(sel.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, s)
+}
+
+unsafe fn send_0_isize(obj: *const c_void, sel: &std::ffi::CStr) -> isize {
+    if obj.is_null() {
+        return 0;
+    }
+    let s = sel_registerName(sel.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void) -> isize =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, s)
+}
+
+unsafe fn send_0_usize(obj: *const c_void, sel: &std::ffi::CStr) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    let s = sel_registerName(sel.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void) -> usize =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, s)
+}
+
+unsafe fn send_1_ptr(
+    obj: *const c_void,
+    sel: &std::ffi::CStr,
+    arg1: *const c_void,
+) -> *const c_void {
+    if obj.is_null() {
+        return std::ptr::null();
+    }
+    let s = sel_registerName(sel.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, s, arg1)
+}
+
+unsafe fn nsstring_from_cstr(s: &std::ffi::CStr) -> *const c_void {
+    let cls = objc_getClass(c"NSString".as_ptr());
+    send_1_ptr(cls, c"stringWithUTF8String:", s.as_ptr() as *const c_void)
+}
+
+/// Fast monotonic macOS `NSPasteboard.generalPasteboard.changeCount` so polling skips
+/// reading large clipboard payloads unless the clipboard actually changed.
+pub fn clipboard_change_count() -> Option<i64> {
+    unsafe {
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_0_ptr(cls, c"generalPasteboard");
+        if pb.is_null() {
+            return None;
+        }
+        Some(send_0_isize(pb, c"changeCount") as i64)
+    }
+}
+
+/// Reads compressed PNG bytes (`public.png`) from the macOS general pasteboard when present.
+pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
+    unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
+
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_0_ptr(pb_cls, c"generalPasteboard");
+        let png_type = nsstring_from_cstr(c"public.png");
+        let ns_data = send_1_ptr(pb, c"dataForType:", png_type);
+
+        let result = if !ns_data.is_null() {
+            let len = send_0_usize(ns_data, c"length");
+            let ptr = send_0_ptr(ns_data, c"bytes") as *const u8;
+            if len > 0 && !ptr.is_null() {
+                Some(std::slice::from_raw_parts(ptr, len).to_vec())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !pool.is_null() {
+            let _ = send_0_ptr(pool, c"drain");
+        }
+        Ok(result)
+    }
+}
+
+/// Writes compressed PNG bytes (`public.png`) to the macOS general pasteboard.
+pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
+    if png.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
+
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_0_ptr(pb_cls, c"generalPasteboard");
+        if pb.is_null() {
+            if !pool.is_null() {
+                let _ = send_0_ptr(pool, c"drain");
+            }
+            return Err(DriverError::Platform(
+                "NSPasteboard.generalPasteboard returned null".into(),
+            ));
+        }
+
+        let _ = send_0_isize(pb, c"clearContents");
+
+        let data_cls = objc_getClass(c"NSData".as_ptr());
+        let sel_data = sel_registerName(c"dataWithBytes:length:".as_ptr());
+        let make_data: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const u8,
+            usize,
+        ) -> *const c_void = std::mem::transmute(objc_msgSend as *const ());
+        let ns_data = make_data(data_cls, sel_data, png.as_ptr(), png.len());
+
+        let png_type = nsstring_from_cstr(c"public.png");
+        let sel_set = sel_registerName(c"setData:forType:".as_ptr());
+        let set_data: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) -> bool = std::mem::transmute(objc_msgSend as *const ());
+        let ok = !ns_data.is_null() && set_data(pb, sel_set, ns_data, png_type);
+
+        if !pool.is_null() {
+            let _ = send_0_ptr(pool, c"drain");
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(DriverError::Platform(
+                "NSPasteboard setData:forType:(public.png) failed".into(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasteboard_change_count_and_png_probe_do_not_crash() {
+        let _ = clipboard_change_count();
+        let _ = get_clipboard_image_png();
+    }
+}
