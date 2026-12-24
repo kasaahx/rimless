@@ -9,8 +9,9 @@ Rimless treats every **physical display**—not just every computer—as a first
 - **Per-Display Physical Topology**: Reads monitor EDID physical dimensions (mm) and per-monitor DPI so displays from different hosts can be freely interleaved (e.g. a Mac display placed *between* two Windows monitors) without dead zones or jump offsets.
 - **Source-Aware Scroll Pipeline**: Distinguishes continuous trackpad pixel scrolling from notched mouse wheel detents, with independent per-host direction, speed, and fractional remainder accumulation.
 - **App-Aware Cross-OS Key Mapping**: Translates `Cmd ↔ Ctrl` shortcuts seamlessly across macOS and Windows while automatically preserving native shortcuts inside terminals and IDEs (`WindowsTerminal`, `Code`, `iTerm2`, etc.).
-- **Deterministic Stuck-Key Guard**: Tracks pressed physical keys and automatically releases held keys on screen leave, timeout, sleep, or Shake-to-Recall.
-- **Native Low-Latency Hooks**: Direct macOS CoreGraphics EventTap and Windows Win32 low-level hooks—no `rdev`/`enigo` wrappers—paired with UDP input coalescing and `Noise_XX` end-to-end encryption.
+- **Deterministic Stuck-Key Guard & Shake to Recall**: Tracks pressed physical keys and automatically releases held inputs on screen leave, 300ms heartbeat timeout, or sleep—plus rapid mouse shake to snap control back to the primary screen, Cursor Lock, and Game Mode.
+- **Native Low-Latency Hooks & Direct LAN/Tailscale**: Direct macOS CoreGraphics EventTap and Windows Win32 low-level hooks—no `rdev`/`enigo` wrappers—paired with 1ms UDP input coalescing, `Noise_XX` end-to-end encryption, mDNS discovery, and preferred-NIC / Tailscale direct IP fallback.
+- **Built-In Diagnostics & Benchmarks**: Headless `<15 MB` Rust daemon with on-demand Tauri v2 UI, plus `rimless displays`, `rimless diagnose`, and `rimless bench` for verifiable latency and low-friction issue reporting.
 
 ## Non-Goals
 
