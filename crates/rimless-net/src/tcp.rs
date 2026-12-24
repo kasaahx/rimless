@@ -561,7 +561,9 @@ mod tests {
             let frame1 = conn.recv().await.unwrap().unwrap();
             let frame2 = conn.recv().await.unwrap().unwrap();
             conn.send(&ControlFrame::Pong(99)).await.unwrap();
-            (conn.session().sas_code(), frame1, frame2)
+            let frame3 = conn.recv().await.unwrap().unwrap();
+            let eof = conn.recv().await.unwrap();
+            (conn.session().sas_code(), frame1, frame2, frame3, eof)
         });
 
         let mut client = connect_control(addr, &client_kp, &auth, &TcpControlConfig::default())
@@ -580,27 +582,29 @@ mod tests {
             displays: vec![],
         };
         let clip = ControlFrame::ClipboardText(big_clipboard.clone());
+        let leave = ControlFrame::Leave {
+            epoch: 1,
+            source_display_id: "d1".into(),
+            edge: Edge::Right,
+            offset_mm: 120.5,
+        };
 
         client.send(&hello).await.unwrap();
         client.send(&clip).await.unwrap();
         let pong = client.recv().await.unwrap().unwrap();
         assert_eq!(pong, ControlFrame::Pong(99));
 
-        let (server_sas, rx1, rx2) = server_task.await.unwrap();
-        assert_eq!(server_sas, client.session().sas_code());
+        // Verify clean leave + EOF
+        client.send(&leave).await.unwrap();
+        let client_sas = client.session().sas_code();
+        drop(client);
+
+        let (server_sas, rx1, rx2, rx3, eof) = server_task.await.unwrap();
+        assert_eq!(server_sas, client_sas);
         assert_eq!(rx1, hello);
         assert_eq!(rx2, ControlFrame::ClipboardText(big_clipboard));
-
-        // Verify clean leave + EOF
-        client
-            .send(&ControlFrame::Leave {
-                epoch: 1,
-                source_display_id: "d1".into(),
-                edge: Edge::Right,
-                offset_mm: 120.5,
-            })
-            .await
-            .unwrap();
+        assert_eq!(rx3, leave);
+        assert_eq!(eof, None);
     }
 
     #[tokio::test]
