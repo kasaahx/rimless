@@ -15,12 +15,12 @@ use crate::awdl::RawSockAddr;
 use crate::coalesce::CoalesceConfig;
 use crate::crypto::{PairingAuth, StaticKeypair};
 use crate::error::{NetError, Result};
+use crate::session::{accept_peer, connect_peer, PeerInfo, PeerSession, TransportKind};
 #[cfg(target_os = "macos")]
 use crate::session::{
     accept_peer_awdl, connect_peer_awdl_addr, connect_peer_awdl_auto, connect_peer_awdl_service,
     AwdlControlListener,
 };
-use crate::session::{accept_peer, connect_peer, PeerInfo, PeerSession, TransportKind};
 use crate::tcp::{TcpControlConfig, TcpControlListener};
 use crate::udp::spawn_coalesced_sender;
 
@@ -144,7 +144,11 @@ impl fmt::Display for BenchReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "=== Rimless Phase 2 Benchmark Report ===")?;
         match &self.interface_name {
-            Some(iface) => writeln!(f, "Transport          : {} (interface: {})", self.transport, iface)?,
+            Some(iface) => writeln!(
+                f,
+                "Transport          : {} (interface: {})",
+                self.transport, iface
+            )?,
             None => writeln!(f, "Transport          : {}", self.transport)?,
         }
         writeln!(
@@ -253,10 +257,8 @@ pub async fn run_awdl_loopback_bench(config: BenchConfig) -> Result<BenchReport>
     });
 
     let client_kp = StaticKeypair::generate()?;
-    let target = RawSockAddr::from_socket_addr(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port,
-    ));
+    let target =
+        RawSockAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     let hs_start = Instant::now();
     let session = connect_peer_awdl_addr(
         &target,
@@ -360,7 +362,6 @@ async fn serve_one_bench_client(listener: &TcpControlListener) -> Result<()> {
 }
 
 async fn serve_bench_session(mut session: PeerSession) -> Result<()> {
-
     let mut udp_rx = session.udp_receiver;
     let udp_tx = session.udp_sender.clone();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();

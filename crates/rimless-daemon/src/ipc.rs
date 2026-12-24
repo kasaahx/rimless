@@ -145,7 +145,14 @@ async fn handle_ipc_line(line: &str, tx: &mpsc::Sender<IpcCommand>) -> IpcRespon
     match serde_json::from_str::<IpcRequest>(line.trim()) {
         Ok(request) => {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(IpcCommand { request, reply: reply_tx }).await.is_err() {
+            if tx
+                .send(IpcCommand {
+                    request,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
                 IpcResponse::Error {
                     message: "daemon event loop unavailable".into(),
                 }
@@ -254,13 +261,18 @@ impl IpcServer {
 
 /// Sends one JSON-RPC [`IpcRequest`] to a running daemon and awaits its [`IpcResponse`].
 #[cfg(unix)]
-pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> std::io::Result<IpcResponse> {
+pub async fn send_ipc_request(
+    socket_path: &Path,
+    req: &IpcRequest,
+) -> std::io::Result<IpcResponse> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(socket_path))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC connect timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC connect timed out")
+        })??;
 
     let (read_half, mut write_half) = stream.into_split();
     let mut encoded = serde_json::to_string(req)
@@ -273,7 +285,9 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> std::io::
     let mut line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
+        })??;
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -285,7 +299,10 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> std::io::
 }
 
 #[cfg(windows)]
-pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> std::io::Result<IpcResponse> {
+pub async fn send_ipc_request(
+    socket_path: &Path,
+    req: &IpcRequest,
+) -> std::io::Result<IpcResponse> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -303,7 +320,9 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> std::io::
     let mut line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
+        })??;
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -320,10 +339,8 @@ mod tests {
 
     #[tokio::test]
     async fn unix_socket_ipc_roundtrips_requests_and_responses() {
-        let sock = std::env::temp_dir().join(format!(
-            "rimless-ipc-test-{}.sock",
-            std::process::id()
-        ));
+        let sock =
+            std::env::temp_dir().join(format!("rimless-ipc-test-{}.sock", std::process::id()));
         let (tx, mut rx) = mpsc::channel::<IpcCommand>(16);
         let _server = IpcServer::bind(sock.clone(), tx).unwrap();
 

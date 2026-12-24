@@ -132,7 +132,9 @@ unsafe fn convert_event(
             button: other_mouse_button(raw_event),
             state: KeyState::Released,
         },
-        EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED
+        EV_MOUSE_MOVED
+        | EV_LEFT_MOUSE_DRAGGED
+        | EV_RIGHT_MOUSE_DRAGGED
         | EV_OTHER_MOUSE_DRAGGED => {
             // Prefer double-precision deltas to preserve smooth sub-pixel trackpad motion;
             // fall back to integer delta when double field is zero.
@@ -176,15 +178,16 @@ unsafe fn convert_event(
             InputEvent::MouseMoveRel { dx, dy }
         }
         EV_SCROLL_WHEEL => {
-            let is_continuous =
-                CGEventGetIntegerValueField(raw_event, EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
-                    != 0;
+            let is_continuous = CGEventGetIntegerValueField(
+                raw_event,
+                EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+            ) != 0;
             let scroll_phase =
-                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE)
-                    .max(0) as u32;
+                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE).max(0)
+                    as u32;
             let momentum_phase =
-                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE)
-                    .max(0) as u32;
+                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE).max(0)
+                    as u32;
 
             let (source, delta) = if is_continuous {
                 let dy = CGEventGetDoubleValueField(
@@ -358,7 +361,9 @@ unsafe extern "C" fn raw_event_tap_callback(
     if ctx.safety.swallowing.load(Ordering::Acquire) {
         if matches!(
             ev_type,
-            EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED
+            EV_MOUSE_MOVED
+                | EV_LEFT_MOUSE_DRAGGED
+                | EV_RIGHT_MOUSE_DRAGGED
                 | EV_OTHER_MOUSE_DRAGGED
         ) {
             if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
@@ -398,9 +403,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 EV_OTHER_MOUSE_UP,
                 EV_OTHER_MOUSE_DRAGGED,
             ];
-            let event_mask: u64 = interests
-                .iter()
-                .fold(0u64, |mask, &et| mask | (1u64 << et));
+            let event_mask: u64 = interests.iter().fold(0u64, |mask, &et| mask | (1u64 << et));
             let session_gesture_mask: u64 =
                 (1u64 << CG_EVENT_TYPE_GESTURE) | (1u64 << CG_EVENT_TYPE_DOCK_CONTROL);
 

@@ -226,7 +226,13 @@ impl EmergencyEscapeTracker {
     }
 
     /// Feeds one physical key transition. Returns `true` if emergency escape triggered.
-    pub fn on_key(&mut self, key: PhysicalKey, state: KeyState, swallowing: bool, now_ms: u64) -> bool {
+    pub fn on_key(
+        &mut self,
+        key: PhysicalKey,
+        state: KeyState,
+        swallowing: bool,
+        now_ms: u64,
+    ) -> bool {
         let PhysicalKey::Code(code) = key else {
             return false;
         };

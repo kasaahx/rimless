@@ -292,10 +292,7 @@ impl MacInjector {
             cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE, scroll_phase as i64);
         }
         if momentum_phase != 0 {
-            cg.set_integer_value_field(
-                CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
-                momentum_phase as i64,
-            );
+            cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, momentum_phase as i64);
         }
         Self::tag_and_post(cg);
         Ok(())
@@ -414,10 +411,7 @@ pub fn modifier_flags_from_held(held: &BTreeSet<KeyCode>) -> CGEventFlags {
 /// navigation/function keys; system hotkeys like `Ctrl+Left/Right` (Spaces) expect these bits.
 pub fn key_extra_flags(code: KeyCode) -> CGEventFlags {
     match code {
-        KeyCode::ArrowLeft
-        | KeyCode::ArrowRight
-        | KeyCode::ArrowUp
-        | KeyCode::ArrowDown => {
+        KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => {
             CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn
         }
         KeyCode::Home
@@ -470,6 +464,9 @@ mod tests {
         let flags = key_extra_flags(KeyCode::ArrowLeft);
         assert!(flags.contains(CGEventFlags::CGEventFlagNumericPad));
         assert!(flags.contains(CGEventFlags::CGEventFlagSecondaryFn));
-        assert_eq!(key_extra_flags(KeyCode::KeyA), CGEventFlags::CGEventFlagNull);
+        assert_eq!(
+            key_extra_flags(KeyCode::KeyA),
+            CGEventFlags::CGEventFlagNull
+        );
     }
 }

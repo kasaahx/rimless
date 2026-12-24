@@ -109,10 +109,7 @@ impl Default for TransportPolicy {
             TransportPreference::Direct,
         ];
         #[cfg(not(target_os = "macos"))]
-        let priority = vec![
-            TransportPreference::Lan,
-            TransportPreference::Direct,
-        ];
+        let priority = vec![TransportPreference::Lan, TransportPreference::Direct];
 
         Self {
             mode: TransportMode::Auto,
@@ -225,9 +222,7 @@ impl DaemonConfig {
         #[cfg(target_os = "windows")]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config"))
-            })
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         #[cfg(not(target_os = "windows"))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -286,9 +281,8 @@ impl DaemonConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_string_pretty(self).map_err(|e| {
-            NetError::Io(std::io::Error::other(format!("serialize config: {e}")))
-        })?;
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| NetError::Io(std::io::Error::other(format!("serialize config: {e}"))))?;
         fs::write(path, body)?;
         Ok(())
     }
@@ -433,10 +427,8 @@ mod tests {
 
     #[test]
     fn config_persists_and_reloads_stable_keypair() {
-        let tmp = std::env::temp_dir().join(format!(
-            "rimless-config-test-{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("rimless-config-test-{}.json", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         let cfg1 = DaemonConfig::load_or_create(&tmp, Some("TestMac")).unwrap();

@@ -234,22 +234,18 @@ impl InputCoalescer {
                 true
             }
             (
-                InputEvent::TrackpadGesture(
-                    rimless_proto::TrackpadGesture::DockSwipeProgress {
-                        axis: laxis,
-                        phase: rimless_proto::GesturePhase::Changed,
-                        delta: ldelta,
-                        progress: lprog,
-                    },
-                ),
-                InputEvent::TrackpadGesture(
-                    rimless_proto::TrackpadGesture::DockSwipeProgress {
-                        axis,
-                        phase: rimless_proto::GesturePhase::Changed,
-                        delta,
-                        progress,
-                    },
-                ),
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::DockSwipeProgress {
+                    axis: laxis,
+                    phase: rimless_proto::GesturePhase::Changed,
+                    delta: ldelta,
+                    progress: lprog,
+                }),
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::DockSwipeProgress {
+                    axis,
+                    phase: rimless_proto::GesturePhase::Changed,
+                    delta,
+                    progress,
+                }),
             ) if *laxis == axis => {
                 *ldelta += delta;
                 *lprog = progress;

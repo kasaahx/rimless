@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-use rimless_net::{
-    accept_peer_awdl, connect_peer_awdl_addr, discover_awdl_peers, run_awdl_loopback_bench,
-    AwdlControlListener, RawSockAddr, TransportKind,
-};
 use rimless_net::{
     accept_peer, connect_peer, discover_peers, run_loopback_bench, spawn_coalesced_sender,
     BenchConfig, ClipboardSync, CoalesceConfig, MdnsAdvertiser, NetError, PairingAuth,
     PeerAdvertisement, PeerInfo, StaticKeypair, TcpControlConfig, TcpControlListener,
+};
+#[cfg(target_os = "macos")]
+use rimless_net::{
+    accept_peer_awdl, connect_peer_awdl_addr, discover_awdl_peers, run_awdl_loopback_bench,
+    AwdlControlListener, RawSockAddr, TransportKind,
 };
 use rimless_proto::{
     ControlFrame, InputEvent, KeyCode, KeyState, MouseButton, OsKind, PhysicalKey, ProtoError,

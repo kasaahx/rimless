@@ -378,7 +378,8 @@ pub async fn connect_peer_awdl_service(
     config: &TcpControlConfig,
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
-    let tcp_conn = AwdlTcpConnection::connect_bonjour(service_name, config.handshake_timeout).await?;
+    let tcp_conn =
+        AwdlTcpConnection::connect_bonjour(service_name, config.handshake_timeout).await?;
     connect_awdl_established(tcp_conn, local_keypair, auth, config, local_info).await
 }
 
@@ -459,10 +460,9 @@ async fn connect_awdl_established(
         local = ?tcp_path.local_addr,
         "client AWDL TCP connected"
     );
-    let remote_sa = tcp_path
-        .remote_sockaddr
-        .clone()
-        .ok_or_else(|| NetError::Awdl("missing resolved remote sockaddr on AWDL TCP path".into()))?;
+    let remote_sa = tcp_path.remote_sockaddr.clone().ok_or_else(|| {
+        NetError::Awdl("missing resolved remote sockaddr on AWDL TCP path".into())
+    })?;
     let interface_name = tcp_path.interface_name.clone();
 
     let conn = initiate_awdl_control(tcp_conn, local_keypair, auth, config).await?;
@@ -485,7 +485,8 @@ async fn connect_awdl_established(
 
     // Open P2P UDP connection targeting the exact peer sockaddr (preserving awdl0 sin6_scope_id).
     let udp_target = remote_sa.with_port(remote_udp_port);
-    let udp_conn = AwdlUdpConnection::connect_raw_addr(&udp_target, config.handshake_timeout).await?;
+    let udp_conn =
+        AwdlUdpConnection::connect_raw_addr(&udp_target, config.handshake_timeout).await?;
     tracing::debug!(
         remote = %udp_conn.remote_addr(),
         local = %udp_conn.local_addr(),
@@ -653,11 +654,10 @@ mod tests {
         .unwrap();
         let port = listener.local_port();
 
-        let srv = tokio::spawn(async move { accept_peer_awdl(&listener, server_info).await.unwrap() });
-        let target = RawSockAddr::from_socket_addr(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-        ));
+        let srv =
+            tokio::spawn(async move { accept_peer_awdl(&listener, server_info).await.unwrap() });
+        let target =
+            RawSockAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
         let mut client_sess = connect_peer_awdl_addr(
             &target,
             &client_kp,

@@ -98,7 +98,11 @@ fn load_mt_api() -> Option<&'static MtApi> {
         }
         let load = |sym: &std::ffi::CStr| -> Option<*mut c_void> {
             let p = dlsym(handle, sym.as_ptr());
-            if p.is_null() { None } else { Some(p) }
+            if p.is_null() {
+                None
+            } else {
+                Some(p)
+            }
         };
         Some(MtApi {
             create_list: std::mem::transmute::<*mut c_void, MtDeviceCreateListFn>(load(
@@ -587,7 +591,11 @@ pub fn start_multitouch_gestures(
     if devices.is_empty() {
         warn!("no Apple Multitouch trackpad devices found");
     } else {
-        debug!(count = devices.len(), ?mode, "MultitouchSupport 3-finger engine active");
+        debug!(
+            count = devices.len(),
+            ?mode,
+            "MultitouchSupport 3-finger engine active"
+        );
     }
 
     Ok(MultitouchHandle {

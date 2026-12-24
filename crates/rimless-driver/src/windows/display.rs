@@ -80,7 +80,8 @@ fn read_edid_from_registry(monitor_device_path: &str) -> Option<PhysicalSizeMm> 
     );
     let mut hkey = HKEY::default();
     let subkey_w = HSTRING::from(subkey);
-    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey_w, Some(0), KEY_READ, &mut hkey) };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey_w, Some(0), KEY_READ, &mut hkey) };
     if status.is_err() {
         return None;
     }
@@ -115,10 +116,8 @@ fn query_edid_map() -> HashMap<String, EdidLookup> {
     let mut map = HashMap::new();
     let mut num_paths = 0u32;
     let mut num_modes = 0u32;
-    if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
-    }
-    .is_err()
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) }
+        .is_err()
     {
         return map;
     }
@@ -176,7 +175,8 @@ fn query_edid_map() -> HashMap<String, EdidLookup> {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(tgt_name.monitorFriendlyDeviceName.len());
-        let friendly_raw = String::from_utf16_lossy(&tgt_name.monitorFriendlyDeviceName[..friendly_len]);
+        let friendly_raw =
+            String::from_utf16_lossy(&tgt_name.monitorFriendlyDeviceName[..friendly_len]);
         let friendly_name = (!friendly_raw.is_empty()).then_some(friendly_raw);
 
         let path_len = tgt_name

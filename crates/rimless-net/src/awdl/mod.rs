@@ -55,13 +55,8 @@ struct RimlessNwBrowser {
 
 type DropCb = extern "C" fn(ctx: *mut c_void);
 type ConnStateCb = extern "C" fn(ctx: *mut c_void, state: i32, err_code: i32);
-type ConnRecvCb = extern "C" fn(
-    ctx: *mut c_void,
-    event_kind: i32,
-    data: *const u8,
-    len: usize,
-    err_code: i32,
-);
+type ConnRecvCb =
+    extern "C" fn(ctx: *mut c_void, event_kind: i32, data: *const u8, len: usize, err_code: i32);
 type ConnSendCb = extern "C" fn(send_ctx: *mut c_void, err_code: i32);
 type ListenerStateCb = extern "C" fn(ctx: *mut c_void, state: i32, port: u16, err_code: i32);
 type ListenerNewConnCb = extern "C" fn(ctx: *mut c_void, raw_nw_conn: *mut c_void);
@@ -119,11 +114,7 @@ extern "C" {
         send_cb: ConnSendCb,
     );
 
-    fn rimless_nw_conn_send_udp_fast(
-        conn: *mut RimlessNwConn,
-        data: *const u8,
-        len: usize,
-    ) -> i32;
+    fn rimless_nw_conn_send_udp_fast(conn: *mut RimlessNwConn, data: *const u8, len: usize) -> i32;
 
     fn rimless_nw_conn_copy_path_info(
         conn: *mut RimlessNwConn,
@@ -614,7 +605,9 @@ impl AwdlTcpConnection {
         tokio::time::timeout(timeout, ready_rx)
             .await
             .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| NetError::Awdl("incoming TCP nw_connection state channel closed".into()))??;
+            .map_err(|_| {
+                NetError::Awdl("incoming TCP nw_connection state channel closed".into())
+            })??;
 
         Ok(Self { handle, recv_rx })
     }
@@ -815,7 +808,9 @@ impl AwdlUdpConnection {
         tokio::time::timeout(timeout, ready_rx)
             .await
             .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| NetError::Awdl("incoming UDP nw_connection state channel closed".into()))??;
+            .map_err(|_| {
+                NetError::Awdl("incoming UDP nw_connection state channel closed".into())
+            })??;
 
         let path = handle.path_info();
         let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
@@ -926,7 +921,10 @@ extern "C" fn listener_state_trampoline(ctx: *mut c_void, state: i32, port: u16,
 }
 
 extern "C" fn listener_new_conn_trampoline(ctx: *mut c_void, raw_nw_conn: *mut c_void) {
-    tracing::debug!(has_conn = !raw_nw_conn.is_null(), "awdl nw_listener new_connection_handler fired");
+    tracing::debug!(
+        has_conn = !raw_nw_conn.is_null(),
+        "awdl nw_listener new_connection_handler fired"
+    );
     if ctx.is_null() || raw_nw_conn.is_null() {
         if !raw_nw_conn.is_null() {
             unsafe {
@@ -972,7 +970,11 @@ async fn bind_nw_listener(
     bonjour_name: Option<&str>,
     bonjour_type: Option<&str>,
     txt: &HashMap<String, String>,
-) -> Result<(NwListenerHandle, u16, mpsc::UnboundedReceiver<RawIncomingConn>)> {
+) -> Result<(
+    NwListenerHandle,
+    u16,
+    mpsc::UnboundedReceiver<RawIncomingConn>,
+)> {
     let (handle, ready_rx, incoming_rx) = {
         let c_name = bonjour_name
             .map(|s| CString::new(s).map_err(|_| NetError::Awdl("invalid bonjour name".into())))
@@ -1204,11 +1206,13 @@ extern "C" fn browser_result_trampoline(
 
     let host_id = txt_map.get("id").filter(|v| !v.is_empty()).cloned();
     let host_name = txt_map.get("name").filter(|v| !v.is_empty()).cloned();
-    let os = txt_map.get("os").and_then(|v| match v.to_ascii_lowercase().as_str() {
-        "macos" | "darwin" => Some(OsKind::MacOS),
-        "windows" | "win32" => Some(OsKind::Windows),
-        _ => None,
-    });
+    let os = txt_map
+        .get("os")
+        .and_then(|v| match v.to_ascii_lowercase().as_str() {
+            "macos" | "darwin" => Some(OsKind::MacOS),
+            "windows" | "win32" => Some(OsKind::Windows),
+            _ => None,
+        });
     let protocol_version = txt_map
         .get("ver")
         .and_then(|v| v.parse::<u16>().ok())
@@ -1238,7 +1242,9 @@ fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         String::new()
     } else {
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1445,8 +1451,10 @@ mod tests {
             w.write_all(b"world").await.unwrap();
         });
 
-        let target_tcp =
-            RawSockAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port));
+        let target_tcp = RawSockAddr::from_socket_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            tcp_port,
+        ));
         let cli_tcp = AwdlTcpConnection::connect_raw_addr(&target_tcp, Duration::from_secs(5))
             .await
             .unwrap();
@@ -1474,8 +1482,10 @@ mod tests {
             let _ = done_rx.await;
         });
 
-        let target_udp =
-            RawSockAddr::from_socket_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port));
+        let target_udp = RawSockAddr::from_socket_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            udp_port,
+        ));
         let cli_udp = AwdlUdpConnection::connect_raw_addr(&target_udp, Duration::from_secs(5))
             .await
             .unwrap();

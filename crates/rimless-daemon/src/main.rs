@@ -549,7 +549,15 @@ async fn main() {
                     .map(|c| c.pair_code)
                     .unwrap_or_else(|_| "123456".into())
             });
-            run_install_service(role, transport, &effective_code, side, align, gesture_mode, apply);
+            run_install_service(
+                role,
+                transport,
+                &effective_code,
+                side,
+                align,
+                gesture_mode,
+                apply,
+            );
         }
         Commands::UninstallService => run_uninstall_service(),
         Commands::Monitor => run_monitor(),
@@ -599,8 +607,15 @@ async fn main() {
                 udp_rate_hz: rate_hz,
                 coalesce_us,
             };
-            if let Err(err) =
-                run_bench(transport, listen, connect, discover_timeout_ms, config, json).await
+            if let Err(err) = run_bench(
+                transport,
+                listen,
+                connect,
+                discover_timeout_ms,
+                config,
+                json,
+            )
+            .await
             {
                 eprintln!("benchmark failed: {err}");
                 std::process::exit(1);
@@ -821,7 +836,8 @@ async fn run_discover(
                 println!("No Rimless IP/mDNS peers found within {timeout_ms} ms.");
             } else {
                 for peer in peers {
-                    let addrs: Vec<String> = peer.addresses.iter().map(ToString::to_string).collect();
+                    let addrs: Vec<String> =
+                        peer.addresses.iter().map(ToString::to_string).collect();
                     println!(
                         "{} [{}] os={:?} v{} tcp={} udp={} addrs=[{}]",
                         peer.host_name,
@@ -1386,7 +1402,15 @@ async fn run_start(
         exit_on_last_disconnect: false,
     };
 
-    let _ = run_peer_hub(cfg, local_info, hub_opts, connected_ids, session_rx, &mut ipc_rx).await;
+    let _ = run_peer_hub(
+        cfg,
+        local_info,
+        hub_opts,
+        connected_ids,
+        session_rx,
+        &mut ipc_rx,
+    )
+    .await;
 
     for w in workers {
         w.abort();
@@ -1498,7 +1522,9 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                             .last_heartbeat_rtt_us
                             .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
                             .unwrap_or_else(|| "-".into());
-                        let active = if snap.active_target_host_id.as_deref() == Some(peer.host_id.as_str()) {
+                        let active = if snap.active_target_host_id.as_deref()
+                            == Some(peer.host_id.as_str())
+                        {
                             " *ACTIVE*"
                         } else {
                             ""
@@ -1628,7 +1654,10 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
         );
     } else {
         println!("=== Rimless Diagnostics ===");
-        println!("Version       : {} ({}/{})", bundle.version, bundle.os, bundle.arch);
+        println!(
+            "Version       : {} ({}/{})",
+            bundle.version, bundle.os, bundle.arch
+        );
         println!("Config        : {}", bundle.config_path);
         println!("IPC Socket    : {}", bundle.socket_path);
         println!(
@@ -1638,9 +1667,20 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
         );
         println!(
             "Accessibility : {}",
-            if bundle.accessibility_trusted { "GRANTED" } else { "MISSING (grant in System Settings -> Privacy & Security -> Accessibility)" }
+            if bundle.accessibility_trusted {
+                "GRANTED"
+            } else {
+                "MISSING (grant in System Settings -> Privacy & Security -> Accessibility)"
+            }
         );
-        println!("macOS awdl0   : {}", if bundle.awdl0_present { "present" } else { "absent" });
+        println!(
+            "macOS awdl0   : {}",
+            if bundle.awdl0_present {
+                "present"
+            } else {
+                "absent"
+            }
+        );
         println!("Displays      : {}", bundle.displays.len());
         for d in &bundle.displays {
             println!(
@@ -1714,7 +1754,9 @@ fn run_install_service(
                 CliTransport::Ip => "ip",
                 CliTransport::Awdl => "awdl",
             };
-            format!("        <string>--transport</string>\n        <string>{transport_str}</string>\n")
+            format!(
+                "        <string>--transport</string>\n        <string>{transport_str}</string>\n"
+            )
         }
     };
     let side_str = match side {
@@ -1825,7 +1867,9 @@ fn run_install_service(
                         .status();
                 }
                 _ => {
-                    eprintln!("Failed to create scheduled task (re-run PowerShell as Administrator)");
+                    eprintln!(
+                        "Failed to create scheduled task (re-run PowerShell as Administrator)"
+                    );
                     std::process::exit(1);
                 }
             }
@@ -1834,7 +1878,9 @@ fn run_install_service(
             println!("netsh advfirewall firewall add rule name=\"Rimless Mesh Daemon\" dir=in action=allow program=\"{exe}\" enable=yes profile=any");
             println!("# Windows Task Scheduler elevated logon task (solves UIPI):");
             println!("schtasks /Create /TN RimlessMeshDaemon /TR \"{task_cmd}\" /SC ONLOGON /RL HIGHEST /F");
-            println!("# Pass `--apply` from an elevated terminal to install & start automatically.");
+            println!(
+                "# Pass `--apply` from an elevated terminal to install & start automatically."
+            );
         }
     }
 

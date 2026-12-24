@@ -1,9 +1,7 @@
 use std::ffi::c_void;
 
 use core_graphics::event::{CGEventTapLocation, EventField};
-use rimless_proto::{
-    GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
-};
+use rimless_proto::{GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG};
 
 use crate::{DriverError, Result};
 
@@ -242,7 +240,11 @@ pub fn post_synthesized_dock_swipe(
         }
         CGEventSetDoubleValueField(e30, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_DOCK_CONTROL as f64);
         CGEventSetDoubleValueField(e30, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_HID_TYPE, IOHID_EVENT_TYPE_DOCK_SWIPE as f64);
+        CGEventSetDoubleValueField(
+            e30,
+            GESTURE_FIELD_HID_TYPE,
+            IOHID_EVENT_TYPE_DOCK_SWIPE as f64,
+        );
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE, phase_val as f64);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE_ALIAS, phase_val as f64);
         CGEventSetIntegerValueField(e30, GESTURE_FIELD_MOTION, motion as i64);
@@ -330,7 +332,13 @@ impl DockSwipeDetector {
         let phase = CGEventGetIntegerValueField(raw_event, GESTURE_FIELD_PHASE);
         let motion = CGEventGetIntegerValueField(raw_event, GESTURE_FIELD_MOTION);
         let progress = CGEventGetDoubleValueField(raw_event, GESTURE_FIELD_PROGRESS);
-        tracing::trace!(hid_type, phase, motion, progress, "macOS dock-control gesture event");
+        tracing::trace!(
+            hid_type,
+            phase,
+            motion,
+            progress,
+            "macOS dock-control gesture event"
+        );
         self.feed_fields(hid_type, phase, motion, progress)
     }
 
@@ -426,10 +434,7 @@ mod tests {
     fn encodes_mac_mouse_fix_dock_swipe_subnormal_and_flag_bits() {
         assert_eq!(encode_motion_subnormal(1), f32::from_bits(1) as f64);
         assert_eq!(encode_motion_subnormal(2), f32::from_bits(2) as f64);
-        assert_eq!(
-            encode_progress_flag_bits(0.5_f32),
-            0.5_f32.to_bits() as i64
-        );
+        assert_eq!(encode_progress_flag_bits(0.5_f32), 0.5_f32.to_bits() as i64);
         // Negative progress must preserve unsigned 32-bit float bits (zero-extended into i64).
         let neg_bits = encode_progress_flag_bits(-0.5_f32);
         assert!(neg_bits > 0);

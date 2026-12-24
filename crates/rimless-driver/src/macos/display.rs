@@ -44,7 +44,11 @@ pub fn foreground_app() -> Option<String> {
                 None
             } else {
                 let s = CStr::from_ptr(utf8).to_string_lossy().into_owned();
-                if s.is_empty() { None } else { Some(s) }
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
             }
         };
 
@@ -88,7 +92,9 @@ fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: core_foundation_sys::dictionary::CFDictionaryRef) -> bool;
+    fn AXIsProcessTrustedWithOptions(
+        options: core_foundation_sys::dictionary::CFDictionaryRef,
+    ) -> bool;
     static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
@@ -101,12 +107,12 @@ pub fn is_accessibility_trusted() -> bool {
 /// Checks macOS Accessibility trust and, when untrusted, triggers the native macOS
 /// Accessibility permission prompt pointing directly to System Settings.
 pub fn prompt_accessibility_permission() -> bool {
+    use core_foundation_sys::base::CFRelease;
     use core_foundation_sys::base::TCFTypeRef;
     use core_foundation_sys::dictionary::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
     };
     use core_foundation_sys::number::kCFBooleanTrue;
-    use core_foundation_sys::base::CFRelease;
 
     unsafe {
         let keys = [kAXTrustedCheckOptionPrompt.as_void_ptr()];

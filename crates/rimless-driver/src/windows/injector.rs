@@ -142,7 +142,9 @@ impl WinInjector {
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
         if sent != 1 {
             warn_uipi_if_needed("keyboard-vk");
-            return Err(DriverError::Platform("SendInput(keyboard-vk) failed".into()));
+            return Err(DriverError::Platform(
+                "SendInput(keyboard-vk) failed".into(),
+            ));
         }
         Ok(())
     }
@@ -292,7 +294,8 @@ impl WinInjector {
                 self.rem_y -= step_y as f32;
                 if step_x != 0 || step_y != 0 {
                     Self::send_mouse(MOUSEEVENTF_MOVE, 0, step_x, step_y)?;
-                    let (cx, cy) = self.clamp_to_displays(self.cursor_x + step_x, self.cursor_y + step_y);
+                    let (cx, cy) =
+                        self.clamp_to_displays(self.cursor_x + step_x, self.cursor_y + step_y);
                     self.cursor_x = cx;
                     self.cursor_y = cy;
                 }
@@ -308,10 +311,8 @@ impl WinInjector {
                 let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
                 let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
                 let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-                let norm_x =
-                    (((cx - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0).round() as i32;
-                let norm_y =
-                    (((cy - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0).round() as i32;
+                let norm_x = (((cx - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0).round() as i32;
+                let norm_y = (((cy - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0).round() as i32;
                 Self::send_mouse(
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     0,

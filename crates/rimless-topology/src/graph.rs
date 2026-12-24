@@ -502,7 +502,9 @@ impl DisplayGraph {
                 } else {
                     match best_nearest {
                         None => best_nearest = Some((candidate, perp_dist)),
-                        Some((_, d)) if perp_dist < d => best_nearest = Some((candidate, perp_dist)),
+                        Some((_, d)) if perp_dist < d => {
+                            best_nearest = Some((candidate, perp_dist))
+                        }
                         _ => {}
                     }
                 }
@@ -515,7 +517,11 @@ impl DisplayGraph {
 }
 
 fn layout_host_cluster(host_id: &str, displays: &[DisplayDescriptor]) -> Vec<DisplayNode> {
-    let Some(primary) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) else {
+    let Some(primary) = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+    else {
         return Vec::new();
     };
     let pr = primary.logical_rect;

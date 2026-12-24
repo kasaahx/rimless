@@ -5,22 +5,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
-use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 use rimless_driver::{
     install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
     CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
 };
 #[cfg(target_os = "macos")]
-use rimless_net::{
-    accept_peer_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
-    AwdlDiscoveryEvent,
-};
+use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 use rimless_net::{
     accept_peer, connect_peer, spawn_coalesced_sender, ClipboardSync, CoalesceConfig,
     DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement, PeerInfo,
     PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
     UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
+};
+#[cfg(target_os = "macos")]
+use rimless_net::{
+    accept_peer_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
+    AwdlDiscoveryEvent,
 };
 use rimless_proto::{ControlFrame, Edge, GesturePhase, InputDatagram, InputEvent, TrackpadGesture};
 use rimless_topology::SeamAlign;
@@ -28,9 +28,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
-use crate::ipc::{
-    DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, RemotePeerSummary,
-};
+use crate::ipc::{DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, RemotePeerSummary};
 use crate::kvm::{KvmAction, KvmEngine};
 
 /// Deterministic P2P tie-breaker preventing simultaneous duplicate dial races:
@@ -465,7 +463,9 @@ pub async fn run_peer_hub(
                 injector = Some(inj);
             }
             Err(err) => {
-                eprintln!("KVM injector initialization failed ({err}); continuing without injection.");
+                eprintln!(
+                    "KVM injector initialization failed ({err}); continuing without injection."
+                );
             }
         }
 
@@ -501,7 +501,9 @@ pub async fn run_peer_hub(
         if opts.gesture_mode != GestureMode::Off {
             let mt_mode = match opts.gesture_mode {
                 GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
-                GestureMode::Multitouch | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
+                GestureMode::Multitouch | GestureMode::Off => {
+                    MultitouchOutputMode::DiscreteShortcut
+                }
             };
             let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
             if let Ok(handle) = start_multitouch_gestures(

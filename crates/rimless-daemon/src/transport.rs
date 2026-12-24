@@ -1,13 +1,13 @@
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
-use rimless_net::{
-    accept_peer_awdl, connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener,
-};
 use rimless_net::{
     accept_peer, connect_peer, discover_peers, MdnsAdvertiser, NetError, PairingAuth,
     PeerAdvertisement, PeerInfo, PeerSession, Result, StaticKeypair, TcpControlConfig,
     TcpControlListener,
+};
+#[cfg(target_os = "macos")]
+use rimless_net::{
+    accept_peer_awdl, connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener,
 };
 
 use crate::config::{TransportMode, TransportPolicy, TransportPreference};
@@ -16,9 +16,16 @@ use crate::config::{TransportMode, TransportPolicy, TransportPreference};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedBackend {
     #[cfg(target_os = "macos")]
-    Awdl { service_name: Option<String> },
-    IpLan { bind_addr: String, advertise: bool },
-    IpDirect { addr: String },
+    Awdl {
+        service_name: Option<String>,
+    },
+    IpLan {
+        bind_addr: String,
+        advertise: bool,
+    },
+    IpDirect {
+        addr: String,
+    },
 }
 
 /// Multi-transport router that respects user-configured priority and falls back cleanly.
@@ -44,13 +51,9 @@ impl TransportManager {
         let candidates: Vec<TransportPreference> = match explicit_transport {
             Some(pref) => vec![pref],
             None => match self.policy.mode {
-                TransportMode::Manual => self
-                    .policy
-                    .priority
-                    .first()
-                    .copied()
-                    .into_iter()
-                    .collect(),
+                TransportMode::Manual => {
+                    self.policy.priority.first().copied().into_iter().collect()
+                }
                 TransportMode::Auto => self.policy.priority.clone(),
             },
         };
@@ -105,13 +108,9 @@ impl TransportManager {
         let candidates: Vec<TransportPreference> = match explicit_transport {
             Some(pref) => vec![pref],
             None => match self.policy.mode {
-                TransportMode::Manual => self
-                    .policy
-                    .priority
-                    .first()
-                    .copied()
-                    .into_iter()
-                    .collect(),
+                TransportMode::Manual => {
+                    self.policy.priority.first().copied().into_iter().collect()
+                }
                 TransportMode::Auto => self.policy.priority.clone(),
             },
         };
@@ -334,7 +333,9 @@ impl TransportManager {
                                     )
                                     .await
                                 } else {
-                                    Err(NetError::Mdns("discovered peer has no IP addresses".into()))
+                                    Err(NetError::Mdns(
+                                        "discovered peer has no IP addresses".into(),
+                                    ))
                                 }
                             } else {
                                 Err(NetError::Mdns("no LAN mDNS peers discovered".into()))

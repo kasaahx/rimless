@@ -52,7 +52,11 @@ fn main() {
         .arg(&obj)
         .status()
         .expect("failed to invoke ar for librmls_nw_shim.a");
-    assert!(ar_status.success(), "ar failed to archive {}", lib.display());
+    assert!(
+        ar_status.success(),
+        "ar failed to archive {}",
+        lib.display()
+    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=rmls_nw_shim");

@@ -88,8 +88,7 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
         .ok_or_else(|| DriverError::Platform("RegisterClipboardFormatW(PNG) failed".into()))?;
     let _guard = ClipboardGuard::open()?;
     unsafe {
-        EmptyClipboard()
-            .map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
+        EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
         let hmem = GlobalAlloc(GMEM_MOVEABLE, png.len())
             .map_err(|e| DriverError::Platform(format!("GlobalAlloc: {e}")))?;
         let dst = GlobalLock(hmem) as *mut u8;

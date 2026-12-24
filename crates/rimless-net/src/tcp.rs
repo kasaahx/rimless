@@ -1,6 +1,6 @@
+use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 use std::net::{IpAddr, Ipv6Addr};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use rimless_proto::{ControlFrame, ProtoError, PROTOCOL_MAGIC, PROTOCOL_VERSION};
