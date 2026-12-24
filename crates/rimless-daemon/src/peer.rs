@@ -382,6 +382,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                         &mut injector,
                         &tx_frames,
                         &udp_out_tx,
+                        &mut cap_async_rx,
+                        &mut udp_in_rx,
                     ).await;
                 }
             }
@@ -402,6 +404,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                         &mut injector,
                         &tx_frames,
                         &udp_out_tx,
+                        &mut cap_async_rx,
+                        &mut udp_in_rx,
                     ).await;
                     continue;
                 }
@@ -415,6 +419,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     &mut injector,
                     &tx_frames,
                     &udp_out_tx,
+                    &mut cap_async_rx,
+                    &mut udp_in_rx,
                 ).await;
             }
             maybe_dgram = udp_in_rx.recv() => {
@@ -437,6 +443,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                         &mut injector,
                         &tx_frames,
                         &udp_out_tx,
+                        &mut cap_async_rx,
+                        &mut udp_in_rx,
                     ).await;
 
                     if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
@@ -451,6 +459,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                             &mut injector,
                             &tx_frames,
                             &udp_out_tx,
+                            &mut cap_async_rx,
+                            &mut udp_in_rx,
                         ).await;
                     }
                 }
@@ -483,6 +493,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                                     &mut injector,
                                     &tx_frames,
                                     &udp_out_tx,
+                                    &mut cap_async_rx,
+                                    &mut udp_in_rx,
                                 ).await;
                             }
                         }
@@ -511,6 +523,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         &mut injector,
         &tx_frames,
         &udp_out_tx,
+        &mut cap_async_rx,
+        &mut udp_in_rx,
     )
     .await;
     safety.swallowing.store(false, Ordering::SeqCst);
@@ -544,19 +558,26 @@ async fn execute_actions(
     injector: &mut Option<InputInjector>,
     tx_frames: &mpsc::Sender<ControlFrame>,
     udp_out_tx: &mpsc::Sender<InputEvent>,
+    cap_async_rx: &mut mpsc::Receiver<CapturedEvent>,
+    udp_in_rx: &mut mpsc::Receiver<rimless_proto::InputDatagram>,
 ) {
     for action in actions {
         match action {
-            KvmAction::EnterRemoteSwallowing => {
+            KvmAction::EnterRemoteSwallowing { anchor, from, to } => {
+                safety.set_cursor_anchor(anchor.0, anchor.1);
                 safety.set_watchdog_timeout_ms(watchdog_ms);
                 safety.arm_auto_release(auto_release_secs);
                 safety.swallowing.store(true, Ordering::SeqCst);
                 hb_notify.notify_one();
                 rimless_driver::hide_cursor();
-                if let Some((ax, ay)) = safety.cursor_anchor() {
-                    rimless_driver::warp_cursor(ax, ay);
-                }
-                println!("-> Control handed to remote peer");
+                safety.mark_warp();
+                rimless_driver::warp_cursor(anchor.0, anchor.1);
+                // Drain pre-crossing queued local moves so old edge momentum doesn't distort remote entry.
+                while cap_async_rx.try_recv().is_ok() {}
+                println!(
+                    "-> Control handed to remote: local ({}, {}) -> remote ({}, {})",
+                    from.0, from.1, to.0, to.1
+                );
             }
             KvmAction::ExitRemoteSwallowing { warp_to } => {
                 safety.swallowing.store(false, Ordering::SeqCst);
@@ -564,15 +585,27 @@ async fn execute_actions(
                 safety.disarm_auto_release();
                 restore_local_cursor();
                 if let Some((x, y)) = warp_to {
+                    safety.mark_warp();
                     rimless_driver::warp_cursor(x, y);
+                    if let Some(inj) = injector.as_mut() {
+                        inj.set_cursor_pos(x, y);
+                        let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
+                    }
+                    println!("<- Control returned to local host at ({x}, {y})");
+                } else {
+                    println!("<- Control returned to local host");
                 }
-                println!("<- Control returned to local host");
+                while cap_async_rx.try_recv().is_ok() {}
             }
             KvmAction::WarpLocalCursor(x, y) => {
+                // Drop any stale UDP packets from before this `Enter` so entry placement is exact.
+                while udp_in_rx.try_recv().is_ok() {}
                 rimless_driver::ensure_cursor_visible();
+                safety.mark_warp();
                 rimless_driver::warp_cursor(x, y);
                 if let Some(inj) = injector.as_mut() {
                     inj.set_cursor_pos(x, y);
+                    let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
                 }
                 println!("<- Receiving control from remote peer at ({x}, {y})");
             }

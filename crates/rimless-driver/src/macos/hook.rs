@@ -75,6 +75,7 @@ unsafe fn convert_event(
     ev_type: CGEventType,
     raw_event: RawCGEventRef,
     swallowing: bool,
+    recently_warped: bool,
     last_local_pt: &Mutex<Option<(f64, f64)>>,
 ) -> Option<CapturedEvent> {
     let pt = CGEventGetLocation(raw_event);
@@ -115,19 +116,30 @@ unsafe fn convert_event(
                 CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32;
             let mut dy =
                 CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y) as f32;
-            if !swallowing {
+            if recently_warped {
+                // Never compute fallback delta across a synthetic cursor warp, and suppress any
+                // impossible warp-jump spike macOS may attach to the first post-warp event.
+                if let Ok(mut guard) = last_local_pt.lock() {
+                    *guard = Some((pt.x, pt.y));
+                }
+                if dx.abs() > 200.0 || dy.abs() > 200.0 {
+                    return None;
+                }
+            } else if !swallowing {
                 if let Ok(mut guard) = last_local_pt.lock() {
                     if let Some((px, py)) = *guard {
                         // On slow trackpad pushes near screen edges, integer delta can truncate to 0.
-                        if dx == 0.0 && (pt.x - px).abs() > 0.01 {
+                        if dx == 0.0 && (pt.x - px).abs() > 0.01 && (pt.x - px).abs() < 80.0 {
                             dx = (pt.x - px) as f32;
                         }
-                        if dy == 0.0 && (pt.y - py).abs() > 0.01 {
+                        if dy == 0.0 && (pt.y - py).abs() > 0.01 && (pt.y - py).abs() < 80.0 {
                             dy = (pt.y - py) as f32;
                         }
                     }
                     *guard = Some((pt.x, pt.y));
                 }
+            } else if let Ok(mut guard) = last_local_pt.lock() {
+                *guard = None;
             }
             InputEvent::MouseMoveRel { dx, dy }
         }
@@ -241,8 +253,15 @@ unsafe extern "C" fn raw_event_tap_callback(
     }
 
     let swallowing_now = ctx.safety.swallowing.load(Ordering::Acquire);
+    let recently_warped = ctx.safety.recently_warped(now_ms, 40);
 
-    if let Some(captured) = convert_event(ev_type, raw_event, swallowing_now, &ctx.last_local_pt) {
+    if let Some(captured) = convert_event(
+        ev_type,
+        raw_event,
+        swallowing_now,
+        recently_warped,
+        &ctx.last_local_pt,
+    ) {
         // Layer 1: Synchronous zero-async emergency escape hotkey inside the OS hook.
         if let InputEvent::Key { key, state } = captured.event {
             let triggered = ctx
@@ -275,6 +294,7 @@ unsafe extern "C" fn raw_event_tap_callback(
             if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
                 let pt = CGEventGetLocation(raw_event);
                 if (pt.x - ax as f64).abs() > 1.0 || (pt.y - ay as f64).abs() > 1.0 {
+                    ctx.safety.mark_warp();
                     warp_cursor(ax as f64, ay as f64);
                 }
             }

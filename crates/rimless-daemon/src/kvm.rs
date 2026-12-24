@@ -37,7 +37,11 @@ pub enum ControlState {
 /// Side-effect actions emitted by [`KvmEngine`] for the daemon runtime to execute.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KvmAction {
-    EnterRemoteSwallowing,
+    EnterRemoteSwallowing {
+        anchor: (i32, i32),
+        from: (i32, i32),
+        to: (i32, i32),
+    },
     ExitRemoteSwallowing { warp_to: Option<(i32, i32)> },
     WarpLocalCursor(i32, i32),
     ResetLocalInjectorModifiers,
@@ -157,7 +161,15 @@ impl KvmEngine {
                 self.shake_detector.reset();
                 self.key_engine.clear_in_flight();
 
-                actions.push(KvmAction::EnterRemoteSwallowing);
+                // Pin hidden local cursor 32px inward from the exit point (avoiding a huge
+                // warp to screen center that could trigger synthetic macOS delta spikes).
+                let anchor = inset_anchor_from_edge((px, py), crossing.exit_edge, 32);
+
+                actions.push(KvmAction::EnterRemoteSwallowing {
+                    anchor,
+                    from: (px, py),
+                    to: (crossing.entry_x, crossing.entry_y),
+                });
                 actions.push(KvmAction::SendControl(ControlFrame::Enter {
                     epoch,
                     target_display_id: crossing.target_display_id,
@@ -478,6 +490,15 @@ fn moving_toward_edge(edge: Edge, dx: f32, dy: f32) -> bool {
     }
 }
 
+fn inset_anchor_from_edge((px, py): (i32, i32), exit_edge: Edge, inset: i32) -> (i32, i32) {
+    match exit_edge {
+        Edge::Right => (px - inset, py),
+        Edge::Left => (px + inset, py),
+        Edge::Bottom => (px, py - inset),
+        Edge::Top => (px, py + inset),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -556,7 +577,9 @@ mod tests {
             510,
         );
         assert!(eng.is_sending());
-        assert!(actions.contains(&KvmAction::EnterRemoteSwallowing));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
         let enter_epoch = actions
             .iter()
             .find_map(|a| match a {

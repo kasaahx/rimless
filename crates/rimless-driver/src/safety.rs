@@ -33,6 +33,9 @@ pub struct CaptureSafety {
     pub anchor_x: Arc<AtomicI32>,
     pub anchor_y: Arc<AtomicI32>,
     pub anchor_enabled: Arc<AtomicBool>,
+    /// Monotonic ms timestamp of the most recent synthetic `warp_cursor` call so the OS hook
+    /// resets its fallback `last_local_pt` and suppresses any synthetic warp-jump delta.
+    pub last_warp_ms: Arc<AtomicU64>,
 }
 
 impl CaptureSafety {
@@ -46,7 +49,19 @@ impl CaptureSafety {
             anchor_x: Arc::new(AtomicI32::new(0)),
             anchor_y: Arc::new(AtomicI32::new(0)),
             anchor_enabled: Arc::new(AtomicBool::new(false)),
+            last_warp_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Records that Rimless just called `warp_cursor` so the hook ignores any warp-induced delta.
+    pub fn mark_warp(&self) {
+        self.last_warp_ms
+            .store(monotonic_now_ms(), Ordering::Release);
+    }
+
+    pub fn recently_warped(&self, now_ms: u64, window_ms: u64) -> bool {
+        let ts = self.last_warp_ms.load(Ordering::Acquire);
+        ts > 0 && now_ms.saturating_sub(ts) <= window_ms
     }
 
     /// Sets the interior logical screen coordinate used to pin the hidden cursor while swallowing.
