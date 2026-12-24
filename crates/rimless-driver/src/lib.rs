@@ -198,6 +198,12 @@ pub fn restore_local_cursor() {
     show_cursor();
 }
 
+/// Wakes and ensures the local hardware cursor is visible when receiving remote input.
+pub fn ensure_cursor_visible() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::ensure_cursor_visible();
+}
+
 /// Warps the local cursor to logical coordinates `(x, y)`.
 pub fn warp_cursor(x: i32, y: i32) {
     #[cfg(target_os = "macos")]

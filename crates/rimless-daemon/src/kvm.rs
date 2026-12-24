@@ -301,6 +301,12 @@ impl KvmEngine {
             }
             ControlFrame::ReleaseAllKeys => {
                 self.release_received_inputs(&mut actions);
+                // If the sender disengaged (e.g. watchdog, shake recall, or emergency escape),
+                // ensure the receiver also cleanly returns to `Local` so both peers stay in sync.
+                if matches!(self.state, ControlState::Receiving { .. }) {
+                    self.state = ControlState::Local;
+                    self.last_transition_ms = now_ms;
+                }
             }
             ControlFrame::ForegroundAppChanged { app_id } => {
                 self.key_engine.set_foreground_app(Some(app_id));

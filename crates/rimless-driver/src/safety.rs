@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::Instant;
 
@@ -28,6 +28,11 @@ pub struct CaptureSafety {
     pub auto_release_deadline_ms: Arc<AtomicU64>,
     /// Set to `true` whenever Layer 1 (emergency hotkey) or Layer 2 (watchdog/deadline) fires.
     pub emergency_triggered: Arc<AtomicBool>,
+    /// Interior logical coordinate where the hidden local cursor is pinned while swallowing
+    /// (prevents MacBook trackpads / third-party drivers from moving the local cursor).
+    pub anchor_x: Arc<AtomicI32>,
+    pub anchor_y: Arc<AtomicI32>,
+    pub anchor_enabled: Arc<AtomicBool>,
 }
 
 impl CaptureSafety {
@@ -38,6 +43,27 @@ impl CaptureSafety {
             watchdog_timeout_ms: Arc::new(AtomicU64::new(0)),
             auto_release_deadline_ms: Arc::new(AtomicU64::new(0)),
             emergency_triggered: Arc::new(AtomicBool::new(false)),
+            anchor_x: Arc::new(AtomicI32::new(0)),
+            anchor_y: Arc::new(AtomicI32::new(0)),
+            anchor_enabled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Sets the interior logical screen coordinate used to pin the hidden cursor while swallowing.
+    pub fn set_cursor_anchor(&self, x: i32, y: i32) {
+        self.anchor_x.store(x, Ordering::Release);
+        self.anchor_y.store(y, Ordering::Release);
+        self.anchor_enabled.store(true, Ordering::Release);
+    }
+
+    pub fn cursor_anchor(&self) -> Option<(i32, i32)> {
+        if self.anchor_enabled.load(Ordering::Acquire) {
+            Some((
+                self.anchor_x.load(Ordering::Acquire),
+                self.anchor_y.load(Ordering::Acquire),
+            ))
+        } else {
+            None
         }
     }
 

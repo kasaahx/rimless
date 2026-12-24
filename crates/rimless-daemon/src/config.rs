@@ -126,10 +126,10 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            active_heartbeat_ms: 150,
+            active_heartbeat_ms: 200,
             idle_heartbeat_ms: 1_000,
-            heartbeat_timeout_ip_ms: 300,
-            heartbeat_timeout_awdl_ms: 600,
+            heartbeat_timeout_ip_ms: 400,
+            heartbeat_timeout_awdl_ms: 1_500,
             shake_to_recall: true,
             dead_corner_mm: 8.0,
         }

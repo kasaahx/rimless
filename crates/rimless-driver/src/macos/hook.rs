@@ -19,7 +19,7 @@ use rimless_proto::{
 };
 use tracing::{debug, warn};
 
-use crate::macos::cursor::CGPointFfi;
+use crate::macos::cursor::{warp_cursor, CGPointFfi};
 use crate::macos::keymap::{modifier_state_from_flags, scancode_to_physical_key};
 use crate::safety::{monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker};
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
@@ -59,6 +59,7 @@ struct TapContext {
     safety: CaptureSafety,
     tap_port_ptr: Arc<AtomicUsize>,
     escape_tracker: Mutex<EmergencyEscapeTracker>,
+    last_local_pt: Mutex<Option<(f64, f64)>>,
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -70,7 +71,12 @@ unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
     }
 }
 
-unsafe fn convert_event(ev_type: CGEventType, raw_event: RawCGEventRef) -> Option<CapturedEvent> {
+unsafe fn convert_event(
+    ev_type: CGEventType,
+    raw_event: RawCGEventRef,
+    swallowing: bool,
+    last_local_pt: &Mutex<Option<(f64, f64)>>,
+) -> Option<CapturedEvent> {
     let pt = CGEventGetLocation(raw_event);
     // Use `floor()` rather than `round()`: on 2x Retina displays macOS reports edge positions
     // up to `width - 0.004` (e.g. 2559.5 or 1106.996), which `round()` pushes outside `[0, width)`.
@@ -105,8 +111,24 @@ unsafe fn convert_event(ev_type: CGEventType, raw_event: RawCGEventRef) -> Optio
         | CGEventType::LeftMouseDragged
         | CGEventType::RightMouseDragged
         | CGEventType::OtherMouseDragged => {
-            let dx = CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32;
-            let dy = CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y) as f32;
+            let mut dx =
+                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32;
+            let mut dy =
+                CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_Y) as f32;
+            if !swallowing {
+                if let Ok(mut guard) = last_local_pt.lock() {
+                    if let Some((px, py)) = *guard {
+                        // On slow trackpad pushes near screen edges, integer delta can truncate to 0.
+                        if dx == 0.0 && (pt.x - px).abs() > 0.01 {
+                            dx = (pt.x - px) as f32;
+                        }
+                        if dy == 0.0 && (pt.y - py).abs() > 0.01 {
+                            dy = (pt.y - py) as f32;
+                        }
+                    }
+                    *guard = Some((pt.x, pt.y));
+                }
+            }
             InputEvent::MouseMoveRel { dx, dy }
         }
         CGEventType::ScrollWheel => {
@@ -220,7 +242,7 @@ unsafe extern "C" fn raw_event_tap_callback(
 
     let swallowing_now = ctx.safety.swallowing.load(Ordering::Acquire);
 
-    if let Some(captured) = convert_event(ev_type, raw_event) {
+    if let Some(captured) = convert_event(ev_type, raw_event, swallowing_now, &ctx.last_local_pt) {
         // Layer 1: Synchronous zero-async emergency escape hotkey inside the OS hook.
         if let InputEvent::Key { key, state } = captured.event {
             let triggered = ctx
@@ -241,6 +263,22 @@ unsafe extern "C" fn raw_event_tap_callback(
     }
 
     if ctx.safety.swallowing.load(Ordering::Acquire) {
+        // Pin the hidden local cursor to the interior anchor if a MacBook trackpad or
+        // third-party driver moved it despite CGAssociateMouseAndMouseCursorPosition(false).
+        if matches!(
+            ev_type,
+            CGEventType::MouseMoved
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::OtherMouseDragged
+        ) {
+            if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
+                let pt = CGEventGetLocation(raw_event);
+                if (pt.x - ax as f64).abs() > 1.0 || (pt.y - ay as f64).abs() > 1.0 {
+                    warp_cursor(ax as f64, ay as f64);
+                }
+            }
+        }
         std::ptr::null_mut()
     } else {
         raw_event
@@ -281,6 +319,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 safety: safety_for_thread,
                 tap_port_ptr: Arc::clone(&tap_port_ptr),
                 escape_tracker: Mutex::new(EmergencyEscapeTracker::new()),
+                last_local_pt: Mutex::new(None),
             });
             let ctx_ptr = Box::into_raw(ctx);
 

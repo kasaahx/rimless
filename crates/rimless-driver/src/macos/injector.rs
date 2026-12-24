@@ -11,7 +11,7 @@ use rimless_proto::{
     RIMLESS_MAGIC_TAG,
 };
 
-use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression};
+use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor};
 use crate::macos::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
 
@@ -119,6 +119,9 @@ impl MacInjector {
                 let (cx, cy) = self.clamp_to_displays(x as f64, y as f64);
                 self.cursor_x = cx;
                 self.cursor_y = cy;
+                if self.held_buttons.is_empty() {
+                    warp_cursor(self.cursor_x, self.cursor_y);
+                }
                 let (ev_type, btn) = self.active_move_event_type();
                 let cg = CGEvent::new_mouse_event(
                     self.source.clone(),
@@ -131,9 +134,15 @@ impl MacInjector {
                 Self::tag_and_post(cg);
             }
             InputEvent::MouseMoveRel { dx, dy } => {
-                let (cx, cy) = self.clamp_to_displays(self.cursor_x + dx as f64, self.cursor_y + dy as f64);
+                let (cx, cy) =
+                    self.clamp_to_displays(self.cursor_x + dx as f64, self.cursor_y + dy as f64);
                 self.cursor_x = cx;
                 self.cursor_y = cy;
+                // Keep the visible hardware cursor strictly synced on macOS 15+ even when
+                // injecting from a background CLI process or after local typing auto-hid it.
+                if self.held_buttons.is_empty() {
+                    warp_cursor(self.cursor_x, self.cursor_y);
+                }
                 let (ev_type, btn) = self.active_move_event_type();
                 let cg = CGEvent::new_mouse_event(
                     self.source.clone(),

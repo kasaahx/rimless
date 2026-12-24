@@ -1,8 +1,6 @@
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use core_graphics::display::CGDisplay;
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CGPointFfi {
@@ -13,8 +11,11 @@ pub struct CGPointFfi {
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 
-/// Ensures `CGDisplayHideCursor` and `CGDisplayShowCursor` remain strictly 1:1 balanced so
-/// macOS's internal cursor-hide reference counter never drifts out of sync.
+/// Ensures `CGDisplayHideCursor` and `CGDisplayShowCursor` remain strictly 1:1 balanced.
+///
+/// IMPORTANT: On macOS, `CGDisplayHideCursor(display)` ignores the display ID and increments
+/// ONE single process-wide hide counter across all displays. Calling it once per monitor in a
+/// multi-monitor setup corrupts the hide counter and leaves the cursor permanently invisible.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -64,40 +65,40 @@ fn enable_background_cursor_control() {
     }
 }
 
-fn all_active_display_ids() -> Vec<u32> {
-    CGDisplay::active_displays()
-        .ok()
-        .filter(|ids| !ids.is_empty())
-        .unwrap_or_else(|| vec![unsafe { CGMainDisplayID() }])
-}
-
-/// Hides the local cursor across all active displays and disassociates mouse motion from the
-/// local cursor position so relative deltas (`MOUSE_EVENT_DELTA_X/Y`) stream cleanly without
-/// moving the local cursor or triggering macOS hot corners / Dock while routing remotely.
+/// Hides the local cursor (strictly once) and disassociates mouse motion from the local
+/// cursor position while routing input remotely.
 pub fn hide_cursor() {
     enable_background_cursor_control();
     disable_warp_suppression();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(false);
         if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
-            for id in all_active_display_ids() {
-                let _ = CGDisplayHideCursor(id);
-            }
+            let _ = CGDisplayHideCursor(CGMainDisplayID());
         }
     }
 }
 
-/// Re-associates mouse motion with the local cursor and restores cursor visibility cleanly.
+/// Re-associates mouse motion with the local cursor and balances any prior [`hide_cursor`].
 pub fn show_cursor() {
     enable_background_cursor_control();
     disable_warp_suppression();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(true);
         if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
-            for id in all_active_display_ids() {
-                let _ = CGDisplayShowCursor(id);
-            }
+            let _ = CGDisplayShowCursor(CGMainDisplayID());
         }
+    }
+}
+
+/// Explicitly wakes and ensures the hardware cursor is visible when receiving remote control
+/// (handles macOS's `setHiddenUntilMouseMoves` auto-hide after local typing).
+pub fn ensure_cursor_visible() {
+    enable_background_cursor_control();
+    disable_warp_suppression();
+    unsafe {
+        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        CURSOR_HIDDEN.store(false, Ordering::Release);
+        let _ = CGDisplayShowCursor(CGMainDisplayID());
     }
 }
 

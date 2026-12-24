@@ -84,8 +84,10 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
 
     let watchdog_ms = match session.transport {
         TransportKind::Ip => opts.safety.heartbeat_timeout_ip_ms,
+        // Ensure AWDL watchdog tolerates real Wi-Fi TDM channel-switch jitter even if an older
+        // config.json still persisted the earlier 600ms value.
         #[cfg(target_os = "macos")]
-        TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms,
+        TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
     };
 
     // Build unified physical-millimeter display topology.
@@ -125,6 +127,17 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
     let safety = CaptureSafety::new(Arc::clone(&swallowing));
+    if let Some(primary) = session
+        .local_info
+        .displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| session.local_info.displays.first())
+    {
+        let ax = primary.logical_rect.x + (primary.logical_rect.width as i32) / 2;
+        let ay = primary.logical_rect.y + (primary.logical_rect.height as i32) / 2;
+        safety.set_cursor_anchor(ax, ay);
+    }
     let mut _capture_handle: Option<CaptureHandle> = None;
     let (cap_async_tx, mut cap_async_rx) = mpsc::channel::<CapturedEvent>(1024);
 
@@ -540,6 +553,9 @@ async fn execute_actions(
                 safety.swallowing.store(true, Ordering::SeqCst);
                 hb_notify.notify_one();
                 rimless_driver::hide_cursor();
+                if let Some((ax, ay)) = safety.cursor_anchor() {
+                    rimless_driver::warp_cursor(ax, ay);
+                }
                 println!("-> Control handed to remote peer");
             }
             KvmAction::ExitRemoteSwallowing { warp_to } => {
@@ -553,10 +569,12 @@ async fn execute_actions(
                 println!("<- Control returned to local host");
             }
             KvmAction::WarpLocalCursor(x, y) => {
+                rimless_driver::ensure_cursor_visible();
                 rimless_driver::warp_cursor(x, y);
                 if let Some(inj) = injector.as_mut() {
                     inj.set_cursor_pos(x, y);
                 }
+                println!("<- Receiving control from remote peer at ({x}, {y})");
             }
             KvmAction::ResetLocalInjectorModifiers => {
                 if let Some(inj) = injector.as_mut() {
