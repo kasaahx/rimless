@@ -5,11 +5,15 @@ use crossbeam_channel::Sender;
 use rimless_proto::{DisplayDescriptor, InputEvent};
 use thiserror::Error;
 
+mod clipboard;
+
 #[cfg(target_os = "macos")]
 mod macos;
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
 
 #[derive(Debug, Error)]
 pub enum DriverError {

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.kasaahx.rimless</string>
+    <key>CFBundleName</key>
+    <string>Rimless</string>
+    <key>CFBundleDisplayName</key>
+    <string>Rimless</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Rimless uses the local network and Apple peer-to-peer Wi-Fi (AWDL) to discover nearby Macs and share keyboard, mouse, and clipboard.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_rimless._tcp</string>
+        <string>_rimless._udp</string>
+    </array>
+</dict>
+</plist>

@@ -27,17 +27,24 @@ To keep the codebase lean and maintainable, Rimless explicitly avoids:
 - `crates/rimless-proto` — Platform-agnostic input events, wire frames, and protocol constants.
 - `crates/rimless-topology` — Physical millimeter display graph, edge projection, stuck-key guard, and shake-to-recall detection.
 - `crates/rimless-pipeline` — Per-host/source scroll pipeline and app-aware shortcut rule engine.
-- `crates/rimless-driver` — Native macOS (CoreGraphics) and Windows (Win32) capture, injection, display EDID, and foreground app hooks.
-- `crates/rimless-daemon` — Headless background daemon and CLI diagnostics.
+- `crates/rimless-net` — `Noise_XX` / `Noise_XXpsk3` encryption, TCP control/clipboard transport, coalesced UDP input channel with anti-replay, mDNS discovery, and benchmark suite.
+- `crates/rimless-driver` — Native macOS (CoreGraphics) and Windows (Win32) capture, injection, plain-text clipboard, display EDID, and foreground app hooks.
+- `crates/rimless-daemon` — Headless background daemon and CLI diagnostics (`displays`, `monitor`, `discover`, `bench`, `serve`, `connect`).
 
 ## Quick Verification (Development)
 
 ```bash
-# Run all headless unit tests
+# Run all headless unit and integration tests
 cargo test --workspace
 
-# Inspect detected physical displays (EDID mm + logical bounds + DPI)
+# Inspect detected physical displays (EDID mm dimensions + logical bounds + DPI)
 cargo run -p rimless-daemon -- displays
+
+# Discover peers on LAN via mDNS (pass --advertise to test local visibility)
+cargo run -p rimless-daemon -- discover --advertise
+
+# Run Phase 2 loopback benchmark (Noise_XX + TCP RTT/clipboard + coalesced UDP stress)
+cargo run -p rimless-daemon -- bench
 ```
 
 ## Documentation

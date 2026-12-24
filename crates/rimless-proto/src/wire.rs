@@ -95,6 +95,11 @@ pub enum ControlFrame {
         os: OsKind,
         displays: Vec<DisplayDescriptor>,
     },
+    /// Negotiates the UDP input channel endpoint after authenticated TCP `Hello`.
+    UdpEndpoint {
+        port: u16,
+        session_id: u32,
+    },
     Enter {
         target_display_id: String,
         x: i32,
@@ -148,6 +153,22 @@ pub struct ReplayWindow {
 impl ReplayWindow {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Read-only check returning `true` if `seq` would be accepted without mutating state.
+    ///
+    /// Call this *before* AEAD decryption and call [`Self::check_and_accept`] only *after*
+    /// authentication succeeds so spoofed packets cannot advance `highest_seq`.
+    pub fn would_accept(&self, seq: u64) -> bool {
+        if !self.initialized || seq > self.highest_seq {
+            return true;
+        }
+        let delta = self.highest_seq - seq;
+        if delta >= 64 {
+            return false;
+        }
+        let mask = 1u64 << delta;
+        (self.bitmap & mask) == 0
     }
 
     /// Returns `true` if `seq` is fresh and accepted, or `false` if replayed/too old.
@@ -235,13 +256,32 @@ mod tests {
     #[test]
     fn replay_window_handles_reordering_and_blocks_duplicates() {
         let mut win = ReplayWindow::new();
+        assert!(win.would_accept(10));
         assert!(win.check_and_accept(10));
+        assert!(win.would_accept(12));
         assert!(win.check_and_accept(12)); // packet 11 delayed
+        assert!(win.would_accept(11));
         assert!(win.check_and_accept(11)); // delayed packet accepted
+        assert!(!win.would_accept(11));
         assert!(!win.check_and_accept(11)); // duplicate rejected
         assert!(!win.check_and_accept(12)); // duplicate rejected
+                                            // Spoofed high sequence checked with would_accept does not mutate window.
+        assert!(win.would_accept(u64::MAX));
+        assert!(win.would_accept(13));
         assert!(win.check_and_accept(100)); // jump forward
+        assert!(!win.would_accept(30));
         assert!(!win.check_and_accept(30)); // outside 64-slot window
+        assert!(win.would_accept(99));
         assert!(win.check_and_accept(99)); // inside window
+    }
+
+    #[test]
+    fn roundtrip_udp_endpoint_frame() {
+        let frame = ControlFrame::UdpEndpoint {
+            port: 24801,
+            session_id: 0xdead_beef,
+        };
+        let encoded = frame.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
     }
 }

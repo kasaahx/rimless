@@ -16,18 +16,19 @@
                                │ Local IPC (Unix socket / Named pipe)
                                ▼
                 ┌──────────────────┐
-                │  rimless-daemon  │  (Headless <15 MB: UDP/TCP, Noise_XX, mDNS, CLI)
+                │  rimless-daemon  │  (Headless <15 MB: CLI, IPC, runtime wiring)
                 └───────┬──────────┘
-         ┌──────────────┼──────────────┬────────────────┐
-         ▼              ▼              ▼                ▼
-┌─────────────────┐ ┌───────────┐ ┌──────────┐ ┌────────────────┐
-│rimless-topology │ │rimless-   │ │rimless-  │ │ rimless-driver │
-│(EDID graph,     │ │pipeline   │ │proto     │ │(macOS CG /     │
-│ stuck-key guard,│ │(scroll +  │ │(events,  │ │ Win32 hooks,   │
-│ shake recall)   │ │ app-aware │ │ framing) │ │ EDID, fg app)  │
-└────────┬────────┘ │ keymap)   │ └────▲─────┘ └───────┬────────┘
-         └──────────┴─────┬─────┘      │               │
-                          └────────────┴───────────────┘
+    ┌─────────────┬─────┴───────┬─────────────┬──────────────┐
+    ▼             ▼             ▼             ▼              ▼
+┌───────────┐ ┌──────────┐ ┌──────────┐ ┌───────────┐ ┌───────────────┐
+│rimless-   │ │rimless-  │ │rimless-  │ │rimless-   │ │rimless-driver │
+│topology   │ │pipeline  │ │net       │ │proto      │ │(macOS CG /    │
+│(EDID,     │ │(scroll + │ │(Noise_XX,│ │(events,   │ │ Win32 hooks,  │
+│ guard,    │ │ app-aware│ │ UDP/TCP, │ │ framing)  │ │ clipboard,    │
+│ shake)    │ │ keymap)  │ │ mDNS,    │ │           │ │ EDID, fg app) │
+│           │ │          │ │ bench)   │ │           │ │               │
+└─────┬─────┘ └────┬─────┘ └────┬─────┘ └─────▲─────┘ └───────┬───────┘
+      └────────────┴────────────┴─────────────┴───────────────┘
 ```
 
 ## Key Subsystems

@@ -1,0 +1,636 @@
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use rimless_proto::{ControlFrame, ProtoError, PROTOCOL_MAGIC, PROTOCOL_VERSION};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+
+#[cfg(target_os = "macos")]
+use crate::awdl::{AwdlStreamReader, AwdlStreamWriter, AwdlTcpConnection};
+use crate::crypto::{
+    build_initiator, build_responder, NoiseSession, PairingAuth, StaticKeypair,
+    MAX_NOISE_MESSAGE_LEN,
+};
+use crate::error::{NetError, Result};
+
+enum ControlStreamRead {
+    Ip(OwnedReadHalf),
+    #[cfg(target_os = "macos")]
+    Awdl(AwdlStreamReader),
+}
+
+impl ControlStreamRead {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Ip(s) => s.read(buf).await,
+            #[cfg(target_os = "macos")]
+            Self::Awdl(s) => s.read(buf).await,
+        }
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::Ip(s) => {
+                s.read_exact(buf).await?;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Self::Awdl(s) => s.read_exact(buf).await,
+        }
+    }
+}
+
+enum ControlStreamWrite {
+    Ip(OwnedWriteHalf),
+    #[cfg(target_os = "macos")]
+    Awdl(AwdlStreamWriter),
+}
+
+impl ControlStreamWrite {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Ip(s) => s.write_all(buf).await,
+            #[cfg(target_os = "macos")]
+            Self::Awdl(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Ip(s) => s.flush().await,
+            #[cfg(target_os = "macos")]
+            Self::Awdl(s) => s.flush().await,
+        }
+    }
+}
+
+/// Default timeout for completing TCP protocol header + Noise_XX 3-way handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum reassembled [`ControlFrame`] size (4 MiB).
+pub const DEFAULT_MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+const CHUNK_FLAG_MORE: u8 = 0x00;
+const CHUNK_FLAG_FINAL: u8 = 0x01;
+/// Plaintext payload per encrypted TCP chunk (leaves room for 1-byte flag + 16-byte AEAD tag).
+const MAX_TCP_CHUNK_PAYLOAD: usize = 65_500;
+
+/// Configuration for encrypted TCP control connections.
+#[derive(Debug, Clone)]
+pub struct TcpControlConfig {
+    pub handshake_timeout: Duration,
+    pub max_frame_bytes: usize,
+}
+
+impl Default for TcpControlConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            max_frame_bytes: DEFAULT_MAX_CONTROL_FRAME_BYTES,
+        }
+    }
+}
+
+/// TCP listener accepting Noise_XX-encrypted Rimless control connections.
+pub struct TcpControlListener {
+    listener: TcpListener,
+    local_keypair: StaticKeypair,
+    auth: PairingAuth,
+    config: TcpControlConfig,
+}
+
+impl TcpControlListener {
+    pub async fn bind<A: ToSocketAddrs>(
+        addr: A,
+        local_keypair: StaticKeypair,
+        auth: PairingAuth,
+        config: TcpControlConfig,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(addr).await?;
+        Ok(Self {
+            listener,
+            local_keypair,
+            auth,
+            config,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Accepts one incoming TCP client and completes the versioned `Noise_XX` handshake.
+    pub async fn accept(&self) -> Result<TcpControlConnection> {
+        let (stream, peer_addr) = self.listener.accept().await?;
+        stream.set_nodelay(true)?;
+        let (read_half, write_half) = stream.into_split();
+        accept_stream(
+            ControlStreamRead::Ip(read_half),
+            ControlStreamWrite::Ip(write_half),
+            peer_addr,
+            &self.local_keypair,
+            &self.auth,
+            &self.config,
+        )
+        .await
+    }
+}
+
+/// Connects to a remote Rimless TCP control listener and completes the `Noise_XX` handshake.
+pub async fn connect_control<A: ToSocketAddrs>(
+    addr: A,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let stream = tokio::time::timeout(config.handshake_timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| NetError::HandshakeTimeout)??;
+    stream.set_nodelay(true)?;
+    let peer_addr = stream.peer_addr()?;
+    let (read_half, write_half) = stream.into_split();
+    initiate_stream(
+        ControlStreamRead::Ip(read_half),
+        ControlStreamWrite::Ip(write_half),
+        peer_addr,
+        local_keypair,
+        auth,
+        config,
+    )
+    .await
+}
+
+/// Completes the initiator-side versioned `Noise_XX` control handshake over an established
+/// macOS AWDL P2P TCP connection.
+#[cfg(target_os = "macos")]
+pub(crate) async fn initiate_awdl_control(
+    conn: AwdlTcpConnection,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let peer_addr = conn
+        .path_info()
+        .remote_addr
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+    let (read_half, write_half) = conn.split();
+    initiate_stream(
+        ControlStreamRead::Awdl(read_half),
+        ControlStreamWrite::Awdl(write_half),
+        peer_addr,
+        local_keypair,
+        auth,
+        config,
+    )
+    .await
+}
+
+/// Completes the responder-side versioned `Noise_XX` control handshake over an accepted
+/// macOS AWDL P2P TCP connection.
+#[cfg(target_os = "macos")]
+pub(crate) async fn accept_awdl_control(
+    conn: AwdlTcpConnection,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let peer_addr = conn
+        .path_info()
+        .remote_addr
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+    let (read_half, write_half) = conn.split();
+    accept_stream(
+        ControlStreamRead::Awdl(read_half),
+        ControlStreamWrite::Awdl(write_half),
+        peer_addr,
+        local_keypair,
+        auth,
+        config,
+    )
+    .await
+}
+
+async fn initiate_stream(
+    mut reader: ControlStreamRead,
+    mut writer: ControlStreamWrite,
+    peer_addr: SocketAddr,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let session = tokio::time::timeout(config.handshake_timeout, async {
+        // 1. Protocol magic + version preamble
+        let mut preamble = [0u8; 6];
+        preamble[0..4].copy_from_slice(&PROTOCOL_MAGIC);
+        preamble[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        writer.write_all(&preamble).await?;
+        writer.flush().await?;
+
+        // 2. Noise_XX / Noise_XXpsk3 3-message handshake
+        let mut hs = build_initiator(local_keypair, auth)?;
+        let mut out_buf = vec![0u8; 2048];
+        let mut payload_buf = vec![0u8; 2048];
+
+        // -> e
+        let n1 = hs.write_message(&[], &mut out_buf)?;
+        write_handshake_msg(&mut writer, &out_buf[..n1]).await?;
+
+        // <- e, ee, s, es
+        let msg2 = read_handshake_msg(&mut reader).await?;
+        hs.read_message(&msg2, &mut payload_buf)?;
+
+        // -> s, se (, psk)
+        let n3 = hs.write_message(&[], &mut out_buf)?;
+        write_handshake_msg(&mut writer, &out_buf[..n3]).await?;
+
+        NoiseSession::from_handshake(hs)
+    })
+    .await
+    .map_err(|_| NetError::HandshakeTimeout)??;
+
+    Ok(TcpControlConnection::new(
+        reader,
+        writer,
+        peer_addr,
+        session,
+        config.max_frame_bytes,
+    ))
+}
+
+async fn accept_stream(
+    mut reader: ControlStreamRead,
+    mut writer: ControlStreamWrite,
+    peer_addr: SocketAddr,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let session = tokio::time::timeout(config.handshake_timeout, async {
+        // 1. Validate protocol magic + version preamble
+        let mut preamble = [0u8; 6];
+        reader
+            .read_exact(&mut preamble)
+            .await
+            .map_err(|err| map_eof(err, "protocol preamble"))?;
+        if preamble[0..4] != PROTOCOL_MAGIC {
+            return Err(NetError::Proto(ProtoError::InvalidMagic));
+        }
+        let version = u16::from_be_bytes([preamble[4], preamble[5]]);
+        if version != PROTOCOL_VERSION {
+            return Err(NetError::Proto(ProtoError::UnsupportedVersion(version)));
+        }
+
+        // 2. Noise_XX / Noise_XXpsk3 3-message handshake
+        let mut hs = build_responder(local_keypair, auth)?;
+        let mut out_buf = vec![0u8; 2048];
+        let mut payload_buf = vec![0u8; 2048];
+
+        // <- e
+        let msg1 = read_handshake_msg(&mut reader).await?;
+        hs.read_message(&msg1, &mut payload_buf)?;
+
+        // -> e, ee, s, es
+        let n2 = hs.write_message(&[], &mut out_buf)?;
+        write_handshake_msg(&mut writer, &out_buf[..n2]).await?;
+
+        // <- s, se (, psk)
+        let msg3 = read_handshake_msg(&mut reader).await?;
+        hs.read_message(&msg3, &mut payload_buf)?;
+
+        NoiseSession::from_handshake(hs)
+    })
+    .await
+    .map_err(|_| NetError::HandshakeTimeout)??;
+
+    Ok(TcpControlConnection::new(
+        reader,
+        writer,
+        peer_addr,
+        session,
+        config.max_frame_bytes,
+    ))
+}
+
+async fn write_handshake_msg(stream: &mut ControlStreamWrite, msg: &[u8]) -> Result<()> {
+    let len = u16::try_from(msg.len()).map_err(|_| NetError::FrameTooLarge {
+        size: msg.len(),
+        max: MAX_NOISE_MESSAGE_LEN,
+    })?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(msg).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_handshake_msg(stream: &mut ControlStreamRead) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|err| map_eof(err, "noise handshake length"))?;
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_NOISE_MESSAGE_LEN {
+        return Err(NetError::FrameTooLarge {
+            size: len,
+            max: MAX_NOISE_MESSAGE_LEN,
+        });
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|err| map_eof(err, "noise handshake payload"))?;
+    Ok(buf)
+}
+
+fn map_eof(err: std::io::Error, stage: &'static str) -> NetError {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        NetError::UnexpectedEof(stage)
+    } else {
+        NetError::Io(err)
+    }
+}
+
+/// Authenticated, Noise-encrypted TCP control connection.
+pub struct TcpControlConnection {
+    reader: TcpControlReader,
+    writer: TcpControlWriter,
+    peer_addr: SocketAddr,
+    session: NoiseSession,
+}
+
+impl TcpControlConnection {
+    fn new(
+        read_half: ControlStreamRead,
+        write_half: ControlStreamWrite,
+        peer_addr: SocketAddr,
+        session: NoiseSession,
+        max_frame_bytes: usize,
+    ) -> Self {
+        Self {
+            reader: TcpControlReader {
+                stream: read_half,
+                session: session.clone(),
+                rx_seq: 0,
+                max_frame_bytes,
+            },
+            writer: TcpControlWriter {
+                stream: write_half,
+                session: session.clone(),
+                tx_seq: 0,
+                max_frame_bytes,
+            },
+            peer_addr,
+            session,
+        }
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    pub fn session(&self) -> &NoiseSession {
+        &self.session
+    }
+
+    pub async fn send(&mut self, frame: &ControlFrame) -> Result<()> {
+        self.writer.send(frame).await
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<ControlFrame>> {
+        self.reader.recv().await
+    }
+
+    /// Splits the connection into concurrent reader and writer halves plus the shared `NoiseSession`.
+    pub fn split(self) -> (TcpControlReader, TcpControlWriter, NoiseSession) {
+        (self.reader, self.writer, self.session)
+    }
+}
+
+/// Encrypted reader half of a [`TcpControlConnection`].
+pub struct TcpControlReader {
+    stream: ControlStreamRead,
+    session: NoiseSession,
+    rx_seq: u64,
+    max_frame_bytes: usize,
+}
+
+impl TcpControlReader {
+    /// Receives and decrypts the next [`ControlFrame`], returning `Ok(None)` on clean EOF.
+    pub async fn recv(&mut self) -> Result<Option<ControlFrame>> {
+        let mut assembled = Vec::new();
+        let mut first_chunk = true;
+
+        loop {
+            let Some(chunk_len) = self.read_chunk_len(first_chunk).await? else {
+                return Ok(None);
+            };
+            first_chunk = false;
+
+            if chunk_len == 0 || chunk_len > MAX_NOISE_MESSAGE_LEN {
+                return Err(NetError::FrameTooLarge {
+                    size: chunk_len,
+                    max: MAX_NOISE_MESSAGE_LEN,
+                });
+            }
+
+            let mut ciphertext = vec![0u8; chunk_len];
+            self.stream
+                .read_exact(&mut ciphertext)
+                .await
+                .map_err(|err| map_eof(err, "encrypted tcp chunk"))?;
+
+            let plaintext = self.session.decrypt_tcp_chunk(self.rx_seq, &ciphertext)?;
+            self.rx_seq += 1;
+
+            let (&flag, payload) = plaintext
+                .split_first()
+                .ok_or(NetError::UnexpectedFrame("empty tcp chunk"))?;
+
+            if assembled.len() + payload.len() > self.max_frame_bytes {
+                return Err(NetError::FrameTooLarge {
+                    size: assembled.len() + payload.len(),
+                    max: self.max_frame_bytes,
+                });
+            }
+            assembled.extend_from_slice(payload);
+
+            match flag {
+                CHUNK_FLAG_MORE => continue,
+                CHUNK_FLAG_FINAL => {
+                    let frame = ControlFrame::decode(&assembled)?;
+                    return Ok(Some(frame));
+                }
+                _ => return Err(NetError::UnexpectedFrame("unknown tcp chunk flag")),
+            }
+        }
+    }
+
+    async fn read_chunk_len(&mut self, allow_clean_eof: bool) -> Result<Option<usize>> {
+        let mut first = [0u8; 1];
+        let n = self.stream.read(&mut first).await?;
+        if n == 0 {
+            return if allow_clean_eof {
+                Ok(None)
+            } else {
+                Err(NetError::UnexpectedEof("tcp chunk continuation"))
+            };
+        }
+        let mut second = [0u8; 1];
+        self.stream
+            .read_exact(&mut second)
+            .await
+            .map_err(|err| map_eof(err, "tcp chunk length"))?;
+        Ok(Some(u16::from_be_bytes([first[0], second[0]]) as usize))
+    }
+}
+
+/// Encrypted writer half of a [`TcpControlConnection`].
+pub struct TcpControlWriter {
+    stream: ControlStreamWrite,
+    session: NoiseSession,
+    tx_seq: u64,
+    max_frame_bytes: usize,
+}
+
+impl TcpControlWriter {
+    /// Encodes, chunks, encrypts, and flushes a [`ControlFrame`].
+    pub async fn send(&mut self, frame: &ControlFrame) -> Result<()> {
+        let encoded = frame.encode()?;
+        if encoded.len() > self.max_frame_bytes {
+            return Err(NetError::FrameTooLarge {
+                size: encoded.len(),
+                max: self.max_frame_bytes,
+            });
+        }
+
+        let total_chunks = encoded.len().div_ceil(MAX_TCP_CHUNK_PAYLOAD).max(1);
+        let mut plaintext = Vec::with_capacity(MAX_TCP_CHUNK_PAYLOAD + 1);
+
+        for (idx, slice) in encoded.chunks(MAX_TCP_CHUNK_PAYLOAD).enumerate() {
+            let flag = if idx + 1 == total_chunks {
+                CHUNK_FLAG_FINAL
+            } else {
+                CHUNK_FLAG_MORE
+            };
+            plaintext.clear();
+            plaintext.push(flag);
+            plaintext.extend_from_slice(slice);
+
+            let ciphertext = self.session.encrypt_tcp_chunk(self.tx_seq, &plaintext)?;
+            self.tx_seq += 1;
+
+            let len = u16::try_from(ciphertext.len()).map_err(|_| NetError::FrameTooLarge {
+                size: ciphertext.len(),
+                max: MAX_NOISE_MESSAGE_LEN,
+            })?;
+            self.stream.write_all(&len.to_be_bytes()).await?;
+            self.stream.write_all(&ciphertext).await?;
+        }
+        self.stream.flush().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rimless_proto::{Edge, OsKind};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn tcp_control_handshake_and_multi_chunk_clipboard_roundtrip() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("739-204");
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            server_kp,
+            auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            let frame1 = conn.recv().await.unwrap().unwrap();
+            let frame2 = conn.recv().await.unwrap().unwrap();
+            conn.send(&ControlFrame::Pong(99)).await.unwrap();
+            (conn.session().sas_code(), frame1, frame2)
+        });
+
+        let mut client = connect_control(addr, &client_kp, &auth, &TcpControlConfig::default())
+            .await
+            .unwrap();
+
+        // Large 180 KiB clipboard payload forces 3 Noise chunks (> 65500 bytes each)
+        let big_clipboard = "Rimless-Clipboard-Line\n".repeat(8_000);
+        assert!(big_clipboard.len() > MAX_TCP_CHUNK_PAYLOAD * 2);
+
+        let hello = ControlFrame::Hello {
+            version: PROTOCOL_VERSION,
+            host_id: "mac-1".into(),
+            host_name: "MacBook".into(),
+            os: OsKind::MacOS,
+            displays: vec![],
+        };
+        let clip = ControlFrame::ClipboardText(big_clipboard.clone());
+
+        client.send(&hello).await.unwrap();
+        client.send(&clip).await.unwrap();
+        let pong = client.recv().await.unwrap().unwrap();
+        assert_eq!(pong, ControlFrame::Pong(99));
+
+        let (server_sas, rx1, rx2) = server_task.await.unwrap();
+        assert_eq!(server_sas, client.session().sas_code());
+        assert_eq!(rx1, hello);
+        assert_eq!(rx2, ControlFrame::ClipboardText(big_clipboard));
+
+        // Verify clean leave + EOF
+        client
+            .send(&ControlFrame::Leave {
+                source_display_id: "d1".into(),
+                edge: Edge::Right,
+                offset_mm: 120.5,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_control_rejects_wrong_pairing_code() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            server_kp,
+            PairingAuth::from_code("111111"),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move { listener.accept().await });
+        let client_res = connect_control(
+            addr,
+            &client_kp,
+            &PairingAuth::from_code("222222"),
+            &TcpControlConfig::default(),
+        )
+        .await;
+
+        // Server rejects message 3 due to PSK mismatch.
+        let server_res = server_task.await.unwrap();
+        assert!(matches!(server_res, Err(NetError::Crypto(_))));
+        // Client may complete write of msg3 before server closes; subsequent recv fails cleanly.
+        if let Ok(mut client) = client_res {
+            let next = client.recv().await;
+            assert!(next.is_err() || matches!(next, Ok(None)));
+        }
+    }
+}
