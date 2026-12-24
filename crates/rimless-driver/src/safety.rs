@@ -1,0 +1,318 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+use std::time::Instant;
+
+use rimless_proto::{KeyCode, KeyState, PhysicalKey};
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Returns a strictly monotonic timestamp in milliseconds (always `>= 1` so `0` can mean unset).
+pub fn monotonic_now_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64 + 1
+}
+
+/// Shared lock-free safety state observed directly inside the OS input hook callback.
+///
+/// All checks execute synchronously with zero locks, zero allocations, and zero async
+/// dependencies so the local host remains recoverable even if the async runtime stalls.
+#[derive(Clone)]
+pub struct CaptureSafety {
+    pub swallowing: Arc<AtomicBool>,
+    /// Monotonic ms timestamp refreshed on every healthy peer heartbeat (`0` = not yet armed).
+    pub last_healthy_ms: Arc<AtomicU64>,
+    /// Maximum allowed staleness in ms before the hook auto-disengages (`0` = disabled).
+    pub watchdog_timeout_ms: Arc<AtomicU64>,
+    /// Optional absolute monotonic ms deadline (`0` = disabled) for `--auto-release-secs`.
+    pub auto_release_deadline_ms: Arc<AtomicU64>,
+    /// Set to `true` whenever Layer 1 (emergency hotkey) or Layer 2 (watchdog/deadline) fires.
+    pub emergency_triggered: Arc<AtomicBool>,
+}
+
+impl CaptureSafety {
+    pub fn new(swallowing: Arc<AtomicBool>) -> Self {
+        Self {
+            swallowing,
+            last_healthy_ms: Arc::new(AtomicU64::new(0)),
+            watchdog_timeout_ms: Arc::new(AtomicU64::new(0)),
+            auto_release_deadline_ms: Arc::new(AtomicU64::new(0)),
+            emergency_triggered: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Marks the remote link healthy as of `monotonic_now_ms()`.
+    pub fn refresh_health(&self) {
+        self.last_healthy_ms
+            .store(monotonic_now_ms(), Ordering::Release);
+    }
+
+    /// Configures the hook-level heartbeat watchdog timeout (`0` disables it).
+    pub fn set_watchdog_timeout_ms(&self, timeout_ms: u64) {
+        self.watchdog_timeout_ms
+            .store(timeout_ms, Ordering::Release);
+        if timeout_ms > 0 {
+            self.refresh_health();
+        }
+    }
+
+    /// Arms an optional absolute auto-release deadline (`secs == 0` disables it).
+    pub fn arm_auto_release(&self, secs: u64) {
+        if secs == 0 {
+            self.auto_release_deadline_ms.store(0, Ordering::Release);
+        } else {
+            let deadline = monotonic_now_ms().saturating_add(secs.saturating_mul(1_000));
+            self.auto_release_deadline_ms
+                .store(deadline, Ordering::Release);
+        }
+    }
+
+    pub fn disarm_auto_release(&self) {
+        self.auto_release_deadline_ms.store(0, Ordering::Release);
+    }
+
+    /// Returns `true` once if the OS hook forcibly disengaged swallowing since the last poll.
+    pub fn take_emergency_triggered(&self) -> bool {
+        self.emergency_triggered.swap(false, Ordering::AcqRel)
+    }
+
+    /// Synchronously disengages swallowing and restores the local OS cursor.
+    ///
+    /// Safe to call directly inside the OS input hook callback or panic/signal handler.
+    pub fn emergency_disengage(&self) {
+        let was_swallowing = self.swallowing.swap(false, Ordering::SeqCst);
+        self.auto_release_deadline_ms.store(0, Ordering::Release);
+        crate::restore_local_cursor();
+        if was_swallowing {
+            self.emergency_triggered.store(true, Ordering::Release);
+        }
+    }
+
+    /// Evaluates Layer 2 (heartbeat watchdog) and Layer 5 (auto-release deadline) inside the
+    /// OS input hook callback. Returns `true` if swallowing was forcibly disengaged.
+    pub fn enforce_deadlines_at(&self, now_ms: u64) -> bool {
+        if !self.swallowing.load(Ordering::Acquire) {
+            return false;
+        }
+
+        let deadline = self.auto_release_deadline_ms.load(Ordering::Acquire);
+        if deadline > 0 && now_ms >= deadline {
+            self.emergency_disengage();
+            return true;
+        }
+
+        let timeout = self.watchdog_timeout_ms.load(Ordering::Acquire);
+        let last_ok = self.last_healthy_ms.load(Ordering::Acquire);
+        if timeout > 0 && last_ok > 0 && now_ms.saturating_sub(last_ok) > timeout {
+            self.emergency_disengage();
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Installs an idempotent global panic hook that restores local OS cursor association and
+/// visibility if any thread panics while remote control is active.
+pub fn install_cursor_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            crate::restore_local_cursor();
+            prev(info);
+        }));
+    });
+}
+
+const MOD_CTRL: u8 = 1 << 0;
+const MOD_ALT: u8 = 1 << 1;
+
+/// Zero-allocation emergency escape detector run directly inside the OS input hook thread.
+///
+/// Triggers emergency release when either:
+/// 1. `Ctrl + Option/Alt + Escape` is pressed while `swallowing` is active, OR
+/// 2. `Escape` is pressed 3 times within `1500 ms` while `swallowing` is active.
+#[derive(Debug, Default)]
+pub struct EmergencyEscapeTracker {
+    held_mods: u8,
+    esc_presses_ms: [u64; 3],
+    esc_count: usize,
+}
+
+impl EmergencyEscapeTracker {
+    const TRIPLE_ESC_WINDOW_MS: u64 = 1_500;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one physical key transition. Returns `true` if emergency escape triggered.
+    pub fn on_key(&mut self, key: PhysicalKey, state: KeyState, swallowing: bool, now_ms: u64) -> bool {
+        let PhysicalKey::Code(code) = key else {
+            return false;
+        };
+
+        match code {
+            KeyCode::ControlLeft | KeyCode::ControlRight => {
+                if state.is_pressed() {
+                    self.held_mods |= MOD_CTRL;
+                } else {
+                    self.held_mods &= !MOD_CTRL;
+                }
+                false
+            }
+            KeyCode::AltLeft | KeyCode::AltRight => {
+                if state.is_pressed() {
+                    self.held_mods |= MOD_ALT;
+                } else {
+                    self.held_mods &= !MOD_ALT;
+                }
+                false
+            }
+            KeyCode::Escape if state.is_pressed() => {
+                if !swallowing {
+                    self.esc_count = 0;
+                    return false;
+                }
+
+                // 1. Ctrl + Alt/Option + Esc
+                if (self.held_mods & (MOD_CTRL | MOD_ALT)) == (MOD_CTRL | MOD_ALT) {
+                    self.esc_count = 0;
+                    return true;
+                }
+
+                // 2. Triple-Esc within 1.5 seconds
+                let mut kept = [0u64; 3];
+                let mut n = 0usize;
+                for &ts in &self.esc_presses_ms[..self.esc_count] {
+                    if now_ms.saturating_sub(ts) <= Self::TRIPLE_ESC_WINDOW_MS {
+                        kept[n] = ts;
+                        n += 1;
+                    }
+                }
+                if n < 3 {
+                    kept[n] = now_ms;
+                    n += 1;
+                }
+                self.esc_presses_ms = kept;
+                self.esc_count = n;
+
+                if self.esc_count >= 3 {
+                    self.esc_count = 0;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emergency_escape_triggers_on_ctrl_alt_esc() {
+        let mut tracker = EmergencyEscapeTracker::new();
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            KeyState::Pressed,
+            true,
+            100
+        ));
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::AltLeft),
+            KeyState::Pressed,
+            true,
+            110
+        ));
+        assert!(tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            120
+        ));
+    }
+
+    #[test]
+    fn emergency_escape_triggers_on_triple_esc_within_window() {
+        let mut tracker = EmergencyEscapeTracker::new();
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            1_000
+        ));
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            1_300
+        ));
+        assert!(tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            1_600
+        ));
+    }
+
+    #[test]
+    fn emergency_escape_ignores_slow_escapes_and_non_swallowing() {
+        let mut tracker = EmergencyEscapeTracker::new();
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            1_000
+        ));
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            3_000
+        ));
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            true,
+            5_000
+        ));
+        // Even Ctrl+Alt+Esc does not fire when not swallowing.
+        tracker.on_key(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            KeyState::Pressed,
+            false,
+            5_100,
+        );
+        tracker.on_key(
+            PhysicalKey::Code(KeyCode::AltLeft),
+            KeyState::Pressed,
+            false,
+            5_110,
+        );
+        assert!(!tracker.on_key(
+            PhysicalKey::Code(KeyCode::Escape),
+            KeyState::Pressed,
+            false,
+            5_120
+        ));
+    }
+
+    #[test]
+    fn watchdog_and_auto_release_disengage_swallowing() {
+        let swallowing = Arc::new(AtomicBool::new(true));
+        let safety = CaptureSafety::new(Arc::clone(&swallowing));
+        safety.last_healthy_ms.store(1_000, Ordering::Release);
+        safety.watchdog_timeout_ms.store(600, Ordering::Release);
+
+        assert!(!safety.enforce_deadlines_at(1_500));
+        assert!(swallowing.load(Ordering::Acquire));
+
+        assert!(safety.enforce_deadlines_at(1_601));
+        assert!(!swallowing.load(Ordering::Acquire));
+        assert!(safety.take_emergency_triggered());
+        assert!(!safety.take_emergency_triggered());
+    }
+}

@@ -1,10 +1,11 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use core_foundation::runloop::CFRunLoop;
-use core_foundation_sys::runloop::kCFRunLoopCommonModes;
+use core_foundation_sys::base::CFRelease;
+use core_foundation_sys::runloop::{kCFRunLoopCommonModes, CFRunLoopRef, CFRunLoopStop};
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventTapProxy, CGEventType, EventField,
@@ -16,11 +17,17 @@ use rimless_proto::{
 use tracing::{debug, warn};
 
 use crate::macos::keymap::{modifier_state_from_flags, scancode_to_physical_key};
+use crate::safety::{monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker};
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventTapEnable(tap: *const c_void, enable: bool);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRetain(cf: *const c_void) -> *const c_void;
 }
 
 fn other_mouse_button(cg_event: &CGEvent) -> MouseButton {
@@ -123,12 +130,9 @@ fn convert_event(ev_type: CGEventType, cg_event: &CGEvent) -> Option<CapturedEve
     Some(CapturedEvent { event, pointer_abs })
 }
 
-pub fn start_capture(
-    tx: Sender<CapturedEvent>,
-    swallowing: Arc<AtomicBool>,
-) -> Result<CaptureHandle> {
-    let swallow_flag = Arc::clone(&swallowing);
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<()>>(1);
+pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result<CaptureHandle> {
+    let safety_for_thread = safety.clone();
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(usize, usize)>>(1);
 
     thread::Builder::new()
         .name("rimless-macos-tap".into())
@@ -151,10 +155,10 @@ pub fn start_capture(
                 OtherMouseDragged,
             ];
 
-            let tap_port_ptr: Arc<std::sync::atomic::AtomicUsize> =
-                Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tap_port_ptr = Arc::new(AtomicUsize::new(0));
             let tap_port_for_cb = Arc::clone(&tap_port_ptr);
-            let swallow_for_cb = Arc::clone(&swallow_flag);
+            let safety_for_cb = safety_for_thread.clone();
+            let escape_tracker = Mutex::new(EmergencyEscapeTracker::new());
 
             let tap = CGEventTap::new(
                 CGEventTapLocation::HID,
@@ -182,12 +186,36 @@ pub fn start_capture(
                         return None;
                     }
 
+                    let now_ms = monotonic_now_ms();
+                    // Layer 2 & 5: Hook-level atomic watchdog and optional auto-release deadline.
+                    if safety_for_cb.enforce_deadlines_at(now_ms) {
+                        warn!("CGEventTap watchdog/deadline forced local input recovery");
+                        return None;
+                    }
+
+                    let swallowing_now = safety_for_cb.swallowing.load(Ordering::Acquire);
+
                     if let Some(captured) = convert_event(ev_type, cg_event) {
+                        // Layer 1: Synchronous zero-async emergency escape hotkey inside the OS hook.
+                        if let InputEvent::Key { key, state } = captured.event {
+                            let triggered = escape_tracker
+                                .lock()
+                                .map(|mut t| t.on_key(key, state, swallowing_now, now_ms))
+                                .unwrap_or(false);
+                            if triggered {
+                                warn!("Emergency escape hotkey triggered in CGEventTap; restoring local control immediately");
+                                safety_for_cb.emergency_disengage();
+                                // Consume the Escape key event so it doesn't close a local dialog.
+                                cg_event.set_type(CGEventType::Null);
+                                return Some(cg_event.to_owned());
+                            }
+                        }
+
                         // Strictly non-blocking send to keep EventTap callback < 10us.
                         let _ = tx.try_send(captured);
                     }
 
-                    if swallow_for_cb.load(Ordering::Relaxed) {
+                    if safety_for_cb.swallowing.load(Ordering::Acquire) {
                         cg_event.set_type(CGEventType::Null);
                         Some(cg_event.to_owned())
                     } else {
@@ -213,18 +241,43 @@ pub fn start_capture(
             };
 
             let run_loop = CFRunLoop::get_current();
+            let run_loop_raw =
+                core_foundation::base::TCFType::as_concrete_TypeRef(&run_loop) as usize;
+            unsafe {
+                CFRetain(run_loop_raw as *const c_void);
+            }
             run_loop.add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
             event_tap.enable();
             debug!("macOS CGEventTap active");
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw)));
 
             CFRunLoop::run_current();
+            unsafe {
+                CGEventTapEnable(mach_port_raw as *const c_void, false);
+            }
+            debug!("macOS CGEventTap stopped");
         })
         .map_err(|e| DriverError::Platform(format!("failed to spawn capture thread: {e}")))?;
 
-    ready_rx
+    let (run_loop_raw, tap_port_raw) = ready_rx
         .recv()
         .map_err(|e| DriverError::Platform(format!("capture thread exited early: {e}")))??;
 
-    Ok(CaptureHandle { swallowing })
+    Ok(CaptureHandle {
+        safety,
+        run_loop_raw,
+        tap_port_raw,
+    })
+}
+
+pub(crate) fn stop_capture_handle(run_loop_raw: usize, tap_port_raw: usize) {
+    unsafe {
+        if tap_port_raw != 0 {
+            CGEventTapEnable(tap_port_raw as *const c_void, false);
+        }
+        if run_loop_raw != 0 {
+            CFRunLoopStop(run_loop_raw as CFRunLoopRef);
+            CFRelease(run_loop_raw as *const c_void);
+        }
+    }
 }

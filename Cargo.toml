@@ -33,5 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 rimless-proto = { path = "crates/rimless-proto" }
+rimless-topology = { path = "crates/rimless-topology" }
+rimless-pipeline = { path = "crates/rimless-pipeline" }
 rimless-net = { path = "crates/rimless-net" }
 rimless-driver = { path = "crates/rimless-driver" }

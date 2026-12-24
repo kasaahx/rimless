@@ -2,10 +2,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
-use rimless_proto::{DisplayDescriptor, InputEvent};
+use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect};
 use thiserror::Error;
 
 mod clipboard;
+mod safety;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -14,6 +15,9 @@ mod macos;
 mod windows;
 
 pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
+pub use safety::{
+    install_cursor_panic_hook, monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker,
+};
 
 #[derive(Debug, Error)]
 pub enum DriverError {
@@ -35,10 +39,31 @@ pub struct CapturedEvent {
     pub pointer_abs: Option<(i32, i32)>,
 }
 
-/// Handle to a running OS input capture thread.
+/// Handle to a running OS input capture thread. Dropping cleanly disables the hook and
+/// unconditionally restores local cursor visibility and mouse-cursor association.
 pub struct CaptureHandle {
-    #[allow(dead_code)]
-    pub(crate) swallowing: Arc<AtomicBool>,
+    pub(crate) safety: CaptureSafety,
+    #[cfg(target_os = "macos")]
+    pub(crate) run_loop_raw: usize,
+    #[cfg(target_os = "macos")]
+    pub(crate) tap_port_raw: usize,
+}
+
+impl CaptureHandle {
+    pub fn safety(&self) -> &CaptureSafety {
+        &self.safety
+    }
+}
+
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        self.safety
+            .swallowing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        restore_local_cursor();
+        #[cfg(target_os = "macos")]
+        macos::hook::stop_capture_handle(self.run_loop_raw, self.tap_port_raw);
+    }
 }
 
 /// Platform-native input injector.
@@ -67,6 +92,36 @@ impl InputInjector {
         {
             Err(DriverError::UnsupportedPlatform)
         }
+    }
+
+    pub fn set_display_bounds(&mut self, bounds: Vec<LogicalRect>) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.inner.set_display_bounds(bounds);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = bounds;
+    }
+
+    pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.inner.set_cursor_pos(x, y);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (x, y);
+    }
+
+    pub fn cursor_pos(&self) -> (i32, i32) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.inner.cursor_pos()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            (0, 0)
+        }
+    }
+
+    pub fn reset_modifiers(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.inner.reset_modifiers();
     }
 
     pub fn inject(&mut self, event: InputEvent) -> Result<()> {
@@ -98,39 +153,49 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
     }
 }
 
-/// Starts non-blocking OS input capture.
-///
-/// When `swallowing` is `true`, local events are consumed (not delivered to local apps)
-/// and forwarded through `tx` for remote routing.
+/// Starts non-blocking OS input capture using a default [`CaptureSafety`] wrapper.
 pub fn start_capture(
     tx: Sender<CapturedEvent>,
     swallowing: Arc<AtomicBool>,
 ) -> Result<CaptureHandle> {
+    start_capture_with_safety(tx, CaptureSafety::new(swallowing))
+}
+
+/// Starts non-blocking OS input capture with hook-level emergency escape and atomic watchdog.
+pub fn start_capture_with_safety(
+    tx: Sender<CapturedEvent>,
+    safety: CaptureSafety,
+) -> Result<CaptureHandle> {
     #[cfg(target_os = "macos")]
     {
-        macos::hook::start_capture(tx, swallowing)
+        macos::hook::start_capture(tx, safety)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::hook::start_capture(tx, swallowing)
+        windows::hook::start_capture(tx, safety)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (tx, swallowing);
+        let _ = (tx, safety);
         Err(DriverError::UnsupportedPlatform)
     }
 }
 
-/// Hides the local cursor while control is handed to a remote host.
+/// Hides and disassociates the local cursor while control is handed to a remote host.
 pub fn hide_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::hide_cursor();
 }
 
-/// Restores the local cursor when control returns to this host.
+/// Restores local cursor visibility and mouse-cursor association.
 pub fn show_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::show_cursor();
+}
+
+/// Unconditionally restores local cursor association and visibility (alias for [`show_cursor`]).
+pub fn restore_local_cursor() {
+    show_cursor();
 }
 
 /// Warps the local cursor to logical coordinates `(x, y)`.
@@ -143,11 +208,15 @@ pub fn warp_cursor(x: i32, y: i32) {
 
 /// Returns the foreground application's process/bundle identifier when available.
 pub fn foreground_app() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::foreground_app()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::display::foreground_app()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }

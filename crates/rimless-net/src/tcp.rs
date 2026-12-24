@@ -592,6 +592,7 @@ mod tests {
         // Verify clean leave + EOF
         client
             .send(&ControlFrame::Leave {
+                epoch: 1,
                 source_display_id: "d1".into(),
                 edge: Edge::Right,
                 offset_mm: 120.5,

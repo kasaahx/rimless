@@ -1,7 +1,9 @@
-use rimless_proto::Edge;
+use std::collections::HashMap;
+
+use rimless_proto::{DisplayDescriptor, Edge};
 use serde::{Deserialize, Serialize};
 
-use crate::display::DisplayNode;
+use crate::display::{CanvasPointMm, DisplayNode};
 
 /// Resolved cross-host transition target when the cursor crosses an outer edge.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +62,55 @@ impl DisplayGraph {
         self.displays
             .iter()
             .find(|d| d.host_id == host_id && d.contains_logical(x, y))
+    }
+
+    /// Builds a physical-millimeter [`DisplayGraph`] for two hosts by preserving each host's
+    /// internal multi-monitor arrangement and snapping `remote_displays` flush against
+    /// `remote_side` of `local_displays` (centered along the shared seam).
+    ///
+    /// Optional `origin_overrides` keyed by `(host_id, display_id)` replace the computed
+    /// millimeter origin for fine-grained desk alignment.
+    pub fn build_adjacent_layout(
+        local_host_id: &str,
+        local_displays: &[DisplayDescriptor],
+        remote_host_id: &str,
+        remote_displays: &[DisplayDescriptor],
+        remote_side: Edge,
+        origin_overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) -> Self {
+        let mut graph = Self::new();
+        let local_nodes = layout_host_cluster(local_host_id, local_displays);
+        let mut remote_nodes = layout_host_cluster(remote_host_id, remote_displays);
+
+        if let (Some((lx0, lx1, ly0, ly1)), Some((rx0, rx1, ry0, ry1))) =
+            (cluster_bounds_mm(&local_nodes), cluster_bounds_mm(&remote_nodes))
+        {
+            let l_cx = (lx0 + lx1) * 0.5;
+            let l_cy = (ly0 + ly1) * 0.5;
+            let r_cx = (rx0 + rx1) * 0.5;
+            let r_cy = (ry0 + ry1) * 0.5;
+
+            let (dx, dy) = match remote_side {
+                Edge::Right => (lx1 - rx0, l_cy - r_cy),
+                Edge::Left => (lx0 - rx1, l_cy - r_cy),
+                Edge::Bottom => (l_cx - r_cx, ly1 - ry0),
+                Edge::Top => (l_cx - r_cx, ly0 - ry1),
+            };
+            for node in &mut remote_nodes {
+                node.canvas_origin_mm.x += dx;
+                node.canvas_origin_mm.y += dy;
+            }
+        }
+
+        for mut node in local_nodes.into_iter().chain(remote_nodes) {
+            if let Some(&override_mm) =
+                origin_overrides.get(&(node.host_id.clone(), node.display_id.clone()))
+            {
+                node.canvas_origin_mm = override_mm;
+            }
+            graph.add_display(node);
+        }
+        graph
     }
 
     /// Evaluates whether a cursor at logical `(x, y)` on `host_id` crosses into
@@ -132,6 +183,124 @@ impl DisplayGraph {
             seam_mm: along,
         })
     }
+
+    /// Projects a remote host's `Leave` transition back into a logical entry coordinate
+    /// on `local_host_id`, or falls back to the center of the local primary display.
+    pub fn resolve_return_position(
+        &self,
+        local_host_id: &str,
+        remote_host_id: &str,
+        remote_display_id: &str,
+        remote_exit_edge: Edge,
+        seam_mm: f32,
+    ) -> Option<(i32, i32)> {
+        let remote = self
+            .displays
+            .iter()
+            .find(|d| d.host_id == remote_host_id && d.display_id == remote_display_id);
+        let entry_edge = remote_exit_edge.opposite();
+
+        if let Some(src) = remote {
+            let (sx0, sx1, sy0, sy1) = src.bounds_mm();
+            let canvas_pt = match remote_exit_edge {
+                Edge::Left => CanvasPointMm { x: sx0, y: seam_mm },
+                Edge::Right => CanvasPointMm { x: sx1, y: seam_mm },
+                Edge::Top => CanvasPointMm { x: seam_mm, y: sy0 },
+                Edge::Bottom => CanvasPointMm { x: seam_mm, y: sy1 },
+            };
+
+            let mut best: Option<(&DisplayNode, f32)> = None;
+            for candidate in &self.displays {
+                if candidate.host_id != local_host_id {
+                    continue;
+                }
+                let (cx0, cx1, cy0, cy1) = candidate.bounds_mm();
+                let (gap, in_span) = match remote_exit_edge {
+                    Edge::Right => ((cx0 - sx1).abs(), canvas_pt.y >= cy0 && canvas_pt.y <= cy1),
+                    Edge::Left => ((sx0 - cx1).abs(), canvas_pt.y >= cy0 && canvas_pt.y <= cy1),
+                    Edge::Bottom => ((cy0 - sy1).abs(), canvas_pt.x >= cx0 && canvas_pt.x <= cx1),
+                    Edge::Top => ((sy0 - cy1).abs(), canvas_pt.x >= cx0 && canvas_pt.x <= cx1),
+                };
+                if in_span && gap <= self.seam_tolerance_mm {
+                    match best {
+                        None => best = Some((candidate, gap)),
+                        Some((_, g)) if gap < g => best = Some((candidate, gap)),
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some((target, _)) = best {
+                return Some(target.project_entry_logical(
+                    entry_edge,
+                    canvas_pt,
+                    self.entry_inset_px,
+                ));
+            }
+        }
+
+        // Fallback: center of the first local display.
+        self.displays
+            .iter()
+            .find(|d| d.host_id == local_host_id)
+            .map(|d| {
+                (
+                    d.logical_rect.x + (d.logical_rect.width as i32) / 2,
+                    d.logical_rect.y + (d.logical_rect.height as i32) / 2,
+                )
+            })
+    }
+}
+
+fn layout_host_cluster(host_id: &str, displays: &[DisplayDescriptor]) -> Vec<DisplayNode> {
+    let Some(primary) = displays.iter().find(|d| d.primary).or_else(|| displays.first()) else {
+        return Vec::new();
+    };
+    let pr = primary.logical_rect;
+    let scale_x = primary.physical_mm.width_mm / pr.width.max(1) as f32;
+    let scale_y = primary.physical_mm.height_mm / pr.height.max(1) as f32;
+
+    displays
+        .iter()
+        .map(|d| {
+            let r = d.logical_rect;
+            let mut x_mm = (r.x - pr.x) as f32 * scale_x;
+            let mut y_mm = (r.y - pr.y) as f32 * scale_y;
+
+            // Snap directly adjacent secondary monitors flush to primary's physical mm edge
+            // so slight aspect-ratio differences never create gaps or overlaps.
+            if d.display_id != primary.display_id {
+                if r.x + r.width as i32 == pr.x {
+                    x_mm = -d.physical_mm.width_mm;
+                } else if r.x == pr.x + pr.width as i32 {
+                    x_mm = primary.physical_mm.width_mm;
+                }
+                if r.y + r.height as i32 == pr.y {
+                    y_mm = -d.physical_mm.height_mm;
+                } else if r.y == pr.y + pr.height as i32 {
+                    y_mm = primary.physical_mm.height_mm;
+                }
+            } else {
+                x_mm = 0.0;
+                y_mm = 0.0;
+            }
+
+            DisplayNode::from_descriptor(host_id, d.clone(), CanvasPointMm { x: x_mm, y: y_mm })
+        })
+        .collect()
+}
+
+fn cluster_bounds_mm(nodes: &[DisplayNode]) -> Option<(f32, f32, f32, f32)> {
+    let first = nodes.first()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = first.bounds_mm();
+    for node in &nodes[1..] {
+        let (x0, x1, y0, y1) = node.bounds_mm();
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x1);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y1);
+    }
+    Some((min_x, max_x, min_y, max_y))
 }
 
 #[cfg(test)]
@@ -272,5 +441,82 @@ mod tests {
         assert!(graph.check_crossing("mac", 1999, 5, 0).is_none());
         // Center of right edge crosses cleanly.
         assert!(graph.check_crossing("mac", 1999, 500, 0).is_some());
+    }
+
+    #[test]
+    fn adjacent_layout_places_multi_monitor_desk_and_supports_roundtrip_crossing() {
+        let desk_displays = vec![
+            DisplayDescriptor {
+                display_id: "cg-3".into(),
+                name: "Display 1 (Main)".into(),
+                primary: true,
+                logical_rect: LogicalRect {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                dpi_scale: 2.0,
+                physical_mm: PhysicalSizeMm {
+                    width_mm: 599.3,
+                    height_mm: 340.2,
+                },
+            },
+            DisplayDescriptor {
+                display_id: "cg-1".into(),
+                name: "Display 2 (Vertical)".into(),
+                primary: false,
+                logical_rect: LogicalRect {
+                    x: -1440,
+                    y: -519,
+                    width: 1440,
+                    height: 2560,
+                },
+                dpi_scale: 2.0,
+                physical_mm: PhysicalSizeMm {
+                    width_mm: 340.2,
+                    height_mm: 599.3,
+                },
+            },
+        ];
+        let laptop_displays = vec![DisplayDescriptor {
+            display_id: "cg-1".into(),
+            name: "MacBook".into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1710,
+                height: 1107,
+            },
+            dpi_scale: 2.0,
+            physical_mm: PhysicalSizeMm {
+                width_mm: 326.6,
+                height_mm: 211.4,
+            },
+        }];
+
+        let graph = DisplayGraph::build_adjacent_layout(
+            "desk",
+            &desk_displays,
+            "laptop",
+            &laptop_displays,
+            Edge::Right,
+            &HashMap::new(),
+        );
+
+        // Crossing right edge of Main 27" at vertical midpoint enters MacBook's left edge.
+        let cross = graph.check_crossing("desk", 2559, 720, 1).unwrap();
+        assert_eq!(cross.target_host_id, "laptop");
+        assert_eq!(cross.target_display_id, "cg-1");
+        assert_eq!(cross.entry_edge, Edge::Left);
+        assert!(cross.entry_x >= 1 && cross.entry_x <= 5);
+
+        // Returning off MacBook's left edge projects cleanly back onto Main 27"'s right edge.
+        let ret = graph
+            .resolve_return_position("desk", "laptop", "cg-1", Edge::Left, cross.seam_mm)
+            .unwrap();
+        assert!(ret.0 >= 2550 && ret.0 < 2560);
+        assert!((ret.1 - 720).abs() <= 5);
     }
 }

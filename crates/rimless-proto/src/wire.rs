@@ -101,11 +101,13 @@ pub enum ControlFrame {
         session_id: u32,
     },
     Enter {
+        epoch: u64,
         target_display_id: String,
         x: i32,
         y: i32,
     },
     Leave {
+        epoch: u64,
         source_display_id: String,
         edge: Edge,
         offset_mm: f32,

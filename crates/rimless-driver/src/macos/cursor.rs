@@ -57,20 +57,25 @@ fn enable_background_cursor_control() {
     }
 }
 
+/// Hides the local cursor and disassociates mouse motion from the local cursor position so
+/// relative deltas (`MOUSE_EVENT_DELTA_X/Y`) continue unimpeded without hitting local screen edges
+/// or triggering macOS hot corners / Dock while routing input remotely.
 pub fn hide_cursor() {
     enable_background_cursor_control();
     disable_warp_suppression();
     unsafe {
+        let _ = CGAssociateMouseAndMouseCursorPosition(false);
         let _ = CGDisplayHideCursor(CGMainDisplayID());
-        let _ = CGAssociateMouseAndMouseCursorPosition(true);
     }
 }
 
+/// Re-associates mouse motion with the local cursor and restores cursor visibility.
 pub fn show_cursor() {
     enable_background_cursor_control();
+    disable_warp_suppression();
     unsafe {
-        let _ = CGDisplayShowCursor(CGMainDisplayID());
         let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        let _ = CGDisplayShowCursor(CGMainDisplayID());
     }
 }
 

@@ -1,7 +1,53 @@
+use std::ffi::{c_char, c_void, CStr};
+
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use rimless_proto::{DisplayDescriptor, LogicalRect, PhysicalSizeMm};
 
 use crate::{DriverError, Result};
+
+#[link(name = "AppKit", kind = "framework")]
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const c_char) -> *const c_void;
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    fn objc_msgSend();
+}
+
+unsafe fn msg_send_ptr(obj: *const c_void, sel_name: &CStr) -> *const c_void {
+    if obj.is_null() {
+        return std::ptr::null();
+    }
+    let sel = sel_registerName(sel_name.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel)
+}
+
+/// Returns the frontmost macOS application's bundle identifier (falling back to localized name).
+pub fn foreground_app() -> Option<String> {
+    unsafe {
+        let cls = objc_getClass(c"NSWorkspace".as_ptr());
+        let workspace = msg_send_ptr(cls, c"sharedWorkspace");
+        let app = msg_send_ptr(workspace, c"frontmostApplication");
+        if app.is_null() {
+            return None;
+        }
+        let mut ns_str = msg_send_ptr(app, c"bundleIdentifier");
+        if ns_str.is_null() {
+            ns_str = msg_send_ptr(app, c"localizedName");
+        }
+        let utf8 = msg_send_ptr(ns_str, c"UTF8String") as *const c_char;
+        if utf8.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(utf8).to_string_lossy().into_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -93,4 +139,15 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_app_query_executes_without_crashing() {
+        // May return Some(bundle_id) on desktop sessions or None in headless CI.
+        let _ = foreground_app();
+    }
 }

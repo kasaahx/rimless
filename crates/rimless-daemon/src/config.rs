@@ -1,0 +1,390 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rimless_net::{NetError, Result, StaticKeypair};
+use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
+use rimless_proto::Edge;
+use rimless_topology::CanvasPointMm;
+use serde::{Deserialize, Serialize};
+
+/// Control direction policy for a peer link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeerDirection {
+    /// Both peers can push keyboard & mouse across the shared screen seam.
+    #[default]
+    Bidirectional,
+    /// Only this host may push control to the remote peer.
+    OutgoingOnly,
+    /// Only the remote peer may push control to this host.
+    IncomingOnly,
+}
+
+impl PeerDirection {
+    pub fn allows_outgoing(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::OutgoingOnly)
+    }
+
+    pub fn allows_incoming(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::IncomingOnly)
+    }
+}
+
+/// Multi-transport selection strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportMode {
+    /// Evaluate transports in `priority` order and select the highest-priority reachable link.
+    #[default]
+    Auto,
+    /// Pin a single explicit transport backend.
+    Manual,
+}
+
+/// Named transport preference entry that users can reorder in config or UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportPreference {
+    /// Wired Ethernet / USB4 / Thunderbolt IP bridge (uses preferred interface when configured).
+    Wired,
+    /// Standard LAN IP discovery (mDNS `_rimless._tcp.local.`).
+    Lan,
+    /// macOS `Network.framework` peer-to-peer (BLE discovery + `awdl0` / LAN auto-selection).
+    Awdl,
+    /// Direct static IP address fallback (`direct_addrs`).
+    Direct,
+    /// Reserved for future Windows ↔ Windows Wi-Fi Direct backend.
+    WifiDirect,
+    /// Reserved for future cross-OS Classic Bluetooth RFCOMM fallback backend.
+    Bluetooth,
+}
+
+impl TransportPreference {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wired" | "ethernet" | "thunderbolt" => Some(Self::Wired),
+            "lan" | "mdns" | "ip" => Some(Self::Lan),
+            "awdl" | "p2p" => Some(Self::Awdl),
+            "direct" | "static" => Some(Self::Direct),
+            "wifi-direct" | "wifi_direct" | "wifidirect" => Some(Self::WifiDirect),
+            "bluetooth" | "bt" | "rfcomm" => Some(Self::Bluetooth),
+            _ => None,
+        }
+    }
+}
+
+/// Configurable transport priority and fallback policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportPolicy {
+    pub mode: TransportMode,
+    pub priority: Vec<TransportPreference>,
+    pub preferred_interface: Option<String>,
+    pub direct_addrs: Vec<String>,
+}
+
+impl Default for TransportPolicy {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let priority = vec![
+            TransportPreference::Awdl,
+            TransportPreference::Lan,
+            TransportPreference::Direct,
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let priority = vec![
+            TransportPreference::Lan,
+            TransportPreference::Direct,
+        ];
+
+        Self {
+            mode: TransportMode::Auto,
+            priority,
+            preferred_interface: None,
+            direct_addrs: Vec::new(),
+        }
+    }
+}
+
+/// Safety and ergonomics tuning parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyConfig {
+    /// Active heartbeat interval in milliseconds while remote control is engaged.
+    pub active_heartbeat_ms: u64,
+    /// Idle heartbeat interval in milliseconds while control is local.
+    pub idle_heartbeat_ms: u64,
+    /// Heartbeat & hook-watchdog timeout in milliseconds over LAN IP.
+    pub heartbeat_timeout_ip_ms: u64,
+    /// Heartbeat & hook-watchdog timeout in milliseconds over macOS AWDL P2P.
+    pub heartbeat_timeout_awdl_ms: u64,
+    /// Enable rapid horizontal mouse shake to snap control back to the local host.
+    pub shake_to_recall: bool,
+    /// Dead-corner margin (mm) suppressing accidental corner jumps.
+    pub dead_corner_mm: f32,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            active_heartbeat_ms: 150,
+            idle_heartbeat_ms: 1_000,
+            heartbeat_timeout_ip_ms: 300,
+            heartbeat_timeout_awdl_ms: 600,
+            shake_to_recall: true,
+            dead_corner_mm: 8.0,
+        }
+    }
+}
+
+/// Persisted metadata and layout preferences for a previously paired peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPeerConfig {
+    pub host_name: String,
+    pub public_key_hex: String,
+    pub direction: PeerDirection,
+    pub side: Option<Edge>,
+    #[serde(default)]
+    pub display_origins_mm: HashMap<String, CanvasPointMm>,
+}
+
+/// Persistent Rimless daemon configuration stored at `~/.config/rimless/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub host_id: String,
+    pub host_name: String,
+    pub static_private_hex: String,
+    pub static_public_hex: String,
+    #[serde(default)]
+    pub direction: PeerDirection,
+    #[serde(default)]
+    pub transport: TransportPolicy,
+    #[serde(default)]
+    pub safety: SafetyConfig,
+    #[serde(default)]
+    pub mouse_wheel_scroll: ScrollProfile,
+    #[serde(default)]
+    pub trackpad_scroll: ScrollProfile,
+    #[serde(default)]
+    pub key_rules: KeyRuleConfig,
+    #[serde(default)]
+    pub trusted_peers: HashMap<String, TrustedPeerConfig>,
+}
+
+impl DaemonConfig {
+    /// Returns the default configuration file path (`~/.config/rimless/config.json`).
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("rimless").join("config.json")
+    }
+
+    /// Loads an existing config from `path` or initializes and persists a fresh identity.
+    pub fn load_or_create(path: &Path, host_name_override: Option<&str>) -> Result<Self> {
+        if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            let mut cfg: DaemonConfig = serde_json::from_str(&raw).map_err(|e| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to parse {}: {e}", path.display()),
+                ))
+            })?;
+            if let Some(name) = host_name_override {
+                cfg.host_name = name.to_owned();
+            }
+            return Ok(cfg);
+        }
+
+        let kp = StaticKeypair::generate()?;
+        let host_name = host_name_override
+            .map(str::to_owned)
+            .unwrap_or_else(default_host_name);
+        let host_id = format!("{}-{}", sanitize_id(&host_name), &kp.fingerprint_hex()[..8]);
+
+        let cfg = Self {
+            host_id,
+            host_name,
+            static_private_hex: encode_hex(kp.private_key()),
+            static_public_hex: encode_hex(kp.public_key()),
+            direction: PeerDirection::Bidirectional,
+            transport: TransportPolicy::default(),
+            safety: SafetyConfig::default(),
+            mouse_wheel_scroll: ScrollProfile::default(),
+            trackpad_scroll: ScrollProfile::default(),
+            key_rules: KeyRuleConfig::default(),
+            trusted_peers: HashMap::new(),
+        };
+        let _ = cfg.save(path);
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(|e| {
+            NetError::Io(std::io::Error::other(format!("serialize config: {e}")))
+        })?;
+        fs::write(path, body)?;
+        Ok(())
+    }
+
+    /// Reconstructs the persisted X25519 [`StaticKeypair`].
+    pub fn keypair(&self) -> Result<StaticKeypair> {
+        let priv_bytes = decode_hex_32(&self.static_private_hex)?;
+        let pub_bytes = decode_hex_32(&self.static_public_hex)?;
+        Ok(StaticKeypair::from_raw(priv_bytes, pub_bytes))
+    }
+
+    /// Records or updates a successfully authenticated peer's static public key.
+    pub fn remember_peer(
+        &mut self,
+        peer_host_id: &str,
+        peer_host_name: &str,
+        remote_static_key: &[u8; 32],
+        side: Edge,
+    ) {
+        let entry = self
+            .trusted_peers
+            .entry(peer_host_id.to_owned())
+            .or_insert_with(|| TrustedPeerConfig {
+                host_name: peer_host_name.to_owned(),
+                public_key_hex: encode_hex(remote_static_key),
+                direction: self.direction,
+                side: Some(side),
+                display_origins_mm: HashMap::new(),
+            });
+        entry.host_name = peer_host_name.to_owned();
+        entry.public_key_hex = encode_hex(remote_static_key);
+        if entry.side.is_none() {
+            entry.side = Some(side);
+        }
+    }
+
+    /// Collects any manual per-display millimeter origin overrides for `remote_host_id`.
+    pub fn display_origin_overrides(
+        &self,
+        remote_host_id: &str,
+    ) -> HashMap<(String, String), CanvasPointMm> {
+        let mut out = HashMap::new();
+        if let Some(peer) = self.trusted_peers.get(remote_host_id) {
+            for (display_id, origin) in &peer.display_origins_mm {
+                out.insert((remote_host_id.to_owned(), display_id.clone()), *origin);
+            }
+        }
+        out
+    }
+}
+
+pub fn default_host_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "rimless-host".into())
+}
+
+fn sanitize_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "host".into()
+    } else {
+        trimmed.chars().take(20).collect()
+    }
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected 64-char hex key",
+        )));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| {
+            NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid utf8 in hex key",
+            ))
+        })?;
+        out[idx] = u8::from_str_radix(pair, 16).map_err(|_| {
+            NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid hex byte in key",
+            ))
+        })?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_persists_and_reloads_stable_keypair() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rimless-config-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let cfg1 = DaemonConfig::load_or_create(&tmp, Some("TestMac")).unwrap();
+        let kp1 = cfg1.keypair().unwrap();
+
+        let cfg2 = DaemonConfig::load_or_create(&tmp, None).unwrap();
+        let kp2 = cfg2.keypair().unwrap();
+
+        assert_eq!(cfg1.host_id, cfg2.host_id);
+        assert_eq!(kp1.public_key(), kp2.public_key());
+        assert_eq!(kp1.private_key(), kp2.private_key());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parses_transport_preference_aliases() {
+        assert_eq!(
+            TransportPreference::parse_str("awdl"),
+            Some(TransportPreference::Awdl)
+        );
+        assert_eq!(
+            TransportPreference::parse_str("lan"),
+            Some(TransportPreference::Lan)
+        );
+        assert_eq!(
+            TransportPreference::parse_str("wifi-direct"),
+            Some(TransportPreference::WifiDirect)
+        );
+        assert_eq!(
+            TransportPreference::parse_str("bluetooth"),
+            Some(TransportPreference::Bluetooth)
+        );
+        assert_eq!(TransportPreference::parse_str("unknown"), None);
+    }
+}

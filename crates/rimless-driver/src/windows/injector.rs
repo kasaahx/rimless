@@ -1,20 +1,51 @@
 use std::mem::size_of;
 
-use rimless_proto::{InputEvent, KeyState, MouseButton, ScrollDelta, RIMLESS_MAGIC_TAG};
+use rimless_proto::{InputEvent, KeyState, LogicalRect, MouseButton, ScrollDelta, RIMLESS_MAGIC_TAG};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
 };
 
 use crate::windows::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
 
-pub struct WinInjector;
+pub struct WinInjector {
+    cursor_x: i32,
+    cursor_y: i32,
+    display_bounds: Vec<LogicalRect>,
+}
 
 impl WinInjector {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        Ok(Self {
+            cursor_x: pt.x,
+            cursor_y: pt.y,
+            display_bounds: Vec::new(),
+        })
+    }
+
+    pub fn set_display_bounds(&mut self, bounds: Vec<LogicalRect>) {
+        self.display_bounds = bounds;
+    }
+
+    pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
+        self.cursor_x = x;
+        self.cursor_y = y;
+    }
+
+    pub fn cursor_pos(&self) -> (i32, i32) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            (pt.x, pt.y)
+        } else {
+            (self.cursor_x, self.cursor_y)
+        }
     }
 
     fn send_key(scancode: u32, pressed: bool) -> Result<()> {

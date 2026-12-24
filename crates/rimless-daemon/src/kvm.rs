@@ -1,0 +1,672 @@
+use rimless_driver::CapturedEvent;
+use rimless_pipeline::{
+    KeyRuleConfig, KeyRuleEngine, ScrollPipeline, ScrollProfile, TargetScrollOutput,
+};
+use rimless_proto::{ControlFrame, Edge, InputEvent, OsKind, ScrollDelta};
+use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
+
+use crate::config::PeerDirection;
+
+/// Cooldown after returning to `Local` before edge crossing may re-trigger (prevents ping-pong).
+const CROSSING_COOLDOWN_MS: u64 = 160;
+/// Pixel band near a display outer edge where crossing is evaluated.
+const EDGE_THRESHOLD_PX: i32 = 1;
+
+/// Symmetric 3-state control lease for bidirectional peer KVM sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlState {
+    /// Local physical HID input controls this machine normally.
+    Local,
+    /// Local physical HID input is swallowed and forwarded to the remote peer.
+    Sending {
+        epoch: u64,
+        remote_display_id: String,
+    },
+    /// Incoming remote HID events are being injected on this machine.
+    Receiving {
+        epoch: u64,
+        local_display_id: String,
+    },
+}
+
+/// Side-effect actions emitted by [`KvmEngine`] for the daemon runtime to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KvmAction {
+    EnterRemoteSwallowing,
+    ExitRemoteSwallowing { warp_to: Option<(i32, i32)> },
+    WarpLocalCursor(i32, i32),
+    ResetLocalInjectorModifiers,
+    SendControl(ControlFrame),
+    SendUdpInput(InputEvent),
+    InjectLocalInput(InputEvent),
+}
+
+/// Pure, deterministic bidirectional KVM routing engine combining display topology,
+/// epoch tie-breaking, stuck-key guard, shake-to-recall, and key/scroll pipelines.
+pub struct KvmEngine {
+    local_host_id: String,
+    remote_host_id: String,
+    direction: PeerDirection,
+    graph: DisplayGraph,
+    state: ControlState,
+    next_epoch: u64,
+    last_transition_ms: u64,
+    sent_guard: StuckKeyGuard,
+    received_guard: StuckKeyGuard,
+    shake_enabled: bool,
+    shake_detector: ShakeDetector,
+    key_engine: KeyRuleEngine,
+    scroll_pipeline: ScrollPipeline,
+}
+
+impl KvmEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        local_host_id: String,
+        remote_host_id: String,
+        local_os: OsKind,
+        remote_os: OsKind,
+        direction: PeerDirection,
+        graph: DisplayGraph,
+        shake_enabled: bool,
+        key_rules: KeyRuleConfig,
+        mouse_wheel_scroll: ScrollProfile,
+        trackpad_scroll: ScrollProfile,
+    ) -> Self {
+        let mut scroll_pipeline = ScrollPipeline::new(local_os);
+        scroll_pipeline.mouse_wheel = mouse_wheel_scroll;
+        scroll_pipeline.trackpad = trackpad_scroll;
+
+        Self {
+            local_host_id,
+            remote_host_id,
+            direction,
+            graph,
+            state: ControlState::Local,
+            next_epoch: 1,
+            last_transition_ms: 0,
+            sent_guard: StuckKeyGuard::new(),
+            received_guard: StuckKeyGuard::new(),
+            shake_enabled,
+            shake_detector: ShakeDetector::new(ShakeConfig::default()),
+            key_engine: KeyRuleEngine::new(local_os, remote_os, key_rules),
+            scroll_pipeline,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> &ControlState {
+        &self.state
+    }
+
+    pub fn is_sending(&self) -> bool {
+        matches!(self.state, ControlState::Sending { .. })
+    }
+
+    #[cfg(test)]
+    pub fn is_receiving(&self) -> bool {
+        matches!(self.state, ControlState::Receiving { .. })
+    }
+
+    /// Processes a physical input event captured from the local OS hook.
+    pub fn on_local_captured(&mut self, captured: CapturedEvent, now_ms: u64) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+
+        match self.state.clone() {
+            ControlState::Local => {
+                if !self.direction.allows_outgoing() {
+                    return actions;
+                }
+                if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
+                    return actions;
+                }
+                let InputEvent::MouseMoveRel { dx, dy } = captured.event else {
+                    return actions;
+                };
+                let Some((px, py)) = captured.pointer_abs else {
+                    return actions;
+                };
+                let Some(crossing) =
+                    self.graph
+                        .check_crossing(&self.local_host_id, px, py, EDGE_THRESHOLD_PX)
+                else {
+                    return actions;
+                };
+                if crossing.target_host_id != self.remote_host_id {
+                    return actions;
+                }
+                if !moving_toward_edge(crossing.exit_edge, dx, dy) {
+                    return actions;
+                }
+
+                let epoch = self.allocate_epoch();
+                self.state = ControlState::Sending {
+                    epoch,
+                    remote_display_id: crossing.target_display_id.clone(),
+                };
+                self.last_transition_ms = now_ms;
+                self.shake_detector.reset();
+                self.key_engine.clear_in_flight();
+
+                actions.push(KvmAction::EnterRemoteSwallowing);
+                actions.push(KvmAction::SendControl(ControlFrame::Enter {
+                    epoch,
+                    target_display_id: crossing.target_display_id,
+                    x: crossing.entry_x,
+                    y: crossing.entry_y,
+                }));
+            }
+            ControlState::Sending { .. } => {
+                if let InputEvent::MouseMoveRel { dx, .. } = captured.event {
+                    if self.shake_enabled && self.shake_detector.feed(dx, now_ms) {
+                        self.finish_sending_to_local(now_ms, self.local_center_fallback(), &mut actions);
+                        return actions;
+                    }
+                }
+
+                let outbound = match captured.event {
+                    InputEvent::Key { key, state } => {
+                        let translated = self.key_engine.translate(key, state);
+                        InputEvent::Key {
+                            key: translated,
+                            state,
+                        }
+                    }
+                    other => other,
+                };
+                self.sent_guard.observe(&outbound);
+                actions.push(KvmAction::SendUdpInput(outbound));
+            }
+            ControlState::Receiving {
+                epoch,
+                local_display_id,
+            } => {
+                // Local physical user touched their own mouse/keyboard: reclaim local control
+                // immediately so the local machine is never locked by a remote peer.
+                let meaningful_motion = match captured.event {
+                    InputEvent::MouseMoveRel { dx, dy } => dx.abs() >= 2.0 || dy.abs() >= 2.0,
+                    InputEvent::Key { .. }
+                    | InputEvent::MouseButton { .. }
+                    | InputEvent::Scroll { .. } => true,
+                    InputEvent::MouseMoveAbs { .. } => false,
+                };
+                if meaningful_motion {
+                    self.release_received_inputs(&mut actions);
+                    self.state = ControlState::Local;
+                    self.last_transition_ms = now_ms;
+                    actions.push(KvmAction::SendControl(ControlFrame::Leave {
+                        epoch,
+                        source_display_id: local_display_id,
+                        edge: Edge::Left,
+                        offset_mm: 0.0,
+                    }));
+                }
+            }
+        }
+
+        actions
+    }
+
+    /// Processes a reliable TCP [`ControlFrame`] received from the remote peer.
+    pub fn on_remote_control(&mut self, frame: ControlFrame, now_ms: u64) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        match frame {
+            ControlFrame::Enter {
+                epoch,
+                target_display_id,
+                x,
+                y,
+            } => {
+                self.next_epoch = self.next_epoch.max(epoch + 1);
+                if !self.direction.allows_incoming() {
+                    actions.push(KvmAction::SendControl(ControlFrame::Leave {
+                        epoch,
+                        source_display_id: target_display_id,
+                        edge: Edge::Left,
+                        offset_mm: 0.0,
+                    }));
+                    return actions;
+                }
+
+                if let ControlState::Sending {
+                    epoch: my_epoch, ..
+                } = self.state
+                {
+                    // Deterministic simultaneous-crossing tie-breaker: higher epoch wins;
+                    // equal epoch breaks by lexicographically greater host_id.
+                    let remote_wins = epoch > my_epoch
+                        || (epoch == my_epoch && self.remote_host_id > self.local_host_id);
+                    if !remote_wins {
+                        return actions;
+                    }
+                    // Yield to remote peer cleanly.
+                    for rel in self.sent_guard.release_all() {
+                        actions.push(KvmAction::SendUdpInput(rel));
+                    }
+                    self.key_engine.clear_in_flight();
+                    actions.push(KvmAction::ExitRemoteSwallowing { warp_to: None });
+                }
+
+                self.release_received_inputs(&mut actions);
+                self.scroll_pipeline.reset_remainder();
+                self.state = ControlState::Receiving {
+                    epoch,
+                    local_display_id: target_display_id,
+                };
+                self.last_transition_ms = now_ms;
+                actions.push(KvmAction::ResetLocalInjectorModifiers);
+                actions.push(KvmAction::WarpLocalCursor(x, y));
+            }
+            ControlFrame::Leave {
+                epoch,
+                source_display_id,
+                edge,
+                offset_mm,
+            } => {
+                self.next_epoch = self.next_epoch.max(epoch + 1);
+                if let ControlState::Sending {
+                    epoch: my_epoch, ..
+                } = self.state
+                {
+                    if epoch >= my_epoch {
+                        let warp_to = self.graph.resolve_return_position(
+                            &self.local_host_id,
+                            &self.remote_host_id,
+                            &source_display_id,
+                            edge,
+                            offset_mm,
+                        );
+                        self.finish_sending_to_local(now_ms, warp_to, &mut actions);
+                    }
+                }
+            }
+            ControlFrame::ReleaseAllKeys => {
+                self.release_received_inputs(&mut actions);
+            }
+            ControlFrame::ForegroundAppChanged { app_id } => {
+                self.key_engine.set_foreground_app(Some(app_id));
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    /// Processes one decrypted UDP [`InputEvent`] arriving from the remote peer while in
+    /// [`ControlState::Receiving`], returning local injection actions.
+    ///
+    /// After executing any returned [`KvmAction::InjectLocalInput`] for `MouseMoveRel`, call
+    /// [`Self::check_receiving_return_edge`] with the injector's updated cursor position.
+    pub fn on_remote_udp_event(&mut self, event: InputEvent) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        if !matches!(self.state, ControlState::Receiving { .. }) {
+            return actions;
+        }
+
+        let transformed = match event {
+            InputEvent::Scroll { source, delta } => {
+                match self.scroll_pipeline.process(source, delta) {
+                    Some(TargetScrollOutput::MacOSScroll {
+                        continuous_pixels,
+                        dx,
+                        dy,
+                    }) => InputEvent::Scroll {
+                        source,
+                        delta: if continuous_pixels {
+                            ScrollDelta::Pixel {
+                                dx: dx as f32,
+                                dy: dy as f32,
+                            }
+                        } else {
+                            ScrollDelta::Line {
+                                dx: dx as f32,
+                                dy: dy as f32,
+                            }
+                        },
+                    },
+                    Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => InputEvent::Scroll {
+                        source,
+                        delta: ScrollDelta::Line {
+                            dx: dx as f32 / 120.0,
+                            dy: dy as f32 / 120.0,
+                        },
+                    },
+                    None => return actions,
+                }
+            }
+            other => other,
+        };
+
+        self.received_guard.observe(&transformed);
+        actions.push(KvmAction::InjectLocalInput(transformed));
+        actions
+    }
+
+    /// Evaluates whether an injected relative pointer move hit a return seam back to the
+    /// remote sender, emitting `Leave` and releasing any held injected keys/buttons.
+    pub fn check_receiving_return_edge(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        cursor_pos: (i32, i32),
+        now_ms: u64,
+    ) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        let ControlState::Receiving { epoch, .. } = self.state else {
+            return actions;
+        };
+        if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
+            return actions;
+        }
+        let (cx, cy) = cursor_pos;
+        if let Some(crossing) =
+            self.graph
+                .check_crossing(&self.local_host_id, cx, cy, EDGE_THRESHOLD_PX)
+        {
+            if crossing.target_host_id == self.remote_host_id
+                && moving_toward_edge(crossing.exit_edge, dx, dy)
+            {
+                self.release_received_inputs(&mut actions);
+                self.state = ControlState::Local;
+                self.last_transition_ms = now_ms;
+                actions.push(KvmAction::SendControl(ControlFrame::Leave {
+                    epoch,
+                    source_display_id: crossing.source_display_id,
+                    edge: crossing.exit_edge,
+                    offset_mm: crossing.seam_mm,
+                }));
+            }
+        }
+        actions
+    }
+
+    /// Handles emergency escape, heartbeat timeout, or disconnect: unconditionally returns to
+    /// [`ControlState::Local`] and releases all held remote and locally-injected inputs.
+    pub fn on_emergency_or_disconnect(&mut self, now_ms: u64) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        match self.state {
+            ControlState::Sending { .. } => {
+                self.finish_sending_to_local(now_ms, None, &mut actions);
+            }
+            ControlState::Receiving { .. } => {
+                self.release_received_inputs(&mut actions);
+                self.state = ControlState::Local;
+                self.last_transition_ms = now_ms;
+            }
+            ControlState::Local => {}
+        }
+        actions
+    }
+
+    fn allocate_epoch(&mut self) -> u64 {
+        let e = self.next_epoch;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        e
+    }
+
+    fn finish_sending_to_local(
+        &mut self,
+        now_ms: u64,
+        warp_to: Option<(i32, i32)>,
+        actions: &mut Vec<KvmAction>,
+    ) {
+        for rel in self.sent_guard.release_all() {
+            actions.push(KvmAction::SendUdpInput(rel));
+        }
+        self.key_engine.clear_in_flight();
+        self.shake_detector.reset();
+        self.state = ControlState::Local;
+        self.last_transition_ms = now_ms;
+        actions.push(KvmAction::SendControl(ControlFrame::ReleaseAllKeys));
+        actions.push(KvmAction::ExitRemoteSwallowing { warp_to });
+    }
+
+    fn release_received_inputs(&mut self, actions: &mut Vec<KvmAction>) {
+        let released = self.received_guard.release_all();
+        if !released.is_empty() {
+            for ev in released {
+                actions.push(KvmAction::InjectLocalInput(ev));
+            }
+        }
+        actions.push(KvmAction::ResetLocalInjectorModifiers);
+    }
+
+    fn local_center_fallback(&self) -> Option<(i32, i32)> {
+        self.graph
+            .displays()
+            .iter()
+            .find(|d| d.host_id == self.local_host_id)
+            .map(|d| {
+                (
+                    d.logical_rect.x + (d.logical_rect.width as i32) / 2,
+                    d.logical_rect.y + (d.logical_rect.height as i32) / 2,
+                )
+            })
+    }
+}
+
+fn moving_toward_edge(edge: Edge, dx: f32, dy: f32) -> bool {
+    match edge {
+        Edge::Right => dx > 0.0,
+        Edge::Left => dx < 0.0,
+        Edge::Bottom => dy > 0.0,
+        Edge::Top => dy < 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rimless_proto::{
+        DisplayDescriptor, KeyCode, KeyState, LogicalRect, PhysicalKey, PhysicalSizeMm,
+    };
+
+    use super::*;
+
+    fn make_display(id: &str, w: u32, h: u32, w_mm: f32, h_mm: f32) -> DisplayDescriptor {
+        DisplayDescriptor {
+            display_id: id.into(),
+            name: id.into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            dpi_scale: 2.0,
+            physical_mm: PhysicalSizeMm {
+                width_mm: w_mm,
+                height_mm: h_mm,
+            },
+        }
+    }
+
+    fn make_engine(local: &str, remote: &str, side: Edge, dir: PeerDirection) -> KvmEngine {
+        let local_d = vec![make_display("d1", 2000, 1000, 600.0, 300.0)];
+        let remote_d = vec![make_display("d2", 2000, 1000, 600.0, 300.0)];
+        let graph = DisplayGraph::build_adjacent_layout(
+            local,
+            &local_d,
+            remote,
+            &remote_d,
+            side,
+            &HashMap::new(),
+        );
+        KvmEngine::new(
+            local.into(),
+            remote.into(),
+            OsKind::MacOS,
+            OsKind::MacOS,
+            dir,
+            graph,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        )
+    }
+
+    #[test]
+    fn crossing_edge_enters_sending_and_leave_warps_back() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+
+        // Moving LEFT while sitting at the right edge must NOT cross.
+        let none = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: -2.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        assert!(none.is_empty());
+        assert_eq!(*eng.state(), ControlState::Local);
+
+        // Moving RIGHT at the right edge triggers Enter + swallowing.
+        let actions = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            510,
+        );
+        assert!(eng.is_sending());
+        assert!(actions.contains(&KvmAction::EnterRemoteSwallowing));
+        let enter_epoch = actions
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendControl(ControlFrame::Enter { epoch, .. }) => Some(*epoch),
+                _ => None,
+            })
+            .expect("expected Enter frame");
+
+        // Press Shift while sending -> recorded in StuckKeyGuard.
+        let key_actions = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::ShiftLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+            },
+            550,
+        );
+        assert!(key_actions.contains(&KvmAction::SendUdpInput(InputEvent::Key {
+            key: PhysicalKey::Code(KeyCode::ShiftLeft),
+            state: KeyState::Pressed,
+        })));
+
+        // Remote sends Leave -> releases held Shift and exits swallowing with warp back!
+        let leave_actions = eng.on_remote_control(
+            ControlFrame::Leave {
+                epoch: enter_epoch,
+                source_display_id: "d2".into(),
+                edge: Edge::Left,
+                offset_mm: 150.0,
+            },
+            700,
+        );
+        assert_eq!(*eng.state(), ControlState::Local);
+        assert!(leave_actions.contains(&KvmAction::SendUdpInput(InputEvent::Key {
+            key: PhysicalKey::Code(KeyCode::ShiftLeft),
+            state: KeyState::Released,
+        })));
+        assert!(leave_actions
+            .iter()
+            .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { warp_to: Some(_) })));
+    }
+
+    #[test]
+    fn simultaneous_bidirectional_crossing_breaks_tie_deterministically() {
+        let mut mac_a = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        let mut mac_b = make_engine("mac-b", "mac-a", Edge::Left, PeerDirection::Bidirectional);
+
+        // Both cross at the same instant with epoch = 1!
+        let a_out = mac_a.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 5.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        let b_out = mac_b.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: -5.0, dy: 0.0 },
+                pointer_abs: Some((0, 500)),
+            },
+            500,
+        );
+        let a_enter = a_out
+            .into_iter()
+            .find_map(|a| match a {
+                KvmAction::SendControl(f) => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let b_enter = b_out
+            .into_iter()
+            .find_map(|a| match a {
+                KvmAction::SendControl(f) => Some(f),
+                _ => None,
+            })
+            .unwrap();
+
+        // Deliver cross-entering frames: "mac-b" > "mac-a", so mac-b stays Sending and mac-a yields to Receiving!
+        let a_res = mac_a.on_remote_control(b_enter, 510);
+        let b_res = mac_b.on_remote_control(a_enter, 510);
+
+        assert!(mac_a.is_receiving());
+        assert!(mac_b.is_sending());
+        assert!(a_res
+            .iter()
+            .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. })));
+        assert!(b_res.is_empty());
+    }
+
+    #[test]
+    fn incoming_only_direction_blocks_outgoing_crossing() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::IncomingOnly);
+        let actions = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(*eng.state(), ControlState::Local);
+    }
+
+    #[test]
+    fn shake_to_recall_pulls_control_back_to_local() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 5.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        assert!(eng.is_sending());
+
+        let mut recalled = false;
+        for (idx, dx) in [60.0f32, -60.0, 60.0, -60.0, 60.0].into_iter().enumerate() {
+            let acts = eng.on_local_captured(
+                CapturedEvent {
+                    event: InputEvent::MouseMoveRel { dx, dy: 0.0 },
+                    pointer_abs: None,
+                },
+                600 + idx as u64 * 40,
+            );
+            if acts
+                .iter()
+                .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. }))
+            {
+                recalled = true;
+                break;
+            }
+        }
+        assert!(recalled);
+        assert_eq!(*eng.state(), ControlState::Local);
+    }
+}

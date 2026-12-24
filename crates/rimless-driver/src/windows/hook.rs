@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use crossbeam_channel::Sender;
@@ -10,12 +10,14 @@ use tracing::debug;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::safety::{monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker};
 use crate::windows::keymap::scancode_to_physical_key;
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
 
 struct HookState {
     tx: Sender<CapturedEvent>,
-    swallowing: Arc<AtomicBool>,
+    safety: CaptureSafety,
+    escape_tracker: Mutex<EmergencyEscapeTracker>,
     last_x: AtomicI32,
     last_y: AtomicI32,
     has_last: AtomicBool,
@@ -53,11 +55,24 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         _ => None,
     };
 
+    let now_ms = monotonic_now_ms();
+    if state.safety.enforce_deadlines_at(now_ms) {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
     if let Some(ks) = key_state {
-        let event = InputEvent::Key {
-            key: scancode_to_physical_key(full_scancode),
-            state: ks,
-        };
+        let key = scancode_to_physical_key(full_scancode);
+        let swallowing_now = state.safety.swallowing.load(Ordering::Acquire);
+        let triggered = state
+            .escape_tracker
+            .lock()
+            .map(|mut t| t.on_key(key, ks, swallowing_now, now_ms))
+            .unwrap_or(false);
+        if triggered {
+            state.safety.emergency_disengage();
+            return LRESULT(1);
+        }
+        let event = InputEvent::Key { key, state: ks };
         let _ = state.tx.try_send(CapturedEvent {
             event,
             pointer_abs: None,
@@ -65,7 +80,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     }
 
     // Swallow local delivery ONLY while actively routing input to a remote host.
-    if state.swallowing.load(Ordering::Relaxed) {
+    if state.safety.swallowing.load(Ordering::Acquire) {
         LRESULT(1)
     } else {
         CallNextHookEx(None, code, wparam, lparam)
@@ -138,7 +153,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             } else {
                 (0.0, 0.0)
             };
-            if !state.swallowing.load(Ordering::Relaxed) {
+            if !state.safety.swallowing.load(Ordering::Acquire) {
                 state.last_x.store(mouse.pt.x, Ordering::Relaxed);
                 state.last_y.store(mouse.pt.y, Ordering::Relaxed);
             }
@@ -163,6 +178,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         _ => None,
     };
 
+    if state.safety.enforce_deadlines_at(monotonic_now_ms()) {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
     if let Some(ev) = event {
         let _ = state.tx.try_send(CapturedEvent {
             event: ev,
@@ -170,21 +189,19 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         });
     }
 
-    if state.swallowing.load(Ordering::Relaxed) {
+    if state.safety.swallowing.load(Ordering::Acquire) {
         LRESULT(1)
     } else {
         CallNextHookEx(None, code, wparam, lparam)
     }
 }
 
-pub fn start_capture(
-    tx: Sender<CapturedEvent>,
-    swallowing: Arc<AtomicBool>,
-) -> Result<CaptureHandle> {
+pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result<CaptureHandle> {
     HOOK_STATE
         .set(HookState {
             tx,
-            swallowing: Arc::clone(&swallowing),
+            safety: safety.clone(),
+            escape_tracker: Mutex::new(EmergencyEscapeTracker::new()),
             last_x: AtomicI32::new(0),
             last_y: AtomicI32::new(0),
             has_last: AtomicBool::new(false),
@@ -230,5 +247,5 @@ pub fn start_capture(
         .recv()
         .map_err(|e| DriverError::Platform(format!("hook thread exited early: {e}")))??;
 
-    Ok(CaptureHandle { swallowing })
+    Ok(CaptureHandle { safety })
 }

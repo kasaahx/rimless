@@ -1,61 +1,63 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rimless_net::{ClipboardSync, PeerInfo, PeerSession, DEFAULT_MAX_CLIPBOARD_BYTES};
-use rimless_proto::ControlFrame;
-use tokio::sync::{mpsc, Mutex};
+use rimless_driver::{
+    install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
+    CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
+};
+use rimless_net::{
+    spawn_coalesced_sender, ClipboardSync, CoalesceConfig, PeerInfo, PeerSession, TransportKind,
+    DEFAULT_MAX_CLIPBOARD_BYTES,
+};
+use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
+use rimless_proto::{ControlFrame, Edge, InputEvent};
+use rimless_topology::{CanvasPointMm, DisplayGraph};
+use tokio::sync::{mpsc, Mutex, Notify};
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+use crate::config::{DaemonConfig, PeerDirection, SafetyConfig};
+use crate::kvm::{KvmAction, KvmEngine};
 
-/// Options controlling a live Phase 2 encrypted peer session.
-#[derive(Debug, Clone)]
-pub struct PeerRuntimeOptions {
-    pub enable_clipboard: bool,
-    pub clipboard_poll_interval: Duration,
+/// Reason a live peer session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutcome {
+    PeerDisconnected,
+    UserShutdown,
 }
 
-/// Builds local [`PeerInfo`] from detected host displays and hostname.
-pub fn build_local_peer_info(host_name: Option<String>) -> PeerInfo {
-    let resolved_name = host_name.unwrap_or_else(default_host_name);
-    let host_id = format!("{}-{:08x}", sanitize_id(&resolved_name), std::process::id());
+/// Options controlling a live encrypted Rimless peer session.
+#[derive(Debug, Clone)]
+pub struct PeerRuntimeOptions {
+    pub enable_kvm: bool,
+    pub enable_clipboard: bool,
+    pub clipboard_poll_interval: Duration,
+    pub remote_side: Edge,
+    pub direction: PeerDirection,
+    pub safety: SafetyConfig,
+    pub auto_release_secs: u64,
+    pub key_rules: KeyRuleConfig,
+    pub mouse_wheel_scroll: ScrollProfile,
+    pub trackpad_scroll: ScrollProfile,
+    pub display_overrides: HashMap<(String, String), CanvasPointMm>,
+}
+
+/// Builds local [`PeerInfo`] from persisted config identity and live EDID displays.
+pub fn build_local_peer_info(cfg: &DaemonConfig) -> PeerInfo {
     let displays = rimless_driver::enumerate_displays().unwrap_or_default();
     PeerInfo {
-        host_id,
-        host_name: resolved_name,
+        host_id: cfg.host_id.clone(),
+        host_name: cfg.host_name.clone(),
         os: PeerInfo::current_os(),
         displays,
     }
 }
 
-pub fn default_host_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "rimless-host".into())
-}
+/// Runs a live encrypted peer session (bidirectional KVM input capture/injection, 5-layer safety,
+/// adaptive heartbeat, foreground app sync, and plain-text clipboard sync) until disconnect or Ctrl+C.
+pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) -> SessionOutcome {
+    install_cursor_panic_hook();
 
-fn sanitize_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "host".into()
-    } else {
-        trimmed.chars().take(24).collect()
-    }
-}
-
-/// Runs a live encrypted peer session (heartbeat, bidirectional plain-text clipboard sync,
-/// TCP control dispatch, and UDP input reception) until the peer disconnects or Ctrl+C fires.
-pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) {
     let iface_label = session
         .interface_name
         .as_deref()
@@ -72,16 +74,119 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) {
         session.peer_udp_addr,
     );
     println!(
-        "Noise_XX session established (SAS: {}, session_id: 0x{:08x}, remote displays: {})",
+        "Noise_XX session established (SAS: {}, session_id: 0x{:08x}, local displays: {}, remote displays: {})",
         session.noise.sas_code(),
         session.noise.session_id(),
-        session.remote_info.displays.len()
+        session.local_info.displays.len(),
+        session.remote_info.displays.len(),
     );
 
-    let (tx_frames, mut rx_frames) = mpsc::channel::<ControlFrame>(128);
+    let watchdog_ms = match session.transport {
+        TransportKind::Ip => opts.safety.heartbeat_timeout_ip_ms,
+        #[cfg(target_os = "macos")]
+        TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms,
+    };
+
+    // Build unified physical-millimeter display topology.
+    let mut graph = DisplayGraph::build_adjacent_layout(
+        &session.local_info.host_id,
+        &session.local_info.displays,
+        &session.remote_info.host_id,
+        &session.remote_info.displays,
+        opts.remote_side,
+        &opts.display_overrides,
+    );
+    graph.dead_corner_mm = opts.safety.dead_corner_mm;
+
+    let mut injector: Option<InputInjector> = None;
+    let swallowing = Arc::new(AtomicBool::new(false));
+    let safety = CaptureSafety::new(Arc::clone(&swallowing));
+    let mut _capture_handle: Option<CaptureHandle> = None;
+    let (cap_async_tx, mut cap_async_rx) = mpsc::channel::<CapturedEvent>(1024);
+
+    if opts.enable_kvm {
+        match InputInjector::new() {
+            Ok(mut inj) => {
+                let bounds = session
+                    .local_info
+                    .displays
+                    .iter()
+                    .map(|d| d.logical_rect)
+                    .collect();
+                inj.set_display_bounds(bounds);
+                injector = Some(inj);
+            }
+            Err(err) => {
+                eprintln!("KVM injector initialization failed ({err}); continuing without injection.");
+            }
+        }
+
+        let (cap_sync_tx, cap_sync_rx) = crossbeam_channel::bounded::<CapturedEvent>(1024);
+        match start_capture_with_safety(cap_sync_tx, safety.clone()) {
+            Ok(handle) => {
+                _capture_handle = Some(handle);
+                tokio::task::spawn_blocking(move || {
+                    while let Ok(ev) = cap_sync_rx.recv() {
+                        if cap_async_tx.blocking_send(ev).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let auto_rel_msg = if opts.auto_release_secs > 0 {
+                    format!(", auto-release: {}s", opts.auto_release_secs)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "KVM active: direction={:?}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
+                    opts.direction, opts.remote_side, watchdog_ms, auto_rel_msg
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "KVM capture unavailable ({err}). On macOS, grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility (continuing in receive/clipboard mode)."
+                );
+            }
+        }
+    } else {
+        println!("KVM input capture disabled (--no-kvm); running heartbeat & clipboard only.");
+    }
+
+    let mut engine = KvmEngine::new(
+        session.local_info.host_id.clone(),
+        session.remote_info.host_id.clone(),
+        session.local_info.os,
+        session.remote_info.os,
+        opts.direction,
+        graph,
+        opts.safety.shake_to_recall,
+        opts.key_rules.clone(),
+        opts.mouse_wheel_scroll,
+        opts.trackpad_scroll,
+    );
+
+    let (tx_frames, mut rx_frames) = mpsc::channel::<ControlFrame>(256);
+    let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
+
     let mut tcp_writer = session.tcp_writer;
     let mut tcp_reader = session.tcp_reader;
     let mut udp_receiver = session.udp_receiver;
+
+    // Coalesced encrypted UDP sender (1ms LAN / 2ms AWDL).
+    let coalesce_window = match session.transport {
+        TransportKind::Ip => Duration::from_micros(1_000),
+        #[cfg(target_os = "macos")]
+        TransportKind::Awdl => Duration::from_micros(2_000),
+    };
+    let udp_sender_task = spawn_coalesced_sender(
+        session.udp_sender,
+        udp_out_rx,
+        CoalesceConfig {
+            window: coalesce_window,
+            flush_on_discrete: true,
+            ..Default::default()
+        },
+    );
 
     let clipboard_sync = Arc::new(Mutex::new(ClipboardSync::new(DEFAULT_MAX_CLIPBOARD_BYTES)));
     if opts.enable_clipboard {
@@ -102,13 +207,24 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) {
         }
     });
 
-    // 2. Periodic Ping heartbeat task
+    // 2. Adaptive heartbeat task (wakes immediately via Notify when entering remote control)
     let hb_tx = tx_frames.clone();
+    let hb_swallowing = Arc::clone(&swallowing);
+    let hb_notify = Arc::new(Notify::new());
+    let hb_notify_rx = Arc::clone(&hb_notify);
+    let active_hb = Duration::from_millis(opts.safety.active_heartbeat_ms.max(50));
+    let idle_hb = Duration::from_millis(opts.safety.idle_heartbeat_ms.max(250));
     let heartbeat_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-        ticker.tick().await;
         loop {
-            ticker.tick().await;
+            let step = if hb_swallowing.load(Ordering::Acquire) {
+                active_hb
+            } else {
+                idle_hb
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = hb_notify_rx.notified() => {}
+            }
             let ts = now_micros();
             if hb_tx.send(ControlFrame::Ping(ts)).await.is_err() {
                 break;
@@ -116,7 +232,37 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) {
         }
     });
 
-    // 3. Optional local plain-text clipboard watcher task
+    // 3. Foreground app change emitter (only emits on change)
+    let fg_task = if opts.enable_kvm {
+        let fg_tx = tx_frames.clone();
+        Some(tokio::spawn(async move {
+            let mut last_app: Option<String> = None;
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                ticker.tick().await;
+                let current = tokio::task::spawn_blocking(rimless_driver::foreground_app)
+                    .await
+                    .ok()
+                    .flatten();
+                if current != last_app {
+                    last_app = current.clone();
+                    if let Some(app_id) = current {
+                        if fg_tx
+                            .send(ControlFrame::ForegroundAppChanged { app_id })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    // 4. Optional local plain-text clipboard watcher task
     let clip_task = if opts.enable_clipboard {
         let clip_tx = tx_frames.clone();
         let clip_state = Arc::clone(&clipboard_sync);
@@ -148,96 +294,268 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) {
         None
     };
 
-    // 4. UDP input receiver task
-    let udp_task = tokio::spawn(async move {
-        while let Ok((dgram, from)) = udp_receiver.recv_datagram().await {
-            tracing::debug!(
-                seq = dgram.seq,
-                events = dgram.events.len(),
-                %from,
-                "received encrypted UDP input datagram"
-            );
-        }
-        udp_receiver.stats()
-    });
-
-    // 5. Inbound TCP control loop + Ctrl+C shutdown
+    let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
-    loop {
+    let outcome = loop {
         tokio::select! {
+            biased;
             _ = &mut ctrl_c => {
                 println!("Shutting down session...");
-                break;
+                break SessionOutcome::UserShutdown;
             }
-            res = tcp_reader.recv() => {
-                match res {
+            _ = safety_ticker.tick() => {
+                let now = monotonic_now_ms();
+                let fired = safety.enforce_deadlines_at(now) || safety.take_emergency_triggered();
+                if fired && engine.is_sending() {
+                    println!("Safety guard disengaged remote control; restored local cursor.");
+                    let actions = engine.on_emergency_or_disconnect(now);
+                    execute_actions(
+                        actions,
+                        &safety,
+                        &hb_notify,
+                        watchdog_ms,
+                        opts.auto_release_secs,
+                        &mut injector,
+                        &tx_frames,
+                        &udp_out_tx,
+                    ).await;
+                }
+            }
+            maybe_cap = cap_async_rx.recv(), if opts.enable_kvm => {
+                let Some(captured) = maybe_cap else {
+                    continue;
+                };
+                let now = monotonic_now_ms();
+                if safety.take_emergency_triggered() && engine.is_sending() {
+                    println!("Emergency escape triggered; restored local cursor.");
+                    let actions = engine.on_emergency_or_disconnect(now);
+                    execute_actions(
+                        actions,
+                        &safety,
+                        &hb_notify,
+                        watchdog_ms,
+                        opts.auto_release_secs,
+                        &mut injector,
+                        &tx_frames,
+                        &udp_out_tx,
+                    ).await;
+                    continue;
+                }
+                let actions = engine.on_local_captured(captured, now);
+                execute_actions(
+                    actions,
+                    &safety,
+                    &hb_notify,
+                    watchdog_ms,
+                    opts.auto_release_secs,
+                    &mut injector,
+                    &tx_frames,
+                    &udp_out_tx,
+                ).await;
+            }
+            udp_res = udp_receiver.recv_datagram() => {
+                match udp_res {
+                    Ok((dgram, _from)) => {
+                        let now = monotonic_now_ms();
+                        for ev in dgram.events {
+                            let move_delta = match ev {
+                                InputEvent::MouseMoveRel { dx, dy } => Some((dx, dy)),
+                                _ => None,
+                            };
+                            let actions = engine.on_remote_udp_event(ev);
+                            execute_actions(
+                                actions,
+                                &safety,
+                                &hb_notify,
+                                watchdog_ms,
+                                opts.auto_release_secs,
+                                &mut injector,
+                                &tx_frames,
+                                &udp_out_tx,
+                            ).await;
+
+                            if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
+                                let return_actions =
+                                    engine.check_receiving_return_edge(dx, dy, inj.cursor_pos(), now);
+                                execute_actions(
+                                    return_actions,
+                                    &safety,
+                                    &hb_notify,
+                                    watchdog_ms,
+                                    opts.auto_release_secs,
+                                    &mut injector,
+                                    &tx_frames,
+                                    &udp_out_tx,
+                                ).await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "UDP input receiver ended");
+                    }
+                }
+            }
+            tcp_res = tcp_reader.recv() => {
+                match tcp_res {
                     Ok(Some(frame)) => {
-                        handle_control_frame(frame, &tx_frames, &clipboard_sync, opts.enable_clipboard).await;
+                        let now = monotonic_now_ms();
+                        match frame {
+                            ControlFrame::Ping(ts) => {
+                                safety.refresh_health();
+                                let _ = tx_frames.send(ControlFrame::Pong(ts)).await;
+                            }
+                            ControlFrame::Pong(ts) => {
+                                safety.refresh_health();
+                                let rtt_us = now_micros().saturating_sub(ts);
+                                tracing::debug!(rtt_us, "received heartbeat pong");
+                            }
+                            ControlFrame::ClipboardText(text) => {
+                                handle_remote_clipboard(text, &clipboard_sync, opts.enable_clipboard).await;
+                            }
+                            kvm_frame => {
+                                let actions = engine.on_remote_control(kvm_frame, now);
+                                execute_actions(
+                                    actions,
+                                    &safety,
+                                    &hb_notify,
+                                    watchdog_ms,
+                                    opts.auto_release_secs,
+                                    &mut injector,
+                                    &tx_frames,
+                                    &udp_out_tx,
+                                ).await;
+                            }
+                        }
                     }
                     Ok(None) => {
                         println!("Peer closed TCP control connection.");
-                        break;
+                        break SessionOutcome::PeerDisconnected;
                     }
                     Err(err) => {
                         eprintln!("TCP control error: {err}");
-                        break;
+                        break SessionOutcome::PeerDisconnected;
                     }
                 }
             }
         }
-    }
+    };
+
+    // Unconditional cleanup: disengage swallowing, restore local cursor, release all held inputs.
+    let cleanup_actions = engine.on_emergency_or_disconnect(monotonic_now_ms());
+    execute_actions(
+        cleanup_actions,
+        &safety,
+        &hb_notify,
+        watchdog_ms,
+        0,
+        &mut injector,
+        &tx_frames,
+        &udp_out_tx,
+    )
+    .await;
+    safety.swallowing.store(false, Ordering::SeqCst);
+    restore_local_cursor();
+    drop(_capture_handle);
 
     heartbeat_task.abort();
+    if let Some(t) = fg_task {
+        t.abort();
+    }
     if let Some(t) = clip_task {
         t.abort();
     }
-    udp_task.abort();
+    drop(udp_out_tx);
+    let _ = udp_sender_task.await;
     drop(tx_frames);
     let _ = writer_task.await;
+
+    outcome
 }
 
-async fn handle_control_frame(
-    frame: ControlFrame,
+#[allow(clippy::too_many_arguments)]
+async fn execute_actions(
+    actions: Vec<KvmAction>,
+    safety: &CaptureSafety,
+    hb_notify: &Notify,
+    watchdog_ms: u64,
+    auto_release_secs: u64,
+    injector: &mut Option<InputInjector>,
     tx_frames: &mpsc::Sender<ControlFrame>,
-    clipboard_sync: &Arc<Mutex<ClipboardSync>>,
-    enable_clipboard: bool,
+    udp_out_tx: &mpsc::Sender<InputEvent>,
 ) {
-    match frame {
-        ControlFrame::Ping(ts) => {
-            let _ = tx_frames.send(ControlFrame::Pong(ts)).await;
-        }
-        ControlFrame::Pong(ts) => {
-            let rtt_us = now_micros().saturating_sub(ts);
-            tracing::debug!(rtt_us, "received heartbeat pong");
-        }
-        ControlFrame::ClipboardText(text) => {
-            if !enable_clipboard {
-                return;
+    for action in actions {
+        match action {
+            KvmAction::EnterRemoteSwallowing => {
+                safety.set_watchdog_timeout_ms(watchdog_ms);
+                safety.arm_auto_release(auto_release_secs);
+                safety.swallowing.store(true, Ordering::SeqCst);
+                hb_notify.notify_one();
+                rimless_driver::hide_cursor();
+                tracing::info!("handed input control to remote peer");
             }
-            let maybe_apply = clipboard_sync.lock().await.on_remote_text(&text);
-            if let Some(to_apply) = maybe_apply {
-                let len = to_apply.len();
-                match tokio::task::spawn_blocking(move || {
-                    rimless_driver::set_clipboard_text(&to_apply)
-                })
-                .await
-                {
-                    Ok(Ok(())) => {
-                        tracing::info!(bytes = len, "applied remote plain-text clipboard");
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(%err, "failed to write remote clipboard text");
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "clipboard write task failed");
+            KvmAction::ExitRemoteSwallowing { warp_to } => {
+                safety.swallowing.store(false, Ordering::SeqCst);
+                safety.set_watchdog_timeout_ms(0);
+                safety.disarm_auto_release();
+                restore_local_cursor();
+                if let Some((x, y)) = warp_to {
+                    rimless_driver::warp_cursor(x, y);
+                }
+                tracing::info!(?warp_to, "reclaimed local input control");
+            }
+            KvmAction::WarpLocalCursor(x, y) => {
+                rimless_driver::warp_cursor(x, y);
+                if let Some(inj) = injector.as_mut() {
+                    inj.set_cursor_pos(x, y);
+                }
+            }
+            KvmAction::ResetLocalInjectorModifiers => {
+                if let Some(inj) = injector.as_mut() {
+                    inj.reset_modifiers();
+                }
+            }
+            KvmAction::SendControl(frame) => {
+                let _ = tx_frames.send(frame).await;
+            }
+            KvmAction::SendUdpInput(ev) => {
+                let _ = udp_out_tx.try_send(ev);
+            }
+            KvmAction::InjectLocalInput(ev) => {
+                if let Some(inj) = injector.as_mut() {
+                    if let Err(err) = inj.inject(ev) {
+                        tracing::debug!(%err, "failed to inject remote input event");
                     }
                 }
             }
         }
-        other => {
-            tracing::info!(?other, "received control frame");
+    }
+}
+
+async fn handle_remote_clipboard(
+    text: String,
+    clipboard_sync: &Arc<Mutex<ClipboardSync>>,
+    enable_clipboard: bool,
+) {
+    if !enable_clipboard {
+        return;
+    }
+    let maybe_apply = clipboard_sync.lock().await.on_remote_text(&text);
+    if let Some(to_apply) = maybe_apply {
+        let len = to_apply.len();
+        match tokio::task::spawn_blocking(move || rimless_driver::set_clipboard_text(&to_apply))
+            .await
+        {
+            Ok(Ok(())) => {
+                tracing::info!(bytes = len, "applied remote plain-text clipboard");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "failed to write remote clipboard text");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "clipboard write task failed");
+            }
         }
     }
 }
