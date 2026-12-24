@@ -66,7 +66,13 @@ impl DisplayGraph {
 
     /// Builds a physical-millimeter [`DisplayGraph`] for two hosts by preserving each host's
     /// internal multi-monitor arrangement and snapping `remote_displays` flush against
-    /// `remote_side` of `local_displays` (centered along the shared seam).
+    /// `remote_side` of `local_displays`.
+    ///
+    /// - For `Top` / `Bottom`, snaps flush against the **primary** display's top/bottom edge
+    ///   (horizontally centered on the primary display) so tall rotated side monitors never
+    ///   create an uncrossable floating gap above or below the primary monitor.
+    /// - For `Left` / `Right`, snaps flush against the outermost display on that side,
+    ///   vertically centered on that anchor display.
     ///
     /// Optional `origin_overrides` keyed by `(host_id, display_id)` replace the computed
     /// millimeter origin for fine-grained desk alignment.
@@ -82,9 +88,12 @@ impl DisplayGraph {
         let local_nodes = layout_host_cluster(local_host_id, local_displays);
         let mut remote_nodes = layout_host_cluster(remote_host_id, remote_displays);
 
-        if let (Some((lx0, lx1, ly0, ly1)), Some((rx0, rx1, ry0, ry1))) =
-            (cluster_bounds_mm(&local_nodes), cluster_bounds_mm(&remote_nodes))
-        {
+        if let (Some(local_anchor), Some(remote_anchor)) = (
+            pick_anchor_bounds(&local_nodes, local_displays, remote_side),
+            pick_anchor_bounds(&remote_nodes, remote_displays, remote_side.opposite()),
+        ) {
+            let (lx0, lx1, ly0, ly1) = local_anchor;
+            let (rx0, rx1, ry0, ry1) = remote_anchor;
             let l_cx = (lx0 + lx1) * 0.5;
             let l_cy = (ly0 + ly1) * 0.5;
             let r_cx = (rx0 + rx1) * 0.5;
@@ -290,17 +299,36 @@ fn layout_host_cluster(host_id: &str, displays: &[DisplayDescriptor]) -> Vec<Dis
         .collect()
 }
 
-fn cluster_bounds_mm(nodes: &[DisplayNode]) -> Option<(f32, f32, f32, f32)> {
-    let first = nodes.first()?;
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = first.bounds_mm();
-    for node in &nodes[1..] {
-        let (x0, x1, y0, y1) = node.bounds_mm();
-        min_x = min_x.min(x0);
-        max_x = max_x.max(x1);
-        min_y = min_y.min(y0);
-        max_y = max_y.max(y1);
+fn pick_anchor_bounds(
+    nodes: &[DisplayNode],
+    descriptors: &[DisplayDescriptor],
+    side: Edge,
+) -> Option<(f32, f32, f32, f32)> {
+    if nodes.is_empty() {
+        return None;
     }
-    Some((min_x, max_x, min_y, max_y))
+    let primary_id = descriptors
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| descriptors.first())
+        .map(|d| d.display_id.as_str());
+
+    let anchor = match side {
+        // Snap Top/Bottom against the primary display so tall rotated side monitors never
+        // float the remote display away from the primary monitor's top/bottom seam.
+        Edge::Top | Edge::Bottom => primary_id
+            .and_then(|pid| nodes.iter().find(|n| n.display_id == pid))
+            .or_else(|| nodes.first()),
+        // Snap Left/Right against the outermost display on that side so the remote display
+        // never overlaps a secondary monitor.
+        Edge::Left => nodes
+            .iter()
+            .min_by(|a, b| a.bounds_mm().0.total_cmp(&b.bounds_mm().0)),
+        Edge::Right => nodes
+            .iter()
+            .max_by(|a, b| a.bounds_mm().1.total_cmp(&b.bounds_mm().1)),
+    }?;
+    Some(anchor.bounds_mm())
 }
 
 #[cfg(test)]
@@ -518,5 +546,36 @@ mod tests {
             .unwrap();
         assert!(ret.0 >= 2550 && ret.0 < 2560);
         assert!((ret.1 - 720).abs() <= 5);
+
+        // Now verify `--side top` on Desk (with tall vertical left monitor) + `--side bottom` on MacBook!
+        let graph_top = DisplayGraph::build_adjacent_layout(
+            "desk",
+            &desk_displays,
+            "laptop",
+            &laptop_displays,
+            Edge::Top,
+            &HashMap::new(),
+        );
+        // Pushing UP at top-center of Main 27" (x=1280, y=0) MUST cross directly into MacBook's bottom edge!
+        let to_top = graph_top.check_crossing("desk", 1280, 0, 2).unwrap();
+        assert_eq!(to_top.target_host_id, "laptop");
+        assert_eq!(to_top.entry_edge, Edge::Bottom);
+        assert!((to_top.entry_y - 1103).abs() <= 2);
+
+        // Symmetrically on MacBook (`--side bottom`), pushing DOWN at bottom-center (x=855, y=1106)
+        // MUST cross directly into Main 27"'s top edge!
+        let graph_bottom = DisplayGraph::build_adjacent_layout(
+            "laptop",
+            &laptop_displays,
+            "desk",
+            &desk_displays,
+            Edge::Bottom,
+            &HashMap::new(),
+        );
+        let to_desk = graph_bottom.check_crossing("laptop", 855, 1106, 2).unwrap();
+        assert_eq!(to_desk.target_host_id, "desk");
+        assert_eq!(to_desk.target_display_id, "cg-3");
+        assert_eq!(to_desk.entry_edge, Edge::Top);
+        assert!((to_desk.entry_x - 1280).abs() <= 3);
     }
 }

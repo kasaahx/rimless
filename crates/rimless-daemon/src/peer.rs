@@ -98,6 +98,28 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     );
     graph.dead_corner_mm = opts.safety.dead_corner_mm;
 
+    for node in graph.displays() {
+        let (x0, x1, y0, y1) = node.bounds_mm();
+        let role = if node.host_id == session.local_info.host_id {
+            "local"
+        } else {
+            "remote"
+        };
+        println!(
+            "  Canvas [{role}] {} [{}]: mm=({:.1}..{:.1}, {:.1}..{:.1}) logical={}x{}@({},{})",
+            node.name,
+            node.display_id,
+            x0,
+            x1,
+            y0,
+            y1,
+            node.logical_rect.width,
+            node.logical_rect.height,
+            node.logical_rect.x,
+            node.logical_rect.y,
+        );
+    }
+
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
     let safety = CaptureSafety::new(Arc::clone(&swallowing));
@@ -202,6 +224,31 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         while let Some(frame) = rx_frames.recv().await {
             if let Err(err) = tcp_writer.send(&frame).await {
                 tracing::warn!(%err, "TCP control write failed");
+                break;
+            }
+        }
+    });
+
+    // 1b. Dedicated inbound TCP reader task (CRITICAL: TcpControlReader::recv is NOT cancel-safe,
+    // so it must never be polled directly inside tokio::select!; forwarding through mpsc makes it
+    // 100% cancel-safe under high-frequency local mouse events and timers).
+    let (tcp_in_tx, mut tcp_in_rx) =
+        mpsc::channel::<rimless_net::Result<Option<ControlFrame>>>(128);
+    let tcp_reader_task = tokio::spawn(async move {
+        loop {
+            let res = tcp_reader.recv().await;
+            let done = matches!(res, Ok(None) | Err(_));
+            if tcp_in_tx.send(res).await.is_err() || done {
+                break;
+            }
+        }
+    });
+
+    // 1c. Dedicated inbound UDP datagram task (cancel-safe mpsc feed).
+    let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<rimless_proto::InputDatagram>(512);
+    let udp_reader_task = tokio::spawn(async move {
+        while let Ok((dgram, _from)) = udp_receiver.recv_datagram().await {
+            if udp_in_tx.send(dgram).await.is_err() {
                 break;
             }
         }
@@ -355,51 +402,47 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     &udp_out_tx,
                 ).await;
             }
-            udp_res = udp_receiver.recv_datagram() => {
-                match udp_res {
-                    Ok((dgram, _from)) => {
-                        let now = monotonic_now_ms();
-                        for ev in dgram.events {
-                            let move_delta = match ev {
-                                InputEvent::MouseMoveRel { dx, dy } => Some((dx, dy)),
-                                _ => None,
-                            };
-                            let actions = engine.on_remote_udp_event(ev);
-                            execute_actions(
-                                actions,
-                                &safety,
-                                &hb_notify,
-                                watchdog_ms,
-                                opts.auto_release_secs,
-                                &mut injector,
-                                &tx_frames,
-                                &udp_out_tx,
-                            ).await;
+            maybe_dgram = udp_in_rx.recv() => {
+                let Some(dgram) = maybe_dgram else {
+                    continue;
+                };
+                let now = monotonic_now_ms();
+                for ev in dgram.events {
+                    let move_delta = match ev {
+                        InputEvent::MouseMoveRel { dx, dy } => Some((dx, dy)),
+                        _ => None,
+                    };
+                    let actions = engine.on_remote_udp_event(ev);
+                    execute_actions(
+                        actions,
+                        &safety,
+                        &hb_notify,
+                        watchdog_ms,
+                        opts.auto_release_secs,
+                        &mut injector,
+                        &tx_frames,
+                        &udp_out_tx,
+                    ).await;
 
-                            if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
-                                let return_actions =
-                                    engine.check_receiving_return_edge(dx, dy, inj.cursor_pos(), now);
-                                execute_actions(
-                                    return_actions,
-                                    &safety,
-                                    &hb_notify,
-                                    watchdog_ms,
-                                    opts.auto_release_secs,
-                                    &mut injector,
-                                    &tx_frames,
-                                    &udp_out_tx,
-                                ).await;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(%err, "UDP input receiver ended");
+                    if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
+                        let return_actions =
+                            engine.check_receiving_return_edge(dx, dy, inj.cursor_pos(), now);
+                        execute_actions(
+                            return_actions,
+                            &safety,
+                            &hb_notify,
+                            watchdog_ms,
+                            opts.auto_release_secs,
+                            &mut injector,
+                            &tx_frames,
+                            &udp_out_tx,
+                        ).await;
                     }
                 }
             }
-            tcp_res = tcp_reader.recv() => {
-                match tcp_res {
-                    Ok(Some(frame)) => {
+            maybe_tcp = tcp_in_rx.recv() => {
+                match maybe_tcp {
+                    Some(Ok(Some(frame))) => {
                         let now = monotonic_now_ms();
                         match frame {
                             ControlFrame::Ping(ts) => {
@@ -429,11 +472,11 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                             }
                         }
                     }
-                    Ok(None) => {
+                    Some(Ok(None)) | None => {
                         println!("Peer closed TCP control connection.");
                         break SessionOutcome::PeerDisconnected;
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         eprintln!("TCP control error: {err}");
                         break SessionOutcome::PeerDisconnected;
                     }
@@ -460,6 +503,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     drop(_capture_handle);
 
     heartbeat_task.abort();
+    tcp_reader_task.abort();
+    udp_reader_task.abort();
     if let Some(t) = fg_task {
         t.abort();
     }
@@ -493,7 +538,7 @@ async fn execute_actions(
                 safety.swallowing.store(true, Ordering::SeqCst);
                 hb_notify.notify_one();
                 rimless_driver::hide_cursor();
-                tracing::info!("handed input control to remote peer");
+                println!("-> Control handed to remote peer");
             }
             KvmAction::ExitRemoteSwallowing { warp_to } => {
                 safety.swallowing.store(false, Ordering::SeqCst);
@@ -503,7 +548,7 @@ async fn execute_actions(
                 if let Some((x, y)) = warp_to {
                     rimless_driver::warp_cursor(x, y);
                 }
-                tracing::info!(?warp_to, "reclaimed local input control");
+                println!("<- Control returned to local host");
             }
             KvmAction::WarpLocalCursor(x, y) => {
                 rimless_driver::warp_cursor(x, y);

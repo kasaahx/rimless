@@ -41,7 +41,9 @@ fn other_mouse_button(cg_event: &CGEvent) -> MouseButton {
 
 fn convert_event(ev_type: CGEventType, cg_event: &CGEvent) -> Option<CapturedEvent> {
     let pt = cg_event.location();
-    let pointer_abs = Some((pt.x.round() as i32, pt.y.round() as i32));
+    // Use `floor()` rather than `round()`: on 2x Retina displays macOS reports edge positions
+    // up to `width - 0.004` (e.g. 2559.5 or 1106.996), which `round()` pushes outside `[0, width)`.
+    let pointer_abs = Some((pt.x.floor() as i32, pt.y.floor() as i32));
 
     let event = match ev_type {
         CGEventType::LeftMouseDown => InputEvent::MouseButton {

@@ -10,7 +10,7 @@ use crate::config::PeerDirection;
 /// Cooldown after returning to `Local` before edge crossing may re-trigger (prevents ping-pong).
 const CROSSING_COOLDOWN_MS: u64 = 160;
 /// Pixel band near a display outer edge where crossing is evaluated.
-const EDGE_THRESHOLD_PX: i32 = 1;
+const EDGE_THRESHOLD_PX: i32 = 2;
 
 /// Symmetric 3-state control lease for bidirectional peer KVM sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
