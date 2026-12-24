@@ -150,6 +150,13 @@ pub struct ThreeFingerSwipeEngine {
     edge2_fired: bool,
     edge2_start_x: f32,
     edge2_start_y: f32,
+    /// Two-finger pinch-to-zoom state (strictly discriminated from parallel 2-finger scrolling).
+    pinch_active: bool,
+    pinch_locked: bool,
+    pinch_start_dist: f32,
+    pinch_last_step_dist: f32,
+    pinch_start_cx: f32,
+    pinch_start_cy: f32,
 }
 
 impl ThreeFingerSwipeEngine {
@@ -171,6 +178,9 @@ impl ThreeFingerSwipeEngine {
     /// Right-edge zone (`x >= 0.82`) where a 2-finger left swipe triggers Notification Center.
     const RIGHT_EDGE_START_X: f32 = 0.82;
     const RIGHT_EDGE_SWIPE_DX: f32 = -0.09;
+    /// Two-finger pinch lock threshold (normalized finger distance delta) and step size per zoom tick.
+    const PINCH_LOCK_DELTA: f32 = 0.045;
+    const PINCH_STEP_DELTA: f32 = 0.055;
 
     pub fn new(mode: MultitouchOutputMode) -> Self {
         Self {
@@ -193,11 +203,17 @@ impl ThreeFingerSwipeEngine {
             edge2_fired: false,
             edge2_start_x: 0.0,
             edge2_start_y: 0.0,
+            pinch_active: false,
+            pinch_locked: false,
+            pinch_start_dist: 0.0,
+            pinch_last_step_dist: 0.0,
+            pinch_start_cx: 0.0,
+            pinch_start_cy: 0.0,
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.active
+        self.active || self.pinch_locked
     }
 
     /// Feeds one contact frame of currently touching normalized `(x, y)` finger positions.
@@ -207,31 +223,66 @@ impl ThreeFingerSwipeEngine {
         now_ms: u64,
         out: &mut Vec<TrackpadGesture>,
     ) {
-        // Detect 2-finger swipe left starting from the right edge of the trackpad -> Notification Center.
+        // Two-finger gestures: right-edge Notification Center swipe & pinch-to-zoom.
         if !self.active && touching_points.len() == 2 {
-            let cx = (touching_points[0].0 + touching_points[1].0) * 0.5;
-            let cy = (touching_points[0].1 + touching_points[1].1) * 0.5;
-            if !self.edge2_active {
-                if touching_points[0].0 >= Self::RIGHT_EDGE_START_X
-                    && touching_points[1].0 >= Self::RIGHT_EDGE_START_X
-                {
+            let p0 = touching_points[0];
+            let p1 = touching_points[1];
+            let cx = (p0.0 + p1.0) * 0.5;
+            let cy = (p0.1 + p1.1) * 0.5;
+            let dist = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+
+            // 1. Right-edge Notification Center swipe
+            if !self.edge2_active && !self.pinch_locked {
+                if p0.0 >= Self::RIGHT_EDGE_START_X && p1.0 >= Self::RIGHT_EDGE_START_X {
                     self.edge2_active = true;
                     self.edge2_fired = false;
                     self.edge2_start_x = cx;
                     self.edge2_start_y = cy;
                 }
-            } else if !self.edge2_fired {
+            } else if self.edge2_active && !self.edge2_fired {
                 let dx = cx - self.edge2_start_x;
                 let dy = cy - self.edge2_start_y;
                 if dx <= Self::RIGHT_EDGE_SWIPE_DX && dx.abs() > dy.abs() * 1.5 {
                     self.edge2_fired = true;
                     out.push(TrackpadGesture::NotificationCenter);
+                    return;
+                }
+            }
+
+            // 2. Two-finger pinch-to-zoom (discriminated from parallel 2-finger scrolling:
+            //    distance change must clearly exceed centroid translation).
+            if !self.edge2_active {
+                if !self.pinch_active {
+                    self.pinch_active = true;
+                    self.pinch_locked = false;
+                    self.pinch_start_dist = dist;
+                    self.pinch_last_step_dist = dist;
+                    self.pinch_start_cx = cx;
+                    self.pinch_start_cy = cy;
+                } else {
+                    let dist_change = dist - self.pinch_start_dist;
+                    let centroid_move = (cx - self.pinch_start_cx).hypot(cy - self.pinch_start_cy);
+                    if !self.pinch_locked
+                        && dist_change.abs() >= Self::PINCH_LOCK_DELTA
+                        && dist_change.abs() > centroid_move * 1.2
+                    {
+                        self.pinch_locked = true;
+                    }
+                    if self.pinch_locked {
+                        let step = dist - self.pinch_last_step_dist;
+                        if step.abs() >= Self::PINCH_STEP_DELTA {
+                            self.pinch_last_step_dist = dist;
+                            out.push(TrackpadGesture::Magnify { delta: step });
+                        }
+                    }
                 }
             }
             return;
         } else if touching_points.len() != 2 {
             self.edge2_active = false;
             self.edge2_fired = false;
+            self.pinch_active = false;
+            self.pinch_locked = false;
         }
         if touching_points.len() != 3 {
             if self.active {
@@ -646,5 +697,36 @@ mod tests {
         out.clear();
         eng.feed_frame(&[(0.70, 0.45), (0.74, 0.55)], 55, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn two_finger_pinch_zooms_while_parallel_scroll_does_not() {
+        let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::DiscreteShortcut);
+        let mut out = Vec::new();
+
+        // Parallel 2-finger scroll upward (distance stays constant ~0.10) must NOT emit Magnify.
+        eng.feed_frame(&[(0.45, 0.30), (0.55, 0.30)], 10, &mut out);
+        eng.feed_frame(&[(0.45, 0.45), (0.55, 0.45)], 25, &mut out);
+        eng.feed_frame(&[(0.45, 0.60), (0.55, 0.60)], 40, &mut out);
+        assert!(out.is_empty());
+        eng.feed_frame(&[], 55, &mut out);
+
+        // Spread 2 fingers apart (distance grows from 0.10 -> 0.22) -> Magnify { delta > 0 }!
+        eng.feed_frame(&[(0.45, 0.50), (0.55, 0.50)], 100, &mut out);
+        eng.feed_frame(&[(0.41, 0.50), (0.59, 0.50)], 115, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out[0],
+            TrackpadGesture::Magnify { delta } if delta > 0.0
+        ));
+
+        // Pinch 2 fingers back together -> Magnify { delta < 0 }!
+        out.clear();
+        eng.feed_frame(&[(0.45, 0.50), (0.55, 0.50)], 135, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out[0],
+            TrackpadGesture::Magnify { delta } if delta < 0.0
+        ));
     }
 }

@@ -116,6 +116,7 @@ impl InputCoalescer {
                 | InputEvent::MouseButton { .. }
                 | InputEvent::TrackpadGesture(
                     rimless_proto::TrackpadGesture::DockSwipe { .. }
+                        | rimless_proto::TrackpadGesture::Magnify { .. }
                         | rimless_proto::TrackpadGesture::SmartMagnify
                         | rimless_proto::TrackpadGesture::NotificationCenter
                         | rimless_proto::TrackpadGesture::DockSwipeProgress {

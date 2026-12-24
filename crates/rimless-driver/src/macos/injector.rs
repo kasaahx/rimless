@@ -259,7 +259,11 @@ impl MacInjector {
                 if is_mod {
                     cg.set_type(CGEventType::FlagsChanged);
                 }
-                cg.set_flags(self.current_flags());
+                let extra = match key {
+                    PhysicalKey::Code(code) => key_extra_flags(code),
+                    PhysicalKey::Unidentified(_) => CGEventFlags::CGEventFlagNull,
+                };
+                cg.set_flags(self.current_flags() | extra);
                 Self::tag_and_post(cg);
             }
         }
@@ -326,8 +330,9 @@ impl MacInjector {
                 let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(arrow)) else {
                     return Ok(());
                 };
-                let flags =
-                    CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagSecondaryFn;
+                let flags = CGEventFlags::CGEventFlagControl
+                    | CGEventFlags::CGEventFlagNumericPad
+                    | CGEventFlags::CGEventFlagSecondaryFn;
                 for pressed in [true, false] {
                     let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
                         .map_err(|_| {
@@ -342,7 +347,26 @@ impl MacInjector {
                 toggle_notification_center();
                 Ok(())
             }
-            TrackpadGesture::Magnify { .. } | TrackpadGesture::SmartMagnify => Ok(()),
+            TrackpadGesture::Magnify { delta } => {
+                let zoom_key = if delta >= 0.0 {
+                    KeyCode::Equal
+                } else {
+                    KeyCode::Minus
+                };
+                let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(zoom_key)) else {
+                    return Ok(());
+                };
+                for pressed in [true, false] {
+                    let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
+                        .map_err(|_| {
+                            DriverError::Platform("new_keyboard_event(magnify) failed".into())
+                        })?;
+                    cg.set_flags(CGEventFlags::CGEventFlagCommand);
+                    Self::tag_and_post(cg);
+                }
+                Ok(())
+            }
+            TrackpadGesture::SmartMagnify => Ok(()),
         }
     }
 }
@@ -385,6 +409,46 @@ pub fn modifier_flags_from_held(held: &BTreeSet<KeyCode>) -> CGEventFlags {
     flags
 }
 
+/// macOS HID keyboards attach `NumericPad | SecondaryFn` on arrow keys and `SecondaryFn` on
+/// navigation/function keys; system hotkeys like `Ctrl+Left/Right` (Spaces) expect these bits.
+pub fn key_extra_flags(code: KeyCode) -> CGEventFlags {
+    match code {
+        KeyCode::ArrowLeft
+        | KeyCode::ArrowRight
+        | KeyCode::ArrowUp
+        | KeyCode::ArrowDown => {
+            CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn
+        }
+        KeyCode::Home
+        | KeyCode::End
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::Delete
+        | KeyCode::Insert
+        | KeyCode::F1
+        | KeyCode::F2
+        | KeyCode::F3
+        | KeyCode::F4
+        | KeyCode::F5
+        | KeyCode::F6
+        | KeyCode::F7
+        | KeyCode::F8
+        | KeyCode::F9
+        | KeyCode::F10
+        | KeyCode::F11
+        | KeyCode::F12
+        | KeyCode::F13
+        | KeyCode::F14
+        | KeyCode::F15
+        | KeyCode::F16
+        | KeyCode::F17
+        | KeyCode::F18
+        | KeyCode::F19
+        | KeyCode::F20 => CGEventFlags::CGEventFlagSecondaryFn,
+        _ => CGEventFlags::CGEventFlagNull,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +462,13 @@ mod tests {
         assert!(flags.contains(CGEventFlags::CGEventFlagCommand));
         assert!(flags.contains(CGEventFlags::CGEventFlagShift));
         assert!(!flags.contains(CGEventFlags::CGEventFlagControl));
+    }
+
+    #[test]
+    fn arrow_keys_carry_numeric_pad_and_secondary_fn_flags_for_macos_spaces() {
+        let flags = key_extra_flags(KeyCode::ArrowLeft);
+        assert!(flags.contains(CGEventFlags::CGEventFlagNumericPad));
+        assert!(flags.contains(CGEventFlags::CGEventFlagSecondaryFn));
+        assert_eq!(key_extra_flags(KeyCode::KeyA), CGEventFlags::CGEventFlagNull);
     }
 }

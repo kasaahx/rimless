@@ -30,7 +30,6 @@ const GESTURE_FIELD_PHASE: u32 = 132;
 const GESTURE_FIELD_PHASE_ALIAS: u32 = 134;
 const GESTURE_FIELD_FLAG_BITS: u32 = 135;
 const GESTURE_FIELD_ZOOM_DELTA_X: u32 = 139;
-const GESTURE_FIELD_MOTION_AUX: u32 = 165;
 
 const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
@@ -255,7 +254,6 @@ pub fn post_synthesized_dock_swipe(
         );
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_SCROLL_Y, motion_subnormal);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_ZOOM_DELTA_X, motion_subnormal);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION_AUX, motion_subnormal);
 
         if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
             let exit_vel = if phase == GesturePhase::Ended {
