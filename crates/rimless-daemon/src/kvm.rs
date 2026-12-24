@@ -650,20 +650,21 @@ impl KvmEngine {
         actions
     }
 
-    /// Routes a 3-finger gesture detected by `MultitouchSupport.framework` to whichever host
-    /// currently owns control: injects locally when `Local`, or forwards over UDP when `Sending`.
+    /// Routes a 3-finger gesture detected by `MultitouchSupport.framework` to the remote peer
+    /// while `Sending`.
+    ///
+    /// When `Local`, our Session `CGEventTap` lets macOS handle native trackpad gestures
+    /// directly without double-injecting synthetic events (eliminating local flicker and
+    /// avoiding any need to change macOS System Settings -> Trackpad).
     pub fn on_multitouch_gesture(&self, gesture: TrackpadGesture) -> Vec<KvmAction> {
         if self.gesture_mode == GestureMode::Off {
             return Vec::new();
         }
         match self.state {
-            ControlState::Local => vec![KvmAction::InjectLocalInput(
-                InputEvent::TrackpadGesture(gesture),
-            )],
             ControlState::Sending { .. } => vec![KvmAction::SendUdpInput(
                 InputEvent::TrackpadGesture(gesture),
             )],
-            ControlState::Receiving { .. } => Vec::new(),
+            ControlState::Local | ControlState::Receiving { .. } => Vec::new(),
         }
     }
 
@@ -1076,12 +1077,9 @@ mod tests {
             vec![KvmAction::SendUdpInput(InputEvent::TrackpadGesture(g))]
         );
 
-        // ...and routes locally once back in Local!
+        // ...and lets macOS handle local gestures natively once back in Local (no double-inject!).
         let _ = eng.on_emergency_or_disconnect(600);
-        assert_eq!(
-            eng.on_multitouch_gesture(g),
-            vec![KvmAction::InjectLocalInput(InputEvent::TrackpadGesture(g))]
-        );
+        assert!(eng.on_multitouch_gesture(g).is_empty());
     }
 
     #[test]

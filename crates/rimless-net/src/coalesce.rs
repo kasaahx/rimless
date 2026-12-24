@@ -114,7 +114,16 @@ impl InputCoalescer {
             event,
             InputEvent::Key { .. }
                 | InputEvent::MouseButton { .. }
-                | InputEvent::TrackpadGesture(_)
+                | InputEvent::TrackpadGesture(
+                    rimless_proto::TrackpadGesture::DockSwipe { .. }
+                        | rimless_proto::TrackpadGesture::SmartMagnify
+                        | rimless_proto::TrackpadGesture::DockSwipeProgress {
+                            phase: rimless_proto::GesturePhase::Began
+                                | rimless_proto::GesturePhase::Ended
+                                | rimless_proto::GesturePhase::Cancelled,
+                            ..
+                        }
+                )
         ) || is_scroll_phase_boundary(&event);
         if is_discrete && self.config.flush_on_discrete {
             if let Some(batch) = self.flush() {
@@ -220,6 +229,28 @@ impl InputCoalescer {
                 *ldx += dx;
                 *ldy += dy;
                 self.stats.scrolls_coalesced += 1;
+                true
+            }
+            (
+                InputEvent::TrackpadGesture(
+                    rimless_proto::TrackpadGesture::DockSwipeProgress {
+                        axis: laxis,
+                        phase: rimless_proto::GesturePhase::Changed,
+                        delta: ldelta,
+                        progress: lprog,
+                    },
+                ),
+                InputEvent::TrackpadGesture(
+                    rimless_proto::TrackpadGesture::DockSwipeProgress {
+                        axis,
+                        phase: rimless_proto::GesturePhase::Changed,
+                        delta,
+                        progress,
+                    },
+                ),
+            ) if *laxis == axis => {
+                *ldelta += delta;
+                *lprog = progress;
                 true
             }
             _ => false,

@@ -1,10 +1,12 @@
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::Sender;
 use rimless_proto::{GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture};
 use tracing::{debug, warn};
 
+use crate::safety::monotonic_now_ms;
 use crate::{DriverError, Result};
 
 const RTLD_LAZY: c_int = 0x1;
@@ -45,8 +47,13 @@ struct MtFinger {
     unk2: f32,
 }
 
-type MtContactCallback =
-    unsafe extern "C" fn(device: *mut c_void, data: *const MtFinger, n_fingers: c_int, timestamp: f64, frame: c_int) -> c_int;
+type MtContactCallback = unsafe extern "C" fn(
+    device: *mut c_void,
+    data: *const MtFinger,
+    n_fingers: c_int,
+    timestamp: f64,
+    frame: c_int,
+) -> c_int;
 
 type MtDeviceCreateListFn = unsafe extern "C" fn() -> *const c_void;
 type MtRegisterCallbackFn = unsafe extern "C" fn(*mut c_void, MtContactCallback);
@@ -119,8 +126,8 @@ pub enum MultitouchOutputMode {
     ContinuousDockSwipe,
 }
 
-/// Pure, deterministic 3-finger trackpad swipe recognizer driven by normalized `[0..1]`
-/// touch centroids (where `x` increases right and `y` increases up on Apple trackpads).
+/// Pure, deterministic 3-finger trackpad swipe recognizer with EMA centroid smoothing,
+/// 3-frame contact-dip debounce, and 12ms output pacing for butter-smooth DockSwipe animation.
 #[derive(Debug)]
 pub struct ThreeFingerSwipeEngine {
     mode: MultitouchOutputMode,
@@ -128,10 +135,14 @@ pub struct ThreeFingerSwipeEngine {
     emitted_began: bool,
     fired_discrete: bool,
     axis: Option<SwipeAxis>,
+    miss_frames: u8,
     start_x: f32,
     start_y: f32,
-    last_x: f32,
-    last_y: f32,
+    smooth_x: f32,
+    smooth_y: f32,
+    last_sent_x: f32,
+    last_sent_y: f32,
+    last_emit_ms: u64,
     total_x: f32,
     total_y: f32,
 }
@@ -143,8 +154,15 @@ impl ThreeFingerSwipeEngine {
     const DISCRETE_TRIGGER: f32 = 0.11;
     /// Minimum travel on finger lift to commit a swipe rather than cancel it.
     const COMMIT_ON_END: f32 = 0.075;
-    /// Gain mapping trackpad fraction (`~0.35`) to full DockSwipe progress (`1.0`).
-    const DOCK_PROGRESS_GAIN: f32 = 2.6;
+    /// Gain mapping trackpad travel (`~0.38`) to full DockSwipe progress (`1.0`).
+    const DOCK_PROGRESS_GAIN: f32 = 2.4;
+    /// EMA smoothing factor (`0.55` smooths raw 120Hz contact jitter without adding noticeable lag).
+    const SMOOTH_ALPHA: f32 = 0.55;
+    /// Number of consecutive non-3-finger frames tolerated before ending an active swipe
+    /// (prevents a 1-frame pressure dip from aborting & restarting Dock animation mid-swipe).
+    const LIFT_DEBOUNCE_FRAMES: u8 = 3;
+    /// Minimum milliseconds between consecutive `Changed` frames (~80Hz clean pacing over AWDL).
+    const CHANGED_PACING_MS: u64 = 12;
 
     pub fn new(mode: MultitouchOutputMode) -> Self {
         Self {
@@ -153,47 +171,72 @@ impl ThreeFingerSwipeEngine {
             emitted_began: false,
             fired_discrete: false,
             axis: None,
+            miss_frames: 0,
             start_x: 0.0,
             start_y: 0.0,
-            last_x: 0.0,
-            last_y: 0.0,
+            smooth_x: 0.0,
+            smooth_y: 0.0,
+            last_sent_x: 0.0,
+            last_sent_y: 0.0,
+            last_emit_ms: 0,
             total_x: 0.0,
             total_y: 0.0,
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Feeds one contact frame of currently touching normalized `(x, y)` finger positions.
-    pub fn feed_frame(&mut self, touching_points: &[(f32, f32)], out: &mut Vec<TrackpadGesture>) {
+    pub fn feed_frame(
+        &mut self,
+        touching_points: &[(f32, f32)],
+        now_ms: u64,
+        out: &mut Vec<TrackpadGesture>,
+    ) {
         if touching_points.len() != 3 {
             if self.active {
-                self.finish_swipe(out);
+                // If all fingers lifted (0 touching), finish immediately; if 1-2 or 4 fingers
+                // momentarily register during a fast swipe, wait LIFT_DEBOUNCE_FRAMES first.
+                if touching_points.is_empty() {
+                    self.finish_swipe(out);
+                } else {
+                    self.miss_frames = self.miss_frames.saturating_add(1);
+                    if self.miss_frames >= Self::LIFT_DEBOUNCE_FRAMES {
+                        self.finish_swipe(out);
+                    }
+                }
             }
             return;
         }
 
-        let cx = (touching_points[0].0 + touching_points[1].0 + touching_points[2].0) / 3.0;
-        let cy = (touching_points[0].1 + touching_points[1].1 + touching_points[2].1) / 3.0;
+        self.miss_frames = 0;
+        let raw_cx = (touching_points[0].0 + touching_points[1].0 + touching_points[2].0) / 3.0;
+        let raw_cy = (touching_points[0].1 + touching_points[1].1 + touching_points[2].1) / 3.0;
 
         if !self.active {
             self.active = true;
             self.emitted_began = false;
             self.fired_discrete = false;
             self.axis = None;
-            self.start_x = cx;
-            self.start_y = cy;
-            self.last_x = cx;
-            self.last_y = cy;
+            self.start_x = raw_cx;
+            self.start_y = raw_cy;
+            self.smooth_x = raw_cx;
+            self.smooth_y = raw_cy;
+            self.last_sent_x = raw_cx;
+            self.last_sent_y = raw_cy;
+            self.last_emit_ms = now_ms;
             self.total_x = 0.0;
             self.total_y = 0.0;
             return;
         }
 
-        let dx = cx - self.last_x;
-        let dy = cy - self.last_y;
-        self.last_x = cx;
-        self.last_y = cy;
-        self.total_x = cx - self.start_x;
-        self.total_y = cy - self.start_y;
+        // Smooth raw centroid to eliminate contact-ellipse micro-jitter.
+        self.smooth_x = Self::SMOOTH_ALPHA * raw_cx + (1.0 - Self::SMOOTH_ALPHA) * self.smooth_x;
+        self.smooth_y = Self::SMOOTH_ALPHA * raw_cy + (1.0 - Self::SMOOTH_ALPHA) * self.smooth_y;
+        self.total_x = self.smooth_x - self.start_x;
+        self.total_y = self.smooth_y - self.start_y;
 
         if self.axis.is_none() {
             if self.total_x.abs().max(self.total_y.abs()) < Self::BEGIN_THRESHOLD {
@@ -205,14 +248,17 @@ impl ThreeFingerSwipeEngine {
                 SwipeAxis::Vertical
             };
             self.axis = Some(locked);
+            // Reset start point slightly toward current position so `Began` starts smoothly at 0.0.
+            self.last_sent_x = self.smooth_x;
+            self.last_sent_y = self.smooth_y;
+            self.last_emit_ms = now_ms;
             if self.mode == MultitouchOutputMode::ContinuousDockSwipe {
                 self.emitted_began = true;
-                let (d, p) = self.axis_delta_and_progress(locked, dx, dy);
                 out.push(TrackpadGesture::DockSwipeProgress {
                     axis: locked,
                     phase: GesturePhase::Began,
-                    delta: d,
-                    progress: p,
+                    delta: 0.0,
+                    progress: 0.0,
                 });
             }
             return;
@@ -221,8 +267,16 @@ impl ThreeFingerSwipeEngine {
         let axis = self.axis.expect("axis locked");
         match self.mode {
             MultitouchOutputMode::ContinuousDockSwipe => {
+                if now_ms.saturating_sub(self.last_emit_ms) < Self::CHANGED_PACING_MS {
+                    return;
+                }
+                let dx = self.smooth_x - self.last_sent_x;
+                let dy = self.smooth_y - self.last_sent_y;
                 let (d, p) = self.axis_delta_and_progress(axis, dx, dy);
-                if d.abs() > 0.0005 {
+                if d.abs() > 0.002 {
+                    self.last_sent_x = self.smooth_x;
+                    self.last_sent_y = self.smooth_y;
+                    self.last_emit_ms = now_ms;
                     out.push(TrackpadGesture::DockSwipeProgress {
                         axis,
                         phase: GesturePhase::Changed,
@@ -259,11 +313,13 @@ impl ThreeFingerSwipeEngine {
                     } else {
                         GesturePhase::Cancelled
                     };
-                    let (_, p) = self.axis_delta_and_progress(axis, 0.0, 0.0);
+                    let dx = self.smooth_x - self.last_sent_x;
+                    let dy = self.smooth_y - self.last_sent_y;
+                    let (d, p) = self.axis_delta_and_progress(axis, dx, dy);
                     out.push(TrackpadGesture::DockSwipeProgress {
                         axis,
                         phase,
-                        delta: 0.0,
+                        delta: d,
                         progress: p,
                     });
                 }
@@ -280,14 +336,19 @@ impl ThreeFingerSwipeEngine {
         self.active = false;
         self.emitted_began = false;
         self.fired_discrete = false;
+        self.miss_frames = 0;
         self.axis = None;
     }
 
+    /// Maps normalized finger travel to macOS 26 DockSwipe delta & progress.
+    ///
+    /// Note: macOS 26 horizontal DockSwipe uses the opposite sign to raw normalized `x`
+    /// (`total_x < 0` dragging left -> positive progress revealing the Space on the right).
     fn axis_delta_and_progress(&self, axis: SwipeAxis, dx: f32, dy: f32) -> (f32, f32) {
         match axis {
             SwipeAxis::Horizontal => (
-                dx * Self::DOCK_PROGRESS_GAIN,
-                (self.total_x * Self::DOCK_PROGRESS_GAIN).clamp(-1.0, 1.0),
+                -dx * Self::DOCK_PROGRESS_GAIN,
+                (-self.total_x * Self::DOCK_PROGRESS_GAIN).clamp(-1.0, 1.0),
             ),
             SwipeAxis::Vertical => (
                 dy * Self::DOCK_PROGRESS_GAIN,
@@ -319,6 +380,7 @@ fn direction_from_travel(axis: SwipeAxis, travel: f32) -> SwipeDirection {
 struct GlobalMtState {
     tx: Sender<TrackpadGesture>,
     engine: ThreeFingerSwipeEngine,
+    active_flag: Arc<AtomicBool>,
 }
 
 static GLOBAL_MT_STATE: OnceLock<Mutex<Option<GlobalMtState>>> = OnceLock::new();
@@ -347,10 +409,16 @@ unsafe extern "C" fn mt_contact_callback(
         }
     }
 
+    let now_ms = monotonic_now_ms();
     if let Ok(mut guard) = mt_state_cell().lock() {
         if let Some(state) = guard.as_mut() {
             let mut emitted = Vec::with_capacity(2);
-            state.engine.feed_frame(&points[..count], &mut emitted);
+            state
+                .engine
+                .feed_frame(&points[..count], now_ms, &mut emitted);
+            state
+                .active_flag
+                .store(state.engine.is_active(), Ordering::Release);
             for g in emitted {
                 let _ = state.tx.try_send(g);
             }
@@ -360,13 +428,14 @@ unsafe extern "C" fn mt_contact_callback(
 }
 
 /// Active handle to Apple `MultitouchSupport.framework` trackpad contact streams.
-/// Unregisters callbacks and stops device streams cleanly when dropped.
 pub struct MultitouchHandle {
     devices: Vec<usize>,
+    active_flag: Arc<AtomicBool>,
 }
 
 impl Drop for MultitouchHandle {
     fn drop(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
         if let Ok(mut guard) = mt_state_cell().lock() {
             *guard = None;
         }
@@ -388,6 +457,7 @@ impl Drop for MultitouchHandle {
 pub fn start_multitouch_gestures(
     tx: Sender<TrackpadGesture>,
     mode: MultitouchOutputMode,
+    active_flag: Arc<AtomicBool>,
 ) -> Result<MultitouchHandle> {
     let Some(api) = load_mt_api() else {
         return Err(DriverError::Platform(
@@ -399,6 +469,7 @@ pub fn start_multitouch_gestures(
         *guard = Some(GlobalMtState {
             tx,
             engine: ThreeFingerSwipeEngine::new(mode),
+            active_flag: Arc::clone(&active_flag),
         });
     }
 
@@ -430,7 +501,10 @@ pub fn start_multitouch_gestures(
         debug!(count = devices.len(), ?mode, "MultitouchSupport 3-finger engine active");
     }
 
-    Ok(MultitouchHandle { devices })
+    Ok(MultitouchHandle {
+        devices,
+        active_flag,
+    })
 }
 
 #[cfg(test)]
@@ -447,28 +521,26 @@ mod tests {
         let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::DiscreteShortcut);
         let mut out = Vec::new();
 
-        // 3 fingers swipe LEFT (x decreases by 0.14)
-        eng.feed_frame(&[(0.50, 0.50), (0.55, 0.50), (0.60, 0.50)], &mut out);
-        eng.feed_frame(&[(0.45, 0.50), (0.50, 0.50), (0.55, 0.50)], &mut out);
-        assert!(out.is_empty());
-        eng.feed_frame(&[(0.36, 0.50), (0.41, 0.50), (0.46, 0.50)], &mut out);
+        // 3 fingers swipe LEFT (x decreases across smoothed frames)
+        eng.feed_frame(&[(0.50, 0.50), (0.55, 0.50), (0.60, 0.50)], 10, &mut out);
+        eng.feed_frame(&[(0.43, 0.50), (0.48, 0.50), (0.53, 0.50)], 25, &mut out);
+        eng.feed_frame(&[(0.34, 0.50), (0.39, 0.50), (0.44, 0.50)], 40, &mut out);
+        eng.feed_frame(&[(0.28, 0.50), (0.33, 0.50), (0.38, 0.50)], 55, &mut out);
         assert_eq!(
             out,
             vec![TrackpadGesture::DockSwipe {
                 direction: SwipeDirection::Left
             }]
         );
-        // Lifting fingers must not double-fire.
         out.clear();
-        eng.feed_frame(&[], &mut out);
+        eng.feed_frame(&[], 70, &mut out);
         assert!(out.is_empty());
 
-        // 3 fingers swipe UP (y increases by 0.09 then lift -> commits on end!)
-        eng.feed_frame(&[(0.45, 0.30), (0.50, 0.30), (0.55, 0.30)], &mut out);
-        eng.feed_frame(&[(0.45, 0.34), (0.50, 0.34), (0.55, 0.34)], &mut out);
-        eng.feed_frame(&[(0.45, 0.39), (0.50, 0.39), (0.55, 0.39)], &mut out);
-        assert!(out.is_empty());
-        eng.feed_frame(&[], &mut out);
+        // 3 fingers swipe UP
+        eng.feed_frame(&[(0.45, 0.30), (0.50, 0.30), (0.55, 0.30)], 100, &mut out);
+        eng.feed_frame(&[(0.45, 0.36), (0.50, 0.36), (0.55, 0.36)], 115, &mut out);
+        eng.feed_frame(&[(0.45, 0.44), (0.50, 0.44), (0.55, 0.44)], 130, &mut out);
+        eng.feed_frame(&[], 145, &mut out);
         assert_eq!(
             out,
             vec![TrackpadGesture::DockSwipe {
@@ -478,14 +550,17 @@ mod tests {
     }
 
     #[test]
-    fn continuous_mode_emits_began_changed_ended_lifecycle() {
+    fn continuous_mode_emits_smooth_began_changed_ended_with_debounce_and_macos26_sign() {
         let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::ContinuousDockSwipe);
         let mut out = Vec::new();
 
-        eng.feed_frame(&[(0.40, 0.50), (0.45, 0.50), (0.50, 0.50)], &mut out);
-        eng.feed_frame(&[(0.44, 0.50), (0.49, 0.50), (0.54, 0.50)], &mut out);
-        eng.feed_frame(&[(0.50, 0.50), (0.55, 0.50), (0.60, 0.50)], &mut out);
-        eng.feed_frame(&[], &mut out);
+        // Swipe LEFT (x decreases) -> on macOS 26 horizontal progress is positive!
+        eng.feed_frame(&[(0.60, 0.50), (0.65, 0.50), (0.70, 0.50)], 100, &mut out);
+        eng.feed_frame(&[(0.54, 0.50), (0.59, 0.50), (0.64, 0.50)], 115, &mut out);
+        // Transient 1-frame finger pressure dip (only 2 fingers) MUST NOT abort gesture!
+        eng.feed_frame(&[(0.52, 0.50), (0.57, 0.50)], 122, &mut out);
+        eng.feed_frame(&[(0.45, 0.50), (0.50, 0.50), (0.55, 0.50)], 135, &mut out);
+        eng.feed_frame(&[], 155, &mut out);
 
         assert_eq!(out.len(), 3);
         assert!(matches!(
@@ -493,24 +568,27 @@ mod tests {
             TrackpadGesture::DockSwipeProgress {
                 axis: SwipeAxis::Horizontal,
                 phase: GesturePhase::Began,
+                progress,
                 ..
-            }
+            } if progress == 0.0
         ));
         assert!(matches!(
             out[1],
             TrackpadGesture::DockSwipeProgress {
                 axis: SwipeAxis::Horizontal,
                 phase: GesturePhase::Changed,
+                progress,
                 ..
-            }
+            } if progress > 0.0
         ));
         assert!(matches!(
             out[2],
             TrackpadGesture::DockSwipeProgress {
                 axis: SwipeAxis::Horizontal,
                 phase: GesturePhase::Ended,
+                progress,
                 ..
-            }
+            } if progress > 0.0
         ));
     }
 }

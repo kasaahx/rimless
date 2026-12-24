@@ -341,6 +341,15 @@ unsafe extern "C" fn raw_event_tap_callback(
             }
         }
 
+        // While a 3-finger multitouch swipe is active during remote control, drop stray pointer
+        // jitter so cursor warps never fight Dock's Spaces / Mission Control animation.
+        if swallowing_now
+            && ctx.safety.multitouch_active.load(Ordering::Acquire)
+            && matches!(captured.event, InputEvent::MouseMoveRel { .. })
+        {
+            return std::ptr::null_mut();
+        }
+
         // Strictly non-blocking send to keep EventTap callback < 10us.
         let _ = ctx.tx.try_send(captured);
     }

@@ -210,7 +210,11 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                 GestureMode::Multitouch | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
             };
             let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
-            match start_multitouch_gestures(mt_sync_tx, mt_mode) {
+            match start_multitouch_gestures(
+                mt_sync_tx,
+                mt_mode,
+                Arc::clone(&safety.multitouch_active),
+            ) {
                 Ok(handle) => {
                     _multitouch_handle = Some(handle);
                     tokio::task::spawn_blocking(move || {
@@ -221,7 +225,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                         }
                     });
                     println!(
-                        "Multitouch 3-finger engine active ({:?}); tip: set macOS Trackpad Mission Control / Spaces to 4 fingers so 3-finger swipes stay conflict-free.",
+                        "Multitouch 3-finger engine active ({:?}); local gestures stay 100% native and remote gestures forward seamlessly.",
                         opts.gesture_mode
                     );
                 }
@@ -431,6 +435,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     };
 
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut last_gesture_dgram_seq: u64 = 0;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -520,7 +525,24 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     continue;
                 };
                 let now = monotonic_now_ms();
+                let dgram_seq = dgram.seq;
                 for ev in dgram.events {
+                    // Enforce strict monotonic ordering for continuous DockSwipe progress frames
+                    // so minor Wi-Fi UDP reordering never snaps the animation backwards.
+                    if let InputEvent::TrackpadGesture(TrackpadGesture::DockSwipeProgress {
+                        phase,
+                        ..
+                    }) = ev
+                    {
+                        if phase == rimless_proto::GesturePhase::Changed
+                            && dgram_seq < last_gesture_dgram_seq
+                        {
+                            continue;
+                        }
+                        if dgram_seq > last_gesture_dgram_seq {
+                            last_gesture_dgram_seq = dgram_seq;
+                        }
+                    }
                     let move_delta = match ev {
                         InputEvent::MouseMoveRel { dx, dy } => Some((dx, dy)),
                         _ => None,

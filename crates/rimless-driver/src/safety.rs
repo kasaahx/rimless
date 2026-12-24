@@ -40,6 +40,9 @@ pub struct CaptureSafety {
     /// Optional bounded channel receiving serialized macOS `CGEventCreateData` frames for
     /// `NSEventTypeGesture (29)` while swallowing is active.
     pub raw_gesture_tx: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
+    /// True while a 3-finger multitouch swipe is active so stray pointer micro-jitter doesn't
+    /// fight Dock's Spaces / Mission Control animation.
+    pub multitouch_active: Arc<AtomicBool>,
 }
 
 impl CaptureSafety {
@@ -55,6 +58,7 @@ impl CaptureSafety {
             anchor_enabled: Arc::new(AtomicBool::new(false)),
             last_warp_ms: Arc::new(AtomicU64::new(0)),
             raw_gesture_tx: Arc::new(Mutex::new(None)),
+            multitouch_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
