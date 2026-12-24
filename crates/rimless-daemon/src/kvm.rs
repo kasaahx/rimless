@@ -7,10 +7,15 @@ use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
 
 use crate::config::PeerDirection;
 
-/// Cooldown after returning to `Local` before edge crossing may re-trigger (prevents ping-pong).
-const CROSSING_COOLDOWN_MS: u64 = 160;
+/// Cooldown after a screen transition before edge crossing or local reclaim may re-trigger.
+const CROSSING_COOLDOWN_MS: u64 = 250;
 /// Pixel band near a display outer edge where crossing is evaluated.
 const EDGE_THRESHOLD_PX: i32 = 2;
+/// Minimum deliberate local physical mouse delta (px) required to reclaim control while Receiving.
+const LOCAL_RECLAIM_MIN_DELTA: f32 = 8.0;
+/// Sentinel `offset_mm` indicating a non-edge Leave (e.g. local physical reclaim) so the sender
+/// restores its last pre-exit cursor position instead of projecting an arbitrary edge offset.
+const NON_EDGE_LEAVE_OFFSET_MM: f32 = -1.0;
 
 /// Symmetric 3-state control lease for bidirectional peer KVM sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,8 @@ pub struct KvmEngine {
     state: ControlState,
     next_epoch: u64,
     last_transition_ms: u64,
+    /// Last local logical cursor coordinates right before crossing out to the remote peer.
+    last_exit_pos: Option<(i32, i32)>,
     sent_guard: StuckKeyGuard,
     received_guard: StuckKeyGuard,
     shake_enabled: bool,
@@ -85,6 +92,7 @@ impl KvmEngine {
             state: ControlState::Local,
             next_epoch: 1,
             last_transition_ms: 0,
+            last_exit_pos: None,
             sent_guard: StuckKeyGuard::new(),
             received_guard: StuckKeyGuard::new(),
             shake_enabled,
@@ -145,6 +153,7 @@ impl KvmEngine {
                     remote_display_id: crossing.target_display_id.clone(),
                 };
                 self.last_transition_ms = now_ms;
+                self.last_exit_pos = Some((px, py));
                 self.shake_detector.reset();
                 self.key_engine.clear_in_flight();
 
@@ -159,7 +168,8 @@ impl KvmEngine {
             ControlState::Sending { .. } => {
                 if let InputEvent::MouseMoveRel { dx, .. } = captured.event {
                     if self.shake_enabled && self.shake_detector.feed(dx, now_ms) {
-                        self.finish_sending_to_local(now_ms, self.local_center_fallback(), &mut actions);
+                        let fallback = self.last_exit_pos.or_else(|| self.local_center_fallback());
+                        self.finish_sending_to_local(now_ms, fallback, &mut actions);
                         return actions;
                     }
                 }
@@ -181,10 +191,16 @@ impl KvmEngine {
                 epoch,
                 local_display_id,
             } => {
-                // Local physical user touched their own mouse/keyboard: reclaim local control
-                // immediately so the local machine is never locked by a remote peer.
+                // Ignore synthetic/residual pointer motion immediately following `Enter` warp.
+                if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
+                    return actions;
+                }
+                // Local physical user intentionally moved their own mouse/keyboard: reclaim local
+                // control immediately so the local machine is never locked by a remote peer.
                 let meaningful_motion = match captured.event {
-                    InputEvent::MouseMoveRel { dx, dy } => dx.abs() >= 2.0 || dy.abs() >= 2.0,
+                    InputEvent::MouseMoveRel { dx, dy } => {
+                        dx.abs() >= LOCAL_RECLAIM_MIN_DELTA || dy.abs() >= LOCAL_RECLAIM_MIN_DELTA
+                    }
                     InputEvent::Key { .. }
                     | InputEvent::MouseButton { .. }
                     | InputEvent::Scroll { .. } => true,
@@ -198,7 +214,7 @@ impl KvmEngine {
                         epoch,
                         source_display_id: local_display_id,
                         edge: Edge::Left,
-                        offset_mm: 0.0,
+                        offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
                     }));
                 }
             }
@@ -269,13 +285,16 @@ impl KvmEngine {
                 } = self.state
                 {
                     if epoch >= my_epoch {
-                        let warp_to = self.graph.resolve_return_position(
-                            &self.local_host_id,
-                            &self.remote_host_id,
-                            &source_display_id,
-                            edge,
-                            offset_mm,
-                        );
+                        let warp_to = self
+                            .graph
+                            .resolve_return_position(
+                                &self.local_host_id,
+                                &self.remote_host_id,
+                                &source_display_id,
+                                edge,
+                                offset_mm,
+                            )
+                            .or(self.last_exit_pos);
                         self.finish_sending_to_local(now_ms, warp_to, &mut actions);
                     }
                 }
@@ -372,7 +391,7 @@ impl KvmEngine {
                     epoch,
                     source_display_id: crossing.source_display_id,
                     edge: crossing.exit_edge,
-                    offset_mm: crossing.seam_mm,
+                    offset_mm: crossing.display_offset_mm,
                 }));
             }
         }

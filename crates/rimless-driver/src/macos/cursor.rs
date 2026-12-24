@@ -1,4 +1,7 @@
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use core_graphics::display::CGDisplay;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -9,6 +12,10 @@ pub struct CGPointFfi {
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
+
+/// Ensures `CGDisplayHideCursor` and `CGDisplayShowCursor` remain strictly 1:1 balanced so
+/// macOS's internal cursor-hide reference counter never drifts out of sync.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -57,25 +64,40 @@ fn enable_background_cursor_control() {
     }
 }
 
-/// Hides the local cursor and disassociates mouse motion from the local cursor position so
-/// relative deltas (`MOUSE_EVENT_DELTA_X/Y`) continue unimpeded without hitting local screen edges
-/// or triggering macOS hot corners / Dock while routing input remotely.
+fn all_active_display_ids() -> Vec<u32> {
+    CGDisplay::active_displays()
+        .ok()
+        .filter(|ids| !ids.is_empty())
+        .unwrap_or_else(|| vec![unsafe { CGMainDisplayID() }])
+}
+
+/// Hides the local cursor across all active displays and disassociates mouse motion from the
+/// local cursor position so relative deltas (`MOUSE_EVENT_DELTA_X/Y`) stream cleanly without
+/// moving the local cursor or triggering macOS hot corners / Dock while routing remotely.
 pub fn hide_cursor() {
     enable_background_cursor_control();
     disable_warp_suppression();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(false);
-        let _ = CGDisplayHideCursor(CGMainDisplayID());
+        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+            for id in all_active_display_ids() {
+                let _ = CGDisplayHideCursor(id);
+            }
+        }
     }
 }
 
-/// Re-associates mouse motion with the local cursor and restores cursor visibility.
+/// Re-associates mouse motion with the local cursor and restores cursor visibility cleanly.
 pub fn show_cursor() {
     enable_background_cursor_control();
     disable_warp_suppression();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(true);
-        let _ = CGDisplayShowCursor(CGMainDisplayID());
+        if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+            for id in all_active_display_ids() {
+                let _ = CGDisplayShowCursor(id);
+            }
+        }
     }
 }
 
