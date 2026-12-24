@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 use rimless_driver::{
@@ -21,6 +22,9 @@ use rimless_topology::{CanvasPointMm, DisplayGraph, SeamAlign};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
+use crate::ipc::{
+    DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, RemotePeerSummary,
+};
 use crate::kvm::{KvmAction, KvmEngine};
 
 /// Reason a live peer session ended.
@@ -33,6 +37,9 @@ pub enum SessionOutcome {
 /// Options controlling a live encrypted Rimless peer session.
 #[derive(Debug, Clone)]
 pub struct PeerRuntimeOptions {
+    pub config_path: PathBuf,
+    pub key_fingerprint: String,
+    pub daemon_started_at: Instant,
     pub enable_kvm: bool,
     pub enable_clipboard: bool,
     pub clipboard_poll_interval: Duration,
@@ -60,8 +67,13 @@ pub fn build_local_peer_info(cfg: &DaemonConfig) -> PeerInfo {
 }
 
 /// Runs a live encrypted peer session (bidirectional KVM input capture/injection, 5-layer safety,
-/// adaptive heartbeat, foreground app sync, and plain-text clipboard sync) until disconnect or Ctrl+C.
-pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) -> SessionOutcome {
+/// adaptive heartbeat, local IPC control, foreground app sync, and text+PNG clipboard sync)
+/// until disconnect, IPC shutdown, or Ctrl+C.
+pub async fn run_peer_session(
+    session: PeerSession,
+    opts: PeerRuntimeOptions,
+    ipc_rx: &mut mpsc::Receiver<IpcCommand>,
+) -> SessionOutcome {
     install_cursor_panic_hook();
 
     let iface_label = session
@@ -265,6 +277,16 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     let mut tcp_writer = session.tcp_writer;
     let mut tcp_reader = session.tcp_reader;
     let mut udp_receiver = session.udp_receiver;
+    let udp_sender_metrics = session.udp_sender.clone();
+    let local_info_meta = session.local_info.clone();
+    let remote_info_meta = session.remote_info.clone();
+    let sas_code_meta = session.noise.sas_code();
+    let transport_label = session.transport.to_string();
+    let interface_meta = session.interface_name.clone();
+
+    let udp_rx_dgrams = Arc::new(AtomicU64::new(0));
+    let udp_rx_replay_drops = Arc::new(AtomicU64::new(0));
+    let udp_rx_auth_failures = Arc::new(AtomicU64::new(0));
 
     // 1ms coalesced encrypted UDP sender across both IP and AWDL (matches 120Hz ProMotion).
     let coalesce_window = Duration::from_micros(1_000);
@@ -317,10 +339,17 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         }
     });
 
-    // 1c. Dedicated inbound UDP datagram task (cancel-safe mpsc feed).
+    // 1c. Dedicated inbound UDP datagram task (cancel-safe mpsc feed + atomic stats snapshot).
     let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<rimless_proto::InputDatagram>(512);
+    let rx_dgrams_ctr = Arc::clone(&udp_rx_dgrams);
+    let rx_replay_ctr = Arc::clone(&udp_rx_replay_drops);
+    let rx_auth_ctr = Arc::clone(&udp_rx_auth_failures);
     let udp_reader_task = tokio::spawn(async move {
         while let Ok((dgram, _from)) = udp_receiver.recv_datagram().await {
+            let st = udp_receiver.stats();
+            rx_dgrams_ctr.store(st.datagrams_received, Ordering::Relaxed);
+            rx_replay_ctr.store(st.replay_drops, Ordering::Relaxed);
+            rx_auth_ctr.store(st.auth_failures, Ordering::Relaxed);
             if udp_in_tx.send(dgram).await.is_err() {
                 break;
             }
@@ -436,6 +465,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
 
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
     let mut last_gesture_dgram_seq: u64 = 0;
+    let mut last_heartbeat_rtt_us: Option<u64> = None;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -445,6 +475,133 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
             _ = &mut ctrl_c => {
                 println!("Shutting down session...");
                 break SessionOutcome::UserShutdown;
+            }
+            maybe_ipc = ipc_rx.recv() => {
+                if let Some(cmd) = maybe_ipc {
+                    let now = monotonic_now_ms();
+                    let build_snapshot = |eng: &KvmEngine, rtt_us: Option<u64>| DaemonStatusSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        host_id: local_info_meta.host_id.clone(),
+                        host_name: local_info_meta.host_name.clone(),
+                        os: local_info_meta.os,
+                        fingerprint: opts.key_fingerprint.clone(),
+                        accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+                        connected: true,
+                        remote_peer: Some(RemotePeerSummary {
+                            host_id: remote_info_meta.host_id.clone(),
+                            host_name: remote_info_meta.host_name.clone(),
+                            os: remote_info_meta.os,
+                            sas_code: sas_code_meta.clone(),
+                        }),
+                        transport: Some(transport_label.clone()),
+                        interface_name: interface_meta.clone(),
+                        control_state: eng.state_label().to_owned(),
+                        cursor_locked: eng.cursor_locked(),
+                        gesture_mode: opts.gesture_mode,
+                        direction: opts.direction,
+                        edge_push_px: eng.edge_push_px(),
+                        normalize_pointer_speed: opts.safety.normalize_pointer_speed,
+                        last_heartbeat_rtt_us: rtt_us,
+                        udp_datagrams_sent: udp_sender_metrics.stats().datagrams_sent,
+                        udp_datagrams_received: udp_rx_dgrams.load(Ordering::Relaxed),
+                        udp_replay_drops: udp_rx_replay_drops.load(Ordering::Relaxed),
+                        udp_auth_failures: udp_rx_auth_failures.load(Ordering::Relaxed),
+                        displays: eng.graph().displays().to_vec(),
+                        uptime_secs: opts.daemon_started_at.elapsed().as_secs(),
+                    };
+
+                    match cmd.request {
+                        IpcRequest::Status => {
+                            let snap = build_snapshot(&engine, last_heartbeat_rtt_us);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: None,
+                            });
+                        }
+                        IpcRequest::SwitchHost => {
+                            let actions = engine.trigger_instant_switch(None, now);
+                            execute_actions(
+                                actions,
+                                &safety,
+                                &hb_notify,
+                                watchdog_ms,
+                                opts.auto_release_secs,
+                                &mut injector,
+                                &tx_frames,
+                                &udp_out_tx,
+                                &mut cap_async_rx,
+                                &mut udp_in_rx,
+                            ).await;
+                            let snap = build_snapshot(&engine, last_heartbeat_rtt_us);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some(format!("control_state={}", engine.state_label())),
+                            });
+                        }
+                        IpcRequest::SetCursorLock { locked } => {
+                            let actions = engine.set_cursor_lock(locked);
+                            execute_actions(
+                                actions,
+                                &safety,
+                                &hb_notify,
+                                watchdog_ms,
+                                opts.auto_release_secs,
+                                &mut injector,
+                                &tx_frames,
+                                &udp_out_tx,
+                                &mut cap_async_rx,
+                                &mut udp_in_rx,
+                            ).await;
+                            let snap = build_snapshot(&engine, last_heartbeat_rtt_us);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some(format!("cursor_locked={}", engine.cursor_locked())),
+                            });
+                        }
+                        IpcRequest::SetDisplayOrigin { host_id, display_id, origin_mm } => {
+                            if engine.update_display_origin(&host_id, &display_id, origin_mm) {
+                                // Persist remote display override cleanly to config.json.
+                                if host_id == remote_info_meta.host_id {
+                                    if let Ok(mut disk_cfg) = DaemonConfig::load_or_create(&opts.config_path, None) {
+                                        if let Some(peer_cfg) = disk_cfg.trusted_peers.get_mut(&host_id) {
+                                            peer_cfg.display_origins_mm.insert(display_id.clone(), origin_mm);
+                                            let _ = disk_cfg.save(&opts.config_path);
+                                        }
+                                    }
+                                }
+                                let snap = build_snapshot(&engine, last_heartbeat_rtt_us);
+                                let _ = cmd.reply.send(IpcResponse::Ok {
+                                    snapshot: Some(Box::new(snap)),
+                                    message: Some(format!("updated {host_id}/{display_id} origin")),
+                                });
+                            } else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("display {host_id}/{display_id} not found"),
+                                });
+                            }
+                        }
+                        IpcRequest::SetEdgePushPx { px } => {
+                            engine.set_edge_push_px(px);
+                            if let Ok(mut disk_cfg) = DaemonConfig::load_or_create(&opts.config_path, None) {
+                                disk_cfg.safety.edge_push_px = px.max(0.0);
+                                let _ = disk_cfg.save(&opts.config_path);
+                            }
+                            let snap = build_snapshot(&engine, last_heartbeat_rtt_us);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some(format!("edge_push_px={:.1}", engine.edge_push_px())),
+                            });
+                        }
+                        IpcRequest::Shutdown => {
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: None,
+                                message: Some("shutting down daemon".into()),
+                            });
+                            println!("Shutdown requested via local IPC.");
+                            break SessionOutcome::UserShutdown;
+                        }
+                    }
+                }
             }
             _ = safety_ticker.tick() => {
                 let now = monotonic_now_ms();
@@ -591,6 +748,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                             ControlFrame::Pong(ts) => {
                                 safety.refresh_health();
                                 let rtt_us = now_micros().saturating_sub(ts);
+                                last_heartbeat_rtt_us = Some(rtt_us);
                                 tracing::debug!(rtt_us, "received heartbeat pong");
                             }
                             ControlFrame::ClipboardText(text) => {

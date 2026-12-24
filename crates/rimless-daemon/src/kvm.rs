@@ -5,7 +5,7 @@ use rimless_pipeline::{
 use rimless_proto::{
     ControlFrame, Edge, InputEvent, KeyCode, OsKind, PhysicalKey, ScrollDelta, TrackpadGesture,
 };
-use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
+use rimless_topology::{CanvasPointMm, DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
 
 use crate::config::{GestureMode, PeerDirection};
 
@@ -157,6 +157,122 @@ impl KvmEngine {
         matches!(self.state, ControlState::Receiving { .. })
     }
 
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            ControlState::Local => "local",
+            ControlState::Sending { .. } => "sending",
+            ControlState::Receiving { .. } => "receiving",
+        }
+    }
+
+    pub fn cursor_locked(&self) -> bool {
+        self.cursor_locked
+    }
+
+    pub fn edge_push_px(&self) -> f32 {
+        self.edge_push_px
+    }
+
+    pub fn graph(&self) -> &DisplayGraph {
+        &self.graph
+    }
+
+    /// Sets or toggles Cursor Lock (used by both `Ctrl+Option+L` and IPC `SetCursorLock`).
+    pub fn set_cursor_lock(&mut self, locked: Option<bool>) -> Vec<KvmAction> {
+        self.cursor_locked = locked.unwrap_or(!self.cursor_locked);
+        self.edge_push_accum = 0.0;
+        vec![KvmAction::NotifyCursorLockChanged(self.cursor_locked)]
+    }
+
+    /// Live hot-updates `edge_push_px` without restarting the session.
+    pub fn set_edge_push_px(&mut self, px: f32) {
+        self.edge_push_px = px.max(0.0);
+        self.edge_push_accum = 0.0;
+    }
+
+    /// Live hot-updates a display's physical millimeter origin on the unified 2D canvas.
+    /// Returns `true` if the matching `(host_id, display_id)` node was found and updated.
+    pub fn update_display_origin(
+        &mut self,
+        host_id: &str,
+        display_id: &str,
+        origin_mm: CanvasPointMm,
+    ) -> bool {
+        let maybe_node = self
+            .graph
+            .displays()
+            .iter()
+            .find(|d| d.host_id == host_id && d.display_id == display_id)
+            .cloned();
+        if let Some(mut node) = maybe_node {
+            node.canvas_origin_mm = origin_mm;
+            self.graph.add_display(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Triggers an instant host switch (`Local <-> Sending`), used by `Ctrl+Option+Tab` and IPC.
+    pub fn trigger_instant_switch(
+        &mut self,
+        pointer_abs: Option<(i32, i32)>,
+        now_ms: u64,
+    ) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        match self.state {
+            ControlState::Local if self.direction.allows_outgoing() => {
+                if let Some((remote_id, rx, ry)) = self.remote_primary_center() {
+                    let epoch = self.allocate_epoch();
+                    let from = pointer_abs
+                        .or_else(|| self.local_center_fallback())
+                        .unwrap_or((100, 100));
+                    let anchor = self.local_center_fallback().unwrap_or(from);
+                    self.active_speed_ratio = if self.normalize_pointer_speed {
+                        self.local_primary_id()
+                            .map(|lid| {
+                                self.graph.pointer_speed_ratio(
+                                    &self.local_host_id,
+                                    &lid,
+                                    &self.remote_host_id,
+                                    &remote_id,
+                                )
+                            })
+                            .unwrap_or(1.0)
+                    } else {
+                        1.0
+                    };
+                    self.state = ControlState::Sending {
+                        epoch,
+                        remote_display_id: remote_id.clone(),
+                    };
+                    self.last_transition_ms = now_ms;
+                    self.last_exit_pos = Some(from);
+                    self.inactive_cursor_hidden = false;
+                    self.shake_detector.reset();
+                    self.key_engine.clear_in_flight();
+                    actions.push(KvmAction::EnterRemoteSwallowing {
+                        anchor,
+                        from,
+                        to: (rx, ry),
+                    });
+                    actions.push(KvmAction::SendControl(ControlFrame::Enter {
+                        epoch,
+                        target_display_id: remote_id,
+                        x: rx,
+                        y: ry,
+                    }));
+                }
+            }
+            ControlState::Sending { .. } => {
+                let warp = self.last_exit_pos.or_else(|| self.local_center_fallback());
+                self.finish_sending_to_local(now_ms, warp, &mut actions);
+            }
+            _ => {}
+        }
+        actions
+    }
+
     /// Processes a physical input event captured from the local OS hook.
     pub fn on_local_captured(&mut self, captured: CapturedEvent, now_ms: u64) -> Vec<KvmAction> {
         let mut actions = Vec::new();
@@ -189,69 +305,14 @@ impl KvmEngine {
                         && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
                             == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
                 {
-                    self.cursor_locked = !self.cursor_locked;
-                    self.edge_push_accum = 0.0;
-                    actions.push(KvmAction::NotifyCursorLockChanged(self.cursor_locked));
-                    return actions;
+                    return self.set_cursor_lock(None);
                 }
                 KeyCode::Tab
                     if state.is_pressed()
                         && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
                             == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
                 {
-                    match self.state {
-                        ControlState::Local if self.direction.allows_outgoing() => {
-                            if let Some((remote_id, rx, ry)) = self.remote_primary_center() {
-                                let epoch = self.allocate_epoch();
-                                let from = captured
-                                    .pointer_abs
-                                    .or_else(|| self.local_center_fallback())
-                                    .unwrap_or((100, 100));
-                                let anchor = self.local_center_fallback().unwrap_or(from);
-                                self.active_speed_ratio = if self.normalize_pointer_speed {
-                                    self.local_primary_id()
-                                        .map(|lid| {
-                                            self.graph.pointer_speed_ratio(
-                                                &self.local_host_id,
-                                                &lid,
-                                                &self.remote_host_id,
-                                                &remote_id,
-                                            )
-                                        })
-                                        .unwrap_or(1.0)
-                                } else {
-                                    1.0
-                                };
-                                self.state = ControlState::Sending {
-                                    epoch,
-                                    remote_display_id: remote_id.clone(),
-                                };
-                                self.last_transition_ms = now_ms;
-                                self.last_exit_pos = Some(from);
-                                self.inactive_cursor_hidden = false;
-                                self.shake_detector.reset();
-                                self.key_engine.clear_in_flight();
-                                actions.push(KvmAction::EnterRemoteSwallowing {
-                                    anchor,
-                                    from,
-                                    to: (rx, ry),
-                                });
-                                actions.push(KvmAction::SendControl(ControlFrame::Enter {
-                                    epoch,
-                                    target_display_id: remote_id,
-                                    x: rx,
-                                    y: ry,
-                                }));
-                            }
-                        }
-                        ControlState::Sending { .. } => {
-                            let warp =
-                                self.last_exit_pos.or_else(|| self.local_center_fallback());
-                            self.finish_sending_to_local(now_ms, warp, &mut actions);
-                        }
-                        _ => {}
-                    }
-                    return actions;
+                    return self.trigger_instant_switch(captured.pointer_abs, now_ms);
                 }
                 _ => {}
             }

@@ -288,3 +288,15 @@ pub fn foreground_app() -> Option<String> {
         None
     }
 }
+
+/// Returns `true` if OS input-capture / accessibility permissions are granted.
+pub fn is_accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::is_accessibility_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

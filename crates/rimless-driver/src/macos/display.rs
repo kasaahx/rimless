@@ -85,6 +85,17 @@ fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
     Ok(ids)
 }
 
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+/// Returns `true` when the current process (or its host terminal) holds macOS Accessibility
+/// permission required for `CGEventTap` input capture and injection.
+pub fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// Enumerates all active macOS displays including EDID physical dimensions (mm)
 /// and exact Retina DPI scaling factors.
 pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
@@ -155,5 +166,6 @@ mod tests {
     fn foreground_app_query_executes_without_crashing() {
         // May return Some(bundle_id) on desktop sessions or None in headless CI.
         let _ = foreground_app();
+        let _ = is_accessibility_trusted();
     }
 }

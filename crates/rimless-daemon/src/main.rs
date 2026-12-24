@@ -1,12 +1,13 @@
 mod config;
+mod ipc;
 mod kvm;
 mod peer;
 mod transport;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(target_os = "macos")]
@@ -16,13 +17,20 @@ use rimless_net::{
 };
 use rimless_net::{
     discover_peers, run_bench_client, run_bench_server, run_loopback_bench, BenchConfig,
-    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, StaticKeypair, TcpControlConfig,
+    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, StaticKeypair,
+    TcpControlConfig,
 };
 use rimless_proto::Edge;
-use rimless_topology::SeamAlign;
+use rimless_topology::{DisplayGraph, SeamAlign};
+use serde::Serialize;
+use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, TransportPreference};
+use crate::ipc::{
+    default_socket_path, send_ipc_request, DaemonStatusSnapshot, IpcCommand, IpcRequest,
+    IpcResponse, IpcServer,
+};
 use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
 use crate::transport::TransportManager;
 
@@ -117,6 +125,12 @@ impl From<CliDirection> for PeerDirection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ServiceRole {
+    Serve,
+    Connect,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "rimless",
@@ -127,6 +141,10 @@ struct Cli {
     /// Override persistent config file path (defaults to `~/.config/rimless/config.json`).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Override local IPC socket path (defaults to `~/.config/rimless/rimless.sock`).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -142,6 +160,55 @@ enum Commands {
     },
     /// Show or initialize the persistent Rimless configuration file (`config.json`).
     Config,
+    /// Query live status, active transport/interface, RTT, and 2D canvas from a running daemon.
+    Status {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Instantly switch active input focus between local and remote host on a running daemon.
+    Switch,
+    /// Toggle or explicitly set Cursor Lock on a running daemon (`--on` / `--off`).
+    Lock {
+        /// Lock cursor to the local host (disables automatic edge crossing).
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Unlock cursor (enables automatic edge crossing).
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+    },
+    /// Gracefully stop a running Rimless daemon via local IPC.
+    Stop,
+    /// Emit a sanitized diagnostic report (displays, Accessibility permissions, awdl0, daemon IPC).
+    Diagnose {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate (or install with `--apply`) a macOS `launchd` LaunchAgent plist for auto-start.
+    InstallService {
+        /// Daemon role (`serve` or `connect`).
+        #[arg(long, value_enum, default_value_t = ServiceRole::Serve)]
+        role: ServiceRole,
+        /// Transport backend (`auto`, `ip`, or `awdl`).
+        #[arg(long, value_enum, default_value_t = CliTransport::Awdl)]
+        transport: CliTransport,
+        /// 6-digit pairing code.
+        #[arg(long, default_value = "123456")]
+        pair_code: String,
+        /// Physical side where the remote peer sits.
+        #[arg(long, value_enum, default_value_t = CliSide::Right)]
+        side: CliSide,
+        /// Seam alignment (`center`, `start`, or `end`).
+        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
+        align: CliAlign,
+        /// Trackpad gesture mode (`off`, `multitouch`, or `multitouch-dock`).
+        #[arg(long, value_enum, default_value_t = CliGestureMode::Multitouch)]
+        gesture_mode: CliGestureMode,
+        /// Write plist directly to `~/Library/LaunchAgents/io.github.kasaahx.rimless.plist`.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Passively monitor local OS input events without swallowing (for driver diagnostics).
     Monitor,
     /// Discover Rimless peers via LAN mDNS (`--transport ip`) or macOS BLE+AWDL (`--transport awdl`).
@@ -324,10 +391,34 @@ async fn main() {
 
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(DaemonConfig::default_path);
+    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
         Commands::Displays { json } => run_displays(json),
         Commands::Config => run_show_config(&config_path),
+        Commands::Status { json } => run_ipc_status(&socket_path, json).await,
+        Commands::Switch => run_ipc_simple(&socket_path, IpcRequest::SwitchHost).await,
+        Commands::Lock { on, off } => {
+            let locked = if on {
+                Some(true)
+            } else if off {
+                Some(false)
+            } else {
+                None
+            };
+            run_ipc_simple(&socket_path, IpcRequest::SetCursorLock { locked }).await;
+        }
+        Commands::Stop => run_ipc_simple(&socket_path, IpcRequest::Shutdown).await,
+        Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
+        Commands::InstallService {
+            role,
+            transport,
+            pair_code,
+            side,
+            align,
+            gesture_mode,
+            apply,
+        } => run_install_service(role, transport, &pair_code, side, align, gesture_mode, apply),
         Commands::Monitor => run_monitor(),
         Commands::Discover {
             transport,
@@ -404,6 +495,7 @@ async fn main() {
         } => {
             if let Err(err) = run_serve(
                 &config_path,
+                &socket_path,
                 transport,
                 transport_priority,
                 &bind,
@@ -450,6 +542,7 @@ async fn main() {
         } => {
             if let Err(err) = run_connect(
                 &config_path,
+                &socket_path,
                 transport,
                 transport_priority,
                 target,
@@ -772,7 +865,8 @@ fn explicit_transport_pref(transport: CliTransport) -> Option<TransportPreferenc
 
 #[allow(clippy::too_many_arguments)]
 async fn run_serve(
-    config_path: &std::path::Path,
+    config_path: &Path,
+    socket_path: &Path,
     transport: CliTransport,
     transport_priority: Option<String>,
     bind: &str,
@@ -795,6 +889,7 @@ async fn run_serve(
     let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
     apply_priority_override(&mut cfg, transport_priority.as_deref())?;
     let keypair = cfg.keypair()?;
+    let fingerprint = keypair.fingerprint_hex();
     let auth = PairingAuth::from_code(pair_code);
     let mgr = TransportManager::new(cfg.transport.clone());
     let backend = mgr.resolve_serve_backend(
@@ -804,30 +899,63 @@ async fn run_serve(
         advertise,
     )?;
 
+    let daemon_started_at = Instant::now();
+    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(32);
+    let _ipc_server = match IpcServer::bind(socket_path.to_path_buf(), ipc_tx) {
+        Ok(srv) => {
+            println!("Local IPC listening on {}", socket_path.display());
+            Some(srv)
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
+            None
+        }
+    };
+
     let mut backoff = Duration::from_secs(1);
     loop {
         let local_info = build_local_peer_info(&cfg);
-        let accept_fut = mgr.accept_one(&backend, local_info, &keypair, &auth);
-        let session = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("Stopping daemon...");
-                return Ok(());
-            }
-            res = accept_fut => match res {
-                Ok(s) => {
-                    backoff = Duration::from_secs(1);
-                    s
-                }
-                Err(err) => {
-                    eprintln!("Accept failed: {err}");
-                    if once {
-                        return Err(err);
+        let session = {
+            let accept_fut = mgr.accept_one(&backend, local_info.clone(), &keypair, &auth);
+            tokio::pin!(accept_fut);
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("Stopping daemon...");
+                        return Ok(());
                     }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
-                    continue;
+                    maybe_ipc = ipc_rx.recv() => {
+                        if let Some(cmd) = maybe_ipc {
+                            if handle_idle_ipc(cmd, &cfg, &local_info, &fingerprint, daemon_started_at) {
+                                println!("Shutdown requested via local IPC.");
+                                return Ok(());
+                            }
+                        }
+                    }
+                    res = &mut accept_fut => match res {
+                        Ok(s) => {
+                            backoff = Duration::from_secs(1);
+                            break Some(s);
+                        }
+                        Err(err) => {
+                            eprintln!("Accept failed: {err}");
+                            if once {
+                                return Err(err);
+                            }
+                            break None;
+                        }
+                    }
                 }
             }
+        };
+
+        let Some(session) = session else {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
         };
 
         cfg.remember_peer(
@@ -857,6 +985,9 @@ async fn run_serve(
         }
 
         let opts = PeerRuntimeOptions {
+            config_path: config_path.to_path_buf(),
+            key_fingerprint: fingerprint.clone(),
+            daemon_started_at,
             enable_kvm,
             enable_clipboard,
             clipboard_poll_interval,
@@ -872,7 +1003,7 @@ async fn run_serve(
             display_overrides,
         };
 
-        let outcome = run_peer_session(session, opts).await;
+        let outcome = run_peer_session(session, opts, &mut ipc_rx).await;
         if once || outcome == SessionOutcome::UserShutdown {
             return Ok(());
         }
@@ -882,7 +1013,8 @@ async fn run_serve(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_connect(
-    config_path: &std::path::Path,
+    config_path: &Path,
+    socket_path: &Path,
     transport: CliTransport,
     transport_priority: Option<String>,
     target: Option<String>,
@@ -904,44 +1036,75 @@ async fn run_connect(
     let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
     apply_priority_override(&mut cfg, transport_priority.as_deref())?;
     let keypair = cfg.keypair()?;
+    let fingerprint = keypair.fingerprint_hex();
     let auth = PairingAuth::from_code(pair_code);
     let mgr = TransportManager::new(cfg.transport.clone());
     let plan = mgr.resolve_connect_plan(explicit_transport_pref(transport), target.as_deref())?;
 
+    let daemon_started_at = Instant::now();
+    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(32);
+    let _ipc_server = match IpcServer::bind(socket_path.to_path_buf(), ipc_tx) {
+        Ok(srv) => {
+            println!("Local IPC listening on {}", socket_path.display());
+            Some(srv)
+        }
+        Err(err) => {
+            tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
+            None
+        }
+    };
+
     let mut backoff = Duration::from_secs(1);
     loop {
         let local_info = build_local_peer_info(&cfg);
-        let connect_fut = mgr.connect_first(
-            &plan,
-            Duration::from_millis(discover_timeout_ms),
-            local_info,
-            &keypair,
-            &auth,
-        );
-        let session = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("Stopping daemon...");
-                return Ok(());
-            }
-            res = connect_fut => match res {
-                Ok(s) => {
-                    backoff = Duration::from_secs(1);
-                    s
-                }
-                Err(err) => {
-                    eprintln!("Connect attempt failed: {err}");
-                    if once {
-                        return Err(err);
+        let session = {
+            let connect_fut = mgr.connect_first(
+                &plan,
+                Duration::from_millis(discover_timeout_ms),
+                local_info.clone(),
+                &keypair,
+                &auth,
+            );
+            tokio::pin!(connect_fut);
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("Stopping daemon...");
+                        return Ok(());
                     }
-                    println!("Retrying in {}s...", backoff.as_secs());
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => return Ok(()),
-                        _ = tokio::time::sleep(backoff) => {}
+                    maybe_ipc = ipc_rx.recv() => {
+                        if let Some(cmd) = maybe_ipc {
+                            if handle_idle_ipc(cmd, &cfg, &local_info, &fingerprint, daemon_started_at) {
+                                println!("Shutdown requested via local IPC.");
+                                return Ok(());
+                            }
+                        }
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
-                    continue;
+                    res = &mut connect_fut => match res {
+                        Ok(s) => {
+                            backoff = Duration::from_secs(1);
+                            break Some(s);
+                        }
+                        Err(err) => {
+                            eprintln!("Connect attempt failed: {err}");
+                            if once {
+                                return Err(err);
+                            }
+                            break None;
+                        }
+                    }
                 }
             }
+        };
+
+        let Some(session) = session else {
+            println!("Retrying in {}s...", backoff.as_secs());
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
         };
 
         cfg.remember_peer(
@@ -971,6 +1134,9 @@ async fn run_connect(
         }
 
         let opts = PeerRuntimeOptions {
+            config_path: config_path.to_path_buf(),
+            key_fingerprint: fingerprint.clone(),
+            daemon_started_at,
             enable_kvm,
             enable_clipboard,
             clipboard_poll_interval,
@@ -986,7 +1152,7 @@ async fn run_connect(
             display_overrides,
         };
 
-        let outcome = run_peer_session(session, opts).await;
+        let outcome = run_peer_session(session, opts, &mut ipc_rx).await;
         if once || outcome == SessionOutcome::UserShutdown {
             return Ok(());
         }
@@ -995,5 +1161,379 @@ async fn run_connect(
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = tokio::time::sleep(backoff) => {}
         }
+    }
+}
+
+/// Handles IPC requests while the daemon is waiting for a peer connection.
+/// Returns `true` when `Shutdown` was requested.
+fn handle_idle_ipc(
+    cmd: IpcCommand,
+    cfg: &DaemonConfig,
+    local_info: &PeerInfo,
+    fingerprint: &str,
+    started_at: Instant,
+) -> bool {
+    match cmd.request {
+        IpcRequest::Status => {
+            let local_graph = DisplayGraph::build_adjacent_layout(
+                &local_info.host_id,
+                &local_info.displays,
+                "__none__",
+                &[],
+                Edge::Right,
+                &std::collections::HashMap::new(),
+            );
+            let snap = DaemonStatusSnapshot {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                host_id: local_info.host_id.clone(),
+                host_name: local_info.host_name.clone(),
+                os: local_info.os,
+                fingerprint: fingerprint.to_owned(),
+                accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+                connected: false,
+                remote_peer: None,
+                transport: None,
+                interface_name: None,
+                control_state: "local".into(),
+                cursor_locked: false,
+                gesture_mode: cfg.gesture_mode,
+                direction: cfg.direction,
+                edge_push_px: cfg.safety.edge_push_px,
+                normalize_pointer_speed: cfg.safety.normalize_pointer_speed,
+                last_heartbeat_rtt_us: None,
+                udp_datagrams_sent: 0,
+                udp_datagrams_received: 0,
+                udp_replay_drops: 0,
+                udp_auth_failures: 0,
+                displays: local_graph.displays().to_vec(),
+                uptime_secs: started_at.elapsed().as_secs(),
+            };
+            let _ = cmd.reply.send(IpcResponse::Ok {
+                snapshot: Some(Box::new(snap)),
+                message: Some("waiting for peer".into()),
+            });
+            false
+        }
+        IpcRequest::Shutdown => {
+            let _ = cmd.reply.send(IpcResponse::Ok {
+                snapshot: None,
+                message: Some("shutting down daemon".into()),
+            });
+            true
+        }
+        _ => {
+            let _ = cmd.reply.send(IpcResponse::Error {
+                message: "daemon is waiting for a peer connection".into(),
+            });
+            false
+        }
+    }
+}
+
+async fn run_ipc_status(socket_path: &Path, json: bool) {
+    match send_ipc_request(socket_path, &IpcRequest::Status).await {
+        Ok(IpcResponse::Ok {
+            snapshot: Some(snap),
+            ..
+        }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).expect("serialize status")
+                );
+            } else {
+                println!(
+                    "Rimless v{} | host='{}' [{}] ({:?}) | uptime={}s",
+                    snap.version, snap.host_name, snap.host_id, snap.os, snap.uptime_secs
+                );
+                println!(
+                    "Accessibility: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px",
+                    if snap.accessibility_trusted { "granted" } else { "MISSING" },
+                    snap.control_state,
+                    snap.cursor_locked,
+                    snap.gesture_mode,
+                    snap.edge_push_px,
+                );
+                if let Some(peer) = &snap.remote_peer {
+                    let iface = snap
+                        .interface_name
+                        .as_deref()
+                        .map(|i| format!(" ({i})"))
+                        .unwrap_or_default();
+                    let rtt = snap
+                        .last_heartbeat_rtt_us
+                        .map(|us| format!("{:.2}ms", us as f64 / 1000.0))
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "Peer: '{}' [{}] ({:?}) | link={}{} | SAS={} | heartbeat_rtt={}",
+                        peer.host_name,
+                        peer.host_id,
+                        peer.os,
+                        snap.transport.as_deref().unwrap_or("-"),
+                        iface,
+                        peer.sas_code,
+                        rtt,
+                    );
+                    println!(
+                        "UDP stats: sent={} recv={} replay_drops={} auth_failures={}",
+                        snap.udp_datagrams_sent,
+                        snap.udp_datagrams_received,
+                        snap.udp_replay_drops,
+                        snap.udp_auth_failures
+                    );
+                } else {
+                    println!("Peer: not connected (waiting)");
+                }
+                for d in &snap.displays {
+                    let (x0, x1, y0, y1) = d.bounds_mm();
+                    println!(
+                        "  Display [{}] {} [{}]: mm=({:.1}..{:.1}, {:.1}..{:.1}) {}x{}@({},{})",
+                        d.host_id,
+                        d.name,
+                        d.display_id,
+                        x0,
+                        x1,
+                        y0,
+                        y1,
+                        d.logical_rect.width,
+                        d.logical_rect.height,
+                        d.logical_rect.x,
+                        d.logical_rect.y
+                    );
+                }
+            }
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("daemon error: {message}");
+            std::process::exit(1);
+        }
+        Ok(_) => println!("Daemon responded with empty status."),
+        Err(err) => {
+            eprintln!(
+                "No running Rimless daemon reachable at {} ({err})",
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_ipc_simple(socket_path: &Path, req: IpcRequest) {
+    match send_ipc_request(socket_path, &req).await {
+        Ok(IpcResponse::Ok { message, .. }) => {
+            println!("{}", message.unwrap_or_else(|| "ok".into()));
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("daemon error: {message}");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "Failed to contact Rimless daemon at {} ({err})",
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnoseBundle {
+    version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    config_path: String,
+    socket_path: String,
+    host_id: Option<String>,
+    key_fingerprint: Option<String>,
+    accessibility_trusted: bool,
+    awdl0_present: bool,
+    displays: Vec<rimless_proto::DisplayDescriptor>,
+    daemon_status: Option<DaemonStatusSnapshot>,
+}
+
+async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
+    let cfg = DaemonConfig::load_or_create(config_path, None).ok();
+    let fingerprint = cfg
+        .as_ref()
+        .and_then(|c| c.keypair().ok().map(|kp| kp.fingerprint_hex()));
+    let displays = rimless_driver::enumerate_displays().unwrap_or_default();
+    let awdl0_present = check_awdl0_present();
+    let daemon_status = match send_ipc_request(socket_path, &IpcRequest::Status).await {
+        Ok(IpcResponse::Ok { snapshot, .. }) => snapshot.map(|b| *b),
+        _ => None,
+    };
+
+    let bundle = DiagnoseBundle {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        config_path: config_path.display().to_string(),
+        socket_path: socket_path.display().to_string(),
+        host_id: cfg.as_ref().map(|c| c.host_id.clone()),
+        key_fingerprint: fingerprint,
+        accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+        awdl0_present,
+        displays,
+        daemon_status,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&bundle).expect("serialize diagnose bundle")
+        );
+    } else {
+        println!("=== Rimless Diagnostics ===");
+        println!("Version       : {} ({}/{})", bundle.version, bundle.os, bundle.arch);
+        println!("Config        : {}", bundle.config_path);
+        println!("IPC Socket    : {}", bundle.socket_path);
+        println!(
+            "Host Identity : {} (fingerprint: {})",
+            bundle.host_id.as_deref().unwrap_or("-"),
+            bundle.key_fingerprint.as_deref().unwrap_or("-")
+        );
+        println!(
+            "Accessibility : {}",
+            if bundle.accessibility_trusted { "GRANTED" } else { "MISSING (grant in System Settings -> Privacy & Security -> Accessibility)" }
+        );
+        println!("macOS awdl0   : {}", if bundle.awdl0_present { "present" } else { "absent" });
+        println!("Displays      : {}", bundle.displays.len());
+        for d in &bundle.displays {
+            println!(
+                "  - {} [{}] {}x{}@({},{}) dpi={:.2}x {:.1}x{:.1}mm{}",
+                d.name,
+                d.display_id,
+                d.logical_rect.width,
+                d.logical_rect.height,
+                d.logical_rect.x,
+                d.logical_rect.y,
+                d.dpi_scale,
+                d.physical_mm.width_mm,
+                d.physical_mm.height_mm,
+                if d.primary { " *PRIMARY*" } else { "" }
+            );
+        }
+        println!(
+            "Live Daemon   : {}",
+            match &bundle.daemon_status {
+                Some(s) if s.connected => format!(
+                    "running & connected ({}, state={})",
+                    s.interface_name.as_deref().unwrap_or("-"),
+                    s.control_state
+                ),
+                Some(_) => "running (waiting for peer)".into(),
+                None => "not running".into(),
+            }
+        );
+    }
+}
+
+fn check_awdl0_present() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("ifconfig")
+            .arg("awdl0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn run_install_service(
+    role: ServiceRole,
+    transport: CliTransport,
+    pair_code: &str,
+    side: CliSide,
+    align: CliAlign,
+    gesture_mode: CliGestureMode,
+    apply: bool,
+) {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("rimless"))
+        .display()
+        .to_string();
+    let role_str = match role {
+        ServiceRole::Serve => "serve",
+        ServiceRole::Connect => "connect",
+    };
+    let transport_str = match transport {
+        CliTransport::Auto => "auto",
+        CliTransport::Ip => "ip",
+        CliTransport::Awdl => "awdl",
+    };
+    let side_str = match side {
+        CliSide::Left => "left",
+        CliSide::Right => "right",
+        CliSide::Top => "top",
+        CliSide::Bottom => "bottom",
+    };
+    let align_str = match align {
+        CliAlign::Center => "center",
+        CliAlign::Start => "start",
+        CliAlign::End => "end",
+    };
+    let gesture_str = match gesture_mode {
+        CliGestureMode::Off => "off",
+        CliGestureMode::Multitouch => "multitouch",
+        CliGestureMode::MultitouchDock => "multitouch-dock",
+    };
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.kasaahx.rimless</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>{role_str}</string>
+        <string>--transport</string>
+        <string>{transport_str}</string>
+        <string>--pair-code</string>
+        <string>{pair_code}</string>
+        <string>--side</string>
+        <string>{side_str}</string>
+        <string>--align</string>
+        <string>{align_str}</string>
+        <string>--gesture-mode</string>
+        <string>{gesture_str}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/rimless.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/rimless.err.log</string>
+</dict>
+</plist>
+"#
+    );
+
+    if apply {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = home.join("Library/LaunchAgents");
+        let dest = dir.join("io.github.kasaahx.rimless.plist");
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&dest, &plist))
+        {
+            eprintln!("failed to write {}: {err}", dest.display());
+            std::process::exit(1);
+        }
+        println!("Installed LaunchAgent plist to {}", dest.display());
+        println!("Load it with: launchctl load -w {}", dest.display());
+    } else {
+        println!("{plist}");
+        println!("# Pass `--apply` to write directly to ~/Library/LaunchAgents/io.github.kasaahx.rimless.plist");
     }
 }
