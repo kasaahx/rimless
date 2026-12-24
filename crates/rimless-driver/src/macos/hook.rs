@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 
 use crate::macos::cursor::{hide_cursor, warp_cursor, CGPointFfi};
 use crate::macos::gesture::{
-    serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_GESTURE,
+    serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
 use crate::macos::keymap::{modifier_state_from_flags, scancode_to_physical_key};
@@ -290,11 +290,13 @@ unsafe extern "C" fn raw_event_tap_callback(
 
     let swallowing_now = ctx.safety.swallowing.load(Ordering::Acquire);
 
-    // Multi-touch trackpad gesture events (`NSEventTypeGesture = 29`):
-    // - While local, pass straight through untouched.
-    // - While swallowing, swallow locally (so Mission Control / Spaces never trigger on the
-    //   sending Mac) and forward both raw serialized bytes (native mode) and semantic swipes.
-    if ev_type == CG_EVENT_TYPE_GESTURE {
+    // Multi-touch trackpad gesture events (`NSEventTypeGesture = 29` and `DockControl = 30`):
+    // - While local or receiving, pass straight through untouched so local gestures and
+    //   remotely injected DockSwipes reach macOS Dock cleanly (remember `EVENT_SOURCE_USER_DATA`
+    //   does not always survive `CGEventPost` on type 29/30 events!).
+    // - While swallowing (Sending), swallow locally so Mission Control / Spaces never trigger
+    //   on the sending Mac!
+    if ev_type == CG_EVENT_TYPE_GESTURE || ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
         if !swallowing_now {
             return raw_event;
         }
@@ -303,12 +305,14 @@ unsafe extern "C" fn raw_event_tap_callback(
                 ctx.safety.try_send_raw_gesture(bytes);
             }
         }
-        if let Ok(mut det) = ctx.swipe_detector.lock() {
-            if let Some(gesture) = det.on_cg_gesture(raw_event) {
-                let _ = ctx.tx.try_send(CapturedEvent {
-                    event: InputEvent::TrackpadGesture(gesture),
-                    pointer_abs: None,
-                });
+        if ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
+            if let Ok(mut det) = ctx.swipe_detector.lock() {
+                if let Some(gesture) = det.on_cg_gesture(raw_event) {
+                    let _ = ctx.tx.try_send(CapturedEvent {
+                        event: InputEvent::TrackpadGesture(gesture),
+                        pointer_abs: None,
+                    });
+                }
             }
         }
         return std::ptr::null_mut();
@@ -371,7 +375,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
     thread::Builder::new()
         .name("rimless-macos-tap".into())
         .spawn(move || {
-            let interests: [u32; 15] = [
+            let interests: [u32; 14] = [
                 EV_LEFT_MOUSE_DOWN,
                 EV_LEFT_MOUSE_UP,
                 EV_RIGHT_MOUSE_DOWN,
@@ -386,11 +390,12 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 EV_OTHER_MOUSE_DOWN,
                 EV_OTHER_MOUSE_UP,
                 EV_OTHER_MOUSE_DRAGGED,
-                CG_EVENT_TYPE_GESTURE,
             ];
             let event_mask: u64 = interests
                 .iter()
                 .fold(0u64, |mask, &et| mask | (1u64 << et));
+            let session_gesture_mask: u64 =
+                (1u64 << CG_EVENT_TYPE_GESTURE) | (1u64 << CG_EVENT_TYPE_DOCK_CONTROL);
 
             let tap_port_ptr = Arc::new(AtomicUsize::new(0));
             let ctx = Box::new(TapContext {
@@ -426,8 +431,28 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
             let mach_port_raw = mach_port.as_concrete_TypeRef() as usize;
             tap_port_ptr.store(mach_port_raw, Ordering::Release);
 
+            // Companion Session-level tap specifically for WindowServer-synthesized
+            // `CGEventType = 29` (Gesture) and `30` (DockControl) right before Dock sees them.
+            let session_tap_ref = unsafe {
+                CGEventTapCreate(
+                    CGEventTapLocation::Session,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    session_gesture_mask,
+                    raw_event_tap_callback,
+                    ctx_ptr as *mut c_void,
+                )
+            };
+            let session_mach_port = if !session_tap_ref.is_null() {
+                Some(unsafe { CFMachPort::wrap_under_create_rule(session_tap_ref) })
+            } else {
+                None
+            };
+
             let Ok(loop_source) = mach_port.create_runloop_source(0) else {
                 unsafe {
+                    drop(session_mach_port);
+                    drop(mach_port);
                     drop(Box::from_raw(ctx_ptr));
                 }
                 let _ = ready_tx.send(Err(DriverError::Platform(
@@ -442,15 +467,28 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 CFRetain(run_loop_raw as *const c_void);
             }
             run_loop.add_source(&loop_source, unsafe { kCFRunLoopCommonModes });
+            let _session_source = session_mach_port
+                .as_ref()
+                .and_then(|sp| sp.create_runloop_source(0).ok())
+                .inspect(|src| {
+                    run_loop.add_source(src, unsafe { kCFRunLoopCommonModes });
+                });
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, true);
+                if let Some(ref sp) = session_mach_port {
+                    CGEventTapEnable(sp.as_concrete_TypeRef() as *const c_void, true);
+                }
             }
-            debug!("macOS CGEventTap active (true NULL suppression + gesture capture enabled)");
+            debug!("macOS CGEventTap active (HID input + Session DockControl 29/30)");
             let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw)));
 
             CFRunLoop::run_current();
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, false);
+                if let Some(ref sp) = session_mach_port {
+                    CGEventTapEnable(sp.as_concrete_TypeRef() as *const c_void, false);
+                }
+                drop(session_mach_port);
                 drop(mach_port);
                 drop(Box::from_raw(ctx_ptr));
             }
