@@ -1,0 +1,247 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::event::InputEvent;
+
+pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Error)]
+pub enum ProtoError {
+    #[error("invalid protocol magic")]
+    InvalidMagic,
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u16),
+    #[error("serialization failed: {0}")]
+    Codec(#[from] bincode::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OsKind {
+    MacOS,
+    Windows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+/// Logical desktop coordinates reported by the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Real physical monitor dimensions in millimeters (from EDID / OS display API).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalSizeMm {
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
+/// Complete physical and logical description of a single monitor on a host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayDescriptor {
+    pub display_id: String,
+    pub name: String,
+    pub primary: bool,
+    pub logical_rect: LogicalRect,
+    pub dpi_scale: f32,
+    pub physical_mm: PhysicalSizeMm,
+}
+
+/// Coalesced batch of input events transmitted over UDP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputDatagram {
+    pub seq: u64,
+    pub events: Vec<InputEvent>,
+}
+
+impl InputDatagram {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(bincode::serialize(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(bincode::deserialize(bytes)?)
+    }
+}
+
+/// Reliable control and bulk frames transmitted over TCP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ControlFrame {
+    Hello {
+        version: u16,
+        host_id: String,
+        host_name: String,
+        os: OsKind,
+        displays: Vec<DisplayDescriptor>,
+    },
+    Enter {
+        target_display_id: String,
+        x: i32,
+        y: i32,
+    },
+    Leave {
+        source_display_id: String,
+        edge: Edge,
+        offset_mm: f32,
+    },
+    ForegroundAppChanged {
+        app_id: String,
+    },
+    ReleaseAllKeys,
+    ClipboardText(String),
+    Ping(u64),
+    Pong(u64),
+}
+
+impl ControlFrame {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&PROTOCOL_MAGIC);
+        buf.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        bincode::serialize_into(&mut buf, self)?;
+        Ok(buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < 6 || bytes[0..4] != PROTOCOL_MAGIC {
+            return Err(ProtoError::InvalidMagic);
+        }
+        let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if version != PROTOCOL_VERSION {
+            return Err(ProtoError::UnsupportedVersion(version));
+        }
+        Ok(bincode::deserialize(&bytes[6..])?)
+    }
+}
+
+/// 64-packet sliding replay window for UDP sequence validation.
+///
+/// Tolerates minor Wi-Fi packet reordering while rejecting duplicates and stale replays.
+#[derive(Debug, Default, Clone)]
+pub struct ReplayWindow {
+    highest_seq: u64,
+    initialized: bool,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `seq` is fresh and accepted, or `false` if replayed/too old.
+    pub fn check_and_accept(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest_seq = seq;
+            return true;
+        }
+
+        let delta = self.highest_seq - seq;
+        if delta >= 64 {
+            return false;
+        }
+
+        let mask = 1u64 << delta;
+        if (self.bitmap & mask) != 0 {
+            return false;
+        }
+        self.bitmap |= mask;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{MouseButton, ScrollDelta, ScrollSource};
+    use crate::key::{KeyCode, KeyState, PhysicalKey};
+
+    #[test]
+    fn roundtrip_input_datagram() {
+        let datagram = InputDatagram {
+            seq: 42,
+            events: vec![
+                InputEvent::MouseMoveRel { dx: 12.5, dy: -4.0 },
+                InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    state: KeyState::Pressed,
+                },
+                InputEvent::Scroll {
+                    source: ScrollSource::Trackpad,
+                    delta: ScrollDelta::Pixel { dx: 0.0, dy: -18.5 },
+                },
+                InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyC),
+                    state: KeyState::Pressed,
+                },
+            ],
+        };
+
+        let encoded = datagram.encode().unwrap();
+        let decoded = InputDatagram::decode(&encoded).unwrap();
+        assert_eq!(datagram, decoded);
+    }
+
+    #[test]
+    fn roundtrip_control_frame_and_rejects_bad_magic() {
+        let frame = ControlFrame::ForegroundAppChanged {
+            app_id: "WindowsTerminal.exe".into(),
+        };
+        let encoded = frame.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
+
+        let mut bad = encoded.clone();
+        bad[0] = b'X';
+        assert!(matches!(
+            ControlFrame::decode(&bad),
+            Err(ProtoError::InvalidMagic)
+        ));
+    }
+
+    #[test]
+    fn replay_window_handles_reordering_and_blocks_duplicates() {
+        let mut win = ReplayWindow::new();
+        assert!(win.check_and_accept(10));
+        assert!(win.check_and_accept(12)); // packet 11 delayed
+        assert!(win.check_and_accept(11)); // delayed packet accepted
+        assert!(!win.check_and_accept(11)); // duplicate rejected
+        assert!(!win.check_and_accept(12)); // duplicate rejected
+        assert!(win.check_and_accept(100)); // jump forward
+        assert!(!win.check_and_accept(30)); // outside 64-slot window
+        assert!(win.check_and_accept(99)); // inside window
+    }
+}

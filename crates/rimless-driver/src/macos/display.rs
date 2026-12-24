@@ -1,0 +1,96 @@
+use core_graphics::display::{CGDirectDisplayID, CGDisplay};
+use rimless_proto::{DisplayDescriptor, LogicalRect, PhysicalSizeMm};
+
+use crate::{DriverError, Result};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CGSizeFfi {
+    width: f64,
+    height: f64,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGDisplayScreenSize(display: CGDirectDisplayID) -> CGSizeFfi;
+    fn CGGetOnlineDisplayList(
+        max_displays: u32,
+        online_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
+}
+
+fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
+    let mut ids = vec![0u32; 32];
+    let mut count: u32 = 0;
+    let err = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err != 0 {
+        return Err(DriverError::Platform(format!(
+            "CGGetOnlineDisplayList failed: {err}"
+        )));
+    }
+    ids.truncate(count as usize);
+    Ok(ids)
+}
+
+/// Enumerates all active macOS displays including EDID physical dimensions (mm)
+/// and exact Retina DPI scaling factors.
+pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
+    let mut ids = CGDisplay::active_displays()
+        .map_err(|code| DriverError::Platform(format!("CGGetActiveDisplayList failed: {code}")))?;
+    if ids.is_empty() {
+        ids = online_displays()?;
+    }
+
+    let mut out = Vec::with_capacity(ids.len());
+    for (idx, id) in ids.into_iter().enumerate() {
+        let disp = CGDisplay::new(id);
+        let bounds = disp.bounds();
+        let logical_w = bounds.size.width.round().max(1.0) as u32;
+        let logical_h = bounds.size.height.round().max(1.0) as u32;
+
+        let dpi_scale = disp
+            .display_mode()
+            .map(|mode| {
+                let pw = mode.pixel_width() as f32;
+                let lw = mode.width().max(1) as f32;
+                (pw / lw).max(1.0)
+            })
+            .unwrap_or(1.0);
+
+        let raw_mm = unsafe { CGDisplayScreenSize(id) };
+        let (width_mm, height_mm) = if raw_mm.width > 10.0 && raw_mm.height > 10.0 {
+            (raw_mm.width as f32, raw_mm.height as f32)
+        } else {
+            // Fallback estimate at 96 logical PPI if EDID is missing (e.g. virtual display).
+            (
+                logical_w as f32 * 25.4 / 96.0,
+                logical_h as f32 * 25.4 / 96.0,
+            )
+        };
+
+        let primary = disp.is_main();
+        out.push(DisplayDescriptor {
+            display_id: format!("cg-{id}"),
+            name: if primary {
+                format!("Display {} (Main)", idx + 1)
+            } else {
+                format!("Display {}", idx + 1)
+            },
+            primary,
+            logical_rect: LogicalRect {
+                x: bounds.origin.x.round() as i32,
+                y: bounds.origin.y.round() as i32,
+                width: logical_w,
+                height: logical_h,
+            },
+            dpi_scale,
+            physical_mm: PhysicalSizeMm {
+                width_mm,
+                height_mm,
+            },
+        });
+    }
+
+    Ok(out)
+}
