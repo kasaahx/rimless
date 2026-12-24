@@ -1,0 +1,28 @@
+# Rimless Agent Guidelines
+
+## Mandatory Checks Before Finishing or Committing
+
+Whenever you modify Rust code in this workspace, always run the full CI check suite before finishing or committing:
+
+```bash
+cargo fmt --all
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+- Never commit or push unformatted Rust code (`cargo fmt --all -- --check` is enforced in CI and `.githooks`).
+- If working on a fresh clone, enable the repo git hooks with:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+## Workspace Notes
+
+- Root Cargo workspace crates live under `crates/` (`rimless-proto`, `rimless-topology`, `rimless-pipeline`, `rimless-net`, `rimless-driver`, `rimless-daemon`).
+- `apps/desktop/src-tauri` is excluded from the root Cargo workspace; changes there must be verified separately inside `apps/desktop/`.
+- Follow the architectural boundaries and commit conventions documented in `CONTRIBUTING.md`:
+  - Keep `rimless-proto`, `rimless-topology`, and `rimless-pipeline` OS-free.
+  - Keep OS hook callbacks (`CGEventTap`, `WH_KEYBOARD_LL`, `WH_MOUSE_LL`) non-blocking.
+  - Use Conventional Commits (`feat(...)`, `fix(...)`, `style(...)`, `chore(...)`, etc.).

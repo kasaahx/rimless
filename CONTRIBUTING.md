@@ -15,6 +15,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Enable the repository git hooks to run these checks automatically before commit and push:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Commit Convention
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/):
