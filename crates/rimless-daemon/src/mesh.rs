@@ -60,19 +60,23 @@ pub struct HubOptions {
 enum PeerInbound {
     TcpFrame {
         host_id: String,
+        conn_gen: u64,
         frame: ControlFrame,
     },
     UdpDatagram {
         host_id: String,
+        conn_gen: u64,
         dgram: InputDatagram,
     },
     Disconnected {
         host_id: String,
+        conn_gen: u64,
         reason: String,
     },
 }
 
 struct ActivePeer {
+    conn_gen: u64,
     remote_info: PeerInfo,
     sas_code: String,
     transport: TransportKind,
@@ -217,12 +221,12 @@ pub async fn spawn_symmetric_mesh_workers(
                     if peer.host_id == info.host_id {
                         continue;
                     }
-                    // On macOS, prefer AWDL for macOS peers when AWDL is enabled (handles separate Wi-Fi);
-                    // still dial over LAN IP for Windows peers or when AWDL is disabled.
+                    // On macOS, give AWDL a 3s head-start for macOS peers, then fall back to LAN IP
+                    // automatically (e.g. wired Ethernet Mac Studio without Wi-Fi/AWDL).
                     #[cfg(target_os = "macos")]
-                    if enable_awdl && peer.os == rimless_proto::OsKind::MacOS {
-                        continue;
-                    }
+                    let prefer_awdl_delay = enable_awdl && peer.os == rimless_proto::OsKind::MacOS;
+                    #[cfg(not(target_os = "macos"))]
+                    let prefer_awdl_delay = false;
                     if conn_ids.lock().await.contains(&peer.host_id) {
                         continue;
                     }
@@ -240,10 +244,14 @@ pub async fn spawn_symmetric_mesh_workers(
                     let conn_ids2 = Arc::clone(&conn_ids);
                     let dials2 = Arc::clone(&dials);
                     tokio::spawn(async move {
-                        // Primary dialer connects immediately; secondary waits 2.5s and only dials
-                        // as a fallback if still unconnected (solves one-sided OS firewalls!).
-                        if !primary_dialer {
-                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                        let delay_ms = match (prefer_awdl_delay, primary_dialer) {
+                            (true, true) => 3_000,
+                            (true, false) => 5_500,
+                            (false, true) => 0,
+                            (false, false) => 2_500,
+                        };
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             if conn_ids2.lock().await.contains(&pid) {
                                 dials2.lock().await.remove(&pid);
                                 return;
@@ -370,7 +378,7 @@ pub async fn spawn_symmetric_mesh_workers(
     #[cfg(not(target_os = "macos"))]
     let _ = enable_awdl;
 
-    // 3. Optional static direct IP peer dialer (for routed VLANs / non-multicast links)
+    // 3. Optional static direct IP peer dialer (for routed VLANs / Tailscale / non-multicast links)
     if !direct_addrs.is_empty() {
         let tx = session_tx.clone();
         let info = local_info;
@@ -378,15 +386,26 @@ pub async fn spawn_symmetric_mesh_workers(
         let auth_c = auth;
         let conn_ids = Arc::clone(&connected_ids);
         workers.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            let mut addr_to_host: HashMap<String, String> = HashMap::new();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let dial_cfg = TcpControlConfig {
+                handshake_timeout: Duration::from_secs(4),
+                ..Default::default()
+            };
             loop {
                 ticker.tick().await;
                 for addr in &direct_addrs {
+                    if let Some(known_host) = addr_to_host.get(addr) {
+                        if conn_ids.lock().await.contains(known_host) {
+                            continue;
+                        }
+                    }
                     if let Ok(sess) =
-                        connect_peer(addr, &kp, &auth_c, &TcpControlConfig::default(), info.clone())
-                            .await
+                        connect_peer(addr, &kp, &auth_c, &dial_cfg, info.clone()).await
                     {
-                        if !conn_ids.lock().await.contains(&sess.remote_info.host_id) {
+                        let remote_id = sess.remote_info.host_id.clone();
+                        addr_to_host.insert(addr.clone(), remote_id.clone());
+                        if !conn_ids.lock().await.contains(&remote_id) {
                             let _ = tx.send(sess).await;
                         }
                     }
@@ -523,6 +542,7 @@ pub async fn run_peer_hub(
     );
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
+    let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
     let hb_notify = Arc::new(Notify::new());
 
@@ -685,7 +705,9 @@ pub async fn run_peer_hub(
                     TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
                 };
 
+                next_conn_gen = next_conn_gen.wrapping_add(1);
                 let active_peer = spawn_peer_io(
+                    next_conn_gen,
                     session,
                     peer_dir,
                     watchdog_ms,
@@ -926,7 +948,11 @@ pub async fn run_peer_hub(
                 };
                 let now = monotonic_now_ms();
                 match msg {
-                    PeerInbound::TcpFrame { host_id, frame } => match frame {
+                    PeerInbound::TcpFrame { host_id, conn_gen, frame } => {
+                        if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
+                            continue;
+                        }
+                        match frame {
                         ControlFrame::Ping(ts) => {
                             if engine.active_target_host_id() == Some(host_id.as_str()) {
                                 safety.refresh_health();
@@ -995,8 +1021,12 @@ pub async fn run_peer_hub(
                             )
                             .await;
                         }
-                    },
-                    PeerInbound::UdpDatagram { host_id, dgram } => {
+                        }
+                    }
+                    PeerInbound::UdpDatagram { host_id, conn_gen, dgram } => {
+                        if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
+                            continue;
+                        }
                         let dgram_seq = dgram.seq;
                         for ev in dgram.events {
                             if let InputEvent::TrackpadGesture(TrackpadGesture::DockSwipeProgress {
@@ -1045,7 +1075,10 @@ pub async fn run_peer_hub(
                             }
                         }
                     }
-                    PeerInbound::Disconnected { host_id, reason } => {
+                    PeerInbound::Disconnected { host_id, conn_gen, reason } => {
+                        if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
+                            continue;
+                        }
                         if let Some(mut old) = peers.remove(&host_id) {
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&host_id);
@@ -1103,7 +1136,9 @@ pub async fn run_peer_hub(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_peer_io(
+    conn_gen: u64,
     session: PeerSession,
     direction: PeerDirection,
     watchdog_ms: u64,
@@ -1146,6 +1181,7 @@ fn spawn_peer_io(
                     if tcp_in_tx
                         .send(PeerInbound::TcpFrame {
                             host_id: hid_tcp.clone(),
+                            conn_gen,
                             frame,
                         })
                         .await
@@ -1158,6 +1194,7 @@ fn spawn_peer_io(
                     let _ = tcp_in_tx
                         .send(PeerInbound::Disconnected {
                             host_id: hid_tcp,
+                            conn_gen,
                             reason: "clean EOF".into(),
                         })
                         .await;
@@ -1167,6 +1204,7 @@ fn spawn_peer_io(
                     let _ = tcp_in_tx
                         .send(PeerInbound::Disconnected {
                             host_id: hid_tcp,
+                            conn_gen,
                             reason: err.to_string(),
                         })
                         .await;
@@ -1190,6 +1228,7 @@ fn spawn_peer_io(
             if udp_in_tx
                 .send(PeerInbound::UdpDatagram {
                     host_id: hid_udp.clone(),
+                    conn_gen,
                     dgram,
                 })
                 .await
@@ -1234,6 +1273,7 @@ fn spawn_peer_io(
     });
 
     ActivePeer {
+        conn_gen,
         remote_info,
         sas_code,
         transport,
