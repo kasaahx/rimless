@@ -16,7 +16,7 @@ use rimless_proto::{ControlFrame, Edge, InputEvent};
 use rimless_topology::{CanvasPointMm, DisplayGraph, SeamAlign};
 use tokio::sync::{mpsc, Mutex, Notify};
 
-use crate::config::{DaemonConfig, PeerDirection, SafetyConfig};
+use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
 use crate::kvm::{KvmAction, KvmEngine};
 
 /// Reason a live peer session ended.
@@ -35,6 +35,7 @@ pub struct PeerRuntimeOptions {
     pub remote_side: Edge,
     pub remote_align: SeamAlign,
     pub direction: PeerDirection,
+    pub gesture_mode: GestureMode,
     pub safety: SafetyConfig,
     pub auto_release_secs: u64,
     pub key_rules: KeyRuleConfig,
@@ -126,7 +127,12 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
 
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
-    let safety = CaptureSafety::new(Arc::clone(&swallowing));
+    let (raw_gesture_sync_tx, raw_gesture_sync_rx) = crossbeam_channel::bounded::<Vec<u8>>(128);
+    let safety = if opts.gesture_mode == GestureMode::Native {
+        CaptureSafety::new(Arc::clone(&swallowing)).with_raw_gesture_channel(raw_gesture_sync_tx)
+    } else {
+        CaptureSafety::new(Arc::clone(&swallowing))
+    };
     if let Some(primary) = session
         .local_info
         .displays
@@ -175,8 +181,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
                     String::new()
                 };
                 println!(
-                    "KVM active: direction={:?}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
-                    opts.direction, opts.remote_side, watchdog_ms, auto_rel_msg
+                    "KVM active: direction={:?}, gestures={:?}, remote_side={:?}, watchdog={}ms, emergency_escape=Ctrl+Option+Esc or 3x Esc{}",
+                    opts.direction, opts.gesture_mode, opts.remote_side, watchdog_ms, auto_rel_msg
                 );
             }
             Err(err) => {
@@ -195,6 +201,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         session.local_info.os,
         session.remote_info.os,
         opts.direction,
+        opts.gesture_mode,
         graph,
         opts.safety.shake_to_recall,
         opts.key_rules.clone(),
@@ -204,6 +211,21 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
 
     let (tx_frames, mut rx_frames) = mpsc::channel::<ControlFrame>(256);
     let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
+
+    // Forward captured raw macOS gesture frames (`CGEventCreateData`) to TCP control writer
+    // when native gesture passthrough is enabled.
+    if opts.enable_kvm && opts.gesture_mode == GestureMode::Native {
+        let g_tx = tx_frames.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Ok(bytes) = raw_gesture_sync_rx.recv() {
+                if g_tx.blocking_send(ControlFrame::MacOsRawGesture(bytes)).is_err() {
+                    break;
+                }
+            }
+        });
+    } else {
+        drop(raw_gesture_sync_rx);
+    }
 
     let mut tcp_writer = session.tcp_writer;
     let mut tcp_reader = session.tcp_reader;
@@ -624,6 +646,13 @@ async fn execute_actions(
                 if let Some(inj) = injector.as_mut() {
                     if let Err(err) = inj.inject(ev) {
                         tracing::debug!(%err, "failed to inject remote input event");
+                    }
+                }
+            }
+            KvmAction::InjectRawMacOsGesture(bytes) => {
+                if let Some(inj) = injector.as_mut() {
+                    if let Err(err) = inj.inject_macos_raw_gesture(&bytes) {
+                        tracing::debug!(%err, "failed to inject raw macOS gesture");
                     }
                 }
             }

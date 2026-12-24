@@ -112,8 +112,10 @@ impl InputCoalescer {
 
         let is_discrete = matches!(
             event,
-            InputEvent::Key { .. } | InputEvent::MouseButton { .. }
-        );
+            InputEvent::Key { .. }
+                | InputEvent::MouseButton { .. }
+                | InputEvent::TrackpadGesture(_)
+        ) || is_scroll_phase_boundary(&event);
         if is_discrete && self.config.flush_on_discrete {
             if let Some(batch) = self.flush() {
                 ready_batches.push(batch);
@@ -197,8 +199,49 @@ impl InputCoalescer {
                 self.stats.scrolls_coalesced += 1;
                 true
             }
+            (
+                InputEvent::ScrollPhased {
+                    source: lsrc,
+                    delta: ScrollDelta::Pixel { dx: ldx, dy: ldy },
+                    scroll_phase: lsp,
+                    momentum_phase: lmp,
+                },
+                InputEvent::ScrollPhased {
+                    source,
+                    delta: ScrollDelta::Pixel { dx, dy },
+                    scroll_phase: sp,
+                    momentum_phase: mp,
+                },
+            ) if *lsrc == source
+                && *lsp == sp
+                && *lmp == mp
+                && !is_scroll_phase_boundary_vals(sp, mp) =>
+            {
+                *ldx += dx;
+                *ldy += dy;
+                self.stats.scrolls_coalesced += 1;
+                true
+            }
             _ => false,
         }
+    }
+}
+
+/// Returns `true` for macOS scroll phase start/end transitions (`Began=1`, `Ended=4`,
+/// `Cancelled=8`, `MayBegin=128`, or momentum `Begin=1` / `End=3`), which must be delivered
+/// immediately and never elided even when `dx == 0 && dy == 0`.
+fn is_scroll_phase_boundary_vals(scroll_phase: u32, momentum_phase: u32) -> bool {
+    matches!(scroll_phase, 1 | 4 | 8 | 128) || matches!(momentum_phase, 1 | 3)
+}
+
+fn is_scroll_phase_boundary(event: &InputEvent) -> bool {
+    match *event {
+        InputEvent::ScrollPhased {
+            scroll_phase,
+            momentum_phase,
+            ..
+        } => is_scroll_phase_boundary_vals(scroll_phase, momentum_phase),
+        _ => false,
     }
 }
 
@@ -209,6 +252,16 @@ fn is_zero_continuous_delta(event: &InputEvent) -> bool {
             delta: ScrollDelta::Line { dx, dy } | ScrollDelta::Pixel { dx, dy },
             ..
         } => *dx == 0.0 && *dy == 0.0,
+        InputEvent::ScrollPhased {
+            delta: ScrollDelta::Line { dx, dy } | ScrollDelta::Pixel { dx, dy },
+            scroll_phase,
+            momentum_phase,
+            ..
+        } => {
+            *dx == 0.0
+                && *dy == 0.0
+                && !is_scroll_phase_boundary_vals(*scroll_phase, *momentum_phase)
+        }
         _ => false,
     }
 }
@@ -219,7 +272,9 @@ fn estimate_event_bytes(event: &InputEvent) -> usize {
         InputEvent::MouseMoveRel { .. } | InputEvent::MouseMoveAbs { .. } => 12,
         InputEvent::MouseButton { .. } => 12,
         InputEvent::Scroll { .. } => 20,
+        InputEvent::ScrollPhased { .. } => 28,
         InputEvent::Key { .. } => 16,
+        InputEvent::TrackpadGesture(_) => 16,
     }
 }
 
@@ -334,5 +389,22 @@ mod tests {
         coalescer.push(InputEvent::MouseMoveRel { dx: 2.0, dy: -3.0 }, &mut ready);
         coalescer.push(InputEvent::MouseMoveRel { dx: -2.0, dy: 3.0 }, &mut ready);
         assert!(coalescer.flush().is_none());
+    }
+
+    #[test]
+    fn preserves_zero_delta_scroll_phase_boundaries_for_inertia_and_browser_nav() {
+        let mut coalescer = InputCoalescer::new(CoalesceConfig::default());
+        let mut ready = Vec::new();
+
+        // Zero-delta `Ended` (4) phase must flush immediately and never be elided.
+        let ended = InputEvent::ScrollPhased {
+            source: ScrollSource::Trackpad,
+            delta: ScrollDelta::Pixel { dx: 0.0, dy: 0.0 },
+            scroll_phase: 4,
+            momentum_phase: 0,
+        };
+        coalescer.push(ended, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0], vec![ended]);
     }
 }

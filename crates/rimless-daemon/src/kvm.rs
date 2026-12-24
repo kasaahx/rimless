@@ -5,7 +5,7 @@ use rimless_pipeline::{
 use rimless_proto::{ControlFrame, Edge, InputEvent, OsKind, ScrollDelta};
 use rimless_topology::{DisplayGraph, ShakeConfig, ShakeDetector, StuckKeyGuard};
 
-use crate::config::PeerDirection;
+use crate::config::{GestureMode, PeerDirection};
 
 /// Cooldown after a screen transition before edge crossing or local reclaim may re-trigger.
 const CROSSING_COOLDOWN_MS: u64 = 250;
@@ -48,6 +48,7 @@ pub enum KvmAction {
     SendControl(ControlFrame),
     SendUdpInput(InputEvent),
     InjectLocalInput(InputEvent),
+    InjectRawMacOsGesture(Vec<u8>),
 }
 
 /// Pure, deterministic bidirectional KVM routing engine combining display topology,
@@ -56,6 +57,7 @@ pub struct KvmEngine {
     local_host_id: String,
     remote_host_id: String,
     direction: PeerDirection,
+    gesture_mode: GestureMode,
     graph: DisplayGraph,
     state: ControlState,
     next_epoch: u64,
@@ -78,6 +80,7 @@ impl KvmEngine {
         local_os: OsKind,
         remote_os: OsKind,
         direction: PeerDirection,
+        gesture_mode: GestureMode,
         graph: DisplayGraph,
         shake_enabled: bool,
         key_rules: KeyRuleConfig,
@@ -92,6 +95,7 @@ impl KvmEngine {
             local_host_id,
             remote_host_id,
             direction,
+            gesture_mode,
             graph,
             state: ControlState::Local,
             next_epoch: 1,
@@ -187,6 +191,9 @@ impl KvmEngine {
                 }
 
                 let outbound = match captured.event {
+                    InputEvent::TrackpadGesture(_) if self.gesture_mode != GestureMode::Shortcut => {
+                        return actions;
+                    }
                     InputEvent::Key { key, state } => {
                         let translated = self.key_engine.translate(key, state);
                         InputEvent::Key {
@@ -215,7 +222,9 @@ impl KvmEngine {
                     }
                     InputEvent::Key { .. }
                     | InputEvent::MouseButton { .. }
-                    | InputEvent::Scroll { .. } => true,
+                    | InputEvent::Scroll { .. }
+                    | InputEvent::ScrollPhased { .. }
+                    | InputEvent::TrackpadGesture(_) => true,
                     InputEvent::MouseMoveAbs { .. } => false,
                 };
                 if meaningful_motion {
@@ -323,6 +332,12 @@ impl KvmEngine {
             ControlFrame::ForegroundAppChanged { app_id } => {
                 self.key_engine.set_foreground_app(Some(app_id));
             }
+            ControlFrame::MacOsRawGesture(bytes)
+                if matches!(self.state, ControlState::Receiving { .. })
+                    && self.gesture_mode == GestureMode::Native =>
+            {
+                actions.push(KvmAction::InjectRawMacOsGesture(bytes));
+            }
             _ => {}
         }
         actions
@@ -366,6 +381,51 @@ impl KvmEngine {
                             dx: dx as f32 / 120.0,
                             dy: dy as f32 / 120.0,
                         },
+                    },
+                    None => return actions,
+                }
+            }
+            InputEvent::ScrollPhased {
+                source,
+                delta,
+                scroll_phase,
+                momentum_phase,
+            } => {
+                let is_boundary =
+                    matches!(scroll_phase, 1 | 4 | 8 | 128) || matches!(momentum_phase, 1 | 3);
+                match self.scroll_pipeline.process(source, delta) {
+                    Some(TargetScrollOutput::MacOSScroll {
+                        continuous_pixels,
+                        dx,
+                        dy,
+                    }) => InputEvent::ScrollPhased {
+                        source,
+                        delta: if continuous_pixels {
+                            ScrollDelta::Pixel {
+                                dx: dx as f32,
+                                dy: dy as f32,
+                            }
+                        } else {
+                            ScrollDelta::Line {
+                                dx: dx as f32,
+                                dy: dy as f32,
+                            }
+                        },
+                        scroll_phase,
+                        momentum_phase,
+                    },
+                    Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => InputEvent::Scroll {
+                        source,
+                        delta: ScrollDelta::Line {
+                            dx: dx as f32 / 120.0,
+                            dy: dy as f32 / 120.0,
+                        },
+                    },
+                    None if is_boundary => InputEvent::ScrollPhased {
+                        source,
+                        delta: ScrollDelta::Pixel { dx: 0.0, dy: 0.0 },
+                        scroll_phase,
+                        momentum_phase,
                     },
                     None => return actions,
                 }
@@ -545,6 +605,7 @@ mod tests {
             OsKind::MacOS,
             OsKind::MacOS,
             dir,
+            GestureMode::Native,
             graph,
             true,
             KeyRuleConfig::default(),

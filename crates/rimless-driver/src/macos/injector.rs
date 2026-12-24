@@ -8,10 +8,13 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use rimless_proto::{
     InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey, ScrollDelta,
-    RIMLESS_MAGIC_TAG,
+    SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor};
+use crate::macos::gesture::{
+    CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+};
 use crate::macos::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
 
@@ -218,18 +221,18 @@ impl MacInjector {
                 Self::tag_and_post(cg);
             }
             InputEvent::Scroll { delta, .. } => {
-                let (unit, dx, dy) = match delta {
-                    ScrollDelta::Pixel { dx, dy } => {
-                        (ScrollEventUnit::PIXEL, dx.round() as i32, dy.round() as i32)
-                    }
-                    ScrollDelta::Line { dx, dy } => {
-                        (ScrollEventUnit::LINE, dx.round() as i32, dy.round() as i32)
-                    }
-                };
-                let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, dx, 0)
-                    .map_err(|_| DriverError::Platform("new_scroll_event failed".into()))?;
-                cg.set_flags(self.current_flags());
-                Self::tag_and_post(cg);
+                self.inject_scroll(delta, 0, 0)?;
+            }
+            InputEvent::ScrollPhased {
+                delta,
+                scroll_phase,
+                momentum_phase,
+                ..
+            } => {
+                self.inject_scroll(delta, scroll_phase, momentum_phase)?;
+            }
+            InputEvent::TrackpadGesture(gesture) => {
+                self.inject_semantic_gesture(gesture)?;
             }
             InputEvent::Key { key, state } => {
                 let Some(scancode) = physical_key_to_scancode(key) else {
@@ -257,6 +260,61 @@ impl MacInjector {
                 cg.set_flags(self.current_flags());
                 Self::tag_and_post(cg);
             }
+        }
+        Ok(())
+    }
+
+    fn inject_scroll(
+        &self,
+        delta: ScrollDelta,
+        scroll_phase: u32,
+        momentum_phase: u32,
+    ) -> Result<()> {
+        let (unit, dx, dy) = match delta {
+            ScrollDelta::Pixel { dx, dy } => {
+                (ScrollEventUnit::PIXEL, dx.round() as i32, dy.round() as i32)
+            }
+            ScrollDelta::Line { dx, dy } => {
+                (ScrollEventUnit::LINE, dx.round() as i32, dy.round() as i32)
+            }
+        };
+        let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, dx, 0)
+            .map_err(|_| DriverError::Platform("new_scroll_event failed".into()))?;
+        cg.set_flags(self.current_flags());
+        if scroll_phase != 0 {
+            cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE, scroll_phase as i64);
+        }
+        if momentum_phase != 0 {
+            cg.set_integer_value_field(
+                CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+                momentum_phase as i64,
+            );
+        }
+        Self::tag_and_post(cg);
+        Ok(())
+    }
+
+    fn inject_semantic_gesture(&mut self, gesture: TrackpadGesture) -> Result<()> {
+        let arrow = match gesture {
+            TrackpadGesture::DockSwipe { direction } => match direction {
+                // Natural macOS swipe: dragging left reveals the Space on the right (`Ctrl+Right`).
+                SwipeDirection::Left => KeyCode::ArrowRight,
+                SwipeDirection::Right => KeyCode::ArrowLeft,
+                SwipeDirection::Up => KeyCode::ArrowUp,
+                SwipeDirection::Down => KeyCode::ArrowDown,
+            },
+            TrackpadGesture::Magnify { .. } | TrackpadGesture::SmartMagnify => return Ok(()),
+        };
+
+        let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(arrow)) else {
+            return Ok(());
+        };
+        let flags = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagSecondaryFn;
+        for pressed in [true, false] {
+            let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
+                .map_err(|_| DriverError::Platform("new_keyboard_event(gesture) failed".into()))?;
+            cg.set_flags(flags);
+            Self::tag_and_post(cg);
         }
         Ok(())
     }

@@ -8,6 +8,20 @@ use rimless_proto::Edge;
 use rimless_topology::{CanvasPointMm, SeamAlign};
 use serde::{Deserialize, Serialize};
 
+/// Trackpad multi-finger gesture forwarding mode on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GestureMode {
+    /// Forward raw serialized macOS `NSEventTypeGesture (29)` frames (`CGEventCreateData`),
+    /// enabling native Spaces / Mission Control / App Exposé / Pinch-to-Zoom passthrough.
+    #[default]
+    Native,
+    /// Convert detected 3/4-finger DockSwipes into reliable macOS `Ctrl + Arrow` shortcuts.
+    Shortcut,
+    /// Swallow local gestures while remote-controlling without forwarding them.
+    Off,
+}
+
 /// Control direction policy for a peer link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,6 +173,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub direction: PeerDirection,
     #[serde(default)]
+    pub gesture_mode: GestureMode,
+    #[serde(default)]
     pub transport: TransportPolicy,
     #[serde(default)]
     pub safety: SafetyConfig,
@@ -214,6 +230,7 @@ impl DaemonConfig {
             static_private_hex: encode_hex(kp.private_key()),
             static_public_hex: encode_hex(kp.public_key()),
             direction: PeerDirection::Bidirectional,
+            gesture_mode: GestureMode::Native,
             transport: TransportPolicy::default(),
             safety: SafetyConfig::default(),
             mouse_wheel_scroll: ScrollProfile::default(),

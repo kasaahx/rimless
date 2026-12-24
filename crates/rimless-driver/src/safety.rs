@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::Instant;
 
+use crossbeam_channel::Sender;
 use rimless_proto::{KeyCode, KeyState, PhysicalKey};
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -36,6 +37,9 @@ pub struct CaptureSafety {
     /// Monotonic ms timestamp of the most recent synthetic `warp_cursor` call so the OS hook
     /// resets its fallback `last_local_pt` and suppresses any synthetic warp-jump delta.
     pub last_warp_ms: Arc<AtomicU64>,
+    /// Optional bounded channel receiving serialized macOS `CGEventCreateData` frames for
+    /// `NSEventTypeGesture (29)` while swallowing is active.
+    pub raw_gesture_tx: Option<Sender<Vec<u8>>>,
 }
 
 impl CaptureSafety {
@@ -50,7 +54,13 @@ impl CaptureSafety {
             anchor_y: Arc::new(AtomicI32::new(0)),
             anchor_enabled: Arc::new(AtomicBool::new(false)),
             last_warp_ms: Arc::new(AtomicU64::new(0)),
+            raw_gesture_tx: None,
         }
+    }
+
+    pub fn with_raw_gesture_channel(mut self, tx: Sender<Vec<u8>>) -> Self {
+        self.raw_gesture_tx = Some(tx);
+        self
     }
 
     /// Records that Rimless just called `warp_cursor` so the hook ignores any warp-induced delta.

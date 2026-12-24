@@ -33,6 +33,26 @@ pub enum ScrollDelta {
     Pixel { dx: f32, dy: f32 },
 }
 
+/// Cardinal direction for multi-finger trackpad swipes.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub enum SwipeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Semantic multi-finger trackpad gesture forwarded when using shortcut-mapped gestures.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum TrackpadGesture {
+    /// Three/four-finger Mission Control / Spaces / App Exposé swipe.
+    DockSwipe { direction: SwipeDirection },
+    /// Two-finger pinch-to-zoom incremental magnification delta.
+    Magnify { delta: f32 },
+    /// Two-finger double-tap smart magnify.
+    SmartMagnify,
+}
+
 /// Core input events transferred over the low-latency UDP channel.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
@@ -52,8 +72,19 @@ pub enum InputEvent {
         source: ScrollSource,
         delta: ScrollDelta,
     },
+    /// Trackpad/continuous scroll carrying macOS `kCGScrollWheelEventScrollPhase` and
+    /// `kCGScrollWheelEventMomentumPhase` for native inertia, elastic bounce, and
+    /// two-finger browser back/forward navigation.
+    ScrollPhased {
+        source: ScrollSource,
+        delta: ScrollDelta,
+        scroll_phase: u32,
+        momentum_phase: u32,
+    },
     Key {
         key: PhysicalKey,
         state: KeyState,
     },
+    /// Semantic multi-finger trackpad gesture (e.g. 3-finger Spaces / Mission Control).
+    TrackpadGesture(TrackpadGesture),
 }

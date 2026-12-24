@@ -117,6 +117,9 @@ pub enum ControlFrame {
     },
     ReleaseAllKeys,
     ClipboardText(String),
+    /// Serialized macOS `CGEventCreateData` payload for native `NSEventTypeGesture (29)`
+    /// passthrough (3-finger Spaces / Mission Control / App Exposé / pinch-to-zoom).
+    MacOsRawGesture(Vec<u8>),
     Ping(u64),
     Pong(u64),
 }

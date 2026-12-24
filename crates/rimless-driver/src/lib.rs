@@ -135,6 +135,20 @@ impl InputInjector {
             Err(DriverError::UnsupportedPlatform)
         }
     }
+
+    /// Injects a serialized macOS `CGEventCreateData` gesture frame (`NSEventTypeGesture = 29`)
+    /// tagged with `RIMLESS_MAGIC_TAG` to prevent loopback.
+    pub fn inject_macos_raw_gesture(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            macos::gesture::post_serialized_cg_event(bytes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = bytes;
+            Ok(())
+        }
+    }
 }
 
 /// Enumerates all active physical displays with logical bounds, DPI scale, and physical mm size.

@@ -22,7 +22,7 @@ use rimless_proto::Edge;
 use rimless_topology::SeamAlign;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{DaemonConfig, PeerDirection, TransportPreference};
+use crate::config::{DaemonConfig, GestureMode, PeerDirection, TransportPreference};
 use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
 use crate::transport::TransportManager;
 
@@ -71,6 +71,26 @@ impl From<CliAlign> for SeamAlign {
             CliAlign::Center => SeamAlign::Center,
             CliAlign::Start => SeamAlign::Start,
             CliAlign::End => SeamAlign::End,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliGestureMode {
+    /// Forward raw macOS `NSEventTypeGesture (29)` frames (Spaces, Mission Control, Pinch).
+    Native,
+    /// Map 3/4-finger trackpad swipes to macOS `Ctrl + Arrow` shortcuts.
+    Shortcut,
+    /// Swallow local gestures while remote-controlling without forwarding them.
+    Off,
+}
+
+impl From<CliGestureMode> for GestureMode {
+    fn from(mode: CliGestureMode) -> Self {
+        match mode {
+            CliGestureMode::Native => GestureMode::Native,
+            CliGestureMode::Shortcut => GestureMode::Shortcut,
+            CliGestureMode::Off => GestureMode::Off,
         }
     }
 }
@@ -214,6 +234,9 @@ enum Commands {
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
+        /// Trackpad multi-finger gesture forwarding mode (`native`, `shortcut`, or `off`).
+        #[arg(long, value_enum)]
+        gesture_mode: Option<CliGestureMode>,
         /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
         #[arg(long, default_value_t = 0)]
         auto_release_secs: u64,
@@ -258,6 +281,9 @@ enum Commands {
         /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
+        /// Trackpad multi-finger gesture forwarding mode (`native`, `shortcut`, or `off`).
+        #[arg(long, value_enum)]
+        gesture_mode: Option<CliGestureMode>,
         /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
         #[arg(long, default_value_t = 0)]
         auto_release_secs: u64,
@@ -353,6 +379,7 @@ async fn main() {
             side,
             align,
             direction,
+            gesture_mode,
             auto_release_secs,
             no_kvm,
             clipboard_poll_ms,
@@ -371,6 +398,7 @@ async fn main() {
                 side.into(),
                 align.into(),
                 direction.map(Into::into),
+                gesture_mode.map(Into::into),
                 auto_release_secs,
                 !no_kvm,
                 !no_clipboard,
@@ -393,6 +421,7 @@ async fn main() {
             side,
             align,
             direction,
+            gesture_mode,
             auto_release_secs,
             no_kvm,
             clipboard_poll_ms,
@@ -410,6 +439,7 @@ async fn main() {
                 side.into(),
                 align.into(),
                 direction.map(Into::into),
+                gesture_mode.map(Into::into),
                 auto_release_secs,
                 !no_kvm,
                 !no_clipboard,
@@ -731,6 +761,7 @@ async fn run_serve(
     side: Edge,
     align: SeamAlign,
     direction_override: Option<PeerDirection>,
+    gesture_mode_override: Option<GestureMode>,
     auto_release_secs: u64,
     enable_kvm: bool,
     enable_clipboard: bool,
@@ -800,6 +831,7 @@ async fn run_serve(
             remote_side: side,
             remote_align: align,
             direction: peer_dir,
+            gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
             safety: cfg.safety.clone(),
             auto_release_secs,
             key_rules: cfg.key_rules.clone(),
@@ -828,6 +860,7 @@ async fn run_connect(
     side: Edge,
     align: SeamAlign,
     direction_override: Option<PeerDirection>,
+    gesture_mode_override: Option<GestureMode>,
     auto_release_secs: u64,
     enable_kvm: bool,
     enable_clipboard: bool,
@@ -902,6 +935,7 @@ async fn run_connect(
             remote_side: side,
             remote_align: align,
             direction: peer_dir,
+            gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
             safety: cfg.safety.clone(),
             auto_release_secs,
             key_rules: cfg.key_rules.clone(),

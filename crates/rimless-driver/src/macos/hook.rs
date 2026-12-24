@@ -20,17 +20,40 @@ use rimless_proto::{
 use tracing::{debug, warn};
 
 use crate::macos::cursor::{warp_cursor, CGPointFfi};
+use crate::macos::gesture::{
+    serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_GESTURE,
+    CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+};
 use crate::macos::keymap::{modifier_state_from_flags, scancode_to_physical_key};
 use crate::safety::{monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker};
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
 
 type RawCGEventRef = *mut c_void;
+/// Raw callback using `u32` for `ev_type` so undocumented CoreGraphics types like
+/// `NSEventTypeGesture (29)` never cause invalid Rust enum discriminants.
 type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: CGEventTapProxy,
-    ev_type: CGEventType,
+    ev_type: u32,
     event: RawCGEventRef,
     user_info: *mut c_void,
 ) -> RawCGEventRef;
+
+const EV_LEFT_MOUSE_DOWN: u32 = CGEventType::LeftMouseDown as u32;
+const EV_LEFT_MOUSE_UP: u32 = CGEventType::LeftMouseUp as u32;
+const EV_RIGHT_MOUSE_DOWN: u32 = CGEventType::RightMouseDown as u32;
+const EV_RIGHT_MOUSE_UP: u32 = CGEventType::RightMouseUp as u32;
+const EV_MOUSE_MOVED: u32 = CGEventType::MouseMoved as u32;
+const EV_LEFT_MOUSE_DRAGGED: u32 = CGEventType::LeftMouseDragged as u32;
+const EV_RIGHT_MOUSE_DRAGGED: u32 = CGEventType::RightMouseDragged as u32;
+const EV_KEY_DOWN: u32 = CGEventType::KeyDown as u32;
+const EV_KEY_UP: u32 = CGEventType::KeyUp as u32;
+const EV_FLAGS_CHANGED: u32 = CGEventType::FlagsChanged as u32;
+const EV_SCROLL_WHEEL: u32 = CGEventType::ScrollWheel as u32;
+const EV_OTHER_MOUSE_DOWN: u32 = CGEventType::OtherMouseDown as u32;
+const EV_OTHER_MOUSE_UP: u32 = CGEventType::OtherMouseUp as u32;
+const EV_OTHER_MOUSE_DRAGGED: u32 = CGEventType::OtherMouseDragged as u32;
+const EV_TAP_DISABLED_BY_TIMEOUT: u32 = CGEventType::TapDisabledByTimeout as u32;
+const EV_TAP_DISABLED_BY_USER_INPUT: u32 = CGEventType::TapDisabledByUserInput as u32;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -59,6 +82,7 @@ struct TapContext {
     safety: CaptureSafety,
     tap_port_ptr: Arc<AtomicUsize>,
     escape_tracker: Mutex<EmergencyEscapeTracker>,
+    swipe_detector: Mutex<DockSwipeDetector>,
     last_local_pt: Mutex<Option<(f64, f64)>>,
 }
 
@@ -72,7 +96,7 @@ unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
 }
 
 unsafe fn convert_event(
-    ev_type: CGEventType,
+    ev_type: u32,
     raw_event: RawCGEventRef,
     swallowing: bool,
     recently_warped: bool,
@@ -84,34 +108,32 @@ unsafe fn convert_event(
     let pointer_abs = Some((pt.x.floor() as i32, pt.y.floor() as i32));
 
     let event = match ev_type {
-        CGEventType::LeftMouseDown => InputEvent::MouseButton {
+        EV_LEFT_MOUSE_DOWN => InputEvent::MouseButton {
             button: MouseButton::Left,
             state: KeyState::Pressed,
         },
-        CGEventType::LeftMouseUp => InputEvent::MouseButton {
+        EV_LEFT_MOUSE_UP => InputEvent::MouseButton {
             button: MouseButton::Left,
             state: KeyState::Released,
         },
-        CGEventType::RightMouseDown => InputEvent::MouseButton {
+        EV_RIGHT_MOUSE_DOWN => InputEvent::MouseButton {
             button: MouseButton::Right,
             state: KeyState::Pressed,
         },
-        CGEventType::RightMouseUp => InputEvent::MouseButton {
+        EV_RIGHT_MOUSE_UP => InputEvent::MouseButton {
             button: MouseButton::Right,
             state: KeyState::Released,
         },
-        CGEventType::OtherMouseDown => InputEvent::MouseButton {
+        EV_OTHER_MOUSE_DOWN => InputEvent::MouseButton {
             button: other_mouse_button(raw_event),
             state: KeyState::Pressed,
         },
-        CGEventType::OtherMouseUp => InputEvent::MouseButton {
+        EV_OTHER_MOUSE_UP => InputEvent::MouseButton {
             button: other_mouse_button(raw_event),
             state: KeyState::Released,
         },
-        CGEventType::MouseMoved
-        | CGEventType::LeftMouseDragged
-        | CGEventType::RightMouseDragged
-        | CGEventType::OtherMouseDragged => {
+        EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED
+        | EV_OTHER_MOUSE_DRAGGED => {
             let mut dx =
                 CGEventGetIntegerValueField(raw_event, EventField::MOUSE_EVENT_DELTA_X) as f32;
             let mut dy =
@@ -143,11 +165,18 @@ unsafe fn convert_event(
             }
             InputEvent::MouseMoveRel { dx, dy }
         }
-        CGEventType::ScrollWheel => {
+        EV_SCROLL_WHEEL => {
             let is_continuous =
                 CGEventGetIntegerValueField(raw_event, EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
                     != 0;
-            if is_continuous {
+            let scroll_phase =
+                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE)
+                    .max(0) as u32;
+            let momentum_phase =
+                CGEventGetIntegerValueField(raw_event, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE)
+                    .max(0) as u32;
+
+            let (source, delta) = if is_continuous {
                 let dy = CGEventGetDoubleValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
@@ -156,10 +185,7 @@ unsafe fn convert_event(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
                 ) as f32;
-                InputEvent::Scroll {
-                    source: ScrollSource::Trackpad,
-                    delta: ScrollDelta::Pixel { dx, dy },
-                }
+                (ScrollSource::Trackpad, ScrollDelta::Pixel { dx, dy })
             } else {
                 let dy = CGEventGetIntegerValueField(
                     raw_event,
@@ -169,13 +195,21 @@ unsafe fn convert_event(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
                 ) as f32;
-                InputEvent::Scroll {
-                    source: ScrollSource::MouseWheel,
-                    delta: ScrollDelta::Line { dx, dy },
+                (ScrollSource::MouseWheel, ScrollDelta::Line { dx, dy })
+            };
+
+            if scroll_phase != 0 || momentum_phase != 0 {
+                InputEvent::ScrollPhased {
+                    source,
+                    delta,
+                    scroll_phase,
+                    momentum_phase,
                 }
+            } else {
+                InputEvent::Scroll { source, delta }
             }
         }
-        CGEventType::KeyDown => {
+        EV_KEY_DOWN => {
             let sc =
                 CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
             InputEvent::Key {
@@ -183,7 +217,7 @@ unsafe fn convert_event(
                 state: KeyState::Pressed,
             }
         }
-        CGEventType::KeyUp => {
+        EV_KEY_UP => {
             let sc =
                 CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
             InputEvent::Key {
@@ -191,7 +225,7 @@ unsafe fn convert_event(
                 state: KeyState::Released,
             }
         }
-        CGEventType::FlagsChanged => {
+        EV_FLAGS_CHANGED => {
             let sc =
                 CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
             let key = scancode_to_physical_key(sc);
@@ -206,14 +240,9 @@ unsafe fn convert_event(
 }
 
 /// Raw CoreGraphics event tap callback returning a true `NULL` pointer when suppressing events.
-///
-/// Unlike `core-graphics`'s `CGEventTap::new` wrapper (which cannot return `NULL` and only
-/// mutates the event type to `kCGEventNull`), returning `NULL` cleanly suppresses HID delivery
-/// for both external mice and built-in MacBook trackpads so the local cursor never moves in
-/// tandem with the remote cursor.
 unsafe extern "C" fn raw_event_tap_callback(
     _proxy: CGEventTapProxy,
-    ev_type: CGEventType,
+    ev_type: u32,
     raw_event: RawCGEventRef,
     user_info: *mut c_void,
 ) -> RawCGEventRef {
@@ -223,13 +252,10 @@ unsafe extern "C" fn raw_event_tap_callback(
     let ctx = &*(user_info as *const TapContext);
 
     // Auto-recover if macOS temporarily disabled the tap due to load.
-    if matches!(
-        ev_type,
-        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-    ) {
+    if ev_type == EV_TAP_DISABLED_BY_TIMEOUT || ev_type == EV_TAP_DISABLED_BY_USER_INPUT {
         let ptr = ctx.tap_port_ptr.load(Ordering::Acquire) as *const c_void;
         if !ptr.is_null() {
-            warn!("CGEventTap disabled by macOS ({ev_type:?}); re-enabling");
+            warn!(ev_type, "CGEventTap disabled by macOS; re-enabling");
             CGEventTapEnable(ptr, true);
         }
         return raw_event;
@@ -253,6 +279,31 @@ unsafe extern "C" fn raw_event_tap_callback(
     }
 
     let swallowing_now = ctx.safety.swallowing.load(Ordering::Acquire);
+
+    // Multi-touch trackpad gesture events (`NSEventTypeGesture = 29`):
+    // - While local, pass straight through untouched.
+    // - While swallowing, swallow locally (so Mission Control / Spaces never trigger on the
+    //   sending Mac) and forward both raw serialized bytes (native mode) and semantic swipes.
+    if ev_type == CG_EVENT_TYPE_GESTURE {
+        if !swallowing_now {
+            return raw_event;
+        }
+        if let Some(ref raw_tx) = ctx.safety.raw_gesture_tx {
+            if let Some(bytes) = serialize_cg_event(raw_event) {
+                let _ = raw_tx.try_send(bytes);
+            }
+        }
+        if let Ok(mut det) = ctx.swipe_detector.lock() {
+            if let Some(gesture) = det.on_cg_gesture(raw_event) {
+                let _ = ctx.tx.try_send(CapturedEvent {
+                    event: InputEvent::TrackpadGesture(gesture),
+                    pointer_abs: None,
+                });
+            }
+        }
+        return std::ptr::null_mut();
+    }
+
     let recently_warped = ctx.safety.recently_warped(now_ms, 40);
 
     if let Some(captured) = convert_event(
@@ -272,7 +323,6 @@ unsafe extern "C" fn raw_event_tap_callback(
             if triggered {
                 warn!("Emergency escape hotkey triggered in CGEventTap; restoring local control immediately");
                 ctx.safety.emergency_disengage();
-                // Drop this Escape key so it does not dismiss a local window/dialog.
                 return std::ptr::null_mut();
             }
         }
@@ -282,14 +332,10 @@ unsafe extern "C" fn raw_event_tap_callback(
     }
 
     if ctx.safety.swallowing.load(Ordering::Acquire) {
-        // Pin the hidden local cursor to the interior anchor if a MacBook trackpad or
-        // third-party driver moved it despite CGAssociateMouseAndMouseCursorPosition(false).
         if matches!(
             ev_type,
-            CGEventType::MouseMoved
-                | CGEventType::LeftMouseDragged
-                | CGEventType::RightMouseDragged
-                | CGEventType::OtherMouseDragged
+            EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED
+                | EV_OTHER_MOUSE_DRAGGED
         ) {
             if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
                 let pt = CGEventGetLocation(raw_event);
@@ -312,26 +358,26 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
     thread::Builder::new()
         .name("rimless-macos-tap".into())
         .spawn(move || {
-            use CGEventType::*;
-            let interests = [
-                LeftMouseDown,
-                LeftMouseUp,
-                RightMouseDown,
-                RightMouseUp,
-                MouseMoved,
-                LeftMouseDragged,
-                RightMouseDragged,
-                KeyDown,
-                KeyUp,
-                FlagsChanged,
-                ScrollWheel,
-                OtherMouseDown,
-                OtherMouseUp,
-                OtherMouseDragged,
+            let interests: [u32; 15] = [
+                EV_LEFT_MOUSE_DOWN,
+                EV_LEFT_MOUSE_UP,
+                EV_RIGHT_MOUSE_DOWN,
+                EV_RIGHT_MOUSE_UP,
+                EV_MOUSE_MOVED,
+                EV_LEFT_MOUSE_DRAGGED,
+                EV_RIGHT_MOUSE_DRAGGED,
+                EV_KEY_DOWN,
+                EV_KEY_UP,
+                EV_FLAGS_CHANGED,
+                EV_SCROLL_WHEEL,
+                EV_OTHER_MOUSE_DOWN,
+                EV_OTHER_MOUSE_UP,
+                EV_OTHER_MOUSE_DRAGGED,
+                CG_EVENT_TYPE_GESTURE,
             ];
             let event_mask: u64 = interests
                 .iter()
-                .fold(0u64, |mask, &et| mask | (1u64 << (et as u32)));
+                .fold(0u64, |mask, &et| mask | (1u64 << et));
 
             let tap_port_ptr = Arc::new(AtomicUsize::new(0));
             let ctx = Box::new(TapContext {
@@ -339,6 +385,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 safety: safety_for_thread,
                 tap_port_ptr: Arc::clone(&tap_port_ptr),
                 escape_tracker: Mutex::new(EmergencyEscapeTracker::new()),
+                swipe_detector: Mutex::new(DockSwipeDetector::new()),
                 last_local_pt: Mutex::new(None),
             });
             let ctx_ptr = Box::into_raw(ctx);
@@ -385,7 +432,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, true);
             }
-            debug!("macOS CGEventTap active (true NULL suppression enabled)");
+            debug!("macOS CGEventTap active (true NULL suppression + gesture capture enabled)");
             let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw)));
 
             CFRunLoop::run_current();

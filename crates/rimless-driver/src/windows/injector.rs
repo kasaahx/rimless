@@ -133,7 +133,7 @@ impl WinInjector {
                 };
                 Self::send_mouse(flags, data, 0, 0)?;
             }
-            InputEvent::Scroll { delta, .. } => {
+            InputEvent::Scroll { delta, .. } | InputEvent::ScrollPhased { delta, .. } => {
                 // Preserve fractional precision rather than truncating to integer lines first.
                 let (wx, wy) = match delta {
                     ScrollDelta::Line { dx, dy } => (
@@ -152,6 +152,7 @@ impl WinInjector {
                     Self::send_mouse(MOUSEEVENTF_WHEEL, wy as u32, 0, 0)?;
                 }
             }
+            InputEvent::TrackpadGesture(_) => {}
             InputEvent::Key { key, state } => {
                 if let Some(sc) = physical_key_to_scancode(key) {
                     Self::send_key(sc, state.is_pressed())?;

@@ -2,7 +2,9 @@ pub mod event;
 pub mod key;
 pub mod wire;
 
-pub use event::{InputEvent, MouseButton, ScrollDelta, ScrollSource};
+pub use event::{
+    InputEvent, MouseButton, ScrollDelta, ScrollSource, SwipeDirection, TrackpadGesture,
+};
 pub use key::{KeyCode, KeyState, Modifier, ModifierKey, NativeKeyCode, PhysicalKey};
 pub use wire::{
     ControlFrame, DisplayDescriptor, Edge, InputDatagram, LogicalRect, OsKind, PhysicalSizeMm,
