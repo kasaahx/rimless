@@ -1,0 +1,261 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowRightLeft, Layers, RefreshCw } from "lucide-react";
+import {
+  DEMO_SNAPSHOT,
+  fetchStatus,
+  isTauriRuntime,
+  setCursorLock,
+  setDisplayOrigin,
+  setEdgePushPx,
+  setGestureMode,
+  startMeshDaemon,
+  stopMeshDaemon,
+  switchHost,
+} from "./api";
+import { DisplayCanvas } from "./components/DisplayCanvas";
+import { PeersPanel } from "./components/PeersPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
+import type { DaemonStatusSnapshot, GestureMode, OsKind } from "./types";
+
+export const App: React.FC = () => {
+  const inTauri = useMemo(() => isTauriRuntime(), []);
+  const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(DEMO_SNAPSHOT);
+  const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 2600);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (!inTauri) return;
+    try {
+      const reply = await fetchStatus();
+      if (reply.snapshot) {
+        setSnapshot(reply.snapshot);
+        setDaemonOnline(true);
+      }
+    } catch {
+      setDaemonOnline(false);
+    }
+  }, [inTauri]);
+
+  useEffect(() => {
+    refresh();
+    if (!inTauri) return;
+    const timer = window.setInterval(refresh, 1500);
+    return () => window.clearInterval(timer);
+  }, [inTauri, refresh]);
+
+  const hostMeta = useMemo(() => {
+    const map: Record<string, { name: string; os: OsKind; colorIndex: number }> = {
+      [snapshot.host_id]: { name: snapshot.host_name, os: snapshot.os, colorIndex: 0 },
+    };
+    snapshot.peers.forEach((p, idx) => {
+      map[p.host_id] = { name: p.host_name, os: p.os, colorIndex: idx + 1 };
+    });
+    return map;
+  }, [snapshot]);
+
+  const activeHostId = snapshot.active_target_host_id ?? snapshot.host_id;
+
+  const handleCommitOrigin = async (
+    hostId: string,
+    displayId: string,
+    xMm: number,
+    yMm: number
+  ) => {
+    // Optimistically update canvas immediately for zero-lag drag feel.
+    setSnapshot((prev) => ({
+      ...prev,
+      displays: prev.displays.map((d) =>
+        d.host_id === hostId && d.display_id === displayId
+          ? { ...d, canvas_origin_mm: { x_mm: xMm, y_mm: yMm } }
+          : d
+      ),
+    }));
+
+    if (!inTauri) {
+      showToast(`Preview: moved ${displayId} -> (${Math.round(xMm)}, ${Math.round(yMm)}) mm`);
+      return;
+    }
+    try {
+      const res = await setDisplayOrigin(hostId, displayId, xMm, yMm);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(`Saved ${displayId} layout (${Math.round(xMm)}, ${Math.round(yMm)}) mm`);
+    } catch (err) {
+      showToast(`Layout update failed: ${String(err)}`);
+    }
+  };
+
+  const handleSwitchHost = async (targetHostId?: string | null) => {
+    if (!inTauri) {
+      setSnapshot((prev) => {
+        const ids = [null, ...prev.peers.map((p) => p.host_id)];
+        const nextTarget =
+          targetHostId !== undefined
+            ? targetHostId === prev.active_target_host_id
+              ? null
+              : targetHostId
+            : ids[(ids.indexOf(prev.active_target_host_id ?? null) + 1) % ids.length];
+        return {
+          ...prev,
+          active_target_host_id: nextTarget,
+          control_state: nextTarget ? `sending->${nextTarget}` : "local",
+        };
+      });
+      return;
+    }
+    try {
+      const res = await switchHost(targetHostId);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleToggleLock = async () => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({ ...prev, cursor_locked: !prev.cursor_locked }));
+      return;
+    }
+    try {
+      const res = await setCursorLock(null);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleEdgePushChange = async (px: number) => {
+    setSnapshot((prev) => ({ ...prev, edge_push_px: px }));
+    if (!inTauri) return;
+    try {
+      const res = await setEdgePushPx(px);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleGestureModeChange = async (mode: GestureMode) => {
+    setSnapshot((prev) => ({ ...prev, gesture_mode: mode }));
+    if (!inTauri) return;
+    try {
+      const res = await setGestureMode(mode);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleStartDaemon = async (pairCode: string) => {
+    try {
+      const msg = await startMeshDaemon(pairCode);
+      showToast(msg);
+      window.setTimeout(refresh, 900);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleStopDaemon = async () => {
+    try {
+      await stopMeshDaemon();
+      setDaemonOnline(false);
+      showToast("Stopped Rimless mesh daemon");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#090b10] text-slate-100 p-4 gap-4">
+      {/* Top Bar */}
+      <header className="flex items-center justify-between px-1">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-emerald-400 flex items-center justify-center shadow-lg shadow-sky-500/20">
+            <Layers className="w-5 h-5 text-slate-950" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-base font-bold tracking-tight text-white">Rimless</h1>
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                v{snapshot.version}
+              </span>
+              {!inTauri && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                  Interactive 3-Host Preview
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400">
+              One desk, zero borders — true physical millimeter multi-OS mesh KVM
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleSwitchHost(undefined)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs px-3.5 py-2 transition shadow-lg shadow-sky-500/20 cursor-pointer"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            Cycle Active Host
+          </button>
+          <button
+            type="button"
+            onClick={refresh}
+            title="Refresh daemon status"
+            className="inline-flex items-center justify-center rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 p-2 transition cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Grid: 2D Millimeter Canvas + Right Inspector */}
+      <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
+        <section className="lg:col-span-8 min-h-[460px]">
+          <DisplayCanvas
+            localHostId={snapshot.host_id}
+            activeHostId={activeHostId}
+            displays={snapshot.displays}
+            hostMeta={hostMeta}
+            onCommitOrigin={handleCommitOrigin}
+          />
+        </section>
+
+        <aside className="lg:col-span-4 flex flex-col gap-4">
+          <PeersPanel
+            snapshot={snapshot}
+            daemonOnline={daemonOnline}
+            previewMode={!inTauri}
+            onSwitchHost={handleSwitchHost}
+            onStartDaemon={handleStartDaemon}
+            onStopDaemon={handleStopDaemon}
+          />
+          <SettingsPanel
+            snapshot={snapshot}
+            onToggleLock={handleToggleLock}
+            onEdgePushChange={handleEdgePushChange}
+            onGestureModeChange={handleGestureModeChange}
+          />
+        </aside>
+      </main>
+
+      {/* Floating Toast */}
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 rounded-xl border border-sky-500/40 bg-slate-900/95 px-4 py-2 text-xs text-sky-200 shadow-2xl backdrop-blur">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
