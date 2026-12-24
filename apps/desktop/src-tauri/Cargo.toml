@@ -2,6 +2,8 @@
 name = "rimless-desktop"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kasaahx/rimless"
 description = "Rimless lightweight system tray and on-demand 2D millimeter desk layout UI"
 
 [build-dependencies]

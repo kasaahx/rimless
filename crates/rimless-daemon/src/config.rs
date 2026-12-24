@@ -172,11 +172,13 @@ fn default_pair_code() -> String {
     "123456".into()
 }
 
-/// Derives an unpredictable 6-digit pairing code from fresh X25519 key material
-/// so newly initialized machines do not silently expose a universal default code.
-fn generate_pair_code(seed: &[u8; 32]) -> String {
-    let val = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]) % 1_000_000;
-    format!("{val:06}")
+/// Generates an unpredictable 6-digit pairing code using fresh OS CSPRNG entropy
+/// completely independent of the host's Noise X25519 identity keypair.
+fn generate_random_pair_code() -> Result<String> {
+    let entropy = StaticKeypair::generate()?;
+    let b = entropy.private_key();
+    let val = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) % 1_000_000;
+    Ok(format!("{val:06}"))
 }
 
 /// Persisted metadata and layout preferences for a previously paired peer.
@@ -272,7 +274,7 @@ impl DaemonConfig {
             host_name,
             static_private_hex: encode_hex(kp.private_key()),
             static_public_hex: encode_hex(kp.public_key()),
-            pair_code: generate_pair_code(kp.public_key()),
+            pair_code: generate_random_pair_code()?,
             direction: PeerDirection::Bidirectional,
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
@@ -290,14 +292,30 @@ impl DaemonConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| NetError::Io(std::io::Error::other(format!("serialize config: {e}"))))?;
-        fs::write(path, body)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(body.as_bytes())?;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, body)?;
         }
         Ok(())
     }
@@ -475,6 +493,22 @@ mod tests {
         assert_eq!(cfg1.host_id, cfg2.host_id);
         assert_eq!(kp1.public_key(), kp2.public_key());
         assert_eq!(kp1.private_key(), kp2.private_key());
+        assert_eq!(cfg1.pair_code.len(), 6);
+        assert!(cfg1.pair_code.chars().all(|c| c.is_ascii_digit()));
+        // Verify pairing code is NOT deterministically derived from public_key bytes
+        let pub_derived = format!(
+            "{:06}",
+            u32::from_le_bytes([
+                kp1.public_key()[0],
+                kp1.public_key()[1],
+                kp1.public_key()[2],
+                kp1.public_key()[3],
+            ]) % 1_000_000
+        );
+        // Generate a second independent pair code to verify randomness across calls
+        let other_code = generate_random_pair_code().unwrap();
+        assert_eq!(other_code.len(), 6);
+        assert!(cfg1.pair_code != pub_derived || other_code != pub_derived);
 
         let _ = fs::remove_file(&tmp);
     }

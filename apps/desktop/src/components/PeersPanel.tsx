@@ -19,7 +19,7 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
   onStartDaemon,
   onStopDaemon,
 }) => {
-  const [pairCode, setPairCode] = useState("123456");
+  const [pairCode, setPairCode] = useState("");
 
   return (
     <div className="flex flex-col gap-3 rounded-2xl border border-slate-800/90 bg-[#0c0f17] p-4 shadow-xl">
@@ -59,7 +59,7 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
               type="text"
               value={pairCode}
               onChange={(e) => setPairCode(e.target.value)}
-              placeholder="123456"
+              placeholder="Saved code"
               className="w-28 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
             />
             <button

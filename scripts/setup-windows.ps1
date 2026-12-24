@@ -3,7 +3,7 @@
 #   .\scripts\setup-windows.ps1 [-PairCode 123456] [-SkipService]
 
 param(
-    [string]$PairCode = "123456",
+    [string]$PairCode = "",
     [switch]$SkipService
 )
 
@@ -41,10 +41,14 @@ Copy-Item -Force (Join-Path $RootDir "target\release\rimless.exe") $BinDest
 
 if (-not $SkipService) {
     Write-Host "==> [3/4] Configuring Windows Defender Firewall & elevated logon task..." -ForegroundColor Cyan
-    & $BinDest install-service --role start --pair-code $PairCode --apply
+    $svcArgs = @("install-service", "--role", "start", "--apply")
+    if ($PairCode) { $svcArgs += @("--pair-code", $PairCode) }
+    & $BinDest @svcArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Auto-start task requires an elevated (Administrator) PowerShell. Starting daemon in background instead."
-        Start-Process -FilePath $BinDest -ArgumentList "start","--pair-code",$PairCode -WindowStyle Hidden
+        $startArgs = @("start")
+        if ($PairCode) { $startArgs += @("--pair-code", $PairCode) }
+        Start-Process -FilePath $BinDest -ArgumentList $startArgs -WindowStyle Hidden
     }
 } else {
     Write-Host "==> [3/4] Skipping auto-start installation (-SkipService)." -ForegroundColor Yellow

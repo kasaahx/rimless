@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug or compatibility issue on macOS or Windows
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and the machines involved (e.g. Mac Studio + MacBook Air + Windows 11 PC).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `rimless start` on ...
+        2. Move cursor across ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: Output of `rimless diagnose --json`
+      description: Run `rimless diagnose --json` on the affected machine(s) and paste the sanitized output below.
+      render: json
+    validations:
+      required: false

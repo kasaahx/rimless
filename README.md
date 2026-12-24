@@ -2,49 +2,72 @@
 
 **One desk, zero borders.** An open-source, low-latency software KVM for **macOS** and **Windows**, written in Rust.
 
-Rimless treats every **physical display**—not just every computer—as a first-class tile on a shared millimeter-scale canvas, bringing Universal Control–style spatial arrangement, source-aware scroll handling, and app-aware cross-OS shortcut mapping to mixed macOS + Windows desks.
+Rimless treats every **physical display**—not just every computer—as a first-class tile on a shared millimeter-scale canvas, bringing Universal Control–style spatial arrangement, macOS AWDL peer-to-peer direct links, source-aware scroll handling, and flexible cross-OS keymap & IME switching to mixed macOS + Windows desks.
 
-## Core Capabilities (v0.1 Roadmap)
+## Implemented Capabilities
 
-- **Per-Display Physical Topology**: Reads monitor EDID physical dimensions (mm) and per-monitor DPI so displays from different hosts can be freely interleaved (e.g. a Mac display placed *between* two Windows monitors) without dead zones or jump offsets.
-- **Source-Aware Scroll Pipeline**: Distinguishes continuous trackpad pixel scrolling from notched mouse wheel detents, with independent per-host direction, speed, and fractional remainder accumulation.
-- **App-Aware Cross-OS Key Mapping**: Translates `Cmd ↔ Ctrl` shortcuts seamlessly across macOS and Windows while automatically preserving native shortcuts inside terminals and IDEs (`WindowsTerminal`, `Code`, `iTerm2`, etc.).
-- **Deterministic Stuck-Key Guard & Shake to Recall**: Tracks pressed physical keys and automatically releases held inputs on screen leave, 300ms heartbeat timeout, or sleep—plus rapid mouse shake to snap control back to the primary screen, Cursor Lock, and Game Mode.
-- **Native Low-Latency Hooks & Direct LAN/Tailscale**: Direct macOS CoreGraphics EventTap and Windows Win32 low-level hooks—no `rdev`/`enigo` wrappers—paired with 1ms UDP input coalescing, `Noise_XX` end-to-end encryption, mDNS discovery, and preferred-NIC / Tailscale direct IP fallback.
-- **Built-In Diagnostics & Benchmarks**: Headless `<15 MB` Rust daemon with on-demand Tauri v2 UI, plus `rimless displays`, `rimless diagnose`, and `rimless bench` for verifiable latency and low-friction issue reporting.
+- **Symmetric N-Host P2P Mesh (`rimless start`)**: No client/server role split—every Mac and Windows PC runs the same peer command, automatically discovers peers over LAN mDNS (`_rimless._tcp.local.`) and macOS AWDL (`_rimless-awdl._tcp`), and supports seamless 3+ host A→B→C relay handoffs (`ControlFrame::Handoff`).
+- **macOS AWDL Peer-to-Peer Direct Transport**: Uses Apple's `Network.framework` (`includePeerToPeer = true`) for BLE discovery and direct 5GHz `awdl0` connections between Macs—even on separate Wi-Fi networks, without requiring the same Apple ID or any cloud relay (~2–2.5 ms one-way encrypted UDP latency, 0% loss at 2000Hz).
+- **Per-Display Physical Millimeter Topology**: Reads monitor EDID physical dimensions (mm) and per-monitor DPI on both macOS (`CGDisplayScreenSize`) and Windows (`QueryDisplayConfig` + registry EDID) so displays from different hosts can be freely interleaved with physical pointer speed parity (`px/mm`), Dead Corner suppression, and adjustable seam push resistance.
+- **4-Stage Cross-OS Keymap & IME Engine**:
+  - Global physical remaps + independent `Mac → Windows` and `Windows → Mac` modifier matrices (e.g. `Cmd ↔ Ctrl` semantic preset or `Cmd ↔ Alt` / `Option ↔ Win` physical thumb preset).
+  - Foreground-app aware terminal/IDE protection (`WindowsTerminal`, `VS Code`, `Cursor`, `iTerm`, etc. preserve native `Ctrl+C` SIGINT).
+  - Configurable shortcut & IME chord rules (`Mac Ctrl+Space → Win+Space`, `Mac Ctrl+Space / CapsLock → Win Shift tap`, `Cmd+Q → Alt+F4`, `Cmd+Space → Alt+Space`, etc.) with atomic zero-stuck-key modifier handling.
+- **Source-Aware Scroll & Clipboard Sync**: Distinguishes continuous trackpad pixels from notched mouse wheel detents with Windows sub-detent fractional accumulation, plus encrypted plain-text and chunked PNG image clipboard sync across all connected peers.
+- **5-Layer Host Fail-Safe**: Hook-thread zero-async emergency escape (`Ctrl+Option+Esc` or `3× Esc`), atomic heartbeat watchdog (`400ms` IP / `1500ms` AWDL), `ShakeDetector` recall, `StuckKeyGuard`, `Panic`/`Drop` cursor restoration, and single active cursor hiding on both macOS and Windows.
+- **Lightweight Tauri v2 Desktop App (`apps/desktop`)**: Pure Rust system tray that auto-starts the local daemon and destroys its WebView window on close—featuring a 1:1 physical millimeter drag-and-drop SVG desk canvas with 0.0 mm seam snapping, live peer/RTT health panel, **Keymap & IME Studio**, and one-click setup checklist.
+- **Built-In Diagnostics & Benchmarks**: `rimless displays`, `rimless status`, `rimless diagnose`, `rimless bench`, and cross-platform `rimless install-service` (macOS LaunchAgent + Windows Firewall & elevated logon task).
+
+## Platform Notes & Transparency
+
+- **macOS Permissions**: Input capture/injection requires macOS Accessibility permission (`System Settings -> Privacy & Security -> Accessibility`). Peer discovery requires Local Network permission.
+- **Optional macOS Multi-Finger Gestures**: `--gesture-mode multitouch|multitouch-dock` uses undocumented Apple APIs (`MultitouchSupport.framework`, `CoreDockSendNotification`, private `CGEvent` fields). Gesture forwarding defaults to `off` in `config.json` and cannot be distributed via the Mac App Store.
+- **Windows UIPI**: Windows blocks synthetic `SendInput` into elevated (Administrator) windows unless Rimless runs elevated (handled automatically by `rimless install-service --apply` via an elevated Task Scheduler logon task).
+
+## Planned Roadmap
+
+- Display hot-plug & sleep/wake automatic topology re-enumeration
+- Game Mode (automatic fullscreen crossing suppression) & hold-modifier-to-cross gating
+- Event-driven foreground app hooks (`NSWorkspace` notifications / `SetWinEventHook`) replacing 300ms polling
+- Desktop UI controls for per-host scroll profiles & shared IPC schema crate
 
 ## Non-Goals
 
-To keep the codebase lean and maintainable, Rimless explicitly avoids:
-
 - Linux / Wayland support in v0.x (use [Lan Mouse](https://github.com/feschber/lan-mouse) for Wayland-first desks).
 - Remote video streaming / remote desktop.
-- Cloud accounts or cloud relays (LAN / Tailscale direct only).
-- General-purpose game macro / auto-clicker scripting.
+- Cloud accounts or cloud relays.
 
 ## Workspace Layout
 
-- `crates/rimless-proto` — Platform-agnostic input events, wire frames, and protocol constants.
-- `crates/rimless-topology` — Physical millimeter display graph, edge projection, stuck-key guard, and shake-to-recall detection.
-- `crates/rimless-pipeline` — Per-host/source scroll pipeline and app-aware shortcut rule engine.
-- `crates/rimless-net` — `Noise_XX` / `Noise_XXpsk3` encryption, TCP control/clipboard transport, coalesced UDP input channel with anti-replay, mDNS discovery, and benchmark suite.
-- `crates/rimless-driver` — Native macOS (CoreGraphics) and Windows (Win32) capture, injection, plain-text clipboard, display EDID, and foreground app hooks.
-- `crates/rimless-daemon` — Headless background daemon and CLI diagnostics (`displays`, `monitor`, `discover`, `bench`, `serve`, `connect`).
+- `crates/rimless-proto` — Cross-platform input events, `bincode` wire framing, and 64-slot anti-replay window.
+- `crates/rimless-topology` — Physical millimeter display graph, edge projection, `StuckKeyGuard`, and `ShakeDetector`.
+- `crates/rimless-pipeline` — Source-aware scroll pipeline and 4-stage cross-OS keymap & IME chord engine.
+- `crates/rimless-net` — `Noise_XXpsk3` encryption, TCP control/clipboard transport, 1ms coalesced UDP input channel, LAN mDNS, macOS AWDL P2P C shim, and benchmark suite.
+- `crates/rimless-driver` — Native macOS (`CGEventTap`, `MultitouchSupport`, `NSPasteboard`, EDID) and Windows (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`, `SendInput`, EDID registry, cursor hiding, PNG clipboard) drivers.
+- `crates/rimless-daemon` — Headless daemon, symmetric P2P `PeerHub`, local IPC (Unix socket / Windows Named Pipe), and CLI.
+- `apps/desktop` — Tauri v2 lightweight system tray + on-demand React/TypeScript/SVG desk layout & Keymap/IME Studio.
 
-## Quick Verification (Development)
+## Quick Start
 
 ```bash
-# Run all headless unit and integration tests
+# Run all workspace tests
 cargo test --workspace
 
-# Inspect detected physical displays (EDID mm dimensions + logical bounds + DPI)
-cargo run -p rimless-daemon -- displays
+# Start symmetric P2P mesh daemon on every Mac & Windows PC
+# (Uses the CSPRNG pair_code saved in 0600-protected config.json, or pass --pair-code once to sync)
+cargo run --release -p rimless-daemon -- start --pair-code 849201 --gesture-mode multitouch
 
-# Discover peers on LAN via mDNS (pass --advertise to test local visibility)
-cargo run -p rimless-daemon -- discover --advertise
+# Inspect live mesh status, displays, or run encrypted network benchmarks
+rimless status
+rimless diagnose
+rimless bench
 
-# Run Phase 2 loopback benchmark (Noise_XX + TCP RTT/clipboard + coalesced UDP stress)
-cargo run -p rimless-daemon -- bench
+# One-command auto-start & firewall setup
+./scripts/setup-macos.sh            # macOS (builds, signs, prompts Accessibility, installs LaunchAgent)
+.\scripts\setup-windows.ps1         # Windows elevated PowerShell (builds, adds private/domain firewall rule + elevated logon task)
+
+# Launch the Tauri v2 tray & 2D millimeter layout UI
+cd apps/desktop && pnpm install && pnpm tauri dev
 ```
 
 ## Documentation
@@ -52,8 +75,11 @@ cargo run -p rimless-daemon -- bench
 - [Architecture](docs/ARCHITECTURE.md)
 - [Wire Protocol](docs/PROTOCOL.md)
 - [Core Architecture Decisions (ADR-001)](docs/ADR/001-core-decisions.md)
+- [macOS AWDL P2P Transport (ADR-002)](docs/ADR/002-macos-awdl-p2p-transport.md)
+- [KVM Session Safety & Routing (ADR-003)](docs/ADR/003-kvm-session-safety-and-routing.md)
+- [Security Policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or Apache-2.0.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

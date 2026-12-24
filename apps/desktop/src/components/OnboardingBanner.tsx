@@ -30,7 +30,7 @@ export const OnboardingBanner: React.FC<OnboardingBannerProps> = ({
   onUninstallAutostart,
   onDismiss,
 }) => {
-  const [pairCode, setPairCode] = useState("123456");
+  const [pairCode, setPairCode] = useState("");
 
   return (
     <div className="rounded-2xl border border-sky-500/35 bg-gradient-to-r from-sky-950/40 via-slate-900/80 to-emerald-950/30 p-3.5 shadow-xl">
@@ -75,7 +75,7 @@ export const OnboardingBanner: React.FC<OnboardingBannerProps> = ({
               type="text"
               value={pairCode}
               onChange={(e) => setPairCode(e.target.value)}
-              placeholder="123456"
+              placeholder="Saved code"
               className="w-24 rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-xs text-slate-100 focus:outline-none focus:border-sky-400"
             />
             <button

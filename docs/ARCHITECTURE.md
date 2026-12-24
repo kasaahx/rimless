@@ -48,21 +48,23 @@ When a pointer hits an outer edge of a local display:
 1. The hit coordinate is converted to its **physical millimeter offset** on the canvas.
 2. Any adjacent display from another host whose opposing edge overlaps that millimeter span—outside configured **Dead Corner** margins—becomes the target.
 3. The millimeter coordinate is projected back into the target display's **logical pixel coordinates** with a small pixel inset to prevent immediate bounce-back.
-4. Display hot-plug and sleep/wake events trigger topology re-enumeration and resync.
+4. *(Roadmap)* Display hot-plug and sleep/wake automatic topology re-enumeration and resync.
 
 ### 2. Ergonomics & Safety Controls (`rimless-topology` + `rimless-daemon`)
 
-- **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (300ms), sleep event, or recall triggers synthetic `Released` events for every remaining held input.
+- **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (`400ms` IP / `1500ms` AWDL), emergency escape, or disconnect triggers synthetic `Released` events for every remaining held input.
 - **Shake to Recall (`ShakeDetector`)**: Detects rapid back-and-forth horizontal mouse movement (`>= 4` reversals within `450ms`) to immediately pull control back to the primary machine when the cursor is lost across screens.
-- **Cursor Lock & Game Mode**: Supports a global hotkey (e.g. `Ctrl+Shift+L`) to pin the pointer to the active display, optional **hold-modifier-to-cross** edge gating, and automatic edge-crossing suppression while a fullscreen game or exclusive app is active.
-- **Per-Display Pointer Tuning**: Supports optional per-host / per-display pointer speed scaling alongside scroll profiles.
+- **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. *(Roadmap: fullscreen Game Mode auto-suppression and hold-modifier-to-cross gating.)*
+- **Physical Pointer Speed Normalization**: Automatically scales relative pointer deltas by `target_px_per_mm / source_px_per_mm` so equal hand motion travels equal physical millimeters across mixed-size monitors.
 
-### 3. Source-Aware Scroll & App-Aware Key Pipeline (`rimless-pipeline`)
+### 3. Source-Aware Scroll & 4-Stage Keymap / IME Pipeline (`rimless-pipeline`)
 
 - **Scroll (`ScrollPipeline`)**: Distinguishes `ScrollSource::{MouseWheel, Trackpad}` and `ScrollUnit::{Line, Pixel}`. Each target host applies independent vertical/horizontal inversion, speed multiplier, and fractional remainder accumulation so subtle trackpad deltas are never truncated to zero on Windows.
-- **Keymap (`KeyRuleEngine`)**: 3-stage pipeline:
-  1. Unconditional physical remaps (e.g. `CapsLock -> ControlLeft`).
-  2. Cross-OS semantic shortcut translation (`macOS <-> Windows` `Super <-> Control`).
+- **Keymap & IME (`KeyRuleEngine`)**: 4-stage pipeline:
+  1. Unconditional global physical remaps (e.g. `CapsLock -> ControlLeft`).
+  2. Independent per-direction cross-OS modifier matrices (`mac_to_windows_remaps`, `windows_to_mac_remaps`, e.g. `Cmd <-> Alt`, `Option <-> Win`).
+  3. Foreground-app aware `Super <-> Control` semantic swap (foreground app is sampled at 300ms intervals today; event-driven hooks are on the roadmap).
+  4. Shortcut & IME chord rules (`chord_rules`) with atomic modifier lifting and macOS `CapsLock` dual-edge IME toggle support.
   3. **App-Aware foreground exceptions**: Target hosts subscribe to OS focus-change events (`NSWorkspace.didActivateApplicationNotification` on macOS, `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` on Windows) and emit a single tiny `ForegroundAppChanged` frame only on app switch (zero polling). Terminals and IDEs (`WindowsTerminal`, `iTerm2`, `Code`, `Ghostty`, `WezTerm`, `Alacritty`) automatically preserve native `Control+C`.
   4. **In-flight symmetry**: Tracks every pressed physical key to its exact translated output key so switching apps *mid-keystroke* never leaks a mismatched `KeyUp`.
 

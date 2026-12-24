@@ -13,7 +13,7 @@
   - Zero-config LAN discovery via `mDNS` (`_rimless._tcp.local.`).
   - Users can pin a preferred network interface or address (e.g. Ethernet over Wi-Fi) and configure direct peer IP fallback for routed networks where multicast mDNS is unavailable.
 - **macOS AWDL P2P backend (`awdl`, macOS ↔ macOS)**:
-  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless._tcp`.
+  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless-awdl._tcp` (distinct from LAN mDNS `_rimless._tcp.local.` to prevent cross-transport handshake collisions).
   - Automatically discovers nearby Macs via BLE and establishes a direct 5GHz peer-to-peer Wi-Fi (`awdl0`) link **without requiring the same Wi-Fi network, same Apple ID, or any VPN/virtual NIC**, while preferring standard LAN automatically when both Macs share a network.
   - Carries the exact same `Noise_XX` handshake, TCP `ControlFrame` channel, and UDP `InputDatagram` channel (`nw_service_class_signaling` QoS). During session setup, the initiator sends Noise-authenticated empty-event `InputDatagram` punch packets to the responder's negotiated P2P UDP listener until an authenticated empty-event ACK is returned, establishing bidirectional UDP flow state over `awdl0`. See [ADR-002](ADR/002-macos-awdl-p2p-transport.md).
 
@@ -34,9 +34,12 @@
 - `ControlFrame`:
   - `Hello { version, host_id, host_name, os, displays }`
   - `UdpEndpoint { port, session_id }`
-  - `Enter { target_display_id, x, y }`
-  - `Leave { source_display_id, edge, offset_mm }`
+  - `Enter { epoch, target_display_id, x, y }`
+  - `Leave { epoch, source_display_id, edge, offset_mm }`
+  - `Handoff { epoch, target_host_id, target_display_id, x, y }` *(3+ host A→B→C direct relay handoff)*
   - `ForegroundAppChanged { app_id: String }`
   - `ReleaseAllKeys`
-  - `ClipboardText(String)` *(v0.1; chunked clipboard image transfer planned next)*
+  - `ClipboardText(String)`
+  - `ClipboardImageChunk { transfer_id, chunk_index, total_chunks, mime, data }` *(chunked PNG image clipboard sync)*
+  - `MacOsRawGesture(Vec<u8>)`
   - `Ping(u64)` / `Pong(u64)`

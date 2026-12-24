@@ -6,7 +6,7 @@ set -euo pipefail
 #   PAIR_CODE     default: 123456
 #   GESTURE_MODE  default: multitouch (off | multitouch | multitouch-dock)
 
-PAIR_CODE="${1:-123456}"
+PAIR_CODE="${1:-}"
 GESTURE_MODE="${2:-multitouch}"
 SIGN_ID="${RIMLESS_CODESIGN_ID:--}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,11 +37,11 @@ else
 fi
 
 echo "==> [5/5] Installing & activating LaunchAgent auto-start service..."
-"${BIN_DEST}" install-service \
-  --role start \
-  --pair-code "${PAIR_CODE}" \
-  --gesture-mode "${GESTURE_MODE}" \
-  --apply
+SERVICE_ARGS=(install-service --role start --gesture-mode "${GESTURE_MODE}" --apply)
+if [[ -n "${PAIR_CODE}" ]]; then
+  SERVICE_ARGS+=(--pair-code "${PAIR_CODE}")
+fi
+"${BIN_DEST}" "${SERVICE_ARGS[@]}"
 
 sleep 1.5
 echo ""

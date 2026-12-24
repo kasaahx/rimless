@@ -544,20 +544,17 @@ async fn main() {
             gesture_mode,
             apply,
         } => {
-            let effective_code = pair_code.unwrap_or_else(|| {
-                DaemonConfig::load_or_create(&config_path, None)
-                    .map(|c| c.pair_code)
-                    .unwrap_or_else(|_| "123456".into())
-            });
-            run_install_service(
-                role,
-                transport,
-                &effective_code,
-                side,
-                align,
-                gesture_mode,
-                apply,
-            );
+            if let Ok(mut cfg) = DaemonConfig::load_or_create(&config_path, None) {
+                if let Some(code) = pair_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    cfg.pair_code = code.to_owned();
+                    let _ = cfg.save(&config_path);
+                }
+            }
+            run_install_service(role, transport, side, align, gesture_mode, apply);
         }
         Commands::UninstallService => run_uninstall_service(),
         Commands::Monitor => run_monitor(),
@@ -1729,10 +1726,17 @@ fn check_awdl0_present() -> bool {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn run_install_service(
     role: ServiceRole,
     transport: CliTransport,
-    pair_code: &str,
     side: CliSide,
     align: CliAlign,
     gesture_mode: CliGestureMode,
@@ -1742,6 +1746,7 @@ fn run_install_service(
         .unwrap_or_else(|_| PathBuf::from("rimless"))
         .display()
         .to_string();
+    let exe_xml = xml_escape(&exe);
     let role_str = match role {
         ServiceRole::Start => "start",
         ServiceRole::Serve => "serve",
@@ -1777,6 +1782,15 @@ fn run_install_service(
         CliGestureMode::MultitouchDock => "multitouch-dock",
     };
 
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let log_dir = home.join("Library/Logs/Rimless");
+    let out_log = xml_escape(&log_dir.join("rimless.out.log").display().to_string());
+    let err_log = xml_escape(&log_dir.join("rimless.err.log").display().to_string());
+
+    // Note: `--pair-code` is intentionally omitted from argv/plist; the daemon reads it
+    // directly from 0600-protected `config.json` so it never leaks in `ps aux` or plist files.
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1786,11 +1800,9 @@ fn run_install_service(
     <string>io.github.kasaahx.rimless</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{exe}</string>
+        <string>{exe_xml}</string>
         <string>{role_str}</string>
-{transport_args}        <string>--pair-code</string>
-        <string>{pair_code}</string>
-        <string>--side</string>
+{transport_args}        <string>--side</string>
         <string>{side_str}</string>
         <string>--align</string>
         <string>{align_str}</string>
@@ -1802,9 +1814,9 @@ fn run_install_service(
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/rimless.out.log</string>
+    <string>{out_log}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/rimless.err.log</string>
+    <string>{err_log}</string>
 </dict>
 </plist>
 "#
@@ -1812,9 +1824,17 @@ fn run_install_service(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = (transport_args, plist);
+        let _ = (
+            transport_args,
+            plist,
+            home,
+            log_dir,
+            out_log,
+            err_log,
+            exe_xml,
+        );
         let task_cmd = format!(
-            "\"{exe}\" {role_str} --pair-code {pair_code} --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
+            "\"{exe}\" {role_str} --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
         );
         if apply {
             let fw = std::process::Command::new("netsh")
@@ -1838,11 +1858,11 @@ fn run_install_service(
                     "action=allow",
                     &format!("program={exe}"),
                     "enable=yes",
-                    "profile=any",
+                    "profile=private,domain",
                 ])
                 .status();
             match add_fw {
-                Ok(s) if s.success() => println!("Added Windows Firewall inbound allow rule for {exe}"),
+                Ok(s) if s.success() => println!("Added Windows Firewall inbound allow rule (private,domain) for {exe}"),
                 _ => eprintln!("Warning: could not add Windows Firewall rule (re-run elevated/Administrator to configure automatically)"),
             }
 
@@ -1875,9 +1895,9 @@ fn run_install_service(
                 }
             }
         } else {
-            println!("# Windows Defender Firewall rule:");
-            println!("netsh advfirewall firewall add rule name=\"Rimless Mesh Daemon\" dir=in action=allow program=\"{exe}\" enable=yes profile=any");
-            println!("# Windows Task Scheduler elevated logon task (solves UIPI):");
+            println!("# Windows Defender Firewall rule (private & domain networks):");
+            println!("netsh advfirewall firewall add rule name=\"Rimless Mesh Daemon\" dir=in action=allow program=\"{exe}\" enable=yes profile=private,domain");
+            println!("# Windows Task Scheduler elevated logon task (solves UIPI; reads pair_code from config.json):");
             println!("schtasks /Create /TN RimlessMeshDaemon /TR \"{task_cmd}\" /SC ONLOGON /RL HIGHEST /F");
             println!(
                 "# Pass `--apply` from an elevated terminal to install & start automatically."
@@ -1887,11 +1907,14 @@ fn run_install_service(
 
     #[cfg(not(target_os = "windows"))]
     if apply {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
         let dir = home.join("Library/LaunchAgents");
         let dest = dir.join("io.github.kasaahx.rimless.plist");
+        let _ = std::fs::create_dir_all(&log_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700));
+        }
         if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&dest, &plist))
         {
             eprintln!("failed to write {}: {err}", dest.display());

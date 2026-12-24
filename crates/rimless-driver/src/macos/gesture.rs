@@ -14,8 +14,8 @@ pub const CG_EVENT_TYPE_DOCK_CONTROL: u32 = 30;
 pub const CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
 pub const CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
 
-/// Private macOS `CGEvent` field numbers verified against Mac Mouse Fix (`TouchSimulator.m`)
-/// and `joshuarli/iss` (`iss.c`) for macOS 10.11 – 26 (Tahoe).
+/// Undocumented macOS `CGEvent` integer field IDs for gesture/Dock swipe events
+/// observed on macOS 10.11 through macOS 26 (Tahoe).
 const CGS_EVENT_FIELD_41: u32 = 41;
 const CGS_EVENT_TYPE_FIELD: u32 = 55;
 const GESTURE_FIELD_HID_TYPE: u32 = 110;
