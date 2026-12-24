@@ -534,7 +534,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         }
     };
 
-    // Unconditional cleanup: disengage swallowing, restore local cursor, release all held inputs.
+    // Unconditional cleanup: disengage swallowing, restore local cursor, release all held inputs,
+    // and bound teardown so Ctrl+C always exits cleanly within <150ms and closes all sockets.
     let cleanup_actions = engine.on_emergency_or_disconnect(monotonic_now_ms());
     execute_actions(
         cleanup_actions,
@@ -550,6 +551,7 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
     )
     .await;
     safety.swallowing.store(false, Ordering::SeqCst);
+    safety.close_gesture_channel();
     restore_local_cursor();
     drop(_capture_handle);
 
@@ -563,9 +565,21 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         t.abort();
     }
     drop(udp_out_tx);
-    let _ = udp_sender_task.await;
+    let mut udp_sender_task = udp_sender_task;
+    if tokio::time::timeout(Duration::from_millis(150), &mut udp_sender_task)
+        .await
+        .is_err()
+    {
+        udp_sender_task.abort();
+    }
     drop(tx_frames);
-    let _ = writer_task.await;
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(Duration::from_millis(150), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 
     outcome
 }

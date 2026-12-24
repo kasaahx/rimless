@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GestureMode {
-    /// Forward raw serialized macOS `NSEventTypeGesture (29)` frames (`CGEventCreateData`),
-    /// enabling native Spaces / Mission Control / App Exposé / Pinch-to-Zoom passthrough.
-    #[default]
+    /// Forward raw serialized macOS `NSEventTypeGesture (29)` frames (`CGEventCreateData`).
     Native,
-    /// Convert detected 3/4-finger DockSwipes into reliable macOS `Ctrl + Arrow` shortcuts.
+    /// Convert detected 3/4-finger DockSwipes into macOS `Ctrl + Arrow` shortcuts.
     Shortcut,
-    /// Swallow local gestures while remote-controlling without forwarding them.
+    /// Do not forward experimental multi-finger gesture frames (default; 2-finger inertial
+    /// scrolling and browser back/forward remain active via `ScrollPhased`).
+    #[default]
     Off,
 }
 
@@ -230,7 +230,7 @@ impl DaemonConfig {
             static_private_hex: encode_hex(kp.private_key()),
             static_public_hex: encode_hex(kp.public_key()),
             direction: PeerDirection::Bidirectional,
-            gesture_mode: GestureMode::Native,
+            gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
             safety: SafetyConfig::default(),
             mouse_wheel_scroll: ScrollProfile::default(),
