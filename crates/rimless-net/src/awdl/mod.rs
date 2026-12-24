@@ -116,6 +116,12 @@ extern "C" {
         send_cb: ConnSendCb,
     );
 
+    fn rimless_nw_conn_send_udp_fast(
+        conn: *mut RimlessNwConn,
+        data: *const u8,
+        len: usize,
+    ) -> i32;
+
     fn rimless_nw_conn_copy_path_info(
         conn: *mut RimlessNwConn,
         remote_sa: *mut u8,
@@ -834,8 +840,13 @@ impl AwdlUdpConnection {
     }
 
     pub async fn send_datagram(&self, data: &[u8]) -> Result<usize> {
-        self.handle.send_bytes(data).await?;
-        Ok(data.len())
+        let code =
+            unsafe { rimless_nw_conn_send_udp_fast(self.handle.raw, data.as_ptr(), data.len()) };
+        if code == 0 {
+            Ok(data.len())
+        } else {
+            Err(nw_err_to_net_error("awdl udp send failed", code))
+        }
     }
 
     pub async fn recv_datagram(&self) -> Result<(Vec<u8>, SocketAddr)> {
@@ -1451,11 +1462,13 @@ mod tests {
         let udp_port = udp_listener.local_port();
         assert!(udp_port > 0);
 
+        let (done_tx, done_rx) = oneshot::channel::<()>();
         let srv_udp = tokio::spawn(async move {
             let conn = udp_listener.accept(Duration::from_secs(5)).await.unwrap();
             let (pkt, _) = conn.recv_datagram().await.unwrap();
             assert_eq!(&pkt, b"ping-udp");
             conn.send_datagram(b"pong-udp").await.unwrap();
+            let _ = done_rx.await;
         });
 
         let target_udp =
@@ -1469,6 +1482,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&udp_reply, b"pong-udp");
+        let _ = done_tx.send(());
         srv_udp.await.unwrap();
     }
 }

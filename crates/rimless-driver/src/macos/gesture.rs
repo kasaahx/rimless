@@ -30,6 +30,7 @@ const GESTURE_FIELD_PHASE: u32 = 132;
 const GESTURE_FIELD_PHASE_ALIAS: u32 = 134;
 const GESTURE_FIELD_FLAG_BITS: u32 = 135;
 const GESTURE_FIELD_ZOOM_DELTA_X: u32 = 139;
+const GESTURE_FIELD_MOTION_AUX: u32 = 165;
 
 const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
@@ -64,7 +65,70 @@ extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFDataGetLength(the_data: *const c_void) -> isize;
     fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        s: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn CoreDockSendNotification(notification: *const c_void, unknown: *const c_void);
+}
+
+/// Sends a native macOS Dock notification via `CoreDockSendNotification` (used by `yabai`).
+fn send_dock_notification(name: &std::ffi::CStr) {
+    unsafe {
+        let cf_str = CFStringCreateWithCString(
+            std::ptr::null(),
+            name.as_ptr(),
+            0x0800_0100, // kCFStringEncodingUTF8
+        );
+        if !cf_str.is_null() {
+            CoreDockSendNotification(cf_str, std::ptr::null());
+            CFRelease(cf_str);
+        }
+    }
+}
+
+/// Opens or closes macOS Mission Control with native Dock spring animation.
+pub fn trigger_mission_control() {
+    send_dock_notification(c"com.apple.expose.awake");
+}
+
+/// Opens or closes macOS App Exposé (current app's window list) with native Dock animation.
+pub fn trigger_app_expose() {
+    send_dock_notification(c"com.apple.expose.front.awake");
+}
+
+/// Toggles macOS Notification Center asynchronously (locale-independent: clicks the rightmost
+/// ControlCenter menu bar item without moving the cursor or blocking the input loop).
+pub fn toggle_notification_center() {
+    std::thread::spawn(|| {
+        const SCRIPT: &str = r#"
+tell application "System Events" to tell process "ControlCenter"
+    set bestItem to missing value
+    set maxX to -1
+    repeat with mi in menu bar items of menu bar 1
+        try
+            set p to position of mi
+            if (item 1 of p) > maxX then
+                set maxX to (item 1 of p)
+                set bestItem to mi
+            end if
+        end try
+    end repeat
+    if bestItem is not missing value then click bestItem
+end tell
+"#;
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", SCRIPT])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 /// Encodes a `f32` progress value into the `u32`-bit-pattern-in-`i64` format expected by
@@ -143,6 +207,20 @@ pub fn post_synthesized_dock_swipe(
     delta: f32,
     progress: f32,
 ) -> Result<()> {
+    // On macOS 26, horizontal Spaces responds smoothly to synthetic `e30 + e29` DockSwipes,
+    // whereas vertical Mission Control / App Exposé ignores synthetic vertical DockSwipe fields;
+    // dispatching `CoreDockSendNotification` on commit triggers the exact native Dock spring animation!
+    if axis == SwipeAxis::Vertical {
+        if phase == GesturePhase::Ended {
+            if progress >= 0.0 {
+                trigger_mission_control();
+            } else {
+                trigger_app_expose();
+            }
+        }
+        return Ok(());
+    }
+
     let phase_val = match phase {
         GesturePhase::Began => GESTURE_PHASE_BEGAN,
         GesturePhase::Changed => GESTURE_PHASE_CHANGED,
@@ -177,6 +255,7 @@ pub fn post_synthesized_dock_swipe(
         );
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_SCROLL_Y, motion_subnormal);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_ZOOM_DELTA_X, motion_subnormal);
+        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION_AUX, motion_subnormal);
 
         if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
             let exit_vel = if phase == GesturePhase::Ended {

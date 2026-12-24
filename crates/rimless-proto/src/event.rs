@@ -74,6 +74,8 @@ pub enum TrackpadGesture {
     Magnify { delta: f32 },
     /// Two-finger double-tap smart magnify.
     SmartMagnify,
+    /// Two-finger swipe left from the right edge of the trackpad to toggle Notification Center.
+    NotificationCenter,
 }
 
 /// Core input events transferred over the low-latency UDP channel.

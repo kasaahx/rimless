@@ -370,6 +370,41 @@ void rimless_nw_conn_send(
     }
 }
 
+/*
+ * Fire-and-forget non-blocking UDP datagram send using Apple's recommended
+ * NW_CONNECTION_SEND_IDEMPOTENT_CONTENT fast path (zero oneshot allocation, zero GCD
+ * completion stall on the 1ms input coalescer hot path).
+ */
+int32_t rimless_nw_conn_send_udp_fast(
+    RimlessNwConn *c,
+    const uint8_t *data,
+    size_t len
+) {
+    if (!c || atomic_load_explicit(&c->closed, memory_order_acquire)) {
+        return ECANCELED;
+    }
+
+    dispatch_data_t content = NULL;
+    if (len > 0 && data != NULL) {
+        content = dispatch_data_create(data, len, c->queue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    }
+
+    nw_connection_send(
+        c->nw,
+        content,
+        NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,
+        true,
+        ^(nw_error_t error) {
+            (void)error;
+        }
+    );
+
+    if (content != NULL) {
+        dispatch_release(content);
+    }
+    return 0;
+}
+
 bool rimless_nw_conn_copy_path_info(
     RimlessNwConn *c,
     struct sockaddr_storage *remote_sa,

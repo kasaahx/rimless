@@ -26,26 +26,32 @@ unsafe fn msg_send_ptr(obj: *const c_void, sel_name: &CStr) -> *const c_void {
 /// Returns the frontmost macOS application's bundle identifier (falling back to localized name).
 pub fn foreground_app() -> Option<String> {
     unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = msg_send_ptr(msg_send_ptr(pool_cls, c"alloc"), c"init");
+
         let cls = objc_getClass(c"NSWorkspace".as_ptr());
         let workspace = msg_send_ptr(cls, c"sharedWorkspace");
         let app = msg_send_ptr(workspace, c"frontmostApplication");
-        if app.is_null() {
-            return None;
-        }
-        let mut ns_str = msg_send_ptr(app, c"bundleIdentifier");
-        if ns_str.is_null() {
-            ns_str = msg_send_ptr(app, c"localizedName");
-        }
-        let utf8 = msg_send_ptr(ns_str, c"UTF8String") as *const c_char;
-        if utf8.is_null() {
-            return None;
-        }
-        let s = CStr::from_ptr(utf8).to_string_lossy().into_owned();
-        if s.is_empty() {
+        let result = if app.is_null() {
             None
         } else {
-            Some(s)
+            let mut ns_str = msg_send_ptr(app, c"bundleIdentifier");
+            if ns_str.is_null() {
+                ns_str = msg_send_ptr(app, c"localizedName");
+            }
+            let utf8 = msg_send_ptr(ns_str, c"UTF8String") as *const c_char;
+            if utf8.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(utf8).to_string_lossy().into_owned();
+                if s.is_empty() { None } else { Some(s) }
+            }
+        };
+
+        if !pool.is_null() {
+            let _ = msg_send_ptr(pool, c"drain");
         }
+        result
     }
 }
 

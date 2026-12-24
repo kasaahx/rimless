@@ -19,7 +19,7 @@ use rimless_proto::{
 };
 use tracing::{debug, warn};
 
-use crate::macos::cursor::{hide_cursor, warp_cursor, CGPointFfi};
+use crate::macos::cursor::{warp_cursor, CGPointFfi};
 use crate::macos::gesture::{
     serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
@@ -362,10 +362,7 @@ unsafe extern "C" fn raw_event_tap_callback(
         ) {
             if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
                 let pt = CGEventGetLocation(raw_event);
-                if (pt.x - ax as f64).abs() > 1.0 || (pt.y - ay as f64).abs() > 1.0 {
-                    // Re-assert cursor disassociation & hiding if a local system animation
-                    // (e.g. Mission Control) forcibly restored local cursor association.
-                    hide_cursor();
+                if (pt.x - ax as f64).abs() > 4.0 || (pt.y - ay as f64).abs() > 4.0 {
                     ctx.safety.mark_warp();
                     warp_cursor(ax as f64, ay as f64);
                 }

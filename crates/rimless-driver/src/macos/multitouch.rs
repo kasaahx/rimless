@@ -145,6 +145,11 @@ pub struct ThreeFingerSwipeEngine {
     last_emit_ms: u64,
     total_x: f32,
     total_y: f32,
+    /// Two-finger right-edge swipe state (for Notification Center).
+    edge2_active: bool,
+    edge2_fired: bool,
+    edge2_start_x: f32,
+    edge2_start_y: f32,
 }
 
 impl ThreeFingerSwipeEngine {
@@ -163,6 +168,9 @@ impl ThreeFingerSwipeEngine {
     const LIFT_DEBOUNCE_FRAMES: u8 = 3;
     /// Minimum milliseconds between consecutive `Changed` frames (~80Hz clean pacing over AWDL).
     const CHANGED_PACING_MS: u64 = 12;
+    /// Right-edge zone (`x >= 0.82`) where a 2-finger left swipe triggers Notification Center.
+    const RIGHT_EDGE_START_X: f32 = 0.82;
+    const RIGHT_EDGE_SWIPE_DX: f32 = -0.09;
 
     pub fn new(mode: MultitouchOutputMode) -> Self {
         Self {
@@ -181,6 +189,10 @@ impl ThreeFingerSwipeEngine {
             last_emit_ms: 0,
             total_x: 0.0,
             total_y: 0.0,
+            edge2_active: false,
+            edge2_fired: false,
+            edge2_start_x: 0.0,
+            edge2_start_y: 0.0,
         }
     }
 
@@ -195,6 +207,32 @@ impl ThreeFingerSwipeEngine {
         now_ms: u64,
         out: &mut Vec<TrackpadGesture>,
     ) {
+        // Detect 2-finger swipe left starting from the right edge of the trackpad -> Notification Center.
+        if !self.active && touching_points.len() == 2 {
+            let cx = (touching_points[0].0 + touching_points[1].0) * 0.5;
+            let cy = (touching_points[0].1 + touching_points[1].1) * 0.5;
+            if !self.edge2_active {
+                if touching_points[0].0 >= Self::RIGHT_EDGE_START_X
+                    && touching_points[1].0 >= Self::RIGHT_EDGE_START_X
+                {
+                    self.edge2_active = true;
+                    self.edge2_fired = false;
+                    self.edge2_start_x = cx;
+                    self.edge2_start_y = cy;
+                }
+            } else if !self.edge2_fired {
+                let dx = cx - self.edge2_start_x;
+                let dy = cy - self.edge2_start_y;
+                if dx <= Self::RIGHT_EDGE_SWIPE_DX && dx.abs() > dy.abs() * 1.5 {
+                    self.edge2_fired = true;
+                    out.push(TrackpadGesture::NotificationCenter);
+                }
+            }
+            return;
+        } else if touching_points.len() != 2 {
+            self.edge2_active = false;
+            self.edge2_fired = false;
+        }
         if touching_points.len() != 3 {
             if self.active {
                 // If all fingers lifted (0 touching), finish immediately; if 1-2 or 4 fingers
@@ -590,5 +628,23 @@ mod tests {
                 ..
             } if progress > 0.0
         ));
+    }
+
+    #[test]
+    fn two_finger_right_edge_swipe_left_triggers_notification_center() {
+        let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::ContinuousDockSwipe);
+        let mut out = Vec::new();
+
+        // 2 fingers start near right edge (x >= 0.82) and swipe left
+        eng.feed_frame(&[(0.90, 0.45), (0.94, 0.55)], 10, &mut out);
+        eng.feed_frame(&[(0.84, 0.45), (0.88, 0.55)], 25, &mut out);
+        assert!(out.is_empty());
+        eng.feed_frame(&[(0.78, 0.45), (0.82, 0.55)], 40, &mut out);
+        assert_eq!(out, vec![TrackpadGesture::NotificationCenter]);
+
+        // Further movement in same swipe must not double-fire
+        out.clear();
+        eng.feed_frame(&[(0.70, 0.45), (0.74, 0.55)], 55, &mut out);
+        assert!(out.is_empty());
     }
 }

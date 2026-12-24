@@ -352,8 +352,8 @@ pub async fn run_peer_session(session: PeerSession, opts: PeerRuntimeOptions) ->
         }
     });
 
-    // 3. Foreground app change emitter (only emits on change)
-    let fg_task = if opts.enable_kvm {
+    // 3. Foreground app change emitter (only needed for cross-OS Cmd<->Ctrl translation)
+    let fg_task = if opts.enable_kvm && session.local_info.os != session.remote_info.os {
         let fg_tx = tx_frames.clone();
         Some(tokio::spawn(async move {
             let mut last_app: Option<String> = None;

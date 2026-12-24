@@ -13,7 +13,8 @@ use rimless_proto::{
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor};
 use crate::macos::gesture::{
-    post_synthesized_dock_swipe, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+    post_synthesized_dock_swipe, toggle_notification_center, trigger_app_expose,
+    trigger_mission_control, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
     CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
 use crate::macos::keymap::physical_key_to_scancode;
@@ -304,6 +305,17 @@ impl MacInjector {
                 progress,
             } => post_synthesized_dock_swipe(axis, phase, delta, progress),
             TrackpadGesture::DockSwipe { direction } => {
+                match direction {
+                    SwipeDirection::Up => {
+                        trigger_mission_control();
+                        return Ok(());
+                    }
+                    SwipeDirection::Down => {
+                        trigger_app_expose();
+                        return Ok(());
+                    }
+                    SwipeDirection::Left | SwipeDirection::Right => {}
+                }
                 let arrow = match direction {
                     // Natural macOS swipe: dragging left reveals the Space on the right (`Ctrl+Right`).
                     SwipeDirection::Left => KeyCode::ArrowRight,
@@ -324,6 +336,10 @@ impl MacInjector {
                     cg.set_flags(flags);
                     Self::tag_and_post(cg);
                 }
+                Ok(())
+            }
+            TrackpadGesture::NotificationCenter => {
+                toggle_notification_center();
                 Ok(())
             }
             TrackpadGesture::Magnify { .. } | TrackpadGesture::SmartMagnify => Ok(()),
