@@ -158,9 +158,9 @@ struct Cli {
 enum Commands {
     /// Start the symmetric peer-to-peer Rimless mesh daemon (supports 2, 3, or N Macs & Windows PCs).
     Start {
-        /// 6-digit pairing code shared across all machines in your desk mesh.
-        #[arg(long, default_value = "123456")]
-        pair_code: String,
+        /// 6-digit pairing code shared across all machines (persisted in `config.json` when provided).
+        #[arg(long)]
+        pair_code: Option<String>,
         /// Local TCP listen address for LAN IP peers (macOS & Windows; defaults to 24820 to avoid Deskflow/Synergy 24800).
         #[arg(long, default_value = "0.0.0.0:24820")]
         bind: String,
@@ -243,7 +243,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate (or install with `--apply`) a macOS `launchd` LaunchAgent plist for auto-start.
+    /// Prompt the OS for input-capture permission when not yet granted (macOS Accessibility dialog).
+    PromptAccessibility,
+    /// Generate (or install & activate with `--apply`) OS auto-start & firewall rules (macOS launchd / Windows Task Scheduler + Firewall).
     InstallService {
         /// Daemon role (`start`, `serve`, or `connect`).
         #[arg(long, value_enum, default_value_t = ServiceRole::Start)]
@@ -251,9 +253,9 @@ enum Commands {
         /// Transport backend (`auto`, `ip`, or `awdl`).
         #[arg(long, value_enum, default_value_t = CliTransport::Awdl)]
         transport: CliTransport,
-        /// 6-digit pairing code.
-        #[arg(long, default_value = "123456")]
-        pair_code: String,
+        /// 6-digit pairing code (defaults to `pair_code` saved in `config.json`).
+        #[arg(long)]
+        pair_code: Option<String>,
         /// Physical side where the remote peer sits.
         #[arg(long, value_enum, default_value_t = CliSide::Right)]
         side: CliSide,
@@ -263,10 +265,12 @@ enum Commands {
         /// Trackpad gesture mode (`off`, `multitouch`, or `multitouch-dock`).
         #[arg(long, value_enum, default_value_t = CliGestureMode::Multitouch)]
         gesture_mode: CliGestureMode,
-        /// Write plist directly to `~/Library/LaunchAgents/io.github.kasaahx.rimless.plist`.
+        /// Apply & activate immediately (macOS LaunchAgent + launchctl; Windows Firewall + elevated logon task).
         #[arg(long)]
         apply: bool,
     },
+    /// Remove the installed macOS LaunchAgent or Windows auto-start Scheduled Task & Firewall rule.
+    UninstallService,
     /// Passively monitor local OS input events without swallowing (for driver diagnostics).
     Monitor,
     /// Discover Rimless peers via LAN mDNS (`--transport ip`) or macOS BLE+AWDL (`--transport awdl`).
@@ -473,7 +477,7 @@ async fn main() {
             if let Err(err) = run_start(
                 &config_path,
                 &socket_path,
-                &pair_code,
+                pair_code.as_deref(),
                 &bind,
                 peers,
                 !no_awdl,
@@ -520,6 +524,17 @@ async fn main() {
         }
         Commands::Stop => run_ipc_simple(&socket_path, IpcRequest::Shutdown).await,
         Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
+        Commands::PromptAccessibility => {
+            let trusted = rimless_driver::prompt_accessibility_permission();
+            println!(
+                "Accessibility permission: {}",
+                if trusted {
+                    "GRANTED"
+                } else {
+                    "PROMPTED (enable Rimless in System Settings -> Privacy & Security -> Accessibility)"
+                }
+            );
+        }
         Commands::InstallService {
             role,
             transport,
@@ -528,7 +543,15 @@ async fn main() {
             align,
             gesture_mode,
             apply,
-        } => run_install_service(role, transport, &pair_code, side, align, gesture_mode, apply),
+        } => {
+            let effective_code = pair_code.unwrap_or_else(|| {
+                DaemonConfig::load_or_create(&config_path, None)
+                    .map(|c| c.pair_code)
+                    .unwrap_or_else(|_| "123456".into())
+            });
+            run_install_service(role, transport, &effective_code, side, align, gesture_mode, apply);
+        }
+        Commands::UninstallService => run_uninstall_service(),
         Commands::Monitor => run_monitor(),
         Commands::Discover {
             transport,
@@ -1267,9 +1290,9 @@ async fn run_connect(
 async fn run_start(
     config_path: &Path,
     socket_path: &Path,
-    pair_code: &str,
+    pair_code_override: Option<&str>,
     bind: &str,
-    direct_peers: Vec<String>,
+    mut direct_peers: Vec<String>,
     enable_awdl: bool,
     enable_lan: bool,
     host_name: Option<String>,
@@ -1284,10 +1307,26 @@ async fn run_start(
     enable_clipboard: bool,
     clipboard_poll_interval: Duration,
 ) -> rimless_net::Result<()> {
-    let cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
+    let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
+    if let Some(code) = pair_code_override {
+        let trimmed = code.trim();
+        if !trimmed.is_empty() && cfg.pair_code != trimmed {
+            cfg.pair_code = trimmed.to_owned();
+            let _ = cfg.save(config_path);
+        }
+    }
+    let effective_pair_code = cfg.pair_code.clone();
+    // Automatically merge remembered peer IP endpoints from previous sessions so restarts
+    // reconnect seamlessly across routed subnets / Tailscale without passing `--peer` again.
+    for remembered in cfg.remembered_peer_addrs() {
+        if !direct_peers.contains(&remembered) {
+            direct_peers.push(remembered);
+        }
+    }
+
     let keypair = cfg.keypair()?;
     let fingerprint = keypair.fingerprint_hex();
-    let auth = PairingAuth::from_code(pair_code);
+    let auth = PairingAuth::from_code(&effective_pair_code);
     let local_info = build_local_peer_info(&cfg);
     let daemon_started_at = Instant::now();
 
@@ -1728,6 +1767,78 @@ fn run_install_service(
 "#
     );
 
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (transport_args, plist);
+        let task_cmd = format!(
+            "\"{exe}\" {role_str} --pair-code {pair_code} --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
+        );
+        if apply {
+            let fw = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    "name=Rimless Mesh Daemon",
+                ])
+                .status();
+            let _ = fw;
+            let add_fw = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=Rimless Mesh Daemon",
+                    "dir=in",
+                    "action=allow",
+                    &format!("program={exe}"),
+                    "enable=yes",
+                    "profile=any",
+                ])
+                .status();
+            match add_fw {
+                Ok(s) if s.success() => println!("Added Windows Firewall inbound allow rule for {exe}"),
+                _ => eprintln!("Warning: could not add Windows Firewall rule (re-run elevated/Administrator to configure automatically)"),
+            }
+
+            let sch = std::process::Command::new("schtasks")
+                .args([
+                    "/Create",
+                    "/TN",
+                    "RimlessMeshDaemon",
+                    "/TR",
+                    &task_cmd,
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "HIGHEST",
+                    "/F",
+                ])
+                .status();
+            match sch {
+                Ok(s) if s.success() => {
+                    println!("Installed elevated logon task 'RimlessMeshDaemon' (solves UIPI & auto-starts at login)");
+                    let _ = std::process::Command::new("schtasks")
+                        .args(["/Run", "/TN", "RimlessMeshDaemon"])
+                        .status();
+                }
+                _ => {
+                    eprintln!("Failed to create scheduled task (re-run PowerShell as Administrator)");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!("# Windows Defender Firewall rule:");
+            println!("netsh advfirewall firewall add rule name=\"Rimless Mesh Daemon\" dir=in action=allow program=\"{exe}\" enable=yes profile=any");
+            println!("# Windows Task Scheduler elevated logon task (solves UIPI):");
+            println!("schtasks /Create /TN RimlessMeshDaemon /TR \"{task_cmd}\" /SC ONLOGON /RL HIGHEST /F");
+            println!("# Pass `--apply` from an elevated terminal to install & start automatically.");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
     if apply {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -1740,9 +1851,75 @@ fn run_install_service(
             std::process::exit(1);
         }
         println!("Installed LaunchAgent plist to {}", dest.display());
-        println!("Load it with: launchctl load -w {}", dest.display());
+        #[cfg(target_os = "macos")]
+        {
+            let uid = std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| "501".into());
+            let domain = format!("gui/{uid}");
+            let dest_str = dest.display().to_string();
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &domain, &dest_str])
+                .status();
+            let boot = std::process::Command::new("launchctl")
+                .args(["bootstrap", &domain, &dest_str])
+                .status();
+            match boot {
+                Ok(s) if s.success() => println!("Activated macOS LaunchAgent ({domain})"),
+                _ => println!("Load manually if needed: launchctl load -w {dest_str}"),
+            }
+        }
     } else {
         println!("{plist}");
-        println!("# Pass `--apply` to write directly to ~/Library/LaunchAgents/io.github.kasaahx.rimless.plist");
+        println!("# Pass `--apply` to install & activate ~/Library/LaunchAgents/io.github.kasaahx.rimless.plist");
+    }
+}
+
+fn run_uninstall_service() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("schtasks")
+            .args(["/End", "/TN", "RimlessMeshDaemon"])
+            .status();
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", "RimlessMeshDaemon", "/F"])
+            .status();
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=Rimless Mesh Daemon",
+            ])
+            .status();
+        println!("Removed Windows auto-start task 'RimlessMeshDaemon' and Firewall rule.");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dest = home.join("Library/LaunchAgents/io.github.kasaahx.rimless.plist");
+        #[cfg(target_os = "macos")]
+        {
+            let uid = std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| "501".into());
+            let domain = format!("gui/{uid}");
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &domain, &dest.display().to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_file(&dest);
+        println!("Removed macOS LaunchAgent ({})", dest.display());
     }
 }

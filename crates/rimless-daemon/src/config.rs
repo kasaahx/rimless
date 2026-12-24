@@ -171,6 +171,10 @@ impl Default for SafetyConfig {
     }
 }
 
+fn default_pair_code() -> String {
+    "123456".into()
+}
+
 /// Persisted metadata and layout preferences for a previously paired peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeerConfig {
@@ -182,15 +186,20 @@ pub struct TrustedPeerConfig {
     pub align: SeamAlign,
     #[serde(default)]
     pub display_origins_mm: HashMap<String, CanvasPointMm>,
+    #[serde(default)]
+    pub last_addrs: Vec<String>,
 }
 
-/// Persistent Rimless daemon configuration stored at `~/.config/rimless/config.json`.
+/// Persistent Rimless daemon configuration stored at `~/.config/rimless/config.json`
+/// (or `%APPDATA%\rimless\config.json` on Windows).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub host_id: String,
     pub host_name: String,
     pub static_private_hex: String,
     pub static_public_hex: String,
+    #[serde(default = "default_pair_code")]
+    pub pair_code: String,
     #[serde(default)]
     pub direction: PeerDirection,
     #[serde(default)]
@@ -259,6 +268,7 @@ impl DaemonConfig {
             host_name,
             static_private_hex: encode_hex(kp.private_key()),
             static_public_hex: encode_hex(kp.public_key()),
+            pair_code: default_pair_code(),
             direction: PeerDirection::Bidirectional,
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
@@ -309,11 +319,36 @@ impl DaemonConfig {
                 side: Some(side),
                 align,
                 display_origins_mm: HashMap::new(),
+                last_addrs: Vec::new(),
             });
         entry.host_name = peer_host_name.to_owned();
         entry.public_key_hex = encode_hex(remote_static_key);
         entry.side = Some(side);
         entry.align = align;
+    }
+
+    /// Remembers a reachable IP endpoint (`ip:port`) for a paired peer so future restarts
+    /// automatically reconnect even across routed subnets or Tailscale without CLI flags.
+    pub fn remember_peer_addr(&mut self, peer_host_id: &str, addr: String) {
+        if let Some(entry) = self.trusted_peers.get_mut(peer_host_id) {
+            if !entry.last_addrs.contains(&addr) {
+                entry.last_addrs.insert(0, addr);
+                entry.last_addrs.truncate(4);
+            }
+        }
+    }
+
+    /// Returns all remembered peer IP endpoints across `trusted_peers` (deduplicated).
+    pub fn remembered_peer_addrs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for peer in self.trusted_peers.values() {
+            for addr in &peer.last_addrs {
+                if !out.contains(addr) {
+                    out.push(addr.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Collects any manual per-display millimeter origin overrides for `remote_host_id`.

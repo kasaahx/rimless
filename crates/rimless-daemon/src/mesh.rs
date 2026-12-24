@@ -653,9 +653,21 @@ pub async fn run_peer_hub(
                     old.abort_tasks();
                 }
 
-                // Resolve side/align/direction from trusted_peers config or defaults.
+                // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
+                // so newly discovered 3rd/4th devices don't overlap on the 2D millimeter canvas.
                 let saved = cfg.trusted_peers.get(&remote_id).cloned();
-                let side = saved.as_ref().and_then(|p| p.side).unwrap_or(opts.default_side);
+                let side = saved.as_ref().and_then(|p| p.side).unwrap_or_else(|| {
+                    let used: HashSet<Edge> = cfg
+                        .trusted_peers
+                        .iter()
+                        .filter(|(id, _)| *id != &remote_id && peers.contains_key(*id))
+                        .filter_map(|(_, p)| p.side)
+                        .collect();
+                    [opts.default_side, Edge::Right, Edge::Left, Edge::Bottom, Edge::Top]
+                        .into_iter()
+                        .find(|e| !used.contains(e))
+                        .unwrap_or(opts.default_side)
+                });
                 let align = saved.as_ref().map(|p| p.align).unwrap_or(opts.default_align);
                 let peer_dir = opts
                     .direction_override
@@ -670,6 +682,10 @@ pub async fn run_peer_hub(
                     side,
                     align,
                 );
+                if session.transport == TransportKind::Ip && !session.peer_tcp_addr.ip().is_loopback()
+                {
+                    cfg.remember_peer_addr(&remote_id, session.peer_tcp_addr.to_string());
+                }
                 let _ = cfg.save(&opts.config_path);
 
                 let iface_label = session

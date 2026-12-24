@@ -72,40 +72,107 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::Shutdown).await
 }
 
-/// Locates the `rimless` daemon binary alongside the desktop app or in Cargo target / PATH,
-/// and spawns `rimless start --pair-code <code>` in the background.
+/// Spawns `rimless start` in the background using either the explicitly provided pair code
+/// or the pair code already persisted in `config.json`.
 #[tauri::command]
-async fn start_daemon(pair_code: String) -> Result<String, String> {
+async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let code = if pair_code.trim().is_empty() {
-        "123456".to_owned()
-    } else {
-        pair_code.trim().to_owned()
-    };
-
-    Command::new(&bin)
-        .args(["start", "--pair-code", &code, "--gesture-mode", "multitouch"])
-        .spawn()
+    let mut cmd = Command::new(&bin);
+    cmd.args(["start", "--gesture-mode", "multitouch"]);
+    if let Some(code) = pair_code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        cmd.args(["--pair-code", code]);
+    }
+    cmd.spawn()
         .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
 
     Ok(format!("Spawned Rimless mesh daemon ({})", bin.display()))
 }
 
+/// Triggers the native macOS Accessibility prompt and opens Privacy -> Accessibility settings.
+#[tauri::command]
+async fn request_accessibility() -> Result<String, String> {
+    let bin = resolve_daemon_binary();
+    let out = Command::new(&bin)
+        .arg("prompt-accessibility")
+        .output()
+        .map_err(|err| format!("Failed to invoke '{}' ({err})", bin.display()))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok(if text.is_empty() {
+        "Opened OS Accessibility settings".into()
+    } else {
+        text
+    })
+}
+
+/// Installs and activates OS auto-start & firewall rules (macOS LaunchAgent + launchctl;
+/// Windows Defender Firewall allow rule + elevated Task Scheduler logon task).
+#[tauri::command]
+async fn install_autostart(pair_code: Option<String>) -> Result<String, String> {
+    let bin = resolve_daemon_binary();
+    let mut cmd = Command::new(&bin);
+    cmd.args(["install-service", "--role", "start", "--apply"]);
+    if let Some(code) = pair_code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        cmd.args(["--pair-code", code]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|err| format!("Failed to run install-service ({err})"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if stderr.is_empty() {
+            "install-service exited with non-zero status".into()
+        } else {
+            stderr
+        })
+    }
+}
+
+/// Removes the installed macOS LaunchAgent or Windows auto-start Scheduled Task & Firewall rule.
+#[tauri::command]
+async fn uninstall_autostart() -> Result<String, String> {
+    let bin = resolve_daemon_binary();
+    let out = Command::new(&bin)
+        .arg("uninstall-service")
+        .output()
+        .map_err(|err| format!("Failed to run uninstall-service ({err})"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 fn resolve_daemon_binary() -> PathBuf {
+    let candidates_in_dir: &[&str] = if cfg!(windows) {
+        &["rimless.exe", "rimless-x86_64-pc-windows-msvc.exe"]
+    } else if cfg!(target_arch = "aarch64") {
+        &["rimless", "rimless-aarch64-apple-darwin"]
+    } else {
+        &["rimless", "rimless-x86_64-apple-darwin"]
+    };
+
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            for name in candidates_in_dir {
+                let sibling = dir.join(name);
+                if sibling.exists() {
+                    return sibling;
+                }
+            }
+        }
+    }
+
     let exe_name = if cfg!(windows) {
         "rimless.exe"
     } else {
         "rimless"
     };
-
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join(exe_name);
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
 
     for candidate in [
         PathBuf::from("../../../target/release").join(exe_name),
@@ -121,6 +188,19 @@ fn resolve_daemon_binary() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
+/// Ensures the background `rimless` mesh daemon is running when the desktop app starts.
+fn ensure_daemon_running() {
+    tauri::async_runtime::spawn(async {
+        if call_daemon(IpcRequest::Status).await.is_ok() {
+            return;
+        }
+        let bin = resolve_daemon_binary();
+        let _ = Command::new(bin)
+            .args(["start", "--gesture-mode", "multitouch"])
+            .spawn();
+    });
+}
+
 /// Opens (or focuses) the on-demand React/SVG settings & 2D desk layout WebView window.
 /// Closing the window completely destroys the WebView so only the lightweight Rust tray remains.
 fn open_or_focus_settings(app: &AppHandle) {
@@ -132,7 +212,7 @@ fn open_or_focus_settings(app: &AppHandle) {
 
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("Rimless — Desk Layout & Mesh Control")
-        .inner_size(1140.0, 740.0)
+        .inner_size(1160.0, 780.0)
         .min_inner_size(900.0, 620.0)
         .center()
         .build();
@@ -149,6 +229,9 @@ fn main() {
             set_gesture_mode,
             start_daemon,
             stop_daemon,
+            request_accessibility,
+            install_autostart,
+            uninstall_autostart,
         ])
         .setup(|app| {
             let open_item =
@@ -215,7 +298,7 @@ fn main() {
                     "start_daemon" => {
                         let bin = resolve_daemon_binary();
                         let _ = Command::new(bin)
-                            .args(["start", "--pair-code", "123456", "--gesture-mode", "multitouch"])
+                            .args(["start", "--gesture-mode", "multitouch"])
                             .spawn();
                     }
                     "stop_daemon" => {
@@ -230,8 +313,10 @@ fn main() {
                 })
                 .build(app)?;
 
-            // Open the settings window once on explicit dev launch or when user runs the app directly;
-            // closing it destroys the WebView while keeping the pure Rust tray resident!
+            // Auto-start the local mesh daemon if it is not already running.
+            ensure_daemon_running();
+            // Open the settings window once on launch; closing it destroys the WebView
+            // while keeping the pure Rust tray resident.
             open_or_focus_settings(app.handle());
 
             Ok(())
@@ -240,7 +325,6 @@ fn main() {
         .expect("error while building Rimless desktop application");
 
     app.run(|_app_handle, event| {
-        // Keep the lightweight Rust tray alive when the on-demand WebView window is closed.
         if let RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() {
                 api.prevent_exit();

@@ -324,3 +324,15 @@ pub fn is_accessibility_trusted() -> bool {
         true
     }
 }
+
+/// Triggers the native OS input-capture permission prompt when needed (macOS Accessibility dialog).
+pub fn prompt_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::prompt_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

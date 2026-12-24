@@ -137,10 +137,22 @@ export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
   return invoke<CommandReply>("set_gesture_mode", { mode });
 }
 
-export async function startMeshDaemon(pairCode: string): Promise<string> {
-  return invoke<string>("start_daemon", { pairCode });
+export async function startMeshDaemon(pairCode?: string): Promise<string> {
+  return invoke<string>("start_daemon", { pairCode: pairCode ?? null });
 }
 
 export async function stopMeshDaemon(): Promise<CommandReply> {
   return invoke<CommandReply>("stop_daemon");
+}
+
+export async function requestAccessibility(): Promise<string> {
+  return invoke<string>("request_accessibility");
+}
+
+export async function installAutostart(pairCode?: string): Promise<string> {
+  return invoke<string>("install_autostart", { pairCode: pairCode ?? null });
+}
+
+export async function uninstallAutostart(): Promise<string> {
+  return invoke<string>("uninstall_autostart");
 }

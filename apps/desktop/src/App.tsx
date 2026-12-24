@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRightLeft, Layers, RefreshCw } from "lucide-react";
+import { ArrowRightLeft, Layers, RefreshCw, Rocket } from "lucide-react";
 import {
   DEMO_SNAPSHOT,
   fetchStatus,
+  installAutostart,
   isTauriRuntime,
+  requestAccessibility,
   setCursorLock,
   setDisplayOrigin,
   setEdgePushPx,
@@ -11,8 +13,10 @@ import {
   startMeshDaemon,
   stopMeshDaemon,
   switchHost,
+  uninstallAutostart,
 } from "./api";
 import { DisplayCanvas } from "./components/DisplayCanvas";
+import { OnboardingBanner } from "./components/OnboardingBanner";
 import { PeersPanel } from "./components/PeersPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import type { DaemonStatusSnapshot, GestureMode, OsKind } from "./types";
@@ -21,6 +25,8 @@ export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
   const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(DEMO_SNAPSHOT);
   const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
+  const [showSetup, setShowSetup] = useState<boolean>(false);
+  const [dismissedSetup, setDismissedSetup] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -153,14 +159,64 @@ export const App: React.FC = () => {
   };
 
   const handleStartDaemon = async (pairCode: string) => {
+    if (!inTauri) {
+      showToast(`Preview: would start daemon with pair code ${pairCode}`);
+      return;
+    }
     try {
+      if (daemonOnline) {
+        await stopMeshDaemon().catch(() => {});
+      }
       const msg = await startMeshDaemon(pairCode);
       showToast(msg);
-      window.setTimeout(refresh, 900);
+      window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
     }
   };
+
+  const handleRequestAccessibility = async () => {
+    if (!inTauri) {
+      showToast("Preview: opens macOS Privacy -> Accessibility prompt inside Desktop app");
+      return;
+    }
+    try {
+      const msg = await requestAccessibility();
+      showToast(msg);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleInstallAutostart = async (pairCode: string) => {
+    if (!inTauri) {
+      showToast(`Preview: would install OS auto-start & firewall rule (code ${pairCode})`);
+      return;
+    }
+    try {
+      const msg = await installAutostart(pairCode);
+      showToast(msg || "Installed auto-start & firewall rules");
+      window.setTimeout(refresh, 1000);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleUninstallAutostart = async () => {
+    if (!inTauri) {
+      showToast("Preview: would remove OS auto-start service");
+      return;
+    }
+    try {
+      const msg = await uninstallAutostart();
+      showToast(msg || "Removed auto-start service");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const needsAttention = inTauri && (!daemonOnline || !snapshot.accessibility_trusted);
+  const setupVisible = showSetup || (needsAttention && !dismissedSetup);
 
   const handleStopDaemon = async () => {
     try {
@@ -201,6 +257,17 @@ export const App: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => {
+              setDismissedSetup(false);
+              setShowSetup((v) => !v);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs font-medium px-3 py-2 transition cursor-pointer"
+          >
+            <Rocket className="w-3.5 h-3.5 text-sky-400" />
+            Setup
+          </button>
+          <button
+            type="button"
             onClick={() => handleSwitchHost(undefined)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs px-3.5 py-2 transition shadow-lg shadow-sky-500/20 cursor-pointer"
           >
@@ -217,6 +284,23 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* One-Click Onboarding / Auto-Start Checklist */}
+      {setupVisible && (
+        <OnboardingBanner
+          daemonOnline={daemonOnline}
+          accessibilityTrusted={snapshot.accessibility_trusted}
+          inTauri={inTauri}
+          onStartDaemon={handleStartDaemon}
+          onRequestAccessibility={handleRequestAccessibility}
+          onInstallAutostart={handleInstallAutostart}
+          onUninstallAutostart={handleUninstallAutostart}
+          onDismiss={() => {
+            setShowSetup(false);
+            setDismissedSetup(true);
+          }}
+        />
+      )}
 
       {/* Main Split Grid: 2D Millimeter Canvas + Right Inspector */}
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">

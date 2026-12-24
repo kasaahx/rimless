@@ -88,12 +88,44 @@ fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: core_foundation_sys::dictionary::CFDictionaryRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
 /// Returns `true` when the current process (or its host terminal) holds macOS Accessibility
 /// permission required for `CGEventTap` input capture and injection.
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Checks macOS Accessibility trust and, when untrusted, triggers the native macOS
+/// Accessibility permission prompt pointing directly to System Settings.
+pub fn prompt_accessibility_permission() -> bool {
+    use core_foundation_sys::base::TCFTypeRef;
+    use core_foundation_sys::dictionary::{
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
+    };
+    use core_foundation_sys::number::kCFBooleanTrue;
+    use core_foundation_sys::base::CFRelease;
+
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt.as_void_ptr()];
+        let values = [kCFBooleanTrue.as_void_ptr()];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict.as_void_ptr());
+        trusted
+    }
 }
 
 /// Enumerates all active macOS displays including EDID physical dimensions (mm)
