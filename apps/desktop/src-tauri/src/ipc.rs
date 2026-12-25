@@ -37,6 +37,27 @@ pub enum IpcRequest {
     SetKeyRules {
         key_rules: serde_json::Value,
     },
+    SetScrollProfiles {
+        mouse_wheel: serde_json::Value,
+        trackpad: serde_json::Value,
+    },
+    SetSafety {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edge_push_px: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shake_to_recall: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prevent_fullscreen_crossing: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        normalize_pointer_speed: Option<bool>,
+    },
+    SetPairCode {
+        pair_code: String,
+    },
+    ConnectPeer {
+        addr: String,
+    },
+    ResetLayout,
     Shutdown,
 }
 
@@ -91,8 +112,7 @@ pub async fn send_ipc_request(path: &Path, request: &IpcRequest) -> io::Result<I
         tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response timed out"))??;
-        serde_json::from_str(line.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     #[cfg(windows)]
@@ -113,8 +133,7 @@ pub async fn send_ipc_request(path: &Path, request: &IpcRequest) -> io::Result<I
         tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC response timed out"))??;
-        serde_json::from_str(line.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -153,13 +172,35 @@ mod tests {
         .unwrap();
         assert_eq!(gm["method"], "set_gesture_mode");
         assert_eq!(gm["mode"], "multitouch-dock");
+
+        let safety = serde_json::to_value(IpcRequest::SetSafety {
+            edge_push_px: Some(8.0),
+            shake_to_recall: Some(true),
+            prevent_fullscreen_crossing: Some(true),
+            normalize_pointer_speed: None,
+        })
+        .unwrap();
+        assert_eq!(safety["method"], "set_safety");
+        assert_eq!(safety["prevent_fullscreen_crossing"], true);
+        assert!(safety.get("normalize_pointer_speed").is_none());
+
+        let cp = serde_json::to_value(IpcRequest::ConnectPeer {
+            addr: "10.10.10.29".into(),
+        })
+        .unwrap();
+        assert_eq!(cp["method"], "connect_peer");
+        assert_eq!(cp["addr"], "10.10.10.29");
+
+        let reset = serde_json::to_value(IpcRequest::ResetLayout).unwrap();
+        assert_eq!(reset["method"], "reset_layout");
     }
 
     #[test]
     fn ipc_response_deserializes_daemon_snake_case_payloads() {
-        let ok: IpcResponse =
-            serde_json::from_str(r#"{"status":"ok","message":"updated","snapshot":{"host_id":"m1"}}"#)
-                .unwrap();
+        let ok: IpcResponse = serde_json::from_str(
+            r#"{"status":"ok","message":"updated","snapshot":{"host_id":"m1"}}"#,
+        )
+        .unwrap();
         assert!(matches!(ok, IpcResponse::Ok { .. }));
 
         let err: IpcResponse =

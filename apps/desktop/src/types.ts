@@ -83,6 +83,13 @@ export interface KeyRuleConfig {
   chord_rules: ChordRule[];
 }
 
+export interface ScrollProfile {
+  invert_vertical: boolean;
+  invert_horizontal: boolean;
+  multiplier: number;
+  pixels_per_line: number;
+}
+
 export interface DaemonStatusSnapshot {
   version: string;
   host_id: string;
@@ -111,6 +118,13 @@ export interface DaemonStatusSnapshot {
   udp_auth_failures: number;
   displays: DisplayNode[];
   key_rules?: KeyRuleConfig;
+  pair_code?: string;
+  shake_to_recall?: boolean;
+  prevent_fullscreen_crossing?: boolean;
+  fullscreen_active?: boolean;
+  mouse_wheel_scroll?: ScrollProfile;
+  trackpad_scroll?: ScrollProfile;
+  manual_peers?: string[];
   uptime_secs: number;
 }
 

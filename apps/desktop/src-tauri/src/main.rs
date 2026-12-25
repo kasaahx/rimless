@@ -20,10 +20,7 @@ async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
             "message": message,
         })),
         Ok(IpcResponse::Error { message }) => Err(message),
-        Err(err) => Err(format!(
-            "Daemon unreachable at {} ({err})",
-            path.display()
-        )),
+        Err(err) => Err(format!("Daemon unreachable at {} ({err})", path.display())),
     }
 }
 
@@ -73,6 +70,49 @@ async fn set_key_rules(key_rules: serde_json::Value) -> Result<serde_json::Value
 }
 
 #[tauri::command]
+async fn set_scroll_profiles(
+    mouse_wheel: serde_json::Value,
+    trackpad: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetScrollProfiles {
+        mouse_wheel,
+        trackpad,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_safety(
+    edge_push_px: Option<f32>,
+    shake_to_recall: Option<bool>,
+    prevent_fullscreen_crossing: Option<bool>,
+    normalize_pointer_speed: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetSafety {
+        edge_push_px,
+        shake_to_recall,
+        prevent_fullscreen_crossing,
+        normalize_pointer_speed,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_pair_code(pair_code: String) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetPairCode { pair_code }).await
+}
+
+#[tauri::command]
+async fn connect_peer(addr: String) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ConnectPeer { addr }).await
+}
+
+#[tauri::command]
+async fn reset_layout() -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ResetLayout).await
+}
+
+#[tauri::command]
 async fn stop_daemon() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::Shutdown).await
 }
@@ -84,7 +124,11 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
     let mut cmd = Command::new(&bin);
     cmd.args(["start", "--gesture-mode", "multitouch"]);
-    if let Some(code) = pair_code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+    if let Some(code) = pair_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
         cmd.args(["--pair-code", code]);
     }
     cmd.spawn()
@@ -117,6 +161,24 @@ async fn request_accessibility() -> Result<String, String> {
     })
 }
 
+/// Opens macOS Privacy & Security -> Input Monitoring directly (no-op on Windows).
+#[tauri::command]
+async fn open_input_monitoring_settings() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let bin = resolve_daemon_binary();
+        let _ = Command::new(&bin).arg("prompt-accessibility").spawn();
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+            .spawn();
+        Ok("Opened macOS Input Monitoring settings".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("Input Monitoring permission is only required on macOS".into())
+    }
+}
+
 /// Installs and activates OS auto-start & firewall rules (macOS LaunchAgent + launchctl;
 /// Windows Defender Firewall allow rule + elevated Task Scheduler logon task).
 #[tauri::command]
@@ -124,7 +186,11 @@ async fn install_autostart(pair_code: Option<String>) -> Result<String, String> 
     let bin = resolve_daemon_binary();
     let mut cmd = Command::new(&bin);
     cmd.args(["install-service", "--role", "start", "--apply"]);
-    if let Some(code) = pair_code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+    if let Some(code) = pair_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
         cmd.args(["--pair-code", code]);
     }
     let out = cmd
@@ -216,9 +282,9 @@ fn open_or_focus_settings(app: &AppHandle) {
     }
 
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
-        .title("Rimless — Desk Layout & Mesh Control")
-        .inner_size(1160.0, 780.0)
-        .min_inner_size(900.0, 620.0)
+        .title("Rimless")
+        .inner_size(1060.0, 740.0)
+        .min_inner_size(860.0, 600.0)
         .center()
         .build();
 }
@@ -233,15 +299,26 @@ fn main() {
             set_edge_push_px,
             set_gesture_mode,
             set_key_rules,
+            set_scroll_profiles,
+            set_safety,
+            set_pair_code,
+            connect_peer,
+            reset_layout,
             start_daemon,
             stop_daemon,
             request_accessibility,
+            open_input_monitoring_settings,
             install_autostart,
             uninstall_autostart,
         ])
         .setup(|app| {
-            let open_item =
-                MenuItem::with_id(app, "open", "Open Desk Layout & Settings", true, None::<&str>)?;
+            let open_item = MenuItem::with_id(
+                app,
+                "open",
+                "Open Desk Layout & Settings",
+                true,
+                None::<&str>,
+            )?;
             let switch_item =
                 MenuItem::with_id(app, "switch", "Switch Active Host", true, None::<&str>)?;
             let lock_item =
@@ -252,7 +329,8 @@ fn main() {
             let stop_item =
                 MenuItem::with_id(app, "stop_daemon", "Stop Mesh Daemon", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit Rimless Tray", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "quit", "Quit Rimless Tray", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,

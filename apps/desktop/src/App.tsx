@@ -1,43 +1,95 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRightLeft, Keyboard, Layers, LayoutGrid, RefreshCw, Rocket } from "lucide-react";
 import {
+  AlertTriangle,
+  Keyboard,
+  Laptop,
+  Layers,
+  LayoutGrid,
+  Moon,
+  ShieldCheck,
+  Sun,
+  SunMoon,
+} from "lucide-react";
+import {
+  connectPeer,
   DEFAULT_KEY_RULES,
+  DEFAULT_SCROLL_PROFILE,
   DEMO_SNAPSHOT,
   fetchStatus,
   installAutostart,
   isTauriRuntime,
+  openInputMonitoringSettings,
   requestAccessibility,
+  resetLayout,
   setCursorLock,
   setDisplayOrigin,
-  setEdgePushPx,
   setGestureMode,
   setKeyRules,
+  setPairCode,
+  setSafety,
+  setScrollProfiles,
   startMeshDaemon,
   stopMeshDaemon,
   switchHost,
   uninstallAutostart,
 } from "./api";
+import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
-import { KeymapPanel } from "./components/KeymapPanel";
-import { OnboardingBanner } from "./components/OnboardingBanner";
-import { PeersPanel } from "./components/PeersPanel";
-import { SettingsPanel } from "./components/SettingsPanel";
-import type { DaemonStatusSnapshot, GestureMode, KeyRuleConfig, OsKind } from "./types";
+import { GeneralSafetyView } from "./components/GeneralSafetyView";
+import { KeyboardScrollView } from "./components/KeyboardScrollView";
+import { COPY, detectInitialLocale, type Locale } from "./i18n";
+import type {
+  DaemonStatusSnapshot,
+  GestureMode,
+  KeyRuleConfig,
+  OsKind,
+  ScrollProfile,
+} from "./types";
+
+type NavSection = "displays" | "devices" | "keyboard" | "general";
+type ThemePref = "auto" | "light" | "dark";
+
+function detectInitialTheme(): ThemePref {
+  if (typeof window === "undefined") return "auto";
+  const saved = window.localStorage.getItem("rimless-theme");
+  if (saved === "light" || saved === "dark" || saved === "auto") return saved;
+  return "auto";
+}
 
 export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
   const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(DEMO_SNAPSHOT);
-  const [daemonOnline, setDaemonOnline] = useState<boolean>(false);
-  const [activeView, setActiveView] = useState<"desk" | "keymap">("desk");
-  const [showSetup, setShowSetup] = useState<boolean>(false);
-  const [dismissedSetup, setDismissedSetup] = useState<boolean>(false);
+  const [daemonOnline, setDaemonOnline] = useState<boolean>(!inTauri);
+  const [section, setSection] = useState<NavSection>("displays");
+  const [locale, setLocale] = useState<Locale>(detectInitialLocale);
+  const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
   const [toast, setToast] = useState<string | null>(null);
+
+  const t = COPY[locale];
+
+  // Apply adaptive Apple Light / Dark mode to <html>
+  useEffect(() => {
+    window.localStorage.setItem("rimless-theme", theme);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark = theme === "dark" || (theme === "auto" && mq.matches);
+      document.documentElement.classList.toggle("dark", dark);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [theme]);
+
+  useEffect(() => {
+    window.localStorage.setItem("rimless-locale", locale);
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+  }, [locale]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
-    }, 2600);
+    }, 2400);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -78,7 +130,6 @@ export const App: React.FC = () => {
     xMm: number,
     yMm: number
   ) => {
-    // Optimistically update canvas immediately for zero-lag drag feel.
     setSnapshot((prev) => ({
       ...prev,
       displays: prev.displays.map((d) =>
@@ -87,34 +138,45 @@ export const App: React.FC = () => {
           : d
       ),
     }));
-
     if (!inTauri) {
-      showToast(`Preview: moved ${displayId} -> (${Math.round(xMm)}, ${Math.round(yMm)}) mm`);
+      showToast(t.displays.savedToast);
       return;
     }
     try {
       const res = await setDisplayOrigin(hostId, displayId, xMm, yMm);
       if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(`Saved ${displayId} layout (${Math.round(xMm)}, ${Math.round(yMm)}) mm`);
+      showToast(t.displays.savedToast);
     } catch (err) {
-      showToast(`Layout update failed: ${String(err)}`);
+      showToast(String(err));
+    }
+  };
+
+  const handleResetLayout = async () => {
+    if (!inTauri) {
+      setSnapshot(DEMO_SNAPSHOT);
+      showToast(t.displays.resetToast);
+      return;
+    }
+    try {
+      const res = await resetLayout();
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(t.displays.resetToast);
+    } catch (err) {
+      showToast(String(err));
     }
   };
 
   const handleSwitchHost = async (targetHostId?: string | null) => {
     if (!inTauri) {
       setSnapshot((prev) => {
-        const ids = [null, ...prev.peers.map((p) => p.host_id)];
         const nextTarget =
-          targetHostId !== undefined
-            ? targetHostId === prev.active_target_host_id
-              ? null
-              : targetHostId
-            : ids[(ids.indexOf(prev.active_target_host_id ?? null) + 1) % ids.length];
+          targetHostId === prev.host_id
+            ? null
+            : targetHostId ?? prev.peers[0]?.host_id ?? null;
         return {
           ...prev,
           active_target_host_id: nextTarget,
-          control_state: nextTarget ? `sending->${nextTarget}` : "local",
+          control_state: nextTarget ? "sending" : "local",
         };
       });
       return;
@@ -140,11 +202,38 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleEdgePushChange = async (px: number) => {
-    setSnapshot((prev) => ({ ...prev, edge_push_px: px }));
+  const handleUpdateSafety = async (opts: {
+    edgePushPx?: number | null;
+    shakeToRecall?: boolean | null;
+    preventFullscreenCrossing?: boolean | null;
+    normalizePointerSpeed?: boolean | null;
+  }) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
+      shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
+      prevent_fullscreen_crossing:
+        opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
+      normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
+    }));
     if (!inTauri) return;
     try {
-      const res = await setEdgePushPx(px);
+      const res = await setSafety(opts);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleUpdateScroll = async (mouseWheel: ScrollProfile, trackpad: ScrollProfile) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      mouse_wheel_scroll: mouseWheel,
+      trackpad_scroll: trackpad,
+    }));
+    if (!inTauri) return;
+    try {
+      const res = await setScrollProfiles(mouseWheel, trackpad);
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
@@ -165,7 +254,7 @@ export const App: React.FC = () => {
   const handleKeyRulesUpdate = async (next: KeyRuleConfig, toastMsg?: string) => {
     setSnapshot((prev) => ({ ...prev, key_rules: next }));
     if (!inTauri) {
-      if (toastMsg) showToast(`Preview: ${toastMsg}`);
+      if (toastMsg) showToast(toastMsg);
       return;
     }
     try {
@@ -173,32 +262,85 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
       if (toastMsg) showToast(toastMsg);
     } catch (err) {
-      showToast(`Keymap update failed: ${String(err)}`);
+      showToast(String(err));
     }
   };
 
-  const handleStartDaemon = async (pairCode: string) => {
+  const handleSavePairCode = async (code: string) => {
+    setSnapshot((prev) => ({ ...prev, pair_code: code }));
     if (!inTauri) {
-      showToast(`Preview: would start daemon with pair code ${pairCode}`);
+      showToast(locale === "zh" ? `已更新配对码：${code}` : `Updated pairing code: ${code}`);
       return;
     }
     try {
       if (daemonOnline) {
+        await setPairCode(code).catch(() => {});
         await stopMeshDaemon().catch(() => {});
       }
-      const msg = await startMeshDaemon(pairCode);
-      showToast(msg);
+      await startMeshDaemon(code);
+      showToast(
+        locale === "zh"
+          ? `已保存配对码 ${code} 并重启服务`
+          : `Saved pairing code ${code} & restarted daemon`
+      );
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
     }
   };
 
-  const handleRequestAccessibility = async () => {
+  const handleConnectPeer = async (addr: string) => {
     if (!inTauri) {
-      showToast("Preview: opens macOS Privacy -> Accessibility prompt inside Desktop app");
+      setSnapshot((prev) => ({
+        ...prev,
+        manual_peers: [...(prev.manual_peers ?? []), addr],
+      }));
+      showToast(locale === "zh" ? `正在连接 ${addr}…` : `Connecting to ${addr}…`);
       return;
     }
+    try {
+      const res = await connectPeer(addr);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(locale === "zh" ? `正在连接 ${addr}…` : `Dialing ${addr}…`);
+      window.setTimeout(refresh, 1500);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleStartDaemon = async () => {
+    if (!inTauri) {
+      setDaemonOnline(true);
+      return;
+    }
+    try {
+      if (daemonOnline) {
+        await stopMeshDaemon().catch(() => {});
+      }
+      await startMeshDaemon(snapshot.pair_code);
+      showToast(locale === "zh" ? "后台服务已启动" : "Daemon started");
+      window.setTimeout(refresh, 1000);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleStopDaemon = async () => {
+    if (!inTauri) {
+      setDaemonOnline(false);
+      return;
+    }
+    try {
+      await stopMeshDaemon();
+      setDaemonOnline(false);
+      showToast(locale === "zh" ? "后台服务已停止" : "Daemon stopped");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleRequestAccessibility = async () => {
+    if (!inTauri) return;
     try {
       const msg = await requestAccessibility();
       showToast(msg);
@@ -207,14 +349,24 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleInstallAutostart = async (pairCode: string) => {
+  const handleOpenInputMonitoring = async () => {
+    if (!inTauri) return;
+    try {
+      const msg = await openInputMonitoringSettings();
+      showToast(msg);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleInstallAutostart = async () => {
     if (!inTauri) {
-      showToast(`Preview: would install OS auto-start & firewall rule (code ${pairCode})`);
+      showToast(locale === "zh" ? "预览模式：将安装开机自启" : "Preview: installs auto-start");
       return;
     }
     try {
-      const msg = await installAutostart(pairCode);
-      showToast(msg || "Installed auto-start & firewall rules");
+      const msg = await installAutostart(snapshot.pair_code);
+      showToast(msg || (locale === "zh" ? "已开启开机自启" : "Auto-start enabled"));
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
@@ -223,178 +375,287 @@ export const App: React.FC = () => {
 
   const handleUninstallAutostart = async () => {
     if (!inTauri) {
-      showToast("Preview: would remove OS auto-start service");
+      showToast(locale === "zh" ? "预览模式：将关闭开机自启" : "Preview: removes auto-start");
       return;
     }
     try {
       const msg = await uninstallAutostart();
-      showToast(msg || "Removed auto-start service");
+      showToast(msg || (locale === "zh" ? "已关闭开机自启" : "Auto-start removed"));
     } catch (err) {
       showToast(String(err));
     }
   };
 
-  const inputCaptureReady =
+  const permissionsOk =
     snapshot.accessibility_trusted &&
     (snapshot.input_monitoring_trusted ?? true) &&
     (snapshot.capture_active ?? true);
-  const needsAttention = inTauri && (!daemonOnline || !inputCaptureReady);
-  const setupVisible = showSetup || (needsAttention && !dismissedSetup);
 
-  const handleStopDaemon = async () => {
-    try {
-      await stopMeshDaemon();
-      setDaemonOnline(false);
-      showToast("Stopped Rimless mesh daemon");
-    } catch (err) {
-      showToast(String(err));
-    }
+  const navItems: Array<{ id: NavSection; label: string; icon: React.ReactNode; badge?: string }> =
+    [
+      {
+        id: "displays",
+        label: t.nav.displays,
+        icon: <LayoutGrid className="w-4 h-4" />,
+      },
+      {
+        id: "devices",
+        label: t.nav.devices,
+        icon: <Laptop className="w-4 h-4" />,
+        badge: snapshot.peers.length > 0 ? String(snapshot.peers.length) : undefined,
+      },
+      {
+        id: "keyboard",
+        label: t.nav.keyboard,
+        icon: <Keyboard className="w-4 h-4" />,
+      },
+      {
+        id: "general",
+        label: t.nav.general,
+        icon: <ShieldCheck className="w-4 h-4" />,
+        badge: inTauri && !permissionsOk ? "!" : undefined,
+      },
+    ];
+
+  const cycleTheme = () => {
+    setTheme((prev) => (prev === "auto" ? "light" : prev === "light" ? "dark" : "auto"));
   };
 
+  const statusDotClass = !daemonOnline
+    ? "bg-[var(--red)]"
+    : snapshot.peers.length > 0
+    ? "bg-[var(--green)]"
+    : "bg-[var(--amber)]";
+
+  const statusLabel = !inTauri
+    ? t.status.preview
+    : !daemonOnline
+    ? t.status.offline
+    : snapshot.peers.length > 0
+    ? t.status.connectedCount(snapshot.peers.length)
+    : t.status.waiting;
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#090b10] text-slate-100 p-4 gap-4">
-      {/* Top Bar */}
-      <header className="flex items-center justify-between px-1">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-emerald-400 flex items-center justify-center shadow-lg shadow-sky-500/20">
-            <Layers className="w-5 h-5 text-slate-950" />
+    <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
+      {/* Apple macOS System Settings Sidebar */}
+      <aside className="w-[232px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3.5">
+        <div className="space-y-5">
+          {/* App Identity & Live Status */}
+          <div className="flex items-center gap-2.5 px-1.5 pt-1">
+            <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-[#007aff] to-[#5856d6] flex items-center justify-center shadow-sm text-white shrink-0">
+              <Layers className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[15px] font-semibold tracking-tight leading-tight">Rimless</div>
+              <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--text-secondary)] truncate">
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass}`} />
+                <span className="truncate">{statusLabel}</span>
+              </div>
+            </div>
           </div>
-          <div>
+
+          {/* Navigation Items */}
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[13px] font-medium transition cursor-pointer ${
+                    active
+                      ? "bg-[var(--accent)] text-white shadow-xs"
+                      : "text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/5"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <span className={active ? "text-white" : "text-[var(--accent)]"}>
+                      {item.icon}
+                    </span>
+                    {item.label}
+                  </span>
+                  {item.badge && (
+                    <span
+                      className={`text-[11px] font-semibold px-1.5 py-0.2 rounded-full ${
+                        active
+                          ? "bg-white/25 text-white"
+                          : item.badge === "!"
+                          ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                          : "bg-[var(--bg-card)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Sidebar Footer: Theme, Language & Version */}
+        <div className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]">
+          <div className="flex items-center justify-between gap-1.5">
+            <button
+              type="button"
+              onClick={cycleTheme}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+            >
+              {theme === "light" ? (
+                <Sun className="w-3.5 h-3.5" />
+              ) : theme === "dark" ? (
+                <Moon className="w-3.5 h-3.5" />
+              ) : (
+                <SunMoon className="w-3.5 h-3.5" />
+              )}
+              {t.theme[theme]}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLocale((l) => (l === "zh" ? "en" : "zh"))}
+              className="flex-1 inline-flex items-center justify-center rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+            >
+              {locale === "zh" ? "中 / EN" : "EN / 中"}
+            </button>
+          </div>
+          <div className="px-1 flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
+            <span>{snapshot.host_name}</span>
+            <span>v{snapshot.version}</span>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="flex-1 flex flex-col min-w-0 overflow-y-auto p-6">
+        {/* Contextual Action Banner (only shown when daemon offline or macOS permission missing) */}
+        {inTauri && !daemonOnline && (
+          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  {t.permissionBanner.daemonStoppedTitle}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  {t.permissionBanner.daemonStoppedDesc}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleStartDaemon}
+              className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+            >
+              {t.permissionBanner.startNow}
+            </button>
+          </div>
+        )}
+
+        {inTauri && daemonOnline && !permissionsOk && (
+          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  {t.permissionBanner.title}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  {t.permissionBanner.desc}
+                </div>
+              </div>
+            </div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight text-white">Rimless</h1>
-              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                v{snapshot.version}
-              </span>
-              {!inTauri && (
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                  Interactive 3-Host Preview
-                </span>
+              {!snapshot.accessibility_trusted && (
+                <button
+                  type="button"
+                  onClick={handleRequestAccessibility}
+                  className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                >
+                  {t.permissionBanner.openAx}
+                </button>
+              )}
+              {snapshot.os === "MacOS" && !(snapshot.input_monitoring_trusted ?? true) && (
+                <button
+                  type="button"
+                  onClick={handleOpenInputMonitoring}
+                  className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                >
+                  {t.permissionBanner.openInput}
+                </button>
               )}
             </div>
-            <p className="text-xs text-slate-400">
-              One desk, zero borders — true physical millimeter multi-OS mesh KVM
-            </p>
           </div>
-        </div>
+        )}
 
-        <div className="flex items-center gap-2">
-          {/* View Switcher: Desk Layout vs Keymap & IME */}
-          <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-0.5">
-            <button
-              type="button"
-              onClick={() => setActiveView("desk")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
-                activeView === "desk"
-                  ? "bg-slate-800 text-white"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              Desk Layout
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveView("keymap")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
-                activeView === "keymap"
-                  ? "bg-slate-800 text-white"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <Keyboard className="w-3.5 h-3.5" />
-              Keymap & IME
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setDismissedSetup(false);
-              setShowSetup((v) => !v);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-200 text-xs font-medium px-3 py-2 transition cursor-pointer"
-          >
-            <Rocket className="w-3.5 h-3.5 text-sky-400" />
-            Setup
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSwitchHost(undefined)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs px-3.5 py-2 transition shadow-lg shadow-sky-500/20 cursor-pointer"
-          >
-            <ArrowRightLeft className="w-3.5 h-3.5" />
-            Cycle Active Host
-          </button>
-          <button
-            type="button"
-            onClick={refresh}
-            title="Refresh daemon status"
-            className="inline-flex items-center justify-center rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 p-2 transition cursor-pointer"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* One-Click Onboarding / Auto-Start Checklist */}
-      {setupVisible && (
-        <OnboardingBanner
-          daemonOnline={daemonOnline}
-          accessibilityTrusted={inputCaptureReady}
-          inTauri={inTauri}
-          onStartDaemon={handleStartDaemon}
-          onRequestAccessibility={handleRequestAccessibility}
-          onInstallAutostart={handleInstallAutostart}
-          onUninstallAutostart={handleUninstallAutostart}
-          onDismiss={() => {
-            setShowSetup(false);
-            setDismissedSetup(true);
-          }}
-        />
-      )}
-
-      {/* Main Workspace: Desk Layout OR Keymap & IME Studio */}
-      {activeView === "desk" ? (
-        <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0">
-          <section className="lg:col-span-8 min-h-[460px]">
+        {/* Active Section */}
+        <div className="flex-1 min-h-0">
+          {section === "displays" && (
             <DisplayCanvas
+              locale={locale}
               localHostId={snapshot.host_id}
+              localHostName={snapshot.host_name}
+              localOs={snapshot.os}
               activeHostId={activeHostId}
+              cursorLocked={snapshot.cursor_locked}
+              peers={snapshot.peers}
               displays={snapshot.displays}
               hostMeta={hostMeta}
               onCommitOrigin={handleCommitOrigin}
+              onResetLayout={handleResetLayout}
+              onSwitchHost={handleSwitchHost}
+              onToggleLock={handleToggleLock}
+              onGoToDevices={() => setSection("devices")}
             />
-          </section>
+          )}
 
-          <aside className="lg:col-span-4 flex flex-col gap-4">
-            <PeersPanel
+          {section === "devices" && (
+            <DevicesView
+              locale={locale}
+              snapshot={snapshot}
+              onSwitchHost={handleSwitchHost}
+              onSavePairCode={handleSavePairCode}
+              onConnectPeer={handleConnectPeer}
+            />
+          )}
+
+          {section === "keyboard" && (
+            <KeyboardScrollView
+              locale={locale}
+              keyRules={snapshot.key_rules ?? DEFAULT_KEY_RULES}
+              mouseWheel={snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE}
+              trackpad={snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE}
+              onUpdateKeyRules={handleKeyRulesUpdate}
+              onUpdateScroll={handleUpdateScroll}
+            />
+          )}
+
+          {section === "general" && (
+            <GeneralSafetyView
+              locale={locale}
               snapshot={snapshot}
               daemonOnline={daemonOnline}
-              previewMode={!inTauri}
-              onSwitchHost={handleSwitchHost}
+              onUpdateSafety={handleUpdateSafety}
+              onToggleLock={handleToggleLock}
+              onGestureModeChange={handleGestureModeChange}
+              onRequestAccessibility={handleRequestAccessibility}
+              onOpenInputMonitoring={handleOpenInputMonitoring}
               onStartDaemon={handleStartDaemon}
               onStopDaemon={handleStopDaemon}
+              onInstallAutostart={handleInstallAutostart}
+              onUninstallAutostart={handleUninstallAutostart}
             />
-            <SettingsPanel
-              snapshot={snapshot}
-              onToggleLock={handleToggleLock}
-              onEdgePushChange={handleEdgePushChange}
-              onGestureModeChange={handleGestureModeChange}
-            />
-          </aside>
-        </main>
-      ) : (
-        <main className="flex-1 min-h-0">
-          <KeymapPanel
-            keyRules={snapshot.key_rules ?? DEFAULT_KEY_RULES}
-            onUpdate={handleKeyRulesUpdate}
-          />
-        </main>
-      )}
+          )}
+        </div>
+      </main>
 
-      {/* Floating Toast */}
+      {/* Subtle Apple HUD Toast */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 rounded-xl border border-sky-500/40 bg-slate-900/95 px-4 py-2 text-xs text-sky-200 shadow-2xl backdrop-blur">
+        <div
+          className="fixed bottom-5 right-6 z-50 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)]/95 px-4 py-2 text-[12px] font-medium text-[var(--text-primary)] backdrop-blur-md"
+          style={{ boxShadow: "0 8px 28px rgba(0,0,0,0.18)" }}
+        >
           {toast}
         </div>
       )}

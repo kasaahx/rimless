@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CommandReply, DaemonStatusSnapshot, GestureMode, KeyRuleConfig } from "./types";
+import type {
+  CommandReply,
+  DaemonStatusSnapshot,
+  GestureMode,
+  KeyRuleConfig,
+  ScrollProfile,
+} from "./types";
 
 export const DEFAULT_KEY_RULES: KeyRuleConfig = {
   physical_remaps: {},
@@ -20,105 +26,87 @@ export const DEFAULT_KEY_RULES: KeyRuleConfig = {
   chord_rules: [],
 };
 
+export const DEFAULT_SCROLL_PROFILE: ScrollProfile = {
+  invert_vertical: false,
+  invert_horizontal: false,
+  multiplier: 1.0,
+  pixels_per_line: 36.0,
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Realistic 3-host desk preview used only when viewing the UI outside Tauri (e.g. `pnpm dev` in browser). */
+/** Realistic Mac + Windows desk preview used only when viewing the UI outside Tauri (`pnpm dev`). */
 export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   version: "0.1.0",
-  host_id: "mac-studio-7a21c09e",
-  host_name: "Mac Studio",
+  host_id: "macbook-pro-60b0db0c",
+  host_name: "MacBook Pro",
   os: "MacOS",
-  fingerprint: "7a21c09e44b19c03",
+  fingerprint: "60b0db0c44b19c03",
   accessibility_trusted: true,
+  input_monitoring_trusted: true,
+  capture_active: true,
   connected: true,
   active_target_host_id: null,
-  transport: "awdl",
-  interface_name: "awdl0",
+  transport: "ip",
+  interface_name: "en0",
   control_state: "local",
   cursor_locked: false,
   gesture_mode: "multitouch",
   direction: "bidirectional",
   edge_push_px: 6,
   normalize_pointer_speed: true,
-  last_heartbeat_rtt_us: 2410,
+  last_heartbeat_rtt_us: 1420,
   udp_datagrams_sent: 18420,
   udp_datagrams_received: 9130,
   udp_replay_drops: 0,
   udp_auth_failures: 0,
   uptime_secs: 4215,
   key_rules: DEFAULT_KEY_RULES,
+  pair_code: "849201",
+  shake_to_recall: true,
+  prevent_fullscreen_crossing: false,
+  fullscreen_active: false,
+  mouse_wheel_scroll: { ...DEFAULT_SCROLL_PROFILE },
+  trackpad_scroll: { ...DEFAULT_SCROLL_PROFILE },
+  manual_peers: [],
   peers: [
     {
-      host_id: "macbook-air-3f8b11a2",
-      host_name: "MacBook Air",
-      os: "MacOS",
-      sas_code: "482-910",
-      transport: "awdl",
-      interface_name: "awdl0",
-      direction: "bidirectional",
-      last_heartbeat_rtt_us: 2410,
-      udp_datagrams_sent: 12110,
-      udp_datagrams_received: 6420,
-      udp_replay_drops: 0,
-      udp_auth_failures: 0,
-    },
-    {
-      host_id: "win-workstation-9c44e01b",
-      host_name: "Win-PC",
+      host_id: "czcc-276c8667",
+      host_name: "Windows PC",
       os: "Windows",
       sas_code: "739-204",
       transport: "ip",
       interface_name: "en0",
       direction: "bidirectional",
-      last_heartbeat_rtt_us: 890,
-      udp_datagrams_sent: 6310,
-      udp_datagrams_received: 2710,
+      last_heartbeat_rtt_us: 1420,
+      udp_datagrams_sent: 12110,
+      udp_datagrams_received: 6420,
       udp_replay_drops: 0,
       udp_auth_failures: 0,
     },
   ],
   displays: [
     {
-      host_id: "mac-studio-7a21c09e",
+      host_id: "macbook-pro-60b0db0c",
       display_id: "cg-1",
-      name: "27\" Portrait Left",
-      primary: false,
-      logical_rect: { x: -1440, y: -560, width: 1440, height: 2560 },
-      dpi_scale: 2.0,
-      physical_mm: { width_mm: 336, height_mm: 597 },
-      canvas_origin_mm: { x: -336, y: -130 },
-    },
-    {
-      host_id: "mac-studio-7a21c09e",
-      display_id: "cg-3",
-      name: "27\" Studio Main",
+      name: "内置视网膜显示器",
       primary: true,
-      logical_rect: { x: 0, y: 0, width: 2560, height: 1440 },
+      logical_rect: { x: 0, y: 0, width: 1728, height: 1117 },
       dpi_scale: 2.0,
-      physical_mm: { width_mm: 597, height_mm: 336 },
+      physical_mm: { width_mm: 344, height_mm: 222 },
       canvas_origin_mm: { x: 0, y: 0 },
     },
     {
-      host_id: "macbook-air-3f8b11a2",
-      display_id: "cg-air",
-      name: "Built-in Retina",
+      host_id: "czcc-276c8667",
+      display_id: "win-0",
+      name: "4K 主显示器",
       primary: true,
-      logical_rect: { x: 0, y: 0, width: 1470, height: 956 },
-      dpi_scale: 2.0,
-      physical_mm: { width_mm: 294, height_mm: 191 },
-      canvas_origin_mm: { x: 0, y: 336 },
-    },
-    {
-      host_id: "win-workstation-9c44e01b",
-      display_id: "\\\\.\\DISPLAY1",
-      name: "ASUS ProArt 27\"",
-      primary: true,
-      logical_rect: { x: 0, y: 0, width: 2560, height: 1440 },
-      dpi_scale: 1.5,
+      logical_rect: { x: 0, y: 0, width: 3840, height: 2160 },
+      dpi_scale: 3.0,
       physical_mm: { width_mm: 597, height_mm: 336 },
-      canvas_origin_mm: { x: 597, y: 0 },
+      canvas_origin_mm: { x: -126.5, y: -336 },
     },
   ],
 };
@@ -149,8 +137,36 @@ export async function setDisplayOrigin(
   });
 }
 
+export async function resetLayout(): Promise<CommandReply> {
+  return invoke<CommandReply>("reset_layout");
+}
+
 export async function setEdgePushPx(px: number): Promise<CommandReply> {
   return invoke<CommandReply>("set_edge_push_px", { px });
+}
+
+export async function setSafety(opts: {
+  edgePushPx?: number | null;
+  shakeToRecall?: boolean | null;
+  preventFullscreenCrossing?: boolean | null;
+  normalizePointerSpeed?: boolean | null;
+}): Promise<CommandReply> {
+  return invoke<CommandReply>("set_safety", {
+    edgePushPx: opts.edgePushPx ?? null,
+    shakeToRecall: opts.shakeToRecall ?? null,
+    preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
+    normalizePointerSpeed: opts.normalizePointerSpeed ?? null,
+  });
+}
+
+export async function setScrollProfiles(
+  mouseWheel: ScrollProfile,
+  trackpad: ScrollProfile
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_scroll_profiles", {
+    mouseWheel,
+    trackpad,
+  });
 }
 
 export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
@@ -159,6 +175,14 @@ export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
 
 export async function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
   return invoke<CommandReply>("set_key_rules", { keyRules });
+}
+
+export async function setPairCode(pairCode: string): Promise<CommandReply> {
+  return invoke<CommandReply>("set_pair_code", { pairCode });
+}
+
+export async function connectPeer(addr: string): Promise<CommandReply> {
+  return invoke<CommandReply>("connect_peer", { addr });
 }
 
 export async function startMeshDaemon(pairCode?: string): Promise<string> {
@@ -171,6 +195,10 @@ export async function stopMeshDaemon(): Promise<CommandReply> {
 
 export async function requestAccessibility(): Promise<string> {
   return invoke<string>("request_accessibility");
+}
+
+export async function openInputMonitoringSettings(): Promise<string> {
+  return invoke<string>("open_input_monitoring_settings");
 }
 
 export async function installAutostart(pairCode?: string): Promise<string> {

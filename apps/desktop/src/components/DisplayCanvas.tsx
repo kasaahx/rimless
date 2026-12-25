@@ -1,36 +1,63 @@
 import React, { useMemo, useRef, useState } from "react";
-import { Maximize2, Move, Sparkles } from "lucide-react";
-import type { DisplayNode, OsKind } from "../types";
+import {
+  ArrowRight,
+  Lock,
+  Maximize2,
+  Monitor,
+  RotateCcw,
+  Unlock,
+} from "lucide-react";
+import { COPY, type Locale } from "../i18n";
+import type { DisplayNode, OsKind, RemotePeerSummary } from "../types";
 import { findCrossHostSeams, snapDisplayPosition, type SnapGuide } from "../utils/snap";
 
 interface DisplayCanvasProps {
+  locale: Locale;
   localHostId: string;
+  localHostName: string;
+  localOs: OsKind;
   activeHostId: string;
+  cursorLocked: boolean;
+  peers: RemotePeerSummary[];
   displays: DisplayNode[];
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
   onCommitOrigin: (hostId: string, displayId: string, xMm: number, yMm: number) => void;
+  onResetLayout: () => void;
+  onSwitchHost: (targetHostId?: string | null) => void;
+  onToggleLock: () => void;
+  onGoToDevices: () => void;
 }
 
-const HOST_PALETTES = [
-  { fill: "#0c2238", stroke: "#38bdf8", badge: "#0284c7", text: "#e0f2fe", glow: "rgba(56,189,248,0.35)" },
-  { fill: "#0b2a22", stroke: "#34d399", badge: "#059669", text: "#d1fae5", glow: "rgba(52,211,153,0.35)" },
-  { fill: "#211638", stroke: "#a78bfa", badge: "#7c3aed", text: "#ede9fe", glow: "rgba(167,139,250,0.35)" },
-  { fill: "#2c1e0c", stroke: "#fbbf24", badge: "#d97706", text: "#fef3c7", glow: "rgba(251,191,36,0.35)" },
+const WALLPAPER_GRADIENTS = [
+  { id: "wp-0", start: "#2563eb", end: "#4f46e5", accent: "#60a5fa" }, // Apple Blue-Indigo (Local)
+  { id: "wp-1", start: "#0d9488", end: "#059669", accent: "#34d399" }, // Teal-Emerald (Peer 1)
+  { id: "wp-2", start: "#7c3aed", end: "#6366f1", accent: "#a78bfa" }, // Violet (Peer 2)
+  { id: "wp-3", start: "#d97706", end: "#e11d48", accent: "#fbbf24" }, // Sunset (Peer 3)
 ];
 
 export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
+  locale,
   localHostId,
+  localHostName,
+  localOs,
   activeHostId,
+  cursorLocked,
+  peers,
   displays,
   hostMeta,
   onCommitOrigin,
+  onResetLayout,
+  onSwitchHost,
+  onToggleLock,
+  onGoToDevices,
 }) => {
+  const t = COPY[locale];
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const [livePositions, setLivePositions] = useState<Record<string, { x: number; y: number }>>({});
   const [guides, setGuides] = useState<SnapGuide[]>([]);
-  const [zoomPad, setZoomPad] = useState<number>(130);
+  const [zoomPad, setZoomPad] = useState<number>(125);
 
   const effectiveDisplays = useMemo(() => {
     return displays.map((d) => {
@@ -56,8 +83,8 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
       maxY = Math.max(maxY, d.canvas_origin_mm.y + d.physical_mm.height_mm);
     }
     const pad = zoomPad;
-    const w = Math.max(600, maxX - minX + pad * 2);
-    const h = Math.max(420, maxY - minY + pad * 2);
+    const w = Math.max(580, maxX - minX + pad * 2);
+    const h = Math.max(400, maxY - minY + pad * 2);
     return { x: minX - pad, y: minY - pad, w, h };
   }, [effectiveDisplays, zoomPad]);
 
@@ -67,7 +94,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
-    // Preserve aspect ratio mapping matching SVG `xMidYMid meet`
     const scale = Math.min(rect.width / viewBox.w, rect.height / viewBox.h);
     const renderedW = viewBox.w * scale;
     const renderedH = viewBox.h * scale;
@@ -125,46 +151,68 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   };
 
   return (
-    <div className="relative flex flex-col h-full rounded-2xl border border-slate-800/90 bg-[#0c0f17] overflow-hidden shadow-2xl">
-      {/* Canvas Header Bar */}
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800/80 bg-slate-900/50">
-        <div className="flex items-center gap-2.5">
-          <Move className="w-4 h-4 text-sky-400" />
-          <span className="text-xs font-semibold tracking-wide uppercase text-slate-200">
-            Physical 2D Millimeter Desk Canvas
-          </span>
-          <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700/70">
-            1:1 EDID Scale · {seams.length} active crossing {seams.length === 1 ? "seam" : "seams"}
-          </span>
+    <div className="flex flex-col h-full gap-4">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+            {t.displays.title}
+          </h1>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+            {t.displays.subtitle}
+          </p>
         </div>
+
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setZoomPad((p) => (p === 130 ? 220 : 130))}
-            className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700/80 transition cursor-pointer"
+            onClick={onResetLayout}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-card-subtle)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
+            style={{ boxShadow: "var(--shadow-card)" }}
           >
-            <Maximize2 className="w-3.5 h-3.5" />
-            {zoomPad === 130 ? "Zoom Out" : "Fit Desk"}
+            <RotateCcw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+            {t.displays.resetBtn}
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoomPad((p) => (p === 125 ? 220 : 125))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-card-subtle)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
+            style={{ boxShadow: "var(--shadow-card)" }}
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+            {zoomPad === 125 ? t.displays.zoomOutBtn : t.displays.fitBtn}
           </button>
         </div>
       </div>
 
-      {/* SVG Millimeter Workspace */}
-      <div className="relative flex-1 min-h-[380px]">
+      {/* Main Apple-style Interactive Display Stage */}
+      <div
+        className="relative flex-1 min-h-[380px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden flex flex-col"
+        style={{ boxShadow: "var(--shadow-card)" }}
+      >
         <svg
           ref={svgRef}
           viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
           preserveAspectRatio="xMidYMid meet"
-          className="w-full h-full touch-none"
+          className="w-full flex-1 touch-none"
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
         >
           <defs>
-            <pattern id="mm-grid" width="50" height="50" patternUnits="userSpaceOnUse">
-              <circle cx="1" cy="1" r="1.4" fill="#1e293b" />
+            <pattern id="apple-mm-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+              <circle cx="2" cy="2" r="1.4" fill="var(--grid-dot)" />
             </pattern>
-            <filter id="seam-glow" x="-40%" y="-40%" width="180%" height="180%">
+            {WALLPAPER_GRADIENTS.map((g) => (
+              <linearGradient key={g.id} id={g.id} x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor={g.start} />
+                <stop offset="100%" stopColor={g.end} />
+              </linearGradient>
+            ))}
+            <filter id="tile-shadow" x="-15%" y="-15%" width="130%" height="140%">
+              <feDropShadow dx="0" dy="8" stdDeviation="10" floodColor="#000000" floodOpacity="0.22" />
+            </filter>
+            <filter id="seam-soft-glow" x="-40%" y="-40%" width="180%" height="180%">
               <feGaussianBlur stdDeviation="4" result="blur" />
               <feMerge>
                 <feMergeNode in="blur" />
@@ -178,7 +226,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             y={viewBox.y - 1000}
             width={viewBox.w + 2000}
             height={viewBox.h + 2000}
-            fill="url(#mm-grid)"
+            fill="url(#apple-mm-grid)"
           />
 
           {/* Magnetic Snap Alignment Guides */}
@@ -190,10 +238,10 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 y1={g.startMm}
                 x2={g.posMm}
                 y2={g.endMm}
-                stroke="#38bdf8"
+                stroke="var(--accent)"
                 strokeWidth="2"
                 strokeDasharray="6 6"
-                opacity="0.8"
+                opacity="0.75"
               />
             ) : (
               <line
@@ -202,15 +250,15 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 y1={g.posMm}
                 x2={g.endMm}
                 y2={g.posMm}
-                stroke="#38bdf8"
+                stroke="var(--accent)"
                 strokeWidth="2"
                 strokeDasharray="6 6"
-                opacity="0.8"
+                opacity="0.75"
               />
             )
           )}
 
-          {/* Display Tiles in True Physical Millimeters */}
+          {/* Display Tiles */}
           {effectiveDisplays.map((node) => {
             const key = `${node.host_id}:${node.display_id}`;
             const meta = hostMeta[node.host_id] ?? {
@@ -218,14 +266,14 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               os: "MacOS" as OsKind,
               colorIndex: 0,
             };
-            const palette = HOST_PALETTES[meta.colorIndex % HOST_PALETTES.length];
+            const wp = WALLPAPER_GRADIENTS[meta.colorIndex % WALLPAPER_GRADIENTS.length];
             const isDragging = draggingKey === key;
             const isActiveHost = node.host_id === activeHostId;
             const isLocal = node.host_id === localHostId;
             const { x, y } = node.canvas_origin_mm;
             const { width_mm: w, height_mm: h } = node.physical_mm;
-            const localBadge =
-              meta.os === "Windows" ? "(This PC)" : meta.os === "MacOS" ? "(This Mac)" : "(Local)";
+            const localTag = localOs === "Windows" ? t.status.thisPc : t.status.thisMac;
+            const isMac = meta.os === "MacOS";
 
             return (
               <g
@@ -233,101 +281,113 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 transform={`translate(${x}, ${y})`}
                 onPointerDown={(e) => handlePointerDown(e, node)}
                 className={isDragging ? "cursor-grabbing" : "cursor-grab"}
+                filter="url(#tile-shadow)"
               >
-                {/* Active focus aura */}
+                {/* Active Host Focus Ring */}
                 {isActiveHost && (
                   <rect
-                    x={-5}
-                    y={-5}
-                    width={w + 10}
-                    height={h + 10}
-                    rx={14}
+                    x={-6}
+                    y={-6}
+                    width={w + 12}
+                    height={h + 12}
+                    rx={18}
                     fill="none"
-                    stroke={palette.stroke}
-                    strokeWidth={3}
-                    opacity={0.45}
+                    stroke="var(--accent)"
+                    strokeWidth={4}
+                    opacity={0.85}
                   />
                 )}
 
-                {/* Display bezel */}
+                {/* Display Outer Bezel */}
                 <rect
                   x={0}
                   y={0}
                   width={w}
                   height={h}
-                  rx={10}
-                  fill={palette.fill}
-                  stroke={isDragging ? "#ffffff" : palette.stroke}
-                  strokeWidth={isDragging ? 4 : 2.5}
+                  rx={14}
+                  fill={`url(#${wp.id})`}
+                  stroke={isDragging ? "#ffffff" : "rgba(255,255,255,0.28)"}
+                  strokeWidth={isDragging ? 3.5 : 2}
                 />
 
-                {/* Top pill: Host Name & OS */}
+                {/* Subtle OS Chrome Cue: Mac menu bar & notch OR Windows taskbar */}
+                {isMac ? (
+                  <>
+                    <rect
+                      x={2}
+                      y={2}
+                      width={w - 4}
+                      height={16}
+                      rx={10}
+                      fill="rgba(255,255,255,0.16)"
+                    />
+                    {w < 400 && (
+                      <rect
+                        x={w / 2 - 22}
+                        y={2}
+                        width={44}
+                        height={10}
+                        rx={4}
+                        fill="rgba(0,0,0,0.45)"
+                      />
+                    )}
+                  </>
+                ) : (
+                  <rect
+                    x={2}
+                    y={h - 18}
+                    width={w - 4}
+                    height={16}
+                    rx={8}
+                    fill="rgba(0,0,0,0.24)"
+                  />
+                )}
+
+                {/* Host Badge Pill */}
                 <rect
-                  x={14}
-                  y={14}
-                  width={Math.min(w - 28, 220)}
+                  x={16}
+                  y={26}
+                  width={Math.min(w - 32, Math.max(120, meta.name.length * 11 + 64))}
                   height={28}
-                  rx={7}
-                  fill={palette.badge}
-                  opacity={0.92}
+                  rx={14}
+                  fill="rgba(0,0,0,0.28)"
                 />
                 <text
-                  x={24}
-                  y={33}
+                  x={30}
+                  y={45}
                   fill="#ffffff"
                   fontSize="14"
-                  fontWeight="700"
+                  fontWeight="600"
                 >
-                  {meta.name} {isLocal ? localBadge : `· ${meta.os}`}
+                  {meta.name} {isLocal ? `· ${localTag}` : `· ${meta.os === "MacOS" ? "macOS" : meta.os}`}
                 </text>
 
-                {/* Center Display Label */}
+                {/* Center Display Info */}
                 <text
                   x={w / 2}
-                  y={h / 2 - 4}
+                  y={h / 2 + 2}
                   textAnchor="middle"
-                  fill={palette.text}
-                  fontSize={w < 320 ? "16" : "20"}
-                  fontWeight="700"
+                  fill="#ffffff"
+                  fontSize={w < 360 ? "18" : "24"}
+                  fontWeight="600"
                 >
                   {node.name}
                 </text>
                 <text
                   x={w / 2}
-                  y={h / 2 + 22}
+                  y={h / 2 + 28}
                   textAnchor="middle"
-                  fill="#94a3b8"
+                  fill="rgba(255,255,255,0.78)"
                   fontSize="13"
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
+                  fontWeight="500"
                 >
-                  {node.logical_rect.width}×{node.logical_rect.height} @{node.dpi_scale.toFixed(1)}x
-                </text>
-                <text
-                  x={w / 2}
-                  y={h / 2 + 42}
-                  textAnchor="middle"
-                  fill="#64748b"
-                  fontSize="12"
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                >
-                  {Math.round(w)} × {Math.round(h)} mm
-                </text>
-
-                {/* Origin coordinate stamp */}
-                <text
-                  x={14}
-                  y={h - 14}
-                  fill="#64748b"
-                  fontSize="11"
-                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                >
-                  ({Math.round(x)}, {Math.round(y)}) mm
+                  {node.logical_rect.width} × {node.logical_rect.height} · {Math.round(w)}×{Math.round(h)} mm
                 </text>
               </g>
             );
           })}
 
-          {/* Glowing Cross-Host Active Crossing Seams */}
+          {/* Glowing Active Crossing Seam Indicator */}
           {seams.map((s) => (
             <line
               key={s.id}
@@ -335,25 +395,99 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               y1={s.y1}
               x2={s.x2}
               y2={s.y2}
-              stroke="#22d3ee"
+              stroke="#38bdf8"
               strokeWidth="6"
               strokeLinecap="round"
-              filter="url(#seam-glow)"
-              opacity="0.92"
+              filter="url(#seam-soft-glow)"
+              opacity="0.95"
             />
           ))}
         </svg>
 
-        {/* Bottom Canvas Hint & Millimeter Scale Legend */}
-        <div className="pointer-events-none absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] text-slate-400">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/85 border border-slate-800 backdrop-blur">
-            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-            Drag any monitor to reposition · Snaps to 0.0 mm seams · Hot-reloads daemon live
+        {/* Subtle Bottom Stage Caption */}
+        <div className="px-4 py-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+          <div className="flex items-center gap-2">
+            <span className="inline-block w-2 h-2 rounded-full bg-[var(--accent)]" />
+            <span>{t.displays.dragHint}</span>
           </div>
-          <div className="px-2.5 py-1 rounded-lg bg-slate-900/85 border border-slate-800 font-mono text-cyan-300">
-            Grid = 50 mm
-          </div>
+          <span className="font-medium text-[var(--text-primary)]">
+            {t.displays.seamsCount(seams.length)}
+          </span>
         </div>
+      </div>
+
+      {/* Quick Control Strip Under Canvas */}
+      <div
+        className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        style={{ boxShadow: "var(--shadow-card)" }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Local Host Pill */}
+          <button
+            type="button"
+            onClick={() => onSwitchHost(localHostId)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition cursor-pointer ${
+              activeHostId === localHostId
+                ? "bg-[var(--accent)] text-white"
+                : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:opacity-85"
+            }`}
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            {localHostName}
+            <span className="opacity-75">
+              ({localOs === "Windows" ? t.status.thisPc : t.status.thisMac})
+            </span>
+          </button>
+
+          {/* Connected Peer Pills */}
+          {peers.map((peer) => {
+            const active = activeHostId === peer.host_id;
+            return (
+              <button
+                key={peer.host_id}
+                type="button"
+                onClick={() => onSwitchHost(peer.host_id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition cursor-pointer ${
+                  active
+                    ? "bg-[var(--accent)] text-white"
+                    : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:opacity-85"
+                }`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                {peer.host_name}
+              </button>
+            );
+          })}
+
+          {peers.length === 0 && (
+            <button
+              type="button"
+              onClick={onGoToDevices}
+              className="inline-flex items-center gap-1.5 text-[12px] text-[var(--accent)] hover:underline cursor-pointer ml-1"
+            >
+              <span>{t.displays.noPeersHint}</span>
+              <span className="font-medium inline-flex items-center gap-0.5">
+                {t.displays.goToDevices}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* Cursor Lock Toggle */}
+        <button
+          type="button"
+          onClick={onToggleLock}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium border transition cursor-pointer ${
+            cursorLocked
+              ? "bg-[var(--amber-soft)] border-[var(--amber)] text-[var(--amber)]"
+              : "bg-[var(--bg-input)] border-transparent text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+          }`}
+        >
+          {cursorLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+          {cursorLocked ? t.status.locked : t.status.unlocked}
+          <span className="text-[11px] opacity-65 ml-0.5">⌃⌥L</span>
+        </button>
       </div>
     </div>
   );
