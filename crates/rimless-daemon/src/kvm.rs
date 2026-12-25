@@ -420,7 +420,10 @@ impl KvmEngine {
             .or(self.last_exit_pos)
             .or_else(|| self.local_center_fallback())
             .unwrap_or((100, 100));
-        let anchor = self.local_center_fallback().unwrap_or(from);
+        let anchor = self
+            .local_bezel_park_anchor()
+            .or_else(|| self.local_center_fallback())
+            .unwrap_or(from);
 
         self.active_speed_ratio = if self.normalize_pointer_speed {
             self.local_primary_id()
@@ -588,7 +591,9 @@ impl KvmEngine {
                     ctx.key_engine.clear_in_flight();
                 }
 
-                let anchor = inset_anchor_from_edge((px, py), crossing.exit_edge, 32);
+                let anchor = self
+                    .local_bezel_park_anchor()
+                    .unwrap_or_else(|| inset_anchor_from_edge((px, py), crossing.exit_edge, 32));
                 actions.push(KvmAction::EnterRemoteSwallowing {
                     target_host_id: target_host_id.clone(),
                     anchor,
@@ -1134,6 +1139,23 @@ impl KvmEngine {
     fn local_center_fallback(&self) -> Option<(i32, i32)> {
         self.host_primary_center(&self.local_host_id)
             .map(|(_, x, y)| (x, y))
+    }
+
+    /// Parks the local cursor at the far-right bezel midpoint of the rightmost local display
+    /// while swallowing: the arrow hotspot sits at the top-left of the sprite so the entire
+    /// arrow body extends off-screen (invisible even if macOS 26 / Logi Options+ un-hides it),
+    /// while staying vertically centered away from all 4 macOS Hot Corners, Dock, and Menu Bar.
+    fn local_bezel_park_anchor(&self) -> Option<(i32, i32)> {
+        self.graph
+            .displays()
+            .iter()
+            .filter(|d| d.host_id == self.local_host_id)
+            .max_by_key(|d| d.logical_rect.x + d.logical_rect.width as i32)
+            .map(|d| {
+                let max_x = d.logical_rect.x + d.logical_rect.width as i32 - 1;
+                let mid_y = d.logical_rect.y + (d.logical_rect.height as i32) / 2;
+                (max_x, mid_y)
+            })
     }
 
     fn local_primary_id(&self) -> Option<String> {

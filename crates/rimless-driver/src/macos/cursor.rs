@@ -1,5 +1,5 @@
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Once;
 
 #[repr(C)]
@@ -9,18 +9,27 @@ pub struct CGPointFfi {
     pub y: f64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ProcessSerialNumber {
+    high_long_of_psn: u32,
+    low_long_of_psn: u32,
+}
+
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 
-/// Ensures `CGDisplayHideCursor` and `CGDisplayShowCursor` remain strictly 1:1 balanced.
-///
-/// IMPORTANT: On macOS, `CGDisplayHideCursor(display)` ignores the display ID and increments
-/// ONE single process-wide hide counter across all displays. Calling it once per monitor in a
-/// multi-monitor setup corrupts the hide counter and leaves the cursor permanently invisible.
-static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Tracks exact `CGDisplayHideCursor` nesting depth so `show_cursor()` always unwinds cleanly
+/// to 0 without leaving the cursor permanently invisible.
+static CURSOR_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
 static WINDOW_SERVER_INIT: Once = Once::new();
 /// Reused IOKit user-activity assertion ID for waking sleeping displays on remote `Enter`.
 static WAKE_ASSERTION_ID: AtomicU32 = AtomicU32::new(0);
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn TransformProcessType(psn: *const ProcessSerialNumber, transform_state: u32) -> i32;
+}
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
@@ -35,6 +44,7 @@ extern "C" {
     fn CGEventGetLocation(event: *const c_void) -> CGPointFfi;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGCursorIsVisible() -> c_int;
     /// macOS SDK declares `boolean_t` (`typedef int`), NOT 1-byte `bool`.
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> i32;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
@@ -62,11 +72,17 @@ extern "C" {
     static kCFBooleanTrue: CFTypeRef;
 }
 
-/// Ensures CLI processes initialize an AppKit/WindowServer connection once so background
-/// cursor properties (`SetsCursorInBackground`), cursor hiding, and warp suppression work.
+/// Promotes the CLI daemon to a macOS UIElement (no Dock icon, no menu bar) and initializes
+/// its AppKit/WindowServer connection once so background cursor hiding & disassociation work.
 fn ensure_window_server_setup() {
     WINDOW_SERVER_INIT.call_once(|| {
         unsafe {
+            let psn = ProcessSerialNumber {
+                high_long_of_psn: 0,
+                low_long_of_psn: 2, // kCurrentProcess
+            };
+            // kProcessTransformToUIElementApplication = 2 (no Dock icon / no menu bar).
+            let _ = TransformProcessType(&psn, 2);
             let _ = NSApplicationLoad();
         }
         enable_background_cursor_control();
@@ -116,28 +132,42 @@ pub fn wake_display() {
     }
 }
 
-/// Hides the local cursor (strictly once) and disassociates mouse motion from the local
+/// Hides the local cursor (strictly balanced) and disassociates mouse motion from the local
 /// cursor position while routing input remotely.
 pub fn hide_cursor() {
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(0);
-        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+        if CURSOR_HIDE_DEPTH
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             let _ = CGDisplayHideCursor(CGMainDisplayID());
         }
     }
 }
 
 /// Lightweight off-callback maintenance called periodically while swallowing to counter
-/// foreground apps or third-party mouse drivers (e.g. Logi Options+) that re-associate the
-/// hardware cursor. Never called inside the HID `CGEventTap` callback.
-pub fn maintain_hidden_cursor() {
-    if !CURSOR_HIDDEN.load(Ordering::Acquire) {
+/// foreground apps or third-party mouse drivers (e.g. Logi Options+) that re-associate or
+/// un-hide the hardware cursor. Never called inside the HID `CGEventTap` callback.
+pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+    let depth = CURSOR_HIDE_DEPTH.load(Ordering::Acquire);
+    if depth == 0 {
         return;
     }
+    enable_background_cursor_control();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(0);
+        if CGCursorIsVisible() != 0 {
+            if depth < 3 {
+                CURSOR_HIDE_DEPTH.fetch_add(1, Ordering::AcqRel);
+                let _ = CGDisplayHideCursor(CGMainDisplayID());
+            }
+            if let Some((ax, ay)) = anchor {
+                warp_cursor_fast(ax as f64, ay as f64);
+            }
+        }
     }
 }
 
@@ -147,7 +177,10 @@ pub fn hide_inactive_cursor() {
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
-        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+        if CURSOR_HIDE_DEPTH
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
             let _ = CGDisplayHideCursor(CGMainDisplayID());
         }
     }
@@ -159,7 +192,8 @@ pub fn show_cursor() {
     enable_background_cursor_control();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(1);
-        if CURSOR_HIDDEN.swap(false, Ordering::AcqRel) {
+        let depth = CURSOR_HIDE_DEPTH.swap(0, Ordering::AcqRel);
+        for _ in 0..depth {
             let _ = CGDisplayShowCursor(CGMainDisplayID());
         }
     }
@@ -173,8 +207,10 @@ pub fn ensure_cursor_visible() {
     disable_warp_suppression();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(1);
-        CURSOR_HIDDEN.store(false, Ordering::Release);
-        let _ = CGDisplayShowCursor(CGMainDisplayID());
+        let depth = CURSOR_HIDE_DEPTH.swap(0, Ordering::AcqRel).max(1);
+        for _ in 0..depth {
+            let _ = CGDisplayShowCursor(CGMainDisplayID());
+        }
     }
 }
 

@@ -1232,7 +1232,7 @@ pub async fn run_peer_hub(
                 // Every ~200ms while swallowing, refresh cursor disassociation off the HID tap
                 // thread so foreground apps or third-party mouse drivers cannot steal the cursor.
                 if safety_ticks % 4 == 0 && engine.is_sending() {
-                    rimless_driver::maintain_hidden_cursor();
+                    rimless_driver::maintain_hidden_cursor(safety.cursor_anchor());
                 }
 
                 // Every ~1s: recover OS input hooks disabled by display sleep/lock and evict

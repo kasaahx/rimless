@@ -14,8 +14,9 @@ use rimless_proto::{
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor_fast};
 use crate::macos::gesture::{
-    post_synthesized_dock_swipe, toggle_notification_center, trigger_app_expose,
-    trigger_mission_control, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+    post_gesture_boundary, post_synthesized_dock_swipe, toggle_notification_center,
+    trigger_app_expose, trigger_mission_control, CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED,
+    CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_COUNT,
     CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
 use crate::macos::keymap::physical_key_to_scancode;
@@ -81,6 +82,7 @@ pub struct MacInjector {
     held_modifiers: BTreeSet<KeyCode>,
     display_bounds: Vec<LogicalRect>,
     clicks: ClickTracker,
+    in_scroll_gesture: bool,
 }
 
 impl MacInjector {
@@ -97,6 +99,7 @@ impl MacInjector {
             held_modifiers: BTreeSet::new(),
             display_bounds: Vec::new(),
             clicks: ClickTracker::default(),
+            in_scroll_gesture: false,
         })
     }
 
@@ -117,6 +120,10 @@ impl MacInjector {
         self.held_modifiers.clear();
         self.held_buttons.clear();
         self.clicks.reset();
+        if self.in_scroll_gesture {
+            let _ = post_gesture_boundary(false, self.cursor_x, self.cursor_y);
+            self.in_scroll_gesture = false;
+        }
     }
 
     fn tag_and_post(cg_event: CGEvent) {
@@ -343,11 +350,12 @@ impl MacInjector {
     }
 
     fn inject_scroll(
-        &self,
+        &mut self,
         delta: ScrollDelta,
         scroll_phase: u32,
         momentum_phase: u32,
     ) -> Result<()> {
+        let is_continuous = matches!(delta, ScrollDelta::Pixel { .. });
         let (unit, dx, dy) = match delta {
             ScrollDelta::Pixel { dx, dy } => {
                 (ScrollEventUnit::PIXEL, dx.round() as i32, dy.round() as i32)
@@ -356,10 +364,24 @@ impl MacInjector {
                 (ScrollEventUnit::LINE, dx.round() as i32, dy.round() as i32)
             }
         };
+
+        // Chrome (`HistorySwiper`) and Safari require `NSEventTypeBeginGesture` before a
+        // phased continuous trackpad scroll sequence (`MayBegin=128` / `Began=1` / `Changed=2`)
+        // to recognize two-finger horizontal swipe back/forward navigation.
+        if is_continuous && !self.in_scroll_gesture && matches!(scroll_phase, 128 | 1 | 2) {
+            let _ = post_gesture_boundary(true, self.cursor_x, self.cursor_y);
+            self.in_scroll_gesture = true;
+        }
+
         // Wire convention has positive dx scrolling right; macOS AXIS_2 uses positive-left.
         let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, -dx, 0)
             .map_err(|_| DriverError::Platform("new_scroll_event failed".into()))?;
         cg.set_flags(self.current_flags());
+        if is_continuous {
+            cg.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
+            cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED, 1);
+            cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_SCROLL_COUNT, 1);
+        }
         if scroll_phase != 0 {
             cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE, scroll_phase as i64);
         }
@@ -367,6 +389,11 @@ impl MacInjector {
             cg.set_integer_value_field(CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, momentum_phase as i64);
         }
         Self::tag_and_post(cg);
+
+        if self.in_scroll_gesture && matches!(scroll_phase, 4 | 8) {
+            let _ = post_gesture_boundary(false, self.cursor_x, self.cursor_y);
+            self.in_scroll_gesture = false;
+        }
         Ok(())
     }
 

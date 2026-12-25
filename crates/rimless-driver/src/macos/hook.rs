@@ -191,15 +191,33 @@ unsafe fn convert_event(
                     as u32;
 
             let (source, delta) = if is_continuous {
-                let dy = CGEventGetDoubleValueField(
+                // `kCGScrollWheelEventPointDeltaAxis1/2` are integer pixel fields in CoreGraphics;
+                // fall back to `FixedPtDelta` (16.16 double) if sub-pixel point delta truncated to 0.
+                let pt_y = CGEventGetIntegerValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
                 ) as f32;
+                let dy = if pt_y != 0.0 {
+                    pt_y
+                } else {
+                    (CGEventGetDoubleValueField(
+                        raw_event,
+                        EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_1,
+                    ) * 10.0) as f32
+                };
                 // Standardize wire convention: positive dx scrolls right (matches Windows HWHEEL).
-                let dx = -(CGEventGetDoubleValueField(
+                let pt_x = CGEventGetIntegerValueField(
                     raw_event,
                     EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
-                ) as f32);
+                ) as f32;
+                let dx = if pt_x != 0.0 {
+                    -pt_x
+                } else {
+                    -(CGEventGetDoubleValueField(
+                        raw_event,
+                        EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_2,
+                    ) * 10.0) as f32
+                };
                 (ScrollSource::Trackpad, ScrollDelta::Pixel { dx, dy })
             } else {
                 let dy = CGEventGetIntegerValueField(

@@ -10,9 +10,12 @@ pub const CG_EVENT_TYPE_GESTURE: u32 = 29;
 /// Private CoreGraphics `CGEventType` for Dock / Spaces / Mission Control swipe events.
 pub const CG_EVENT_TYPE_DOCK_CONTROL: u32 = 30;
 
-/// Public CoreGraphics `CGEventField` IDs for scroll phase and momentum phase.
+/// Public CoreGraphics `CGEventField` IDs for scroll phase, count, direction, and momentum phase.
 pub const CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
+pub const CG_SCROLL_WHEEL_EVENT_SCROLL_COUNT: u32 = 100;
 pub const CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
+/// Private CoreGraphics field backing `NSEvent.isDirectionInvertedFromDevice` (1 = natural trackpad).
+pub const CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED: u32 = 137;
 
 /// Undocumented macOS `CGEvent` integer field IDs for gesture/Dock swipe events
 /// observed on macOS 10.11 through macOS 26 (Tahoe).
@@ -33,6 +36,11 @@ const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
 const IOHID_EVENT_TYPE_DOCK_SWIPE: i64 = 23;
 const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: i64 = 16;
+/// macOS HID gesture subtypes inside `CGEventType = 29` that AppKit translates to
+/// `NSEventTypeBeginGesture (19)` and `NSEventTypeEndGesture (20)` (required by Chrome's
+/// `HistorySwiper` and Safari for two-finger swipe back/forward navigation).
+const IOHID_GESTURE_SUBTYPE_BEGIN: i64 = 61;
+const IOHID_GESTURE_SUBTYPE_END: i64 = 62;
 
 const GESTURE_MOTION_HORIZONTAL: u32 = 1;
 const GESTURE_MOTION_VERTICAL: u32 = 2;
@@ -45,16 +53,58 @@ const GESTURE_PHASE_CANCELLED: i64 = 8;
 /// Maximum serialized `CGEventCreateData` payload allowed for a single gesture frame.
 pub const MAX_RAW_GESTURE_BYTES: usize = 4096;
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct CGPointGestureFfi {
+    x: f64,
+    y: f64,
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventCreate(source: *const c_void) -> *const c_void;
     fn CGEventCreateData(allocator: *const c_void, event: *const c_void) -> *const c_void;
     fn CGEventCreateFromData(allocator: *const c_void, data: *const c_void) -> *mut c_void;
+    fn CGEventSetLocation(event: *mut c_void, location: CGPointGestureFfi);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: *const c_void, field: u32) -> f64;
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
+}
+
+/// Posts a macOS `NSEventTypeBeginGesture` (`begin = true`) or `NSEventTypeEndGesture`
+/// (`begin = false`) boundary event at `(x, y)` via `CGEventType = 29` (`field 110 = 61 / 62`),
+/// enabling Chrome (`HistorySwiper`) and Safari to recognize two-finger swipe back/forward.
+pub fn post_gesture_boundary(begin: bool, x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev.is_null() {
+            return Err(DriverError::Platform(
+                "CGEventCreate(gesture boundary) failed".into(),
+            ));
+        }
+        CGEventSetLocation(ev, CGPointGestureFfi { x, y });
+        CGEventSetIntegerValueField(ev, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as i64);
+        CGEventSetDoubleValueField(ev, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
+        CGEventSetIntegerValueField(
+            ev,
+            GESTURE_FIELD_HID_TYPE,
+            if begin {
+                IOHID_GESTURE_SUBTYPE_BEGIN
+            } else {
+                IOHID_GESTURE_SUBTYPE_END
+            },
+        );
+        CGEventSetIntegerValueField(
+            ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+        CGEventPost(CGEventTapLocation::Session, ev);
+        CFRelease(ev as *const c_void);
+    }
+    Ok(())
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
