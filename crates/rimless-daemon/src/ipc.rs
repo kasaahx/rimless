@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(not(windows))]
 use crate::config::DaemonConfig;
-use crate::config::{GestureMode, PeerDirection};
+use crate::config::{GestureMode, HotkeysConfig, PeerDirection};
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,8 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub key_rules: KeyRuleConfig,
     #[serde(default)]
+    pub hotkeys: HotkeysConfig,
+    #[serde(default)]
     pub pair_code: String,
     #[serde(default)]
     pub shake_to_recall: bool,
@@ -126,6 +128,8 @@ pub enum IpcRequest {
         #[serde(default)]
         normalize_pointer_speed: Option<bool>,
     },
+    /// Hot-update global switch-host and cursor-lock hotkeys and persist to config.
+    SetHotkeys { hotkeys: HotkeysConfig },
     /// Update the 6-digit pairing code persisted in `config.json`.
     SetPairCode { pair_code: String },
     /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).

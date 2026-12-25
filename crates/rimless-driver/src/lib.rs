@@ -329,6 +329,40 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
     }
 }
 
+/// Reads UTF-8 rich-text HTML from the OS clipboard when present (`public.html` on macOS,
+/// `"HTML Format"` / `CF_HTML` on Windows).
+pub fn get_clipboard_html() -> Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::get_clipboard_html()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::get_clipboard_html()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
+/// Writes UTF-8 rich-text HTML (plus optional plain-text fallback) atomically to the OS clipboard.
+pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::set_clipboard_html(html, plain_text)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::set_clipboard_html(html, plain_text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (html, plain_text);
+        Ok(())
+    }
+}
+
 /// Restores local cursor visibility and mouse-cursor association.
 pub fn show_cursor() {
     #[cfg(target_os = "macos")]

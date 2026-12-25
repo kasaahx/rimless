@@ -3,6 +3,8 @@ use sha2::{Digest, Sha256};
 
 /// Default maximum plain-text clipboard payload synchronized over TCP (1 MiB).
 pub const DEFAULT_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// Default maximum rich-text HTML clipboard payload synchronized over TCP (2 MiB).
+pub const DEFAULT_MAX_CLIPBOARD_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum compressed PNG clipboard image payload synchronized over TCP (8 MiB).
 pub const DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Chunk size per [`ControlFrame::ClipboardImageChunk`] (32 KiB).
@@ -23,8 +25,10 @@ struct PendingImageTransfer {
 #[derive(Debug, Clone)]
 pub struct ClipboardSync {
     max_bytes: usize,
+    max_html_bytes: usize,
     max_image_bytes: usize,
     last_digest: Option<[u8; 32]>,
+    last_html_digest: Option<[u8; 32]>,
     last_image_digest: Option<[u8; 32]>,
     next_transfer_id: u32,
     pending_image: Option<PendingImageTransfer>,
@@ -43,8 +47,10 @@ impl ClipboardSync {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
+            max_html_bytes: DEFAULT_MAX_CLIPBOARD_HTML_BYTES,
             max_image_bytes: DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES,
             last_digest: None,
+            last_html_digest: None,
             last_image_digest: None,
             next_transfer_id: 1,
             pending_image: None,
@@ -81,6 +87,11 @@ impl ClipboardSync {
         self.last_digest = None;
     }
 
+    /// Clears the last HTML digest after a failed OS clipboard write so retries are not dropped.
+    pub fn clear_html_digest(&mut self) {
+        self.last_html_digest = None;
+    }
+
     /// Clears the last image digest after a failed OS clipboard write so retries are not dropped.
     pub fn clear_image_digest(&mut self) {
         self.last_image_digest = None;
@@ -90,6 +101,13 @@ impl ClipboardSync {
     pub fn seed_initial(&mut self, text: &str) {
         if !text.is_empty() && text.len() <= self.max_bytes {
             self.last_digest = Some(digest_bytes(text.as_bytes()));
+        }
+    }
+
+    /// Seeds the initial local clipboard HTML without emitting a sync frame.
+    pub fn seed_initial_html(&mut self, html: &str) {
+        if !html.is_empty() && html.len() <= self.max_html_bytes {
+            self.last_html_digest = Some(digest_bytes(html.as_bytes()));
         }
     }
 
@@ -112,6 +130,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_digest = Some(digest);
+        self.last_html_digest = None;
         self.last_image_digest = None;
         self.sent_count += 1;
         Some(ControlFrame::ClipboardText(text.to_owned()))
@@ -129,9 +148,64 @@ impl ClipboardSync {
             return None;
         }
         self.last_digest = Some(digest);
+        self.last_html_digest = None;
         self.last_image_digest = None;
         self.received_count += 1;
         Some(text.to_owned())
+    }
+
+    /// Processes newly observed local OS rich-text HTML (plus optional plain-text fallback).
+    pub fn on_local_html(&mut self, html: &str, plain_text: Option<&str>) -> Option<ControlFrame> {
+        if html.is_empty() || html.len() > self.max_html_bytes {
+            self.suppressed_count += 1;
+            return None;
+        }
+        let digest = digest_bytes(html.as_bytes());
+        if self.last_html_digest == Some(digest) {
+            self.suppressed_count += 1;
+            return None;
+        }
+        self.last_html_digest = Some(digest);
+        self.last_digest = plain_text
+            .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
+            .map(|t| digest_bytes(t.as_bytes()));
+        self.last_image_digest = None;
+        self.sent_count += 1;
+        Some(ControlFrame::ClipboardHtml {
+            html: html.to_owned(),
+            plain_text: plain_text
+                .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
+                .map(str::to_owned),
+        })
+    }
+
+    /// Processes a `ControlFrame::ClipboardHtml` received from a remote peer.
+    pub fn on_remote_html(
+        &mut self,
+        html: &str,
+        plain_text: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        if html.is_empty() || html.len() > self.max_html_bytes {
+            self.suppressed_count += 1;
+            return None;
+        }
+        let digest = digest_bytes(html.as_bytes());
+        if self.last_html_digest == Some(digest) {
+            self.suppressed_count += 1;
+            return None;
+        }
+        self.last_html_digest = Some(digest);
+        self.last_digest = plain_text
+            .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
+            .map(|t| digest_bytes(t.as_bytes()));
+        self.last_image_digest = None;
+        self.received_count += 1;
+        Some((
+            html.to_owned(),
+            plain_text
+                .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
+                .map(str::to_owned),
+        ))
     }
 
     /// Processes a newly observed local OS PNG image and splits it into 32 KiB chunks.
@@ -147,6 +221,7 @@ impl ClipboardSync {
         }
         self.last_image_digest = Some(digest);
         self.last_digest = None;
+        self.last_html_digest = None;
         self.sent_count += 1;
 
         let transfer_id = self.next_transfer_id;
@@ -231,6 +306,7 @@ impl ClipboardSync {
         }
         self.last_image_digest = Some(digest);
         self.last_digest = None;
+        self.last_html_digest = None;
         self.received_count += 1;
         Some(png)
     }
@@ -322,5 +398,32 @@ mod tests {
         assert!(retry_chunks.is_none()); // host_a still holds fake_png as latest
         host_a.clear_image_digest();
         assert!(host_a.on_local_image_png(&fake_png).is_some());
+    }
+
+    #[test]
+    fn html_clipboard_suppresses_echo_and_rolls_back_on_write_failure() {
+        let mut host_a = ClipboardSync::default();
+        let mut host_b = ClipboardSync::default();
+
+        let html = "<p><b>Rimless</b> 富文本测试</p>";
+        let plain = "Rimless 富文本测试";
+        let frame = host_a.on_local_html(html, Some(plain)).unwrap();
+        assert_eq!(
+            frame,
+            ControlFrame::ClipboardHtml {
+                html: html.into(),
+                plain_text: Some(plain.into()),
+            }
+        );
+        // Echo suppression on host_b
+        let applied = host_b.on_remote_html(html, Some(plain)).unwrap();
+        assert_eq!(applied, (html.into(), Some(plain.into())));
+        assert!(host_b.on_local_html(html, Some(plain)).is_none());
+        assert!(host_b.on_local_change(plain).is_none());
+
+        // Rollback after OS write failure allows re-delivery
+        host_b.clear_html_digest();
+        host_b.clear_text_digest();
+        assert!(host_b.on_remote_html(html, Some(plain)).is_some());
     }
 }

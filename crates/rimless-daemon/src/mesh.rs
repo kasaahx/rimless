@@ -827,7 +827,9 @@ pub async fn run_peer_hub(
                     opts.safety.normalize_pointer_speed
                 );
                 println!(
-                    "Hotkeys: switch_host=Ctrl+Option+Tab | cursor_lock=Ctrl+Option+L | emergency_escape=Ctrl+Option+Esc or 3x Esc"
+                    "Hotkeys: switch_host={} | cursor_lock={} | emergency_escape=Ctrl+Option+Esc or 3x Esc",
+                    cfg.hotkeys.switch_host.display_label(),
+                    cfg.hotkeys.cursor_lock.display_label()
                 );
             }
             Err(err) => {
@@ -862,6 +864,7 @@ pub async fn run_peer_hub(
         cfg.trackpad_scroll,
     );
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
+    engine.set_hotkeys(cfg.hotkeys.clone());
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
@@ -877,6 +880,11 @@ pub async fn run_peer_hub(
             tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
         {
             clipboard_sync.lock().await.seed_initial(&initial);
+        }
+        if let Ok(Ok(Some(initial_html))) =
+            tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await
+        {
+            clipboard_sync.lock().await.seed_initial_html(&initial_html);
         }
         if let Ok(Ok(Some(initial_png))) =
             tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
@@ -923,6 +931,34 @@ pub async fn run_peer_hub(
                     }
                     _ => {}
                 }
+                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await {
+                    Ok(Ok(Some(html))) => {
+                        let plain = tokio::task::spawn_blocking(rimless_driver::get_clipboard_text)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten();
+                        if let Some(frame) = clip_state
+                            .lock()
+                            .await
+                            .on_local_html(&html, plain.as_deref())
+                        {
+                            tracing::debug!(
+                                html_bytes = html.len(),
+                                has_plain = plain.is_some(),
+                                "sending local clipboard HTML"
+                            );
+                            if clip_broadcast_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "local clipboard HTML probe failed");
+                    }
+                    _ => {}
+                }
                 match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
                     Ok(Ok(Some(text))) => {
                         if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
@@ -947,8 +983,19 @@ pub async fn run_peer_hub(
     // Dedicated FIFO worker for applying incoming remote clipboard updates off the main KVM loop
     // so OS clipboard lock contention or locked-screen retries never stall mouse/keyboard/heartbeats.
     enum ClipboardApplyJob {
-        Text { host_id: String, text: String },
-        ImagePng { host_id: String, png: Vec<u8> },
+        Text {
+            host_id: String,
+            text: String,
+        },
+        Html {
+            host_id: String,
+            html: String,
+            plain_text: Option<String>,
+        },
+        ImagePng {
+            host_id: String,
+            png: Vec<u8>,
+        },
     }
     let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<ClipboardApplyJob>(32);
     let clip_apply_task = if opts.enable_clipboard {
@@ -972,6 +1019,33 @@ pub async fn run_peer_hub(
                             }
                             Err(_) => {
                                 clip_state.lock().await.clear_text_digest();
+                            }
+                        }
+                    }
+                    ClipboardApplyJob::Html {
+                        host_id,
+                        html,
+                        plain_text,
+                    } => {
+                        let len = html.len();
+                        match tokio::task::spawn_blocking(move || {
+                            rimless_driver::set_clipboard_html(&html, plain_text.as_deref())
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                tracing::debug!(peer = %host_id, bytes = len, "applied clipboard HTML");
+                            }
+                            Ok(Err(err)) => {
+                                let mut guard = clip_state.lock().await;
+                                guard.clear_html_digest();
+                                guard.clear_text_digest();
+                                tracing::warn!(peer = %host_id, bytes = len, %err, "failed to apply clipboard HTML (rolled back digest for retry)");
+                            }
+                            Err(_) => {
+                                let mut guard = clip_state.lock().await;
+                                guard.clear_html_digest();
+                                guard.clear_text_digest();
                             }
                         }
                     }
@@ -1242,6 +1316,7 @@ pub async fn run_peer_hub(
                             udp_auth_failures: total_auth,
                             displays: eng.graph().displays().to_vec(),
                             key_rules: eng.key_rules().clone(),
+                            hotkeys: eng.hotkeys().clone(),
                             pair_code: cfg_ref.pair_code.clone(),
                             shake_to_recall: eng.shake_to_recall(),
                             prevent_fullscreen_crossing: eng.prevent_fullscreen_crossing(),
@@ -1424,6 +1499,16 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated safety settings".into()),
+                            });
+                        }
+                        IpcRequest::SetHotkeys { hotkeys } => {
+                            engine.set_hotkeys(hotkeys.clone());
+                            cfg.hotkeys = hotkeys;
+                            let _ = cfg.save(&opts.config_path);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some("updated global hotkeys".into()),
                             });
                         }
                         IpcRequest::SetPairCode { pair_code } => {
@@ -1743,6 +1828,28 @@ pub async fn run_peer_hub(
                                         .is_err()
                                     {
                                         clipboard_sync.lock().await.clear_image_digest();
+                                    }
+                                }
+                            }
+                        }
+                        ControlFrame::ClipboardHtml { html, plain_text } => {
+                            if opts.enable_clipboard {
+                                if let Some((to_html, to_plain)) = clipboard_sync
+                                    .lock()
+                                    .await
+                                    .on_remote_html(&html, plain_text.as_deref())
+                                {
+                                    if clip_apply_tx
+                                        .try_send(ClipboardApplyJob::Html {
+                                            host_id: host_id.clone(),
+                                            html: to_html,
+                                            plain_text: to_plain,
+                                        })
+                                        .is_err()
+                                    {
+                                        let mut guard = clipboard_sync.lock().await;
+                                        guard.clear_html_digest();
+                                        guard.clear_text_digest();
                                     }
                                 }
                             }

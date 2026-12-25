@@ -51,6 +51,9 @@ pub enum IpcRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         normalize_pointer_speed: Option<bool>,
     },
+    SetHotkeys {
+        hotkeys: serde_json::Value,
+    },
     SetPairCode {
         pair_code: String,
     },

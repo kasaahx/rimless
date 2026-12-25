@@ -164,6 +164,12 @@ pub enum ControlFrame {
     DisplaysChanged {
         displays: Vec<DisplayDescriptor>,
     },
+    /// Synchronizes rich-text HTML clipboard content (`public.html` on macOS, `HTML Format`
+    /// `CF_HTML` on Windows) alongside an optional plain-text fallback.
+    ClipboardHtml {
+        html: String,
+        plain_text: Option<String>,
+    },
 }
 
 impl ControlFrame {
@@ -373,5 +379,12 @@ mod tests {
         };
         let encoded = changed.encode().unwrap();
         assert_eq!(ControlFrame::decode(&encoded).unwrap(), changed);
+
+        let html = ControlFrame::ClipboardHtml {
+            html: "<p><b>Rimless</b> 富文本</p>".into(),
+            plain_text: Some("Rimless 富文本".into()),
+        };
+        let encoded_html = html.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded_html).unwrap(), html);
     }
 }

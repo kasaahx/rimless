@@ -83,6 +83,19 @@ export interface KeyRuleConfig {
   chord_rules: ChordRule[];
 }
 
+export interface HotkeyBinding {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  super_key: boolean;
+  key: string;
+}
+
+export interface HotkeysConfig {
+  switch_host: HotkeyBinding;
+  cursor_lock: HotkeyBinding;
+}
+
 export interface ScrollProfile {
   invert_vertical: boolean;
   invert_horizontal: boolean;
@@ -119,6 +132,7 @@ export interface DaemonStatusSnapshot {
   udp_auth_failures: number;
   displays: DisplayNode[];
   key_rules?: KeyRuleConfig;
+  hotkeys?: HotkeysConfig;
   pair_code?: string;
   shake_to_recall?: boolean;
   prevent_fullscreen_crossing?: boolean;

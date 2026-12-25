@@ -10,12 +10,36 @@ import {
   Trash2,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, GestureMode } from "../types";
+import type { DaemonStatusSnapshot, GestureMode, HotkeyBinding, HotkeysConfig } from "../types";
 import { AppleSegmented, AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
+
+const SWITCH_PRESETS: { id: string; label: string; binding: HotkeyBinding }[] = [
+  { id: "ctrl+alt+Tab", label: "⌃ ⌥ Tab", binding: { ctrl: true, alt: true, shift: false, super_key: false, key: "Tab" } },
+  { id: "alt+shift+KeyS", label: "⌥ ⇧ S", binding: { ctrl: false, alt: true, shift: true, super_key: false, key: "KeyS" } },
+  { id: "ctrl+shift+Tab", label: "⌃ ⇧ Tab", binding: { ctrl: true, alt: false, shift: true, super_key: false, key: "Tab" } },
+  { id: "F12", label: "F12", binding: { ctrl: false, alt: false, shift: false, super_key: false, key: "F12" } },
+];
+
+const LOCK_PRESETS: { id: string; label: string; binding: HotkeyBinding }[] = [
+  { id: "ctrl+alt+KeyL", label: "⌃ ⌥ L", binding: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyL" } },
+  { id: "ctrl+shift+KeyL", label: "⌃ ⇧ L", binding: { ctrl: true, alt: false, shift: true, super_key: false, key: "KeyL" } },
+  { id: "ScrollLock", label: "ScrollLock", binding: { ctrl: false, alt: false, shift: false, super_key: false, key: "ScrollLock" } },
+];
+
+function bindingId(b: HotkeyBinding): string {
+  const mods: string[] = [];
+  if (b.ctrl) mods.push("ctrl");
+  if (b.alt) mods.push("alt");
+  if (b.shift) mods.push("shift");
+  if (b.super_key) mods.push("super");
+  mods.push(b.key);
+  return mods.join("+");
+}
 
 interface GeneralSafetyViewProps {
   locale: Locale;
   snapshot: DaemonStatusSnapshot;
+  hotkeys: HotkeysConfig;
   daemonOnline: boolean;
   onUpdateSafety: (opts: {
     edgePushPx?: number | null;
@@ -23,6 +47,7 @@ interface GeneralSafetyViewProps {
     preventFullscreenCrossing?: boolean | null;
     normalizePointerSpeed?: boolean | null;
   }) => void;
+  onUpdateHotkeys: (hotkeys: HotkeysConfig) => void;
   onToggleLock: () => void;
   onGestureModeChange: (mode: GestureMode) => void;
   onRequestAccessibility: () => void;
@@ -36,8 +61,10 @@ interface GeneralSafetyViewProps {
 export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   locale,
   snapshot,
+  hotkeys,
   daemonOnline,
   onUpdateSafety,
+  onUpdateHotkeys,
   onToggleLock,
   onGestureModeChange,
   onRequestAccessibility,
@@ -291,22 +318,50 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
         </div>
       </SettingsGroup>
 
-      {/* Global Shortcuts Cheat Sheet */}
+      {/* Global Shortcuts (Customizable) */}
       <SettingsGroup title={t.general.shortcutsTitle}>
         <SettingsRow
           title={t.general.scSwitch}
           right={
-            <kbd className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
-              ⌃ ⌥ Tab
-            </kbd>
+            <select
+              aria-label={t.general.scSwitch}
+              value={bindingId(hotkeys.switch_host)}
+              onChange={(e) => {
+                const chosen = SWITCH_PRESETS.find((p) => p.id === e.target.value);
+                if (chosen) {
+                  onUpdateHotkeys({ ...hotkeys, switch_host: chosen.binding });
+                }
+              }}
+              className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)] cursor-pointer"
+            >
+              {SWITCH_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
           }
         />
         <SettingsRow
           title={t.general.scLock}
           right={
-            <kbd className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
-              ⌃ ⌥ L
-            </kbd>
+            <select
+              aria-label={t.general.scLock}
+              value={bindingId(hotkeys.cursor_lock)}
+              onChange={(e) => {
+                const chosen = LOCK_PRESETS.find((p) => p.id === e.target.value);
+                if (chosen) {
+                  onUpdateHotkeys({ ...hotkeys, cursor_lock: chosen.binding });
+                }
+              }}
+              className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)] cursor-pointer"
+            >
+              {LOCK_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
           }
         />
         <SettingsRow

@@ -115,6 +115,11 @@ async fn set_safety(
 }
 
 #[tauri::command]
+async fn set_hotkeys(hotkeys: serde_json::Value) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetHotkeys { hotkeys }).await
+}
+
+#[tauri::command]
 async fn set_pair_code(pair_code: String) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetPairCode { pair_code }).await
 }
@@ -339,6 +344,7 @@ fn main() {
             set_key_rules,
             set_scroll_profiles,
             set_safety,
+            set_hotkeys,
             set_pair_code,
             connect_peer,
             reset_layout,

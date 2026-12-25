@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   connectPeer,
+  DEFAULT_HOTKEYS,
   DEFAULT_KEY_RULES,
   DEFAULT_SCROLL_PROFILE,
   DEMO_SNAPSHOT,
@@ -24,6 +25,7 @@ import {
   setCursorLock,
   setDisplayOrigin,
   setGestureMode,
+  setHotkeys,
   setKeyRules,
   setPairCode,
   setSafety,
@@ -41,6 +43,7 @@ import { COPY, detectInitialLocale, type Locale } from "./i18n";
 import type {
   DaemonStatusSnapshot,
   GestureMode,
+  HotkeysConfig,
   KeyRuleConfig,
   OsKind,
   ScrollProfile,
@@ -219,6 +222,17 @@ export const App: React.FC = () => {
     if (!inTauri) return;
     try {
       const res = await setSafety(opts);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleUpdateHotkeys = async (hotkeys: HotkeysConfig) => {
+    setSnapshot((prev) => ({ ...prev, hotkeys }));
+    if (!inTauri) return;
+    try {
+      const res = await setHotkeys(hotkeys);
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
@@ -649,8 +663,10 @@ export const App: React.FC = () => {
             <GeneralSafetyView
               locale={locale}
               snapshot={snapshot}
+              hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
               daemonOnline={daemonOnline}
               onUpdateSafety={handleUpdateSafety}
+              onUpdateHotkeys={handleUpdateHotkeys}
               onToggleLock={handleToggleLock}
               onGestureModeChange={handleGestureModeChange}
               onRequestAccessibility={handleRequestAccessibility}

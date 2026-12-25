@@ -14,6 +14,7 @@ use windows::Win32::System::Memory::{
 use crate::{DriverError, Result};
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -27,6 +28,11 @@ pub fn clipboard_change_count() -> Option<i64> {
 
 fn png_clipboard_format() -> Option<u32> {
     let fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    (fmt != 0).then_some(fmt)
+}
+
+fn html_clipboard_format() -> Option<u32> {
+    let fmt = unsafe { RegisterClipboardFormatW(w!("HTML Format")) };
     (fmt != 0).then_some(fmt)
 }
 
@@ -174,6 +180,127 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
         }
         if let Some(ref dib_bytes) = dib {
             set_clipboard_format_bytes(CF_DIB, dib_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes an HTML fragment into the Microsoft `CF_HTML` (`"HTML Format"`) wire representation
+/// with exact 10-digit UTF-8 byte offsets.
+fn encode_cf_html(fragment: &str) -> Vec<u8> {
+    const HEADER_TEMPLATE: &str = "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+    const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
+
+    let start_html = HEADER_TEMPLATE.len();
+    let start_fragment = start_html + PREFIX.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + SUFFIX.len();
+
+    let header = format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+    );
+    debug_assert_eq!(header.len(), HEADER_TEMPLATE.len());
+
+    let mut out = Vec::with_capacity(end_html + 1);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(PREFIX.as_bytes());
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(SUFFIX.as_bytes());
+    out.push(0); // NUL terminator expected by legacy Win32 consumers
+    out
+}
+
+/// Extracts the UTF-8 HTML fragment from a Windows `CF_HTML` (`"HTML Format"`) payload.
+fn decode_cf_html(raw: &[u8]) -> Option<String> {
+    let trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    let text = std::str::from_utf8(trimmed).ok()?;
+
+    let mut start_frag: Option<usize> = None;
+    let mut end_frag: Option<usize> = None;
+    let mut start_html: Option<usize> = None;
+    let mut end_html: Option<usize> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("StartFragment:") {
+            start_frag = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("EndFragment:") {
+            end_frag = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("StartHTML:") {
+            start_html = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("EndHTML:") {
+            end_html = v.trim().parse().ok();
+        } else if line.trim_start().starts_with('<') {
+            break;
+        }
+    }
+
+    if let (Some(s), Some(e)) = (start_frag, end_frag) {
+        if s < e && e <= trimmed.len() {
+            if let Ok(frag) = std::str::from_utf8(&trimmed[s..e]) {
+                if !frag.is_empty() {
+                    return Some(frag.to_owned());
+                }
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (
+        text.find("<!--StartFragment-->"),
+        text.find("<!--EndFragment-->"),
+    ) {
+        let body_start = s + "<!--StartFragment-->".len();
+        if body_start < e {
+            return Some(text[body_start..e].to_owned());
+        }
+    }
+    if let (Some(s), Some(e)) = (start_html, end_html) {
+        if s < e && e <= trimmed.len() {
+            if let Ok(doc) = std::str::from_utf8(&trimmed[s..e]) {
+                if !doc.is_empty() {
+                    return Some(doc.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads UTF-8 HTML fragment from Windows `"HTML Format"` (`CF_HTML`) clipboard when available.
+pub fn get_clipboard_html() -> Result<Option<String>> {
+    let Some(fmt) = html_clipboard_format() else {
+        return Ok(None);
+    };
+    if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+        return Ok(None);
+    }
+    let _guard = ClipboardGuard::open()?;
+    let Some(bytes) = read_clipboard_format_bytes(fmt)? else {
+        return Ok(None);
+    };
+    Ok(decode_cf_html(&bytes))
+}
+
+/// Writes UTF-8 HTML (`"HTML Format"` `CF_HTML`) and optional plain-text (`CF_UNICODETEXT`)
+/// atomically to the Windows clipboard.
+pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
+    if html.is_empty() {
+        return Ok(());
+    }
+    let fmt = html_clipboard_format().ok_or_else(|| {
+        DriverError::Platform("RegisterClipboardFormatW(HTML Format) failed".into())
+    })?;
+    let cf_html = encode_cf_html(html);
+
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
+        set_clipboard_format_bytes(fmt, &cf_html)?;
+        if let Some(text) = plain_text.filter(|t| !t.is_empty()) {
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2);
+            set_clipboard_format_bytes(CF_UNICODETEXT, bytes)?;
         }
     }
     Ok(())
@@ -492,5 +619,13 @@ mod tests {
         let (w, h, decoded) = decode_test_png(&png);
         assert_eq!((w, h), (1, 2));
         assert_eq!(decoded, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn cf_html_roundtrips_utf8_chinese_with_exact_byte_offsets() {
+        let fragment = "<p><strong>Rimless</strong> 跨屏富文本 <em>测试 🚀</em></p>";
+        let encoded = encode_cf_html(fragment);
+        let decoded = decode_cf_html(&encoded).expect("decode_cf_html");
+        assert_eq!(decoded, fragment);
     }
 }

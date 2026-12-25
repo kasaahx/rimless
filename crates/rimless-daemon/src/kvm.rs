@@ -12,7 +12,7 @@ use rimless_topology::{
     CanvasPointMm, DisplayGraph, SeamAlign, ShakeConfig, ShakeDetector, StuckKeyGuard,
 };
 
-use crate::config::{GestureMode, PeerDirection};
+use crate::config::{GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection};
 
 /// Cooldown after a screen transition before edge crossing or local reclaim may re-trigger.
 const CROSSING_COOLDOWN_MS: u64 = 250;
@@ -25,6 +25,28 @@ const NON_EDGE_LEAVE_OFFSET_MM: f32 = -1.0;
 
 const HOTKEY_MOD_CTRL: u8 = 1 << 0;
 const HOTKEY_MOD_ALT: u8 = 1 << 1;
+const HOTKEY_MOD_SHIFT: u8 = 1 << 2;
+const HOTKEY_MOD_SUPER: u8 = 1 << 3;
+
+fn hotkey_matches(binding: &HotkeyBinding, code: KeyCode, held_mods: u8) -> bool {
+    if binding.key != code {
+        return false;
+    }
+    let mut required = 0u8;
+    if binding.ctrl {
+        required |= HOTKEY_MOD_CTRL;
+    }
+    if binding.alt {
+        required |= HOTKEY_MOD_ALT;
+    }
+    if binding.shift {
+        required |= HOTKEY_MOD_SHIFT;
+    }
+    if binding.super_key {
+        required |= HOTKEY_MOD_SUPER;
+    }
+    held_mods == required
+}
 
 /// Symmetric 3-state control lease supporting 2, 3, or N peer-to-peer mesh hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +135,7 @@ pub struct KvmEngine {
     active_speed_ratio: f32,
     cursor_locked: bool,
     inactive_cursor_hidden: bool,
+    hotkeys: HotkeysConfig,
     local_held_mods: u8,
     shake_enabled: bool,
     shake_detector: ShakeDetector,
@@ -161,6 +184,7 @@ impl KvmEngine {
             active_speed_ratio: 1.0,
             cursor_locked: false,
             inactive_cursor_hidden: false,
+            hotkeys: HotkeysConfig::default(),
             local_held_mods: 0,
             shake_enabled,
             shake_detector: ShakeDetector::new(ShakeConfig::default()),
@@ -179,6 +203,14 @@ impl KvmEngine {
                 overrides,
             );
         }
+    }
+
+    pub fn hotkeys(&self) -> &HotkeysConfig {
+        &self.hotkeys
+    }
+
+    pub fn set_hotkeys(&mut self, hotkeys: HotkeysConfig) {
+        self.hotkeys = hotkeys;
     }
 
     /// Registers or updates a connected peer in the multi-host mesh and snaps its displays
@@ -693,21 +725,29 @@ impl KvmEngine {
                         self.local_held_mods &= !HOTKEY_MOD_ALT;
                     }
                 }
-                KeyCode::KeyL
-                    if state.is_pressed()
-                        && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
-                            == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
-                {
-                    return self.set_cursor_lock(None);
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                    if state.is_pressed() {
+                        self.local_held_mods |= HOTKEY_MOD_SHIFT;
+                    } else {
+                        self.local_held_mods &= !HOTKEY_MOD_SHIFT;
+                    }
                 }
-                KeyCode::Tab
-                    if state.is_pressed()
-                        && (self.local_held_mods & (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT))
-                            == (HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT) =>
-                {
-                    return self.trigger_instant_switch(captured.pointer_abs, None, now_ms);
+                KeyCode::SuperLeft | KeyCode::SuperRight => {
+                    if state.is_pressed() {
+                        self.local_held_mods |= HOTKEY_MOD_SUPER;
+                    } else {
+                        self.local_held_mods &= !HOTKEY_MOD_SUPER;
+                    }
                 }
                 _ => {}
+            }
+            if state.is_pressed() {
+                if hotkey_matches(&self.hotkeys.cursor_lock, code, self.local_held_mods) {
+                    return self.set_cursor_lock(None);
+                }
+                if hotkey_matches(&self.hotkeys.switch_host, code, self.local_held_mods) {
+                    return self.trigger_instant_switch(captured.pointer_abs, None, now_ms);
+                }
             }
         }
 
@@ -1984,5 +2024,82 @@ mod tests {
             .find(|d| d.host_id == "mac")
             .unwrap();
         assert!((mac_reset.canvas_origin_mm.x + 344.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn custom_hotkeys_trigger_switch_and_cursor_lock_and_replace_defaults() {
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            vec![make_display("m0", 1728, 1117, 344.0, 222.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            false,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &[make_display("w0", 3840, 2160, 698.0, 392.0)],
+            PeerDirection::Bidirectional,
+            Edge::Top,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        engine.set_hotkeys(HotkeysConfig {
+            switch_host: HotkeyBinding {
+                ctrl: false,
+                alt: true,
+                shift: true,
+                super_key: false,
+                key: KeyCode::KeyS,
+            },
+            cursor_lock: HotkeyBinding {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: false,
+                key: KeyCode::ScrollLock,
+            },
+        });
+
+        let key_ev = |code: KeyCode, pressed: bool| CapturedEvent {
+            event: InputEvent::Key {
+                key: PhysicalKey::Code(code),
+                state: if pressed {
+                    rimless_proto::KeyState::Pressed
+                } else {
+                    rimless_proto::KeyState::Released
+                },
+            },
+            pointer_abs: Some((500, 500)),
+        };
+
+        // Old default Ctrl+Alt+Tab should NOT switch anymore
+        engine.on_local_captured(key_ev(KeyCode::ControlLeft, true), 100);
+        engine.on_local_captured(key_ev(KeyCode::AltLeft, true), 110);
+        engine.on_local_captured(key_ev(KeyCode::Tab, true), 120);
+        assert_eq!(engine.state_label(), "local");
+        engine.on_local_captured(key_ev(KeyCode::Tab, false), 130);
+        engine.on_local_captured(key_ev(KeyCode::ControlLeft, false), 140);
+
+        // Custom Alt+Shift+S switches to "win"
+        engine.on_local_captured(key_ev(KeyCode::ShiftLeft, true), 150);
+        engine.on_local_captured(key_ev(KeyCode::KeyS, true), 160);
+        assert_eq!(engine.state_label(), "sending");
+        assert_eq!(engine.active_target_host_id(), Some("win"));
+        engine.on_local_captured(key_ev(KeyCode::KeyS, false), 170);
+        engine.on_local_captured(key_ev(KeyCode::ShiftLeft, false), 180);
+        engine.on_local_captured(key_ev(KeyCode::AltLeft, false), 190);
+
+        // Custom single-key ScrollLock toggles cursor lock
+        assert!(!engine.cursor_locked());
+        engine.on_local_captured(key_ev(KeyCode::ScrollLock, true), 200);
+        assert!(engine.cursor_locked());
     }
 }

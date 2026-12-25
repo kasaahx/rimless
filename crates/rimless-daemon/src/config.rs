@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rimless_net::{NetError, Result, StaticKeypair};
 use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
-use rimless_proto::Edge;
+use rimless_proto::{Edge, KeyCode};
 use rimless_topology::{CanvasPointMm, SeamAlign};
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +201,78 @@ pub struct TrustedPeerConfig {
     pub last_addrs: Vec<String>,
 }
 
+/// Configurable global hotkey binding (modifiers + trigger key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub super_key: bool,
+    pub key: KeyCode,
+}
+
+impl HotkeyBinding {
+    pub fn default_switch_host() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            super_key: false,
+            key: KeyCode::Tab,
+        }
+    }
+
+    pub fn default_cursor_lock() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            super_key: false,
+            key: KeyCode::KeyL,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.alt {
+            parts.push("Alt/Option".to_owned());
+        }
+        if self.shift {
+            parts.push("Shift".to_owned());
+        }
+        if self.super_key {
+            parts.push("Cmd/Win".to_owned());
+        }
+        parts.push(format!("{:?}", self.key));
+        parts.join("+")
+    }
+}
+
+/// User-configurable global KVM shortcuts persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeysConfig {
+    #[serde(default = "HotkeyBinding::default_switch_host")]
+    pub switch_host: HotkeyBinding,
+    #[serde(default = "HotkeyBinding::default_cursor_lock")]
+    pub cursor_lock: HotkeyBinding,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            switch_host: HotkeyBinding::default_switch_host(),
+            cursor_lock: HotkeyBinding::default_cursor_lock(),
+        }
+    }
+}
+
 /// Persistent Rimless daemon configuration stored at `~/.config/rimless/config.json`
 /// (or `%APPDATA%\rimless\config.json` on Windows).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +291,8 @@ pub struct DaemonConfig {
     pub transport: TransportPolicy,
     #[serde(default)]
     pub safety: SafetyConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub mouse_wheel_scroll: ScrollProfile,
     #[serde(default)]
@@ -284,6 +358,7 @@ impl DaemonConfig {
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
             safety: SafetyConfig::default(),
+            hotkeys: HotkeysConfig::default(),
             mouse_wheel_scroll: ScrollProfile::default(),
             trackpad_scroll: ScrollProfile::default(),
             key_rules: KeyRuleConfig::default(),

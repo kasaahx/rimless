@@ -1521,6 +1521,7 @@ fn handle_idle_ipc(
                 udp_auth_failures: 0,
                 displays: local_graph.displays().to_vec(),
                 key_rules: cfg.key_rules.clone(),
+                hotkeys: cfg.hotkeys.clone(),
                 pair_code: cfg.pair_code.clone(),
                 shake_to_recall: cfg.safety.shake_to_recall,
                 prevent_fullscreen_crossing: cfg.safety.prevent_fullscreen_crossing,

@@ -6,7 +6,7 @@ use rimless_proto::{
     InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey, ScrollDelta,
     SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
-use tracing::warn;
+use tracing::{info, warn};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -39,13 +39,74 @@ fn warn_uipi_if_needed(kind: &str) {
     }
 }
 
+/// Tracks whether Windows UIPI silently dropped `SendInput` pointer movement and manages
+/// temporary `SetCursorPos` fallback with automatic recovery back to native `SendInput`.
+#[derive(Debug, Default)]
+struct UipiFallbackTracker {
+    stall_count: u8,
+    fallback_remaining: u8,
+    in_fallback: bool,
+    native_moves: u64,
+    fallback_moves: u64,
+}
+
+impl UipiFallbackTracker {
+    fn reset(&mut self) {
+        self.stall_count = 0;
+        self.fallback_remaining = 0;
+        self.in_fallback = false;
+    }
+
+    fn observe_cursor_position(
+        &mut self,
+        cur_x: i32,
+        cur_y: i32,
+        last_sent_x: i32,
+        last_sent_y: i32,
+    ) {
+        let diverges = (cur_x - last_sent_x).abs() > 2 || (cur_y - last_sent_y).abs() > 2;
+        if diverges {
+            self.stall_count = self.stall_count.saturating_add(1);
+        } else {
+            self.stall_count = 0;
+        }
+    }
+
+    /// Returns `true` if `SetCursorPos` fallback should assist this move after `SendInput`.
+    fn decide_fallback(&mut self, send_input_ok: bool) -> (bool, bool, bool) {
+        let mut entered_fallback = false;
+        let mut recovered_native = false;
+
+        if !send_input_ok || self.stall_count >= 2 || self.fallback_remaining > 0 {
+            if self.stall_count >= 2 || !send_input_ok {
+                if !self.in_fallback {
+                    entered_fallback = true;
+                }
+                self.in_fallback = true;
+                self.fallback_remaining = 32;
+                self.stall_count = 0;
+            } else if self.fallback_remaining > 0 {
+                self.fallback_remaining -= 1;
+            }
+            self.fallback_moves += 1;
+            (true, entered_fallback, recovered_native)
+        } else {
+            if self.in_fallback {
+                self.in_fallback = false;
+                recovered_native = true;
+            }
+            self.native_moves += 1;
+            (false, entered_fallback, recovered_native)
+        }
+    }
+}
+
 pub struct WinInjector {
     cursor_x: f64,
     cursor_y: f64,
     last_sent_x: i32,
     last_sent_y: i32,
-    uipi_stall_count: u8,
-    uipi_fallback_remaining: u8,
+    uipi_tracker: UipiFallbackTracker,
     display_bounds: Vec<LogicalRect>,
     held_keys: HashSet<PhysicalKey>,
 }
@@ -64,8 +125,7 @@ impl WinInjector {
             cursor_y: pt.y as f64,
             last_sent_x: pt.x,
             last_sent_y: pt.y,
-            uipi_stall_count: 0,
-            uipi_fallback_remaining: 0,
+            uipi_tracker: UipiFallbackTracker::default(),
             display_bounds: Vec::new(),
             held_keys: HashSet::new(),
         })
@@ -81,8 +141,7 @@ impl WinInjector {
         self.cursor_y = cy as f64;
         self.last_sent_x = cx;
         self.last_sent_y = cy;
-        self.uipi_stall_count = 0;
-        self.uipi_fallback_remaining = 0;
+        self.uipi_tracker.reset();
     }
 
     pub fn cursor_pos(&self) -> (i32, i32) {
@@ -349,13 +408,12 @@ impl WinInjector {
                 // back smoothly to `SetCursorPos` without ever snapping backward or trapping focus.
                 let mut cur = POINT::default();
                 if unsafe { GetCursorPos(&mut cur) }.is_ok() {
-                    let diverges = (cur.x - self.last_sent_x).abs() > 2
-                        || (cur.y - self.last_sent_y).abs() > 2;
-                    if diverges {
-                        self.uipi_stall_count = self.uipi_stall_count.saturating_add(1);
-                    } else {
-                        self.uipi_stall_count = 0;
-                    }
+                    self.uipi_tracker.observe_cursor_position(
+                        cur.x,
+                        cur.y,
+                        self.last_sent_x,
+                        self.last_sent_y,
+                    );
                 }
                 let (nx, ny) = self
                     .clamp_to_displays_f64(self.cursor_x + dx as f64, self.cursor_y + dy as f64);
@@ -367,16 +425,23 @@ impl WinInjector {
                     // Use absolute virtual-desktop positioning (matching Deskflow desktop mode) to
                     // bypass Windows Pointer Ballistics / mouse acceleration for crisp 1:1 parity.
                     let res = self.send_absolute_cursor(ix, iy);
-                    if res.is_err()
-                        || self.uipi_stall_count >= 2
-                        || self.uipi_fallback_remaining > 0
-                    {
-                        if self.uipi_stall_count >= 2 {
-                            self.uipi_fallback_remaining = 32;
-                            self.uipi_stall_count = 0;
-                        } else if self.uipi_fallback_remaining > 0 {
-                            self.uipi_fallback_remaining -= 1;
-                        }
+                    let (use_fallback, entered, recovered) =
+                        self.uipi_tracker.decide_fallback(res.is_ok());
+                    if entered {
+                        warn!(
+                            ix,
+                            iy,
+                            fallback_moves = self.uipi_tracker.fallback_moves,
+                            "Windows UIPI stalled SendInput; engaging temporary SetCursorPos fallback"
+                        );
+                    } else if recovered {
+                        info!(
+                            native_moves = self.uipi_tracker.native_moves,
+                            fallback_moves = self.uipi_tracker.fallback_moves,
+                            "Windows pointer injection recovered to native SendInput"
+                        );
+                    }
+                    if use_fallback {
                         // `SetCursorPos` never triggers `WH_MOUSE_LL` and still moves the cursor
                         // across elevated/UIPI-protected windows so control is never trapped.
                         unsafe {
@@ -447,5 +512,63 @@ impl WinInjector {
 pub fn warp_cursor(x: i32, y: i32) {
     unsafe {
         let _ = SetCursorPos(x, y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlocked_desktop_stays_on_native_send_input_with_zero_fallback() {
+        let mut tracker = UipiFallbackTracker::default();
+        for i in 0..50 {
+            tracker.observe_cursor_position(100 + i * 5, 200, 100 + i * 5, 200);
+            let (use_fb, entered, recovered) = tracker.decide_fallback(true);
+            assert!(!use_fb && !entered && !recovered);
+        }
+        assert_eq!(tracker.native_moves, 50);
+        assert_eq!(tracker.fallback_moves, 0);
+    }
+
+    #[test]
+    fn uipi_stall_engages_fallback_and_automatically_recovers_to_native_send_input() {
+        let mut tracker = UipiFallbackTracker::default();
+        // Move 1 & 2: UIPI stalls SendInput (cursor stuck at 1921,2151)
+        tracker.observe_cursor_position(1921, 2151, 1930, 2140);
+        assert_eq!(tracker.decide_fallback(true), (false, false, false));
+        tracker.observe_cursor_position(1921, 2151, 1940, 2130);
+        assert_eq!(tracker.decide_fallback(true), (true, true, false));
+
+        // 32 fallback-assisted moves count down to 0
+        for _ in 0..32 {
+            tracker.observe_cursor_position(2000, 2000, 2000, 2000);
+            let (use_fb, entered, recovered) = tracker.decide_fallback(true);
+            assert!(use_fb && !entered && !recovered);
+        }
+
+        // Next move on unlocked desktop: cursor tracks native SendInput -> recovers cleanly!
+        tracker.observe_cursor_position(2010, 1990, 2010, 1990);
+        assert_eq!(tracker.decide_fallback(true), (false, false, true));
+
+        // Subsequent moves stay strictly on native SendInput
+        let fb_before = tracker.fallback_moves;
+        for _ in 0..10 {
+            tracker.observe_cursor_position(2020, 1980, 2020, 1980);
+            assert_eq!(tracker.decide_fallback(true), (false, false, false));
+        }
+        assert_eq!(tracker.fallback_moves, fb_before);
+    }
+
+    #[test]
+    fn control_enter_reset_immediately_restores_native_send_input() {
+        let mut tracker = UipiFallbackTracker::default();
+        tracker.observe_cursor_position(0, 0, 100, 100);
+        let _ = tracker.decide_fallback(true);
+        tracker.observe_cursor_position(0, 0, 200, 200);
+        assert!(tracker.decide_fallback(true).0);
+        tracker.reset();
+        tracker.observe_cursor_position(500, 500, 500, 500);
+        assert_eq!(tracker.decide_fallback(true), (false, false, false));
     }
 }

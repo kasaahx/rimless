@@ -3,9 +3,15 @@ import type {
   CommandReply,
   DaemonStatusSnapshot,
   GestureMode,
+  HotkeysConfig,
   KeyRuleConfig,
   ScrollProfile,
 } from "./types";
+
+export const DEFAULT_HOTKEYS: HotkeysConfig = {
+  switch_host: { ctrl: true, alt: true, shift: false, super_key: false, key: "Tab" },
+  cursor_lock: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyL" },
+};
 
 export const DEFAULT_KEY_RULES: KeyRuleConfig = {
   physical_remaps: {},
@@ -64,6 +70,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   udp_auth_failures: 0,
   uptime_secs: 4215,
   key_rules: DEFAULT_KEY_RULES,
+  hotkeys: DEFAULT_HOTKEYS,
   pair_code: "849201",
   shake_to_recall: true,
   prevent_fullscreen_crossing: false,
@@ -175,6 +182,10 @@ export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
 
 export async function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
   return invoke<CommandReply>("set_key_rules", { keyRules });
+}
+
+export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
+  return invoke<CommandReply>("set_hotkeys", { hotkeys });
 }
 
 export async function setPairCode(pairCode: string): Promise<CommandReply> {
