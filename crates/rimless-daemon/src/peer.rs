@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
 use crate::ipc::IpcCommand;
-use crate::mesh::{run_peer_hub, HubOptions, HubOutcome};
+use crate::mesh::{run_peer_hub, HubOptions, HubOutcome, IncomingSession};
 
 /// Reason a live peer session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +55,13 @@ pub async fn run_peer_session(
     ipc_rx: &mut mpsc::Receiver<IpcCommand>,
 ) -> SessionOutcome {
     let local_info = session.local_info.clone();
-    let (tx, rx) = mpsc::channel::<PeerSession>(4);
-    let _ = tx.send(session).await;
+    let (tx, rx) = mpsc::channel::<IncomingSession>(4);
+    let _ = tx
+        .send(IncomingSession {
+            session,
+            initiated_locally: false,
+        })
+        .await;
     drop(tx);
 
     let hub_opts = HubOptions {

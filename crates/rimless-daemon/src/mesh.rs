@@ -32,9 +32,48 @@ use crate::ipc::{DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, Remo
 use crate::kvm::{KvmAction, KvmEngine};
 
 /// Deterministic P2P tie-breaker preventing simultaneous duplicate dial races:
-/// when two peers discover each other, only the lexicographically smaller `host_id` dials.
+/// when two peers discover each other, only the lexicographically smaller `host_id` dials first.
 pub fn should_initiate_dial(local_host_id: &str, remote_host_id: &str) -> bool {
     local_host_id != remote_host_id && local_host_id < remote_host_id
+}
+
+/// Extracts the canonical peer `host_id` from an AWDL Bonjour discovery record,
+/// stripping the `"rimless-"` service-name prefix whenever TXT `host_id` is not yet resolved.
+#[allow(dead_code)]
+pub fn extract_awdl_host_id(txt_host_id: Option<&str>, service_name: &str) -> String {
+    if let Some(id) = txt_host_id.filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    service_name
+        .strip_prefix("rimless-")
+        .unwrap_or(service_name)
+        .to_owned()
+}
+
+/// Deterministic simultaneous-open tie-breaker for an already-connected peer:
+/// when both sides dial each other at the exact same time, BOTH hosts keep the single
+/// canonical session initiated by `min(local_host_id, remote_host_id)` and silently drop
+/// the duplicate without aborting the live canonical session.
+pub fn should_replace_existing_peer(
+    local_host_id: &str,
+    remote_host_id: &str,
+    existing_initiated_locally: bool,
+    incoming_initiated_locally: bool,
+) -> bool {
+    if existing_initiated_locally == incoming_initiated_locally {
+        // Same-direction reconnect (e.g. peer restarted before old TCP EOF arrived): accept new.
+        return true;
+    }
+    // Simultaneous mutual dial race: keep the connection initiated by the smaller host_id.
+    let canonical_is_local = local_host_id < remote_host_id;
+    incoming_initiated_locally == canonical_is_local
+}
+
+/// Envelope carrying a newly established [`PeerSession`] into [`run_peer_hub`] along with
+/// whether this host initiated the outbound dial.
+pub struct IncomingSession {
+    pub session: PeerSession,
+    pub initiated_locally: bool,
 }
 
 /// Runtime options for the unified multi-peer [`run_peer_hub`] daemon loop.
@@ -75,6 +114,7 @@ enum PeerInbound {
 
 struct ActivePeer {
     conn_gen: u64,
+    initiated_locally: bool,
     remote_info: PeerInfo,
     sas_code: String,
     transport: TransportKind,
@@ -130,7 +170,7 @@ pub async fn spawn_symmetric_mesh_workers(
     enable_lan: bool,
     direct_addrs: Vec<String>,
     connected_ids: Arc<Mutex<HashSet<String>>>,
-    session_tx: mpsc::Sender<PeerSession>,
+    session_tx: mpsc::Sender<IncomingSession>,
 ) -> rimless_net::Result<Vec<JoinHandle<()>>> {
     let mut workers = Vec::new();
     let in_flight_dials: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -186,7 +226,14 @@ pub async fn spawn_symmetric_mesh_workers(
                     loop {
                         match accept_peer(&listener, info.clone()).await {
                             Ok(sess) => {
-                                if tx.send(sess).await.is_err() {
+                                if tx
+                                    .send(IncomingSession {
+                                        session: sess,
+                                        initiated_locally: false,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -270,7 +317,13 @@ pub async fn spawn_symmetric_mesh_workers(
                             if let Ok(sess) =
                                 connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone()).await
                             {
-                                let _ = tx2.send(sess).await;
+                                let _ = tx2
+                                    .send(IncomingSession {
+                                        session: sess,
+                                        initiated_locally: true,
+                                    })
+                                    .await;
+                                tokio::time::sleep(Duration::from_secs(2)).await;
                                 break;
                             }
                         }
@@ -307,7 +360,14 @@ pub async fn spawn_symmetric_mesh_workers(
                     loop {
                         match accept_peer_awdl(&listener, info.clone()).await {
                             Ok(sess) => {
-                                if tx.send(sess).await.is_err() {
+                                if tx
+                                    .send(IncomingSession {
+                                        session: sess,
+                                        initiated_locally: false,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -336,11 +396,9 @@ pub async fn spawn_symmetric_mesh_workers(
                     let AwdlDiscoveryEvent::Found(peer) = ev else {
                         continue;
                     };
-                    let remote_id = peer
-                        .host_id
-                        .clone()
-                        .unwrap_or_else(|| peer.service_name.clone());
-                    if !should_initiate_dial(&info.host_id, &remote_id) {
+                    let remote_id =
+                        extract_awdl_host_id(peer.host_id.as_deref(), &peer.service_name);
+                    if remote_id == info.host_id {
                         continue;
                     }
                     if conn_ids.lock().await.contains(&remote_id) {
@@ -349,13 +407,22 @@ pub async fn spawn_symmetric_mesh_workers(
                     if !dials.lock().await.insert(remote_id.clone()) {
                         continue;
                     }
+                    let primary_dialer = should_initiate_dial(&info.host_id, &remote_id);
                     let svc = peer.service_name.clone();
                     let tx2 = tx.clone();
                     let info2 = info.clone();
                     let kp2 = kp.clone();
                     let auth2 = auth_c.clone();
+                    let conn_ids2 = Arc::clone(&conn_ids);
                     let dials2 = Arc::clone(&dials);
                     tokio::spawn(async move {
+                        if !primary_dialer {
+                            tokio::time::sleep(Duration::from_millis(2_500)).await;
+                            if conn_ids2.lock().await.contains(&remote_id) {
+                                dials2.lock().await.remove(&remote_id);
+                                return;
+                            }
+                        }
                         if let Ok(sess) = connect_peer_awdl_service(
                             &svc,
                             &kp2,
@@ -365,7 +432,16 @@ pub async fn spawn_symmetric_mesh_workers(
                         )
                         .await
                         {
-                            let _ = tx2.send(sess).await;
+                            if !conn_ids2.lock().await.contains(&remote_id) {
+                                let _ = tx2
+                                    .send(IncomingSession {
+                                        session: sess,
+                                        initiated_locally: true,
+                                    })
+                                    .await;
+                                // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
                         }
                         dials2.lock().await.remove(&remote_id);
                     });
@@ -404,7 +480,12 @@ pub async fn spawn_symmetric_mesh_workers(
                         let remote_id = sess.remote_info.host_id.clone();
                         addr_to_host.insert(addr.clone(), remote_id.clone());
                         if !conn_ids.lock().await.contains(&remote_id) {
-                            let _ = tx.send(sess).await;
+                            let _ = tx
+                                .send(IncomingSession {
+                                    session: sess,
+                                    initiated_locally: true,
+                                })
+                                .await;
                         }
                     }
                 }
@@ -429,7 +510,7 @@ pub async fn run_peer_hub(
     local_info: PeerInfo,
     opts: HubOptions,
     connected_ids: Arc<Mutex<HashSet<String>>>,
-    mut new_session_rx: mpsc::Receiver<PeerSession>,
+    mut new_session_rx: mpsc::Receiver<IncomingSession>,
     ipc_rx: &mut mpsc::Receiver<IpcCommand>,
 ) -> HubOutcome {
     install_cursor_panic_hook();
@@ -626,13 +707,28 @@ pub async fn run_peer_hub(
                 break HubOutcome::UserShutdown;
             }
             maybe_session = new_session_rx.recv(), if session_channel_open => {
-                let Some(session) = maybe_session else {
+                let Some(IncomingSession { session, initiated_locally }) = maybe_session else {
                     session_channel_open = false;
                     continue;
                 };
                 let remote_id = session.remote_info.host_id.clone();
-                if let Some(mut old) = peers.remove(&remote_id) {
-                    old.abort_tasks();
+                if let Some(existing) = peers.get(&remote_id) {
+                    if !should_replace_existing_peer(
+                        &local_info.host_id,
+                        &remote_id,
+                        existing.initiated_locally,
+                        initiated_locally,
+                    ) {
+                        tracing::debug!(
+                            peer = %remote_id,
+                            sas = %session.noise.sas_code(),
+                            "dropping duplicate simultaneous-open session in favor of canonical connection"
+                        );
+                        continue;
+                    }
+                    if let Some(mut old) = peers.remove(&remote_id) {
+                        old.abort_tasks();
+                    }
                 }
 
                 // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
@@ -706,6 +802,7 @@ pub async fn run_peer_hub(
                 next_conn_gen = next_conn_gen.wrapping_add(1);
                 let active_peer = spawn_peer_io(
                     next_conn_gen,
+                    initiated_locally,
                     session,
                     peer_dir,
                     watchdog_ms,
@@ -1161,6 +1258,7 @@ pub async fn run_peer_hub(
 #[allow(clippy::too_many_arguments)]
 fn spawn_peer_io(
     conn_gen: u64,
+    initiated_locally: bool,
     session: PeerSession,
     direction: PeerDirection,
     watchdog_ms: u64,
@@ -1296,6 +1394,7 @@ fn spawn_peer_io(
 
     ActivePeer {
         conn_gen,
+        initiated_locally,
         remote_info,
         sas_code,
         transport,
@@ -1486,5 +1585,61 @@ mod tests {
         assert!(!should_initiate_dial("mac-b", "mac-a"));
         assert!(should_initiate_dial("mac-b", "win-c"));
         assert!(!should_initiate_dial("win-c", "mac-b"));
+    }
+
+    #[test]
+    fn awdl_host_id_strips_rimless_service_prefix_for_tie_breaking() {
+        assert_eq!(
+            extract_awdl_host_id(None, "rimless-cheng-6c5d8b0e"),
+            "cheng-6c5d8b0e"
+        );
+        assert_eq!(
+            extract_awdl_host_id(Some("cheng-710e7c37"), "rimless-cheng-710e7c37"),
+            "cheng-710e7c37"
+        );
+        // With prefix stripped, only cheng-6c5d8b0e < cheng-710e7c37 dials!
+        assert!(should_initiate_dial(
+            "cheng-6c5d8b0e",
+            &extract_awdl_host_id(None, "rimless-cheng-710e7c37")
+        ));
+        assert!(!should_initiate_dial(
+            "cheng-710e7c37",
+            &extract_awdl_host_id(None, "rimless-cheng-6c5d8b0e")
+        ));
+    }
+
+    #[test]
+    fn simultaneous_open_keeps_exact_same_canonical_session_on_both_hosts() {
+        // Suppose A ("cheng-6c5d8b0e") < B ("cheng-710e7c37") dial each other at the exact same time:
+        // Session X = initiated by A (canonical winner); Session Y = initiated by B (duplicate).
+        // On A: if A already holds Session X (local=true) and receives Session Y (local=false) -> KEEP X (false)!
+        assert!(!should_replace_existing_peer(
+            "cheng-6c5d8b0e",
+            "cheng-710e7c37",
+            true,
+            false
+        ));
+        // On A: if A received Session Y first (local=false) and then Session X completes (local=true) -> REPLACE with X (true)!
+        assert!(should_replace_existing_peer(
+            "cheng-6c5d8b0e",
+            "cheng-710e7c37",
+            false,
+            true
+        ));
+
+        // On B: if B already holds Session Y (local=true) and receives Session X (local=false) -> REPLACE with X (true)!
+        assert!(should_replace_existing_peer(
+            "cheng-710e7c37",
+            "cheng-6c5d8b0e",
+            true,
+            false
+        ));
+        // On B: if B received Session X first (local=false) and then Session Y completes (local=true) -> KEEP X (false)!
+        assert!(!should_replace_existing_peer(
+            "cheng-710e7c37",
+            "cheng-6c5d8b0e",
+            false,
+            true
+        ));
     }
 }

@@ -19,7 +19,7 @@ use rimless_net::{
 };
 use rimless_net::{
     discover_peers, run_bench_client, run_bench_server, run_loopback_bench, BenchConfig,
-    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo, PeerSession,
+    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo,
 };
 use rimless_proto::Edge;
 use rimless_topology::{DisplayGraph, SeamAlign};
@@ -32,7 +32,7 @@ use crate::ipc::{
     default_socket_path, send_ipc_request, DaemonStatusSnapshot, IpcCommand, IpcRequest,
     IpcResponse, IpcServer,
 };
-use crate::mesh::{run_peer_hub, spawn_symmetric_mesh_workers, HubOptions};
+use crate::mesh::{run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession};
 use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
 use crate::transport::TransportManager;
 
@@ -1360,7 +1360,7 @@ async fn run_start(
         }
     };
 
-    let (session_tx, session_rx) = mpsc::channel::<PeerSession>(16);
+    let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(16);
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
     let workers = spawn_symmetric_mesh_workers(
         local_info.clone(),
