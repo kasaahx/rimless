@@ -98,10 +98,27 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: core_foundation_sys::string::CFStringRef;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
 /// Returns `true` when the current process (or its host terminal) holds macOS Accessibility
 /// permission required for `CGEventTap` input capture and injection.
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Returns `true` when the current process (or its host terminal) holds macOS Input Monitoring
+/// (`kTCCServiceListenEvent`) permission required for global `CGEventTap` capture.
+pub fn is_input_monitoring_trusted() -> bool {
+    unsafe { CGPreflightListenEventAccess() }
+}
+
+/// Prompts macOS Input Monitoring permission when not yet granted.
+pub fn prompt_input_monitoring_permission() -> bool {
+    unsafe { CGRequestListenEventAccess() }
 }
 
 /// Checks macOS Accessibility trust and, when untrusted, triggers the native macOS

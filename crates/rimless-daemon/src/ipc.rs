@@ -40,6 +40,10 @@ pub struct DaemonStatusSnapshot {
     pub os: OsKind,
     pub fingerprint: String,
     pub accessibility_trusted: bool,
+    #[serde(default)]
+    pub input_monitoring_trusted: bool,
+    #[serde(default)]
+    pub capture_active: bool,
     pub connected: bool,
     /// All currently connected peers in the P2P mesh (empty when idle).
     pub peers: Vec<RemotePeerSummary>,

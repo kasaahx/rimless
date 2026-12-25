@@ -219,6 +219,43 @@ impl DisplayGraph {
             .find(|d| d.host_id == host_id && d.contains_logical(x, y))
     }
 
+    /// Finds the display containing `(x, y)` or, when an OS hook such as Windows `WH_MOUSE_LL`
+    /// reports an unclamped overshoot coordinate slightly beyond an outer monitor edge, clamps
+    /// `(x, y)` onto the nearest display belonging to `host_id` (within `max_overshoot_px`).
+    fn find_display_clamped(
+        &self,
+        host_id: &str,
+        x: i32,
+        y: i32,
+        max_overshoot_px: i32,
+    ) -> Option<(&DisplayNode, i32, i32)> {
+        if let Some(d) = self.find_display(host_id, x, y) {
+            return Some((d, x, y));
+        }
+        let max_dist_sq = i64::from(max_overshoot_px) * i64::from(max_overshoot_px);
+        let mut best: Option<(&DisplayNode, i32, i32, i64)> = None;
+        for d in self.displays.iter().filter(|d| d.host_id == host_id) {
+            let r = d.logical_rect;
+            let max_x = r.x + (r.width as i32 - 1).max(0);
+            let max_y = r.y + (r.height as i32 - 1).max(0);
+            let cx = x.clamp(r.x, max_x);
+            let cy = y.clamp(r.y, max_y);
+            let dx = i64::from(x) - i64::from(cx);
+            let dy = i64::from(y) - i64::from(cy);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= max_dist_sq {
+                match best {
+                    None => best = Some((d, cx, cy, dist_sq)),
+                    Some((_, _, _, best_dist_sq)) if dist_sq < best_dist_sq => {
+                        best = Some((d, cx, cy, dist_sq));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.map(|(d, cx, cy, _)| (d, cx, cy))
+    }
+
     /// Builds a physical-millimeter [`DisplayGraph`] for two hosts by preserving each host's
     /// internal multi-monitor arrangement and snapping `remote_displays` flush against
     /// `remote_side` of `local_displays`.
@@ -341,9 +378,10 @@ impl DisplayGraph {
         y: i32,
         edge_threshold_px: i32,
     ) -> Option<CrossingTarget> {
-        let src = self.find_display(host_id, x, y)?;
-        let exit_edge = src.hit_edge(x, y, edge_threshold_px)?;
-        let canvas_pt = src.logical_to_canvas_mm(x, y);
+        const MAX_EDGE_OVERSHOOT_PX: i32 = 2000;
+        let (src, cx, cy) = self.find_display_clamped(host_id, x, y, MAX_EDGE_OVERSHOOT_PX)?;
+        let exit_edge = src.hit_edge(cx, cy, edge_threshold_px)?;
+        let canvas_pt = src.logical_to_canvas_mm(cx, cy);
         let (sx0, sx1, sy0, sy1) = src.bounds_mm();
 
         // Suppress crossing inside dead corners.
@@ -912,5 +950,112 @@ mod tests {
         assert_eq!(side_back.target_display_id, "cg-1");
         assert_eq!(side_back.entry_edge, Edge::Right);
         assert!((side_back.entry_y - 1700).abs() <= 5);
+    }
+
+    #[test]
+    fn unclamped_windows_hook_overshoot_crosses_all_four_outer_edges() {
+        let win_displays = vec![DisplayDescriptor {
+            display_id: r"\\.\DISPLAY1".into(),
+            name: "DELL U2723QE".into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            dpi_scale: 1.75,
+            physical_mm: PhysicalSizeMm {
+                width_mm: 597.0,
+                height_mm: 336.0,
+            },
+        }];
+        let mac_displays = vec![DisplayDescriptor {
+            display_id: "cg-1".into(),
+            name: "MacBook Pro".into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 1117,
+            },
+            dpi_scale: 2.0,
+            physical_mm: PhysicalSizeMm {
+                width_mm: 344.2,
+                height_mm: 222.5,
+            },
+        }];
+
+        // PC on top, Mac on bottom (`--side bottom` on PC)
+        let graph_bottom = DisplayGraph::build_adjacent_layout(
+            "win",
+            &win_displays,
+            "mac",
+            &mac_displays,
+            Edge::Bottom,
+            &HashMap::new(),
+        );
+        // Windows `WH_MOUSE_LL` delivers unclamped `y = 2168` (> 2159) when pushing downward.
+        let down = graph_bottom.check_crossing("win", 1920, 2168, 2).unwrap();
+        assert_eq!(down.target_host_id, "mac");
+        assert_eq!(down.exit_edge, Edge::Bottom);
+        assert_eq!(down.entry_edge, Edge::Top);
+        assert!((down.entry_x - 864).abs() <= 3);
+        assert_eq!(down.entry_y, graph_bottom.entry_inset_px);
+
+        // Far bogus coordinates beyond overshoot guard must still be ignored.
+        assert!(graph_bottom
+            .check_crossing("win", 1920, 10_000, 2)
+            .is_none());
+
+        // Also verify Top, Left, Right overshoots.
+        let graph_top = DisplayGraph::build_adjacent_layout(
+            "win",
+            &win_displays,
+            "mac",
+            &mac_displays,
+            Edge::Top,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            graph_top
+                .check_crossing("win", 1920, -12, 2)
+                .unwrap()
+                .exit_edge,
+            Edge::Top
+        );
+
+        let graph_left = DisplayGraph::build_adjacent_layout(
+            "win",
+            &win_displays,
+            "mac",
+            &mac_displays,
+            Edge::Left,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            graph_left
+                .check_crossing("win", -15, 1080, 2)
+                .unwrap()
+                .exit_edge,
+            Edge::Left
+        );
+
+        let graph_right = DisplayGraph::build_adjacent_layout(
+            "win",
+            &win_displays,
+            "mac",
+            &mac_displays,
+            Edge::Right,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            graph_right
+                .check_crossing("win", 3855, 1080, 2)
+                .unwrap()
+                .exit_edge,
+            Edge::Right
+        );
     }
 }

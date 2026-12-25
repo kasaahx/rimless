@@ -801,7 +801,7 @@ pub async fn run_peer_hub(
             }
             Err(err) => {
                 eprintln!(
-                    "KVM capture unavailable ({err}). Grant OS accessibility/input permission (continuing in receive/clipboard mode)."
+                    "KVM capture unavailable ({err}). Grant OS Accessibility + Input Monitoring permissions and restart your terminal/app (continuing in receive/clipboard mode)."
                 );
             }
         }
@@ -1048,6 +1048,7 @@ pub async fn run_peer_hub(
             maybe_ipc = ipc_rx.recv() => {
                 if let Some(cmd) = maybe_ipc {
                     let now = monotonic_now_ms();
+                    let capture_active = _capture_handle.is_some();
                     let make_snapshot = |eng: &KvmEngine, peers_map: &HashMap<String, ActivePeer>| {
                         let mut peer_list: Vec<RemotePeerSummary> =
                             peers_map.values().map(ActivePeer::summary).collect();
@@ -1068,6 +1069,8 @@ pub async fn run_peer_hub(
                             os: local_info.os,
                             fingerprint: opts.key_fingerprint.clone(),
                             accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+                            input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
+                            capture_active,
                             connected: !peer_list.is_empty(),
                             transport: primary_peer.as_ref().map(|p| p.transport.clone()),
                             interface_name: primary_peer.as_ref().and_then(|p| p.interface_name.clone()),

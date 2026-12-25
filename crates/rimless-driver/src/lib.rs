@@ -384,11 +384,35 @@ pub fn is_accessibility_trusted() -> bool {
     }
 }
 
+/// Returns `true` if OS global keyboard/mouse monitoring permission is granted (macOS Input Monitoring).
+pub fn is_input_monitoring_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::is_input_monitoring_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 /// Triggers the native OS input-capture permission prompt when needed (macOS Accessibility dialog).
 pub fn prompt_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::display::prompt_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Prompts macOS Input Monitoring permission when not yet granted.
+pub fn prompt_input_monitoring_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::prompt_input_monitoring_permission()
     }
     #[cfg(not(target_os = "macos"))]
     {

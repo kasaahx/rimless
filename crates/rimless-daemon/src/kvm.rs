@@ -543,11 +543,20 @@ impl KvmEngine {
                     self.edge_push_edge = None;
                     return actions;
                 };
-                if !peer_ctx.direction.allows_outgoing()
-                    || !moving_toward_edge(crossing.exit_edge, dx, dy)
-                {
+                if !peer_ctx.direction.allows_outgoing() {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
+                    return actions;
+                }
+                let outward = outward_delta(crossing.exit_edge, dx, dy);
+                if outward <= 0.0 {
+                    // Only reset accumulated bezel push when moving back *inward* into the screen;
+                    // pure tangential jitter along the seam (e.g. `dx=1, dy=0` on a Top/Bottom seam)
+                    // should not wipe out an in-progress push within the 400ms window.
+                    if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
+                        self.edge_push_accum = 0.0;
+                        self.edge_push_edge = None;
+                    }
                     return actions;
                 }
 
@@ -559,7 +568,7 @@ impl KvmEngine {
                     }
                     self.edge_push_edge = Some(crossing.exit_edge);
                     self.edge_push_last_ms = now_ms;
-                    self.edge_push_accum += outward_delta(crossing.exit_edge, dx, dy);
+                    self.edge_push_accum += outward;
                     if self.edge_push_accum < self.edge_push_px {
                         return actions;
                     }
@@ -1493,5 +1502,64 @@ mod tests {
         assert_eq!(mac_a.active_target_host_id(), Some("mac-b"));
         let _ = mac_a.trigger_instant_switch(None, None, 1800);
         assert_eq!(mac_a.active_target_host_id(), Some("win-c"));
+    }
+
+    #[test]
+    fn edge_push_survives_tangential_jitter_and_unclamped_windows_overshoot() {
+        let win_d = vec![make_display("win-1", 3840, 2160, 597.0, 336.0)];
+        let mac_d = vec![make_display("mac-1", 1728, 1117, 344.2, 222.5)];
+        let mut win = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            win_d,
+            GestureMode::Off,
+            8.0,
+            true,
+            6.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        win.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &mac_d,
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        // Push 1: unclamped bottom overshoot `y = 2163`, `dy = 4.0` (< 6px threshold).
+        let _ = win.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: 4.0 },
+                pointer_abs: Some((1920, 2163)),
+            },
+            500,
+        );
+        assert!(!win.is_sending());
+
+        // Tangential micro-jitter along the seam (`dx = 1.0, dy = 0.0`) must NOT reset accum.
+        let _ = win.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 },
+                pointer_abs: Some((1921, 2159)),
+            },
+            505,
+        );
+        assert!(!win.is_sending());
+
+        // Push 2: another `dy = 3.0` (`4 + 3 = 7 >= 6`) crosses into Mac!
+        let _ = win.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: 3.0 },
+                pointer_abs: Some((1921, 2162)),
+            },
+            510,
+        );
+        assert!(win.is_sending());
+        assert_eq!(win.active_target_host_id(), Some("mac"));
     }
 }

@@ -7,7 +7,7 @@ use rimless_proto::{
     InputEvent, KeyState, MouseButton, ScrollDelta, ScrollSource, RIMLESS_MAGIC_TAG,
 };
 use tracing::debug;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -201,15 +201,29 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     Some(InputEvent::MouseMoveRel { dx, dy })
                 }
             } else {
-                let (dx, dy) = if state.has_last.swap(true, Ordering::Relaxed) {
+                // `WH_MOUSE_LL` fires BEFORE Windows clamps `mouse.pt` to the desktop monitor
+                // bounds, while `GetCursorPos` returns the current already-clamped cursor position.
+                // Computing `(dx, dy)` relative to `cur` preserves true outward bezel push deltas
+                // instead of zeroing or inverting when pushing repeatedly against a monitor edge.
+                let mut cur = POINT::default();
+                let have_cur = GetCursorPos(&mut cur).is_ok();
+                let (dx, dy) = if have_cur {
+                    ((mouse.pt.x - cur.x) as f32, (mouse.pt.y - cur.y) as f32)
+                } else if state.has_last.swap(true, Ordering::Relaxed) {
                     let lx = state.last_x.load(Ordering::Relaxed);
                     let ly = state.last_y.load(Ordering::Relaxed);
                     ((mouse.pt.x - lx) as f32, (mouse.pt.y - ly) as f32)
                 } else {
                     (0.0, 0.0)
                 };
-                state.last_x.store(mouse.pt.x, Ordering::Relaxed);
-                state.last_y.store(mouse.pt.y, Ordering::Relaxed);
+                if have_cur {
+                    state.last_x.store(cur.x, Ordering::Relaxed);
+                    state.last_y.store(cur.y, Ordering::Relaxed);
+                    state.has_last.store(true, Ordering::Relaxed);
+                } else {
+                    state.last_x.store(mouse.pt.x, Ordering::Relaxed);
+                    state.last_y.store(mouse.pt.y, Ordering::Relaxed);
+                }
                 Some(InputEvent::MouseMoveRel { dx, dy })
             }
         }

@@ -559,12 +559,21 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
+            let input_mon = rimless_driver::prompt_input_monitoring_permission();
             println!(
                 "Accessibility permission: {}",
                 if trusted {
                     "GRANTED"
                 } else {
-                    "PROMPTED (enable Rimless in System Settings -> Privacy & Security -> Accessibility)"
+                    "PROMPTED (enable Rimless/terminal in System Settings -> Privacy & Security -> Accessibility)"
+                }
+            );
+            println!(
+                "Input Monitoring permission: {}",
+                if input_mon {
+                    "GRANTED"
+                } else {
+                    "PROMPTED (enable Rimless/terminal in System Settings -> Privacy & Security -> Input Monitoring)"
                 }
             );
         }
@@ -1475,6 +1484,8 @@ fn handle_idle_ipc(
                 os: local_info.os,
                 fingerprint: fingerprint.to_owned(),
                 accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+                input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
+                capture_active: false,
                 connected: false,
                 remote_peer: None,
                 peers: Vec::new(),
@@ -1535,8 +1546,10 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                     snap.version, snap.host_name, snap.host_id, snap.os, snap.uptime_secs
                 );
                 println!(
-                    "Accessibility: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px",
+                    "Accessibility: {} | Input Monitoring: {} | Capture: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px",
                     if snap.accessibility_trusted { "granted" } else { "MISSING" },
+                    if snap.input_monitoring_trusted { "granted" } else { "MISSING" },
+                    if snap.capture_active { "active" } else { "INACTIVE" },
                     snap.control_state,
                     snap.cursor_locked,
                     snap.gesture_mode,
@@ -1648,6 +1661,7 @@ struct DiagnoseBundle {
     host_id: Option<String>,
     key_fingerprint: Option<String>,
     accessibility_trusted: bool,
+    input_monitoring_trusted: bool,
     awdl0_present: bool,
     displays: Vec<rimless_proto::DisplayDescriptor>,
     daemon_status: Option<DaemonStatusSnapshot>,
@@ -1674,6 +1688,7 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
         host_id: cfg.as_ref().map(|c| c.host_id.clone()),
         key_fingerprint: fingerprint,
         accessibility_trusted: rimless_driver::is_accessibility_trusted(),
+        input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
         awdl0_present,
         displays,
         daemon_status,
@@ -1706,6 +1721,14 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
             }
         );
         println!(
+            "Input Monitor : {}",
+            if bundle.input_monitoring_trusted {
+                "GRANTED"
+            } else {
+                "MISSING (grant in System Settings -> Privacy & Security -> Input Monitoring)"
+            }
+        );
+        println!(
             "macOS awdl0   : {}",
             if bundle.awdl0_present {
                 "present"
@@ -1733,11 +1756,23 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
             "Live Daemon   : {}",
             match &bundle.daemon_status {
                 Some(s) if s.connected => format!(
-                    "running & connected ({}, state={})",
+                    "running & connected ({}, state={}, capture={})",
                     s.interface_name.as_deref().unwrap_or("-"),
-                    s.control_state
+                    s.control_state,
+                    if s.capture_active {
+                        "active"
+                    } else {
+                        "INACTIVE"
+                    },
                 ),
-                Some(_) => "running (waiting for peer)".into(),
+                Some(s) => format!(
+                    "running (waiting for peer, capture={})",
+                    if s.capture_active {
+                        "active"
+                    } else {
+                        "INACTIVE"
+                    },
+                ),
                 None => "not running".into(),
             }
         );
