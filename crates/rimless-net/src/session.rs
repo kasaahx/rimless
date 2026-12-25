@@ -332,10 +332,15 @@ pub async fn accept_peer_awdl(
         let auth_wait = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(auth_wait, udp_receiver.recv_any_datagram()).await {
             Ok(Ok((_punch, _from))) => {
-                // Authenticated! Send two empty-event ACKs to tolerate a single lost packet.
+                // Authenticated! Send 3 empty-event UDP ACKs across 30ms to warm bidirectional
+                // awdl0 flow state, AND send a reliable TCP Pong(0) confirmation so a transient
+                // AWDL TDM drop on the return UDP ACKs can never stall or abort handshake.
                 let _ = udp_sender.send_events(Vec::new()).await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 let _ = udp_sender.send_events(Vec::new()).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = udp_sender.send_events(Vec::new()).await;
+                tcp_writer.send(&ControlFrame::Pong(0)).await?;
                 break (
                     udp_sender,
                     udp_receiver,
@@ -502,29 +507,38 @@ async fn connect_awdl_established(
     };
     tcp_writer.send(&local_udp).await?;
 
-    let (udp_sender, mut udp_receiver) = split_awdl_udp(udp_conn, noise.clone());
+    let (udp_sender, udp_receiver) = split_awdl_udp(udp_conn, noise.clone());
 
-    // Authenticated UDP punch-and-ACK so responder's UDP nw_listener creates its bidirectional flow.
-    let deadline = Instant::now() + config.handshake_timeout;
-    let mut punch_interval = tokio::time::interval(Duration::from_millis(50));
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(NetError::HandshakeTimeout);
-        }
-        tokio::select! {
-            biased;
-            res = udp_receiver.recv_any_datagram() => {
-                res?;
+    // Authenticated UDP punch with reliable TCP Pong(0) confirmation: keeps punching every 40ms
+    // until responder authenticates our UDP flow and confirms over TCP (immune to awdl0 TDM
+    // drops on the initial return UDP ACK).
+    let punch_sender = udp_sender.clone();
+    let punch_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(40));
+        loop {
+            ticker.tick().await;
+            if punch_sender.send_events(Vec::new()).await.is_err() {
                 break;
             }
-            _ = punch_interval.tick() => {
-                let _ = udp_sender.send_events(Vec::new()).await;
-            }
-            _ = tokio::time::sleep(remaining) => {
-                return Err(NetError::HandshakeTimeout);
-            }
         }
+    });
+
+    let confirm_res = tokio::time::timeout(config.handshake_timeout, tcp_reader.recv()).await;
+    punch_task.abort();
+    match confirm_res {
+        Ok(Ok(Some(ControlFrame::Pong(_)))) => {}
+        Ok(Ok(Some(other))) => {
+            return Err(NetError::Awdl(format!(
+                "expected Pong UDP punch confirmation, got {other:?}"
+            )));
+        }
+        Ok(Ok(None)) => {
+            return Err(NetError::Awdl(
+                "peer closed TCP connection during AWDL UDP punch".into(),
+            ));
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Err(NetError::HandshakeTimeout),
     }
 
     Ok(PeerSession {

@@ -423,24 +423,38 @@ pub async fn spawn_symmetric_mesh_workers(
                                 return;
                             }
                         }
-                        if let Ok(sess) = connect_peer_awdl_service(
-                            &svc,
-                            &kp2,
-                            &auth2,
-                            &TcpControlConfig::default(),
-                            info2,
-                        )
-                        .await
-                        {
-                            if !conn_ids2.lock().await.contains(&remote_id) {
-                                let _ = tx2
-                                    .send(IncomingSession {
-                                        session: sess,
-                                        initiated_locally: true,
-                                    })
-                                    .await;
-                                // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                        for attempt in 1..=3 {
+                            if conn_ids2.lock().await.contains(&remote_id) {
+                                break;
+                            }
+                            match connect_peer_awdl_service(
+                                &svc,
+                                &kp2,
+                                &auth2,
+                                &TcpControlConfig::default(),
+                                info2.clone(),
+                            )
+                            .await
+                            {
+                                Ok(sess) => {
+                                    if !conn_ids2.lock().await.contains(&remote_id) {
+                                        let _ = tx2
+                                            .send(IncomingSession {
+                                                session: sess,
+                                                initiated_locally: true,
+                                            })
+                                            .await;
+                                        // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                    }
+                                    break;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[Mesh] AWDL dial to '{svc}' failed (attempt {attempt}/3): {err}"
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                }
                             }
                         }
                         dials2.lock().await.remove(&remote_id);
