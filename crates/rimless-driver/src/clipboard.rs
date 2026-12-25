@@ -1,6 +1,11 @@
+use std::time::{Duration, Instant};
+
 use arboard::{Clipboard, Error as ArboardError};
 
 use crate::{DriverError, Result};
+
+const CLIPBOARD_RETRY_BUDGET: Duration = Duration::from_millis(250);
+const CLIPBOARD_RETRY_SLEEP: Duration = Duration::from_millis(25);
 
 /// Native OS plain-text clipboard handle.
 pub struct ClipboardDriver {
@@ -17,53 +22,35 @@ impl ClipboardDriver {
     /// Reads the current plain-text clipboard contents, returning `Ok(None)` when the
     /// clipboard is empty or holds non-text data (such as an image or file list).
     pub fn get_text(&mut self) -> Result<Option<String>> {
-        let mut last_err = None;
-        for attempt in 0..10 {
+        let deadline = Instant::now() + CLIPBOARD_RETRY_BUDGET;
+        loop {
             match self.inner.get_text() {
                 Ok(text) => return Ok(Some(text)),
                 Err(ArboardError::ContentNotAvailable) => return Ok(None),
-                Err(ArboardError::ClipboardOccupied) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
                 Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 9 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    if Instant::now() >= deadline {
+                        return Err(DriverError::Platform(format!("clipboard read: {err}")));
                     }
+                    std::thread::sleep(CLIPBOARD_RETRY_SLEEP);
                 }
             }
         }
-        Err(DriverError::Platform(format!(
-            "clipboard read: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "clipboard occupied".into())
-        )))
     }
 
-    /// Writes plain UTF-8 text to the OS clipboard with brief lock-contention retries.
+    /// Writes plain UTF-8 text to the OS clipboard with a bounded 250ms retry budget.
     pub fn set_text(&mut self, text: &str) -> Result<()> {
-        let mut last_err = None;
-        for attempt in 0..10 {
+        let deadline = Instant::now() + CLIPBOARD_RETRY_BUDGET;
+        loop {
             match self.inner.set_text(text.to_owned()) {
                 Ok(()) => return Ok(()),
-                Err(ArboardError::ClipboardOccupied) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
                 Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 9 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    if Instant::now() >= deadline {
+                        return Err(DriverError::Platform(format!("clipboard write: {err}")));
                     }
+                    std::thread::sleep(CLIPBOARD_RETRY_SLEEP);
                 }
             }
         }
-        Err(DriverError::Platform(format!(
-            "clipboard write: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "clipboard occupied".into())
-        )))
     }
 }
 

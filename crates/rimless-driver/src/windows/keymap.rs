@@ -345,4 +345,29 @@ mod tests {
             PhysicalKey::Code(KeyCode::ShiftRight)
         );
     }
+
+    #[test]
+    fn ascii_typing_rimless42_and_punctuation_roundtrip() {
+        let expected: &[(KeyCode, u32)] = &[
+            (KeyCode::KeyR, 0x13),
+            (KeyCode::KeyI, 0x17),
+            (KeyCode::KeyM, 0x32),
+            (KeyCode::KeyL, 0x26),
+            (KeyCode::KeyE, 0x12),
+            (KeyCode::KeyS, 0x1f),
+            (KeyCode::KeyS, 0x1f),
+            (KeyCode::Digit4, 0x05),
+            (KeyCode::Digit2, 0x03),
+            (KeyCode::Space, 0x39),
+            (KeyCode::Enter, 0x1c),
+            (KeyCode::Backspace, 0x0e),
+            (KeyCode::Minus, 0x0c),
+            (KeyCode::Period, 0x34),
+            (KeyCode::Slash, 0x35),
+        ];
+        for &(code, sc) in expected {
+            assert_eq!(physical_key_to_scancode(PhysicalKey::Code(code)), Some(sc));
+            assert_eq!(scancode_to_physical_key(sc), PhysicalKey::Code(code));
+        }
+    }
 }

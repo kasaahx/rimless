@@ -99,6 +99,7 @@ export interface DaemonStatusSnapshot {
   accessibility_trusted: boolean;
   input_monitoring_trusted?: boolean;
   capture_active?: boolean;
+  secure_input_active?: boolean;
   connected: boolean;
   remote_peer?: RemotePeerSummary | null;
   peers: RemotePeerSummary[];

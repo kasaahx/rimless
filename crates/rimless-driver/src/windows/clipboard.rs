@@ -36,13 +36,18 @@ impl ClipboardGuard {
     fn open() -> Result<Self> {
         // Retry up to 250ms (10 x 25ms) so Windows Clipboard History / Ditto lock contention
         // never drops a synced screenshot.
+        let mut last_err = None;
         for _ in 0..10 {
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                return Ok(Self);
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(Self),
+                Err(e) => last_err = Some(e),
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        Err(DriverError::Platform("OpenClipboard failed".into()))
+        Err(DriverError::Platform(match last_err {
+            Some(e) => format!("OpenClipboard failed: {e}"),
+            None => "OpenClipboard failed".into(),
+        }))
     }
 }
 

@@ -255,6 +255,12 @@ fn resolve_daemon_binary() -> PathBuf {
         &["rimless", "rimless-x86_64-apple-darwin"]
     };
 
+    let exe_name = if cfg!(windows) {
+        "rimless.exe"
+    } else {
+        "rimless"
+    };
+
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             for name in candidates_in_dir {
@@ -263,14 +269,19 @@ fn resolve_daemon_binary() -> PathBuf {
                     return sibling;
                 }
             }
+            // Also search ancestor workspace `target/{release,debug}` so launching directly from
+            // `apps/desktop/src-tauri/target/release/rimless-desktop(.exe)` works regardless of CWD
+            // (e.g. Explorer double-click, Start Menu shortcut, or Windows Task Scheduler).
+            for anc in dir.ancestors().skip(1).take(6) {
+                for rel in ["target/release", "target/debug"] {
+                    let candidate = anc.join(rel).join(exe_name);
+                    if candidate.exists() {
+                        return candidate;
+                    }
+                }
+            }
         }
     }
-
-    let exe_name = if cfg!(windows) {
-        "rimless.exe"
-    } else {
-        "rimless"
-    };
 
     for candidate in [
         PathBuf::from("../../../target/release").join(exe_name),

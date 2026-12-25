@@ -897,35 +897,108 @@ pub async fn run_peer_hub(
                 if cur_cc.is_some() && cur_cc == last_cc {
                     continue;
                 }
+                tracing::debug!(prev = ?last_cc, cur = ?cur_cc, "local clipboard change detected");
                 last_cc = cur_cc;
 
                 // Check image formats first so copying an image from browsers/WeChat (which also
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
-                if let Ok(Ok(Some(png))) =
-                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
-                {
-                    if let Some(frames) = clip_state.lock().await.on_local_image_png(&png) {
-                        for frame in frames {
+                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await {
+                    Ok(Ok(Some(png))) => {
+                        if let Some(frames) = clip_state.lock().await.on_local_image_png(&png) {
+                            tracing::debug!(
+                                bytes = png.len(),
+                                chunks = frames.len(),
+                                "sending local clipboard PNG"
+                            );
+                            for frame in frames {
+                                if clip_broadcast_tx.send(frame).await.is_err() {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "local clipboard PNG probe failed");
+                    }
+                    _ => {}
+                }
+                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
+                    Ok(Ok(Some(text))) => {
+                        if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
+                            tracing::debug!(bytes = text.len(), "sending local clipboard text");
                             if clip_broadcast_tx.send(frame).await.is_err() {
-                                return;
+                                break;
                             }
                         }
-                        continue;
                     }
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "local clipboard text probe failed");
+                    }
+                    _ => {}
                 }
-                if let Ok(Ok(Some(text))) =
-                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
-                {
-                    if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
-                        if clip_broadcast_tx.send(frame).await.is_err() {
-                            break;
+            }
+        }))
+    } else {
+        drop(clip_broadcast_tx);
+        None
+    };
+
+    // Dedicated FIFO worker for applying incoming remote clipboard updates off the main KVM loop
+    // so OS clipboard lock contention or locked-screen retries never stall mouse/keyboard/heartbeats.
+    enum ClipboardApplyJob {
+        Text { host_id: String, text: String },
+        ImagePng { host_id: String, png: Vec<u8> },
+    }
+    let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<ClipboardApplyJob>(32);
+    let clip_apply_task = if opts.enable_clipboard {
+        let clip_state = Arc::clone(&clipboard_sync);
+        Some(tokio::spawn(async move {
+            while let Some(job) = clip_apply_rx.recv().await {
+                match job {
+                    ClipboardApplyJob::Text { host_id, text } => {
+                        let len = text.len();
+                        match tokio::task::spawn_blocking(move || {
+                            rimless_driver::set_clipboard_text(&text)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                tracing::debug!(peer = %host_id, bytes = len, "applied clipboard text");
+                            }
+                            Ok(Err(err)) => {
+                                clip_state.lock().await.clear_text_digest();
+                                tracing::warn!(peer = %host_id, bytes = len, %err, "failed to apply clipboard text (rolled back digest for retry)");
+                            }
+                            Err(_) => {
+                                clip_state.lock().await.clear_text_digest();
+                            }
+                        }
+                    }
+                    ClipboardApplyJob::ImagePng { host_id, png } => {
+                        let bytes = png.len();
+                        let kb = bytes.div_ceil(1024);
+                        match tokio::task::spawn_blocking(move || {
+                            rimless_driver::set_clipboard_image_png(&png)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                println!("[Mesh] Applied clipboard PNG from {host_id} ({kb} KB)");
+                            }
+                            Ok(Err(err)) => {
+                                clip_state.lock().await.clear_image_digest();
+                                tracing::warn!(peer = %host_id, bytes, %err, "failed to apply clipboard PNG (rolled back digest for retry)");
+                            }
+                            Err(_) => {
+                                clip_state.lock().await.clear_image_digest();
+                            }
                         }
                     }
                 }
             }
         }))
     } else {
-        drop(clip_broadcast_tx);
         None
     };
 
@@ -1149,6 +1222,7 @@ pub async fn run_peer_hub(
                             accessibility_trusted: rimless_driver::is_accessibility_trusted(),
                             input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
                             capture_active,
+                            secure_input_active: rimless_driver::is_secure_input_enabled(),
                             connected: !peer_list.is_empty(),
                             transport: primary_peer.as_ref().map(|p| p.transport.clone()),
                             interface_name: primary_peer.as_ref().and_then(|p| p.interface_name.clone()),
@@ -1634,19 +1708,14 @@ pub async fn run_peer_hub(
                         ControlFrame::ClipboardText(text) => {
                             if opts.enable_clipboard {
                                 if let Some(to_apply) = clipboard_sync.lock().await.on_remote_text(&text) {
-                                    let len = to_apply.len();
-                                    match tokio::task::spawn_blocking(move || {
-                                        rimless_driver::set_clipboard_text(&to_apply)
-                                    })
-                                    .await
+                                    if clip_apply_tx
+                                        .try_send(ClipboardApplyJob::Text {
+                                            host_id: host_id.clone(),
+                                            text: to_apply,
+                                        })
+                                        .is_err()
                                     {
-                                        Ok(Ok(())) => {
-                                            tracing::debug!(peer = %host_id, bytes = len, "applied clipboard text");
-                                        }
-                                        Ok(Err(err)) => {
-                                            tracing::debug!(peer = %host_id, bytes = len, %err, "failed to apply clipboard text");
-                                        }
-                                        Err(_) => {}
+                                        clipboard_sync.lock().await.clear_text_digest();
                                     }
                                 }
                             }
@@ -1666,20 +1735,14 @@ pub async fn run_peer_hub(
                                     &mime,
                                     &data,
                                 ) {
-                                    let bytes = png.len();
-                                    let kb = bytes.div_ceil(1024);
-                                    match tokio::task::spawn_blocking(move || {
-                                        rimless_driver::set_clipboard_image_png(&png)
-                                    })
-                                    .await
+                                    if clip_apply_tx
+                                        .try_send(ClipboardApplyJob::ImagePng {
+                                            host_id: host_id.clone(),
+                                            png,
+                                        })
+                                        .is_err()
                                     {
-                                        Ok(Ok(())) => {
-                                            println!("[Mesh] Applied clipboard PNG from {host_id} ({kb} KB)");
-                                        }
-                                        Ok(Err(err)) => {
-                                            tracing::debug!(peer = %host_id, bytes, %err, "failed to apply clipboard PNG");
-                                        }
-                                        Err(_) => {}
+                                        clipboard_sync.lock().await.clear_image_digest();
                                     }
                                 }
                             }
@@ -1836,6 +1899,9 @@ pub async fn run_peer_hub(
     drop(_multitouch_handle);
 
     if let Some(t) = clip_task {
+        t.abort();
+    }
+    if let Some(t) = clip_apply_task {
         t.abort();
     }
     if let Some(t) = fg_task {

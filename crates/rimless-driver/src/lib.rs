@@ -438,3 +438,16 @@ pub fn prompt_input_monitoring_permission() -> bool {
         true
     }
 }
+
+/// Returns `true` when macOS Secure Event Input is currently active (password field, Terminal
+/// Secure Keyboard Entry, or login window), which blocks global keyboard capture on macOS.
+pub fn is_secure_input_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::is_secure_input_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}

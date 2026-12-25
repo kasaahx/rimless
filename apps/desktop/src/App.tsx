@@ -589,6 +589,20 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {inTauri && daemonOnline && permissionsOk && snapshot.secure_input_active && (
+          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                {t.permissionBanner.secureInputTitle}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {t.permissionBanner.secureInputDesc}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Active Section */}
         <div className="flex-1 min-h-0">
           {section === "displays" && (

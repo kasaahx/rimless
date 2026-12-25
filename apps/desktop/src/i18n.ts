@@ -37,6 +37,8 @@ export const COPY = {
       daemonStoppedTitle: "后台服务尚未运行",
       daemonStoppedDesc: "启动后台服务后即可自动发现同局域网设备并跨屏共享键鼠。",
       startNow: "立即启动",
+      secureInputTitle: "macOS 安全键盘输入模式已激活",
+      secureInputDesc: "当前焦点位于密码输入框、开启了「安全键盘输入」的终端或锁屏界面，macOS 会临时阻止跨屏发送键盘按键；切回普通窗口后自动恢复。",
     },
     displays: {
       title: "显示器排列",
@@ -183,6 +185,8 @@ export const COPY = {
       daemonStoppedTitle: "Background daemon is not running",
       daemonStoppedDesc: "Start the daemon to discover nearby devices and share keyboard & mouse.",
       startNow: "Start Now",
+      secureInputTitle: "macOS Secure Keyboard Entry is active",
+      secureInputDesc: "A password field, Terminal Secure Keyboard Entry, or lock screen is active — macOS pauses cross-screen keyboard forwarding until focus leaves it.",
     },
     displays: {
       title: "Display Arrangement",

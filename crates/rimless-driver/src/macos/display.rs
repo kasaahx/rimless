@@ -272,6 +272,18 @@ extern "C" {
     fn CGRequestListenEventAccess() -> bool;
 }
 
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> bool;
+}
+
+/// Returns `true` when macOS Secure Event Input is currently active (e.g. a password field,
+/// Terminal's Secure Keyboard Entry, 1Password, or the macOS login/lock screen), during which
+/// the macOS kernel prevents global `CGEventTap` hooks from receiving keydown/keyup events.
+pub fn is_secure_input_enabled() -> bool {
+    unsafe { IsSecureEventInputEnabled() }
+}
+
 /// Returns `true` when the current process (or its host terminal) holds macOS Accessibility
 /// permission required for `CGEventTap` input capture and injection.
 pub fn is_accessibility_trusted() -> bool {
@@ -390,6 +402,7 @@ mod tests {
         // May return Some(bundle_id) on desktop sessions or None in headless CI.
         let _ = foreground_app();
         let _ = is_foreground_fullscreen();
+        let _ = is_secure_input_enabled();
         let _ = is_accessibility_trusted();
     }
 }

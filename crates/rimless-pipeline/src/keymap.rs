@@ -717,4 +717,55 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn normal_ascii_typing_passes_through_unmodified_with_zero_stuck_keys() {
+        let keys = [
+            KeyCode::KeyR,
+            KeyCode::KeyI,
+            KeyCode::KeyM,
+            KeyCode::KeyL,
+            KeyCode::KeyE,
+            KeyCode::KeyS,
+            KeyCode::KeyS,
+            KeyCode::Digit4,
+            KeyCode::Digit2,
+        ];
+        for (src, dst) in [
+            (OsKind::MacOS, OsKind::Windows),
+            (OsKind::Windows, OsKind::MacOS),
+        ] {
+            let mut engine = KeyRuleEngine::new(src, dst, KeyRuleConfig::default());
+            for &k in &keys {
+                assert_eq!(
+                    engine.translate_events(PhysicalKey::Code(k), KeyState::Pressed),
+                    vec![(PhysicalKey::Code(k), KeyState::Pressed)]
+                );
+                assert_eq!(
+                    engine.translate_events(PhysicalKey::Code(k), KeyState::Released),
+                    vec![(PhysicalKey::Code(k), KeyState::Released)]
+                );
+            }
+            // Shift + R uppercase test
+            assert_eq!(
+                engine.translate_events(PhysicalKey::Code(KeyCode::ShiftLeft), KeyState::Pressed),
+                vec![(PhysicalKey::Code(KeyCode::ShiftLeft), KeyState::Pressed)]
+            );
+            assert_eq!(
+                engine.translate_events(PhysicalKey::Code(KeyCode::KeyR), KeyState::Pressed),
+                vec![(PhysicalKey::Code(KeyCode::KeyR), KeyState::Pressed)]
+            );
+            assert_eq!(
+                engine.translate_events(PhysicalKey::Code(KeyCode::KeyR), KeyState::Released),
+                vec![(PhysicalKey::Code(KeyCode::KeyR), KeyState::Released)]
+            );
+            assert_eq!(
+                engine.translate_events(PhysicalKey::Code(KeyCode::ShiftLeft), KeyState::Released),
+                vec![(PhysicalKey::Code(KeyCode::ShiftLeft), KeyState::Released)]
+            );
+            assert!(engine.in_flight.is_empty());
+            assert!(engine.raw_held.is_empty());
+            assert!(engine.remote_held.is_empty());
+        }
+    }
 }

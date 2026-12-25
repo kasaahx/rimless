@@ -75,6 +75,17 @@ impl ClipboardSync {
         self.suppressed_count
     }
 
+    /// Clears the last text digest (e.g. when writing to the OS clipboard failed because the
+    /// workstation was locked or busy) so the same text can be re-applied cleanly on retry.
+    pub fn clear_text_digest(&mut self) {
+        self.last_digest = None;
+    }
+
+    /// Clears the last image digest after a failed OS clipboard write so retries are not dropped.
+    pub fn clear_image_digest(&mut self) {
+        self.last_image_digest = None;
+    }
+
     /// Seeds the initial local clipboard text without emitting a sync frame.
     pub fn seed_initial(&mut self, text: &str) {
         if !text.is_empty() && text.len() <= self.max_bytes {
@@ -298,6 +309,18 @@ mod tests {
             txt_frame,
             ControlFrame::ClipboardText("between images".into())
         );
+        assert!(host_a.on_local_image_png(&fake_png).is_some());
+
+        // Rolling back digest after a failed OS clipboard write (e.g. locked screen) allows retry.
+        host_b.clear_text_digest();
+        assert_eq!(
+            host_b.on_remote_text("between images").as_deref(),
+            Some("between images")
+        );
+        host_b.clear_image_digest();
+        let retry_chunks = host_a.on_local_image_png(&fake_png);
+        assert!(retry_chunks.is_none()); // host_a still holds fake_png as latest
+        host_a.clear_image_digest();
         assert!(host_a.on_local_image_png(&fake_png).is_some());
     }
 }

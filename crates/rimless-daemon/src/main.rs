@@ -1501,6 +1501,7 @@ fn handle_idle_ipc(
                 accessibility_trusted: rimless_driver::is_accessibility_trusted(),
                 input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
                 capture_active: false,
+                secure_input_active: rimless_driver::is_secure_input_enabled(),
                 connected: false,
                 remote_peer: None,
                 peers: Vec::new(),
@@ -1568,7 +1569,7 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                     snap.version, snap.host_name, snap.host_id, snap.os, snap.uptime_secs
                 );
                 println!(
-                    "Accessibility: {} | Input Monitoring: {} | Capture: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px",
+                    "Accessibility: {} | Input Monitoring: {} | Capture: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px{}",
                     if snap.accessibility_trusted { "granted" } else { "MISSING" },
                     if snap.input_monitoring_trusted { "granted" } else { "MISSING" },
                     if snap.capture_active { "active" } else { "INACTIVE" },
@@ -1576,6 +1577,11 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                     snap.cursor_locked,
                     snap.gesture_mode,
                     snap.edge_push_px,
+                    if snap.secure_input_active {
+                        " | SECURE_INPUT=ACTIVE (macOS blocks keyboard capture)"
+                    } else {
+                        ""
+                    },
                 );
                 if !snap.peers.is_empty() {
                     println!("Connected peers ({}):", snap.peers.len());
@@ -1684,6 +1690,7 @@ struct DiagnoseBundle {
     key_fingerprint: Option<String>,
     accessibility_trusted: bool,
     input_monitoring_trusted: bool,
+    secure_input_active: bool,
     awdl0_present: bool,
     displays: Vec<rimless_proto::DisplayDescriptor>,
     daemon_status: Option<DaemonStatusSnapshot>,
@@ -1711,6 +1718,7 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
         key_fingerprint: fingerprint,
         accessibility_trusted: rimless_driver::is_accessibility_trusted(),
         input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
+        secure_input_active: rimless_driver::is_secure_input_enabled(),
         awdl0_present,
         displays,
         daemon_status,
@@ -1748,6 +1756,14 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
                 "GRANTED"
             } else {
                 "MISSING (grant in System Settings -> Privacy & Security -> Input Monitoring)"
+            }
+        );
+        println!(
+            "Secure Input  : {}",
+            if bundle.secure_input_active {
+                "ACTIVE (password field / Terminal Secure Keyboard Entry / lock screen blocks macOS key capture)"
+            } else {
+                "inactive"
             }
         );
         println!(
