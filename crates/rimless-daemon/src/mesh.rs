@@ -45,6 +45,24 @@ pub fn should_evict_stale_peer(last_rx_ms: u64, now_ms: u64, timeout_ms: u64) ->
     last_rx_ms > 0 && timeout_ms > 0 && now_ms.saturating_sub(last_rx_ms) > timeout_ms
 }
 
+/// Merges consecutive `MouseMoveRel` events across backlogged `InputBatch` datagrams
+/// while preserving exact ordering for discrete clicks, keys, scrolls, and gestures.
+fn merge_input_datagram(dst: &mut InputDatagram, next: InputDatagram) {
+    dst.seq = next.seq;
+    for ev in next.events {
+        if let (
+            Some(InputEvent::MouseMoveRel { dx: pdx, dy: pdy }),
+            InputEvent::MouseMoveRel { dx, dy },
+        ) = (dst.events.last_mut(), ev)
+        {
+            *pdx += dx;
+            *pdy += dy;
+        } else {
+            dst.events.push(ev);
+        }
+    }
+}
+
 /// Deterministic P2P tie-breaker preventing simultaneous duplicate dial races:
 /// when two peers discover each other, only the lexicographically smaller `host_id` dials first.
 pub fn should_initiate_dial(local_host_id: &str, remote_host_id: &str) -> bool {
@@ -1567,8 +1585,37 @@ fn spawn_peer_io(
     let rx_auth_failures = Arc::new(AtomicU64::new(0));
 
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = tcp_rx.recv().await {
-            if tcp_writer.send(&frame).await.is_err() {
+        let mut pending: Option<ControlFrame> = None;
+        loop {
+            let first = match pending.take() {
+                Some(f) => f,
+                None => match tcp_rx.recv().await {
+                    Some(f) => f,
+                    None => break,
+                },
+            };
+            let to_send = match first {
+                ControlFrame::InputBatch(mut batch) => {
+                    // Collapse any additional `InputBatch` frames that queued up while an
+                    // `awdl0` radio hop stalled the previous TCP send (eliminates rubber-band
+                    // catch-up bursts while preserving strict order for non-input control frames).
+                    while batch.events.len() < 64 {
+                        match tcp_rx.try_recv() {
+                            Ok(ControlFrame::InputBatch(next)) => {
+                                merge_input_datagram(&mut batch, next);
+                            }
+                            Ok(other) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    ControlFrame::InputBatch(batch)
+                }
+                other => other,
+            };
+            if tcp_writer.send(&to_send).await.is_err() {
                 break;
             }
         }
@@ -2037,5 +2084,48 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn merge_input_datagram_collapses_moves_while_preserving_clicks() {
+        use rimless_proto::{KeyState, MouseButton};
+
+        let mut dst = InputDatagram {
+            seq: 1,
+            events: vec![InputEvent::MouseMoveRel { dx: 3.0, dy: -2.0 }],
+        };
+        merge_input_datagram(
+            &mut dst,
+            InputDatagram {
+                seq: 2,
+                events: vec![
+                    InputEvent::MouseMoveRel { dx: 5.0, dy: 4.0 },
+                    InputEvent::MouseButton {
+                        button: MouseButton::Left,
+                        state: KeyState::Pressed,
+                    },
+                    InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 },
+                ],
+            },
+        );
+        merge_input_datagram(
+            &mut dst,
+            InputDatagram {
+                seq: 3,
+                events: vec![InputEvent::MouseMoveRel { dx: 2.0, dy: 1.0 }],
+            },
+        );
+        assert_eq!(dst.seq, 3);
+        assert_eq!(
+            dst.events,
+            vec![
+                InputEvent::MouseMoveRel { dx: 8.0, dy: 2.0 },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    state: KeyState::Pressed,
+                },
+                InputEvent::MouseMoveRel { dx: 3.0, dy: 1.0 },
+            ]
+        );
     }
 }

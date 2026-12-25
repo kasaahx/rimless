@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -20,6 +21,58 @@ use crate::macos::gesture::{
 use crate::macos::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
 
+/// macOS default multi-click detection thresholds (matches standard AppKit/HID behavior).
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const MULTI_CLICK_MAX_DISTANCE_PX: f64 = 5.0;
+
+#[derive(Debug, Default)]
+struct ClickTracker {
+    last_time: Option<Instant>,
+    last_button: Option<MouseButton>,
+    last_pos: (f64, f64),
+    count: i64,
+}
+
+impl ClickTracker {
+    fn on_press(&mut self, button: MouseButton, pos: (f64, f64), now: Instant) -> i64 {
+        let same_btn = self.last_button == Some(button);
+        let within_time = self
+            .last_time
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= MULTI_CLICK_INTERVAL);
+        let dx = pos.0 - self.last_pos.0;
+        let dy = pos.1 - self.last_pos.1;
+        let within_dist = (dx * dx + dy * dy).sqrt() <= MULTI_CLICK_MAX_DISTANCE_PX;
+
+        if same_btn && within_time && within_dist {
+            self.count = self.count.saturating_add(1);
+        } else {
+            self.count = 1;
+        }
+        self.last_time = Some(now);
+        self.last_button = Some(button);
+        self.last_pos = pos;
+        self.count
+    }
+
+    fn on_release(&self, button: MouseButton) -> i64 {
+        if self.last_button == Some(button) {
+            self.count.max(1)
+        } else {
+            1
+        }
+    }
+
+    fn active_drag_count(&self) -> i64 {
+        self.count.max(1)
+    }
+
+    fn reset(&mut self) {
+        self.last_time = None;
+        self.last_button = None;
+        self.count = 0;
+    }
+}
+
 pub struct MacInjector {
     source: CGEventSource,
     cursor_x: f64,
@@ -27,6 +80,7 @@ pub struct MacInjector {
     held_buttons: BTreeSet<MouseButton>,
     held_modifiers: BTreeSet<KeyCode>,
     display_bounds: Vec<LogicalRect>,
+    clicks: ClickTracker,
 }
 
 impl MacInjector {
@@ -42,6 +96,7 @@ impl MacInjector {
             held_buttons: BTreeSet::new(),
             held_modifiers: BTreeSet::new(),
             display_bounds: Vec::new(),
+            clicks: ClickTracker::default(),
         })
     }
 
@@ -61,6 +116,7 @@ impl MacInjector {
     pub fn reset_modifiers(&mut self) {
         self.held_modifiers.clear();
         self.held_buttons.clear();
+        self.clicks.reset();
     }
 
     fn tag_and_post(cg_event: CGEvent) {
@@ -136,6 +192,12 @@ impl MacInjector {
                 )
                 .map_err(|_| DriverError::Platform("new_mouse_event failed".into()))?;
                 cg.set_flags(self.current_flags());
+                if !self.held_buttons.is_empty() {
+                    cg.set_integer_value_field(
+                        EventField::MOUSE_EVENT_CLICK_STATE,
+                        self.clicks.active_drag_count(),
+                    );
+                }
                 Self::tag_and_post(cg);
             }
             InputEvent::MouseMoveRel { dx, dy } => {
@@ -157,19 +219,28 @@ impl MacInjector {
                 )
                 .map_err(|_| DriverError::Platform("new_mouse_event failed".into()))?;
                 cg.set_flags(self.current_flags());
+                if !self.held_buttons.is_empty() {
+                    cg.set_integer_value_field(
+                        EventField::MOUSE_EVENT_CLICK_STATE,
+                        self.clicks.active_drag_count(),
+                    );
+                }
                 cg.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.round() as i64);
                 cg.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.round() as i64);
                 Self::tag_and_post(cg);
             }
             InputEvent::MouseButton { button, state } => {
-                match state {
+                let click_state = match state {
                     KeyState::Pressed => {
                         self.held_buttons.insert(button);
+                        self.clicks
+                            .on_press(button, (self.cursor_x, self.cursor_y), Instant::now())
                     }
                     KeyState::Released => {
                         self.held_buttons.remove(&button);
+                        self.clicks.on_release(button)
                     }
-                }
+                };
                 let pt = CGPoint::new(self.cursor_x, self.cursor_y);
                 let (ev_type, cg_btn, extra_btn_num) = match (button, state) {
                     (MouseButton::Left, KeyState::Pressed) => {
@@ -217,6 +288,7 @@ impl MacInjector {
                 let cg = CGEvent::new_mouse_event(self.source.clone(), ev_type, pt, cg_btn)
                     .map_err(|_| DriverError::Platform("new_mouse_event failed".into()))?;
                 cg.set_flags(self.current_flags());
+                cg.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
                 if let Some(num) = extra_btn_num {
                     cg.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, num);
                 }
@@ -468,5 +540,31 @@ mod tests {
             key_extra_flags(KeyCode::KeyA),
             CGEventFlags::CGEventFlagNull
         );
+    }
+
+    #[test]
+    fn click_tracker_synthesizes_double_and_triple_clicks_for_macos() {
+        let mut tracker = ClickTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.on_press(MouseButton::Left, (100.0, 200.0), t0), 1);
+        assert_eq!(tracker.on_release(MouseButton::Left), 1);
+
+        // Rapid second click within 5px -> double-click (clickState = 2).
+        let t1 = t0 + Duration::from_millis(160);
+        assert_eq!(tracker.on_press(MouseButton::Left, (102.0, 201.0), t1), 2);
+        assert_eq!(tracker.on_release(MouseButton::Left), 2);
+        assert_eq!(tracker.active_drag_count(), 2);
+
+        // Rapid third click -> triple-click (clickState = 3).
+        let t2 = t1 + Duration::from_millis(180);
+        assert_eq!(tracker.on_press(MouseButton::Left, (101.0, 200.0), t2), 3);
+
+        // Slow click (>500ms) or far move (>5px) or different button resets to 1.
+        let t3 = t2 + Duration::from_millis(650);
+        assert_eq!(tracker.on_press(MouseButton::Left, (101.0, 200.0), t3), 1);
+        let t4 = t3 + Duration::from_millis(100);
+        assert_eq!(tracker.on_press(MouseButton::Left, (120.0, 200.0), t4), 1);
+        let t5 = t4 + Duration::from_millis(100);
+        assert_eq!(tracker.on_press(MouseButton::Right, (120.0, 200.0), t5), 1);
     }
 }
