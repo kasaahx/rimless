@@ -1026,46 +1026,70 @@ impl KvmEngine {
             return actions;
         }
         let (cx, cy) = cursor_pos;
-        if let Some(crossing) =
+        let Some(crossing) =
             self.graph
                 .check_crossing(&self.local_host_id, cx, cy, EDGE_THRESHOLD_PX)
-        {
-            if !moving_toward_edge(crossing.exit_edge, dx, dy) {
+        else {
+            self.edge_push_accum = 0.0;
+            self.edge_push_edge = None;
+            return actions;
+        };
+        let outward = outward_delta(crossing.exit_edge, dx, dy);
+        if outward <= 0.0 {
+            if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
+                self.edge_push_accum = 0.0;
+                self.edge_push_edge = None;
+            }
+            return actions;
+        }
+        if self.edge_push_px > 0.0 {
+            if self.edge_push_edge != Some(crossing.exit_edge)
+                || now_ms.saturating_sub(self.edge_push_last_ms) > 400
+            {
+                self.edge_push_accum = 0.0;
+            }
+            self.edge_push_edge = Some(crossing.exit_edge);
+            self.edge_push_last_ms = now_ms;
+            self.edge_push_accum += outward;
+            if self.edge_push_accum < self.edge_push_px {
                 return actions;
             }
-            if crossing.target_host_id == source_host_id {
-                self.release_received_inputs(&source_host_id, &mut actions);
-                self.state = ControlState::Local;
-                self.last_transition_ms = now_ms;
-                self.inactive_cursor_hidden = true;
-                actions.push(KvmAction::HideInactiveCursor);
-                actions.push(KvmAction::SendControl {
-                    target_host_id: source_host_id,
-                    frame: ControlFrame::Leave {
-                        epoch,
-                        source_display_id: crossing.source_display_id,
-                        edge: crossing.exit_edge,
-                        offset_mm: crossing.display_offset_mm,
-                    },
-                });
-            } else if crossing.target_host_id != self.local_host_id {
-                // Crossed off B directly into a 3rd host C -> request A->C handoff!
-                self.release_received_inputs(&source_host_id, &mut actions);
-                self.state = ControlState::Local;
-                self.last_transition_ms = now_ms;
-                self.inactive_cursor_hidden = true;
-                actions.push(KvmAction::HideInactiveCursor);
-                actions.push(KvmAction::SendControl {
-                    target_host_id: source_host_id,
-                    frame: ControlFrame::Handoff {
-                        epoch,
-                        target_host_id: crossing.target_host_id,
-                        target_display_id: crossing.target_display_id,
-                        x: crossing.entry_x,
-                        y: crossing.entry_y,
-                    },
-                });
-            }
+        }
+        self.edge_push_accum = 0.0;
+        self.edge_push_edge = None;
+
+        if crossing.target_host_id == source_host_id {
+            self.release_received_inputs(&source_host_id, &mut actions);
+            self.state = ControlState::Local;
+            self.last_transition_ms = now_ms;
+            self.inactive_cursor_hidden = true;
+            actions.push(KvmAction::HideInactiveCursor);
+            actions.push(KvmAction::SendControl {
+                target_host_id: source_host_id,
+                frame: ControlFrame::Leave {
+                    epoch,
+                    source_display_id: crossing.source_display_id,
+                    edge: crossing.exit_edge,
+                    offset_mm: crossing.display_offset_mm,
+                },
+            });
+        } else if crossing.target_host_id != self.local_host_id {
+            // Crossed off B directly into a 3rd host C -> request A->C handoff!
+            self.release_received_inputs(&source_host_id, &mut actions);
+            self.state = ControlState::Local;
+            self.last_transition_ms = now_ms;
+            self.inactive_cursor_hidden = true;
+            actions.push(KvmAction::HideInactiveCursor);
+            actions.push(KvmAction::SendControl {
+                target_host_id: source_host_id,
+                frame: ControlFrame::Handoff {
+                    epoch,
+                    target_host_id: crossing.target_host_id,
+                    target_display_id: crossing.target_display_id,
+                    x: crossing.entry_x,
+                    y: crossing.entry_y,
+                },
+            });
         }
         actions
     }
@@ -1188,10 +1212,6 @@ impl KvmEngine {
                 )
             })
     }
-}
-
-fn moving_toward_edge(edge: Edge, dx: f32, dy: f32) -> bool {
-    outward_delta(edge, dx, dy) > 0.0
 }
 
 fn outward_delta(edge: Edge, dx: f32, dy: f32) -> f32 {
@@ -1561,5 +1581,58 @@ mod tests {
         );
         assert!(win.is_sending());
         assert_eq!(win.active_target_host_id(), Some("mac"));
+    }
+
+    #[test]
+    fn receiving_return_edge_honors_edge_push_threshold() {
+        let win_d = vec![make_display("win-1", 3840, 2160, 597.0, 336.0)];
+        let mac_d = vec![make_display("mac-1", 1728, 1117, 344.2, 222.5)];
+        let mut win = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            win_d,
+            GestureMode::Off,
+            8.0,
+            true,
+            6.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        win.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &mac_d,
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        let _ = win.on_remote_control(
+            "mac",
+            ControlFrame::Enter {
+                epoch: 1,
+                target_display_id: "win-1".into(),
+                x: 1920,
+                y: 2152,
+            },
+            100,
+        );
+        // After cooldown, a light 2px downward brush on the taskbar must NOT eject back to Mac.
+        let light = win.check_receiving_return_edge(0.0, 2.0, (1920, 2159), 500);
+        assert!(light.is_empty());
+        assert!(matches!(win.state(), ControlState::Receiving { .. }));
+
+        // Deliberate extra 5px push (total 7px >= 6px) cleanly returns to Mac via Leave.
+        let leave = win.check_receiving_return_edge(0.0, 5.0, (1920, 2159), 520);
+        assert!(leave.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::Leave { edge: Edge::Bottom, .. }
+            } if target_host_id == "mac"
+        )));
+        assert_eq!(*win.state(), ControlState::Local);
     }
 }

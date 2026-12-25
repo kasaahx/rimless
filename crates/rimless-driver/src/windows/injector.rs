@@ -21,6 +21,10 @@ use crate::safety::monotonic_now_ms;
 use crate::windows::keymap::physical_key_to_scancode;
 use crate::{DriverError, Result};
 
+/// Windows `win32k` truncates `MOUSEINPUT`/`KEYBDINPUT.dwExtraInfo` to 32 bits when forwarding
+/// `SendInput` events into `WH_MOUSE_LL` / `WH_KEYBOARD_LL`, so tag with the low 32 bits.
+const WIN_MAGIC_TAG: usize = (RIMLESS_MAGIC_TAG as u32) as usize;
+
 static LAST_UIPI_WARN_MS: AtomicU64 = AtomicU64::new(0);
 
 fn warn_uipi_if_needed(kind: &str) {
@@ -135,7 +139,7 @@ impl WinInjector {
                     wScan: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: RIMLESS_MAGIC_TAG as usize,
+                    dwExtraInfo: WIN_MAGIC_TAG,
                 },
             },
         }];
@@ -166,7 +170,7 @@ impl WinInjector {
                     wScan: (scancode & 0x00ff) as u16,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: RIMLESS_MAGIC_TAG as usize,
+                    dwExtraInfo: WIN_MAGIC_TAG,
                 },
             },
         }];
@@ -242,7 +246,7 @@ impl WinInjector {
                     mouseData: data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: RIMLESS_MAGIC_TAG as usize,
+                    dwExtraInfo: WIN_MAGIC_TAG,
                 },
             },
         }];

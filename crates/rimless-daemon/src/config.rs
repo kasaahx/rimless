@@ -158,7 +158,7 @@ impl Default for SafetyConfig {
         Self {
             active_heartbeat_ms: 200,
             idle_heartbeat_ms: 1_000,
-            heartbeat_timeout_ip_ms: 400,
+            heartbeat_timeout_ip_ms: 1_200,
             heartbeat_timeout_awdl_ms: 1_500,
             shake_to_recall: true,
             dead_corner_mm: 8.0,

@@ -15,6 +15,10 @@ use crate::safety::{monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker};
 use crate::windows::keymap::scancode_to_physical_key;
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
 
+fn is_rimless_injected(extra_info: usize) -> bool {
+    extra_info == RIMLESS_MAGIC_TAG as usize || (extra_info as u32) == (RIMLESS_MAGIC_TAG as u32)
+}
+
 struct HookState {
     tx: Sender<CapturedEvent>,
     safety: CaptureSafety,
@@ -50,8 +54,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
     let kb = *(lparam.0 as *const KBDLLHOOKSTRUCT);
 
-    // Loopback protection via magic tag (no racy global AtomicBool).
-    if kb.dwExtraInfo == RIMLESS_MAGIC_TAG as usize {
+    // Loopback protection via magic tag (Windows win32k truncates `dwExtraInfo` to 32 bits on
+    // `SendInput` -> `WH_KEYBOARD_LL`/`WH_MOUSE_LL`, so match the 32-bit tag as well).
+    if is_rimless_injected(kb.dwExtraInfo) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
@@ -111,7 +116,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 
     let mouse = *(lparam.0 as *const MSLLHOOKSTRUCT);
 
-    if mouse.dwExtraInfo == RIMLESS_MAGIC_TAG as usize {
+    if is_rimless_injected(mouse.dwExtraInfo) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
@@ -183,18 +188,17 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             }
 
             if swallowing_now {
-                // Compute relative motion against the pinned cursor anchor so fast swipes never
-                // stall against Windows monitor edges.
+                // Returning `LRESULT(1)` already prevents Windows from moving the hardware cursor
+                // away from the pinned anchor `(ax, ay)`, so `mouse.pt - (ax, ay)` is the exact
+                // relative delta for every high-polling-rate HID report without needing per-event
+                // `SetCursorPos` calls (which previously triggered `mark_warp()` and dropped 25ms
+                // of motion after every single event).
                 let (ax, ay) = state.safety.cursor_anchor().unwrap_or((
                     state.last_x.load(Ordering::Relaxed),
                     state.last_y.load(Ordering::Relaxed),
                 ));
                 let dx = (mouse.pt.x - ax) as f32;
                 let dy = (mouse.pt.y - ay) as f32;
-                if mouse.pt.x != ax || mouse.pt.y != ay {
-                    state.safety.mark_warp();
-                    let _ = SetCursorPos(ax, ay);
-                }
                 if dx == 0.0 && dy == 0.0 {
                     None
                 } else {

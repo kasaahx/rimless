@@ -990,7 +990,9 @@ pub async fn run_peer_hub(
                     side,
                     align,
                 );
-                if session.transport == TransportKind::Ip && !session.peer_tcp_addr.ip().is_loopback()
+                if initiated_locally
+                    && session.transport == TransportKind::Ip
+                    && !session.peer_tcp_addr.ip().is_loopback()
                 {
                     cfg.remember_peer_addr(&remote_id, session.peer_tcp_addr.to_string());
                 }
@@ -1026,7 +1028,11 @@ pub async fn run_peer_hub(
                 connected_ids.lock().await.insert(remote_id.clone());
 
                 let watchdog_ms = match session.transport {
-                    TransportKind::Ip => opts.safety.heartbeat_timeout_ip_ms,
+                    TransportKind::Ip => opts
+                        .safety
+                        .heartbeat_timeout_ip_ms
+                        .max(opts.safety.active_heartbeat_ms.saturating_mul(4))
+                        .max(1_000),
                     #[cfg(target_os = "macos")]
                     TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
                 };
@@ -1873,7 +1879,7 @@ async fn execute_hub_actions(
                 safety.set_watchdog_timeout_ms(watchdog_ms);
                 safety.arm_auto_release(auto_release_secs);
                 safety.swallowing.store(true, Ordering::SeqCst);
-                hb_notify.notify_one();
+                hb_notify.notify_waiters();
                 // Warp to anchor BEFORE hiding/disassociating and engaging the macOS cursor shield.
                 safety.mark_warp();
                 rimless_driver::warp_cursor(anchor.0, anchor.1);
