@@ -140,6 +140,9 @@ pub enum ControlFrame {
     MacOsRawGesture(Vec<u8>),
     Ping(u64),
     Pong(u64),
+    /// Coalesced encrypted input batch carried over the reliable `TCP_NODELAY` control channel
+    /// when bidirectional UDP is blocked by a firewall or asymmetric AWDL return path.
+    InputBatch(InputDatagram),
 }
 
 impl ControlFrame {

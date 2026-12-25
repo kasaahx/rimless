@@ -13,8 +13,8 @@ use rimless_driver::{
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 use rimless_net::{
     accept_peer, connect_peer, spawn_coalesced_sender, ClipboardSync, CoalesceConfig,
-    DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement, PeerInfo,
-    PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
+    DiscoveryEvent, InputCoalescer, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement,
+    PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
     UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
 };
 #[cfg(target_os = "macos")]
@@ -787,13 +787,19 @@ pub async fn run_peer_hub(
                     .as_deref()
                     .map(|i| format!(" ({i})"))
                     .unwrap_or_default();
+                let input_mode = if session.udp_bidirectional {
+                    "udp"
+                } else {
+                    "tcp-fallback"
+                };
                 println!(
-                    "[Mesh] Peer joined: '{}' [{}] ({:?}) via {}{} | SAS={} | displays={}",
+                    "[Mesh] Peer joined: '{}' [{}] ({:?}) via {}{} | input={} | SAS={} | displays={}",
                     session.remote_info.host_name,
                     remote_id,
                     session.remote_info.os,
                     session.transport,
                     iface_label,
+                    input_mode,
                     session.noise.sas_code(),
                     session.remote_info.displays.len(),
                 );
@@ -1312,9 +1318,24 @@ fn spawn_peer_io(
 
     let tcp_in_tx = inbound_tx.clone();
     let hid_tcp = host_id.clone();
+    let d_ctr_tcp = Arc::clone(&rx_dgrams);
     let tcp_reader_task = tokio::spawn(async move {
         loop {
             match tcp_reader.recv().await {
+                Ok(Some(ControlFrame::InputBatch(dgram))) => {
+                    d_ctr_tcp.fetch_add(1, Ordering::Relaxed);
+                    if tcp_in_tx
+                        .send(PeerInbound::UdpDatagram {
+                            host_id: hid_tcp.clone(),
+                            conn_gen,
+                            dgram,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 Ok(Some(frame)) => {
                     if tcp_in_tx
                         .send(PeerInbound::TcpFrame {
@@ -1385,18 +1406,91 @@ fn spawn_peer_io(
         }
     });
 
-    let udp_sender_task = spawn_coalesced_sender(
-        session.udp_sender,
-        udp_out_rx,
-        CoalesceConfig {
-            window: Duration::from_micros(1_000),
-            flush_on_discrete: true,
-            ..Default::default()
-        },
-    );
-    let udp_sender_wrapper = tokio::spawn(async move {
-        let _ = udp_sender_task.await;
-    });
+    let udp_sender_wrapper = if session.udp_bidirectional {
+        let udp_sender_task = spawn_coalesced_sender(
+            session.udp_sender,
+            udp_out_rx,
+            CoalesceConfig {
+                window: Duration::from_micros(1_000),
+                flush_on_discrete: true,
+                ..Default::default()
+            },
+        );
+        tokio::spawn(async move {
+            let _ = udp_sender_task.await;
+        })
+    } else {
+        // Automatic encrypted TCP_NODELAY input fallback when bidirectional UDP is blocked
+        // (e.g. corporate firewall or asymmetric AWDL return path).
+        let mut rx = udp_out_rx;
+        let tcp_input_tx = tcp_tx.clone();
+        tokio::spawn(async move {
+            let mut coalescer = InputCoalescer::new(CoalesceConfig {
+                window: Duration::from_micros(1_000),
+                flush_on_discrete: true,
+                ..Default::default()
+            });
+            let mut ready = Vec::with_capacity(4);
+            let mut seq: u64 = 1;
+            let mut deadline: Option<tokio::time::Instant> = None;
+            loop {
+                if let Some(flush_at) = deadline {
+                    tokio::select! {
+                        biased;
+                        maybe_ev = rx.recv() => match maybe_ev {
+                            Some(ev) => {
+                                coalescer.push(ev, &mut ready);
+                                for batch in ready.drain(..) {
+                                    let dgram = InputDatagram { seq, events: batch };
+                                    seq = seq.wrapping_add(1);
+                                    if tcp_input_tx.send(ControlFrame::InputBatch(dgram)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                if coalescer.is_empty() {
+                                    deadline = None;
+                                }
+                            }
+                            None => break,
+                        },
+                        _ = tokio::time::sleep_until(flush_at) => {
+                            if let Some(batch) = coalescer.flush() {
+                                let dgram = InputDatagram { seq, events: batch };
+                                seq = seq.wrapping_add(1);
+                                if tcp_input_tx.send(ControlFrame::InputBatch(dgram)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            deadline = None;
+                        }
+                    }
+                } else {
+                    match rx.recv().await {
+                        Some(ev) => {
+                            coalescer.push(ev, &mut ready);
+                            for batch in ready.drain(..) {
+                                let dgram = InputDatagram { seq, events: batch };
+                                seq = seq.wrapping_add(1);
+                                if tcp_input_tx
+                                    .send(ControlFrame::InputBatch(dgram))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if !coalescer.is_empty() {
+                                deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_micros(1_000),
+                                );
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        })
+    };
 
     let hb_tx = tcp_tx.clone();
     let active_hb = Duration::from_millis(safety_cfg.active_heartbeat_ms.max(50));

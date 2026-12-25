@@ -78,6 +78,19 @@ pub fn hide_cursor() {
     }
 }
 
+/// Re-asserts cursor disassociation without unbalancing the hide counter if macOS WindowServer
+/// or another foreground app temporarily re-associated the hardware cursor during swallowing.
+pub fn reassert_cursor_disassociated() {
+    enable_background_cursor_control();
+    disable_warp_suppression();
+    unsafe {
+        let _ = CGAssociateMouseAndMouseCursorPosition(false);
+        if !CURSOR_HIDDEN.swap(true, Ordering::AcqRel) {
+            let _ = CGDisplayHideCursor(CGMainDisplayID());
+        }
+    }
+}
+
 /// Hides a stationary cursor on an inactive host WITHOUT disassociating the mouse so the
 /// unified desk displays only a single active cursor while physical local input stays free.
 pub fn hide_inactive_cursor() {

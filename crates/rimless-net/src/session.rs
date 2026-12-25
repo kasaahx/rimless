@@ -85,6 +85,10 @@ pub struct PeerSession {
     pub tcp_writer: TcpControlWriter,
     pub udp_sender: UdpInputSender,
     pub udp_receiver: UdpInputReceiver,
+    /// `true` when bidirectional UDP datagrams were verified (or assumed on standard IP);
+    /// `false` when one direction of UDP was blocked (e.g. corporate firewall / asymmetric AWDL),
+    /// telling the daemon to automatically carry coalesced input over encrypted `TCP_NODELAY`.
+    pub udp_bidirectional: bool,
     /// Keeps the per-session macOS `Network.framework` UDP `nw_listener` alive for the full
     /// session lifetime so cancelling it does not tear down `awdl0` UDP port delivery.
     #[cfg(target_os = "macos")]
@@ -162,6 +166,7 @@ async fn negotiate_session(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        udp_bidirectional: true,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: None,
     })
@@ -338,14 +343,14 @@ pub async fn accept_peer_awdl(
         let auth_wait = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(auth_wait, udp_receiver.recv_any_datagram()).await {
             Ok(Ok((_punch, _from))) => {
-                // Authenticated! Send 3 empty-event UDP ACKs across 30ms to warm bidirectional
-                // awdl0 flow state, AND send a reliable TCP Pong(0) confirmation so a transient
-                // AWDL TDM drop on the return UDP ACKs can never stall or abort handshake.
-                let _ = udp_sender.send_events(Vec::new()).await;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                let _ = udp_sender.send_events(Vec::new()).await;
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                let _ = udp_sender.send_events(Vec::new()).await;
+                // Authenticated! Send 4 empty-event UDP ACKs across 60ms so the initiator can
+                // verify whether the return AWDL UDP path is open, plus TCP Pong(0) confirmation.
+                for delay_ms in [0u64, 15, 20, 25] {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let _ = udp_sender.send_events(Vec::new()).await;
+                }
                 tcp_writer.send(&ControlFrame::Pong(0)).await?;
                 break (
                     udp_sender,
@@ -363,6 +368,13 @@ pub async fn accept_peer_awdl(
         }
     };
 
+    // Receive initiator's bidirectional UDP probe verdict (`Ping(1)` = UDP OK, `Ping(0)` = use TCP input fallback).
+    let udp_bidirectional =
+        match tokio::time::timeout(Duration::from_millis(800), tcp_reader.recv()).await {
+            Ok(Ok(Some(ControlFrame::Ping(flag)))) => flag != 0,
+            _ => false,
+        };
+
     Ok(PeerSession {
         local_info,
         remote_info,
@@ -376,6 +388,7 @@ pub async fn accept_peer_awdl(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        udp_bidirectional,
         _awdl_udp_listener: Some(udp_listener),
     })
 }
@@ -514,11 +527,10 @@ async fn connect_awdl_established(
     };
     tcp_writer.send(&local_udp).await?;
 
-    let (udp_sender, udp_receiver) = split_awdl_udp(udp_conn, noise.clone());
+    let (udp_sender, mut udp_receiver) = split_awdl_udp(udp_conn, noise.clone());
 
     // Authenticated UDP punch with reliable TCP Pong(0) confirmation: keeps punching every 40ms
-    // until responder authenticates our UDP flow and confirms over TCP (immune to awdl0 TDM
-    // drops on the initial return UDP ACK).
+    // until responder authenticates our UDP flow and confirms over TCP.
     let punch_sender = udp_sender.clone();
     let punch_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(40));
@@ -548,6 +560,17 @@ async fn connect_awdl_established(
         Err(_) => return Err(NetError::HandshakeTimeout),
     }
 
+    // Verify whether responder's UDP ACKs actually reached us over the return AWDL path.
+    // If blocked (e.g. corporate firewall / asymmetric awdl0), report `Ping(0)` so both sides
+    // cleanly switch coalesced input batches to the encrypted TCP_NODELAY channel.
+    let udp_bidirectional = matches!(
+        tokio::time::timeout(Duration::from_millis(300), udp_receiver.recv_any_datagram()).await,
+        Ok(Ok(_))
+    );
+    tcp_writer
+        .send(&ControlFrame::Ping(u64::from(udp_bidirectional)))
+        .await?;
+
     Ok(PeerSession {
         local_info,
         remote_info,
@@ -561,6 +584,7 @@ async fn connect_awdl_established(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        udp_bidirectional,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: None,
     })
