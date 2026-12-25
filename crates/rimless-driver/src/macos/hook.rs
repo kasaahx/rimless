@@ -19,7 +19,7 @@ use rimless_proto::{
 };
 use tracing::{debug, warn};
 
-use crate::macos::cursor::{reassert_cursor_disassociated, warp_cursor, CGPointFfi};
+use crate::macos::cursor::{warp_cursor_fast, CGPointFfi};
 use crate::macos::gesture::{
     serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
@@ -66,6 +66,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: *const c_void, enable: bool);
+    fn CGEventTapIsEnabled(tap: *const c_void) -> bool;
     fn CGEventGetLocation(event: *const c_void) -> CGPointFfi;
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: *const c_void, field: u32) -> f64;
@@ -369,9 +370,10 @@ unsafe extern "C" fn raw_event_tap_callback(
             if let Some((ax, ay)) = ctx.safety.cursor_anchor() {
                 let pt = CGEventGetLocation(raw_event);
                 if (pt.x - ax as f64).abs() > 2.0 || (pt.y - ay as f64).abs() > 2.0 {
-                    reassert_cursor_disassociated();
+                    // Keep the HID tap strictly non-blocking: only issue a single fast warp here;
+                    // cursor disassociation maintenance runs off-callback in the daemon timer.
                     ctx.safety.mark_warp();
-                    warp_cursor(ax as f64, ay as f64);
+                    warp_cursor_fast(ax as f64, ay as f64);
                 }
             }
         }
@@ -383,7 +385,7 @@ unsafe extern "C" fn raw_event_tap_callback(
 
 pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result<CaptureHandle> {
     let safety_for_thread = safety.clone();
-    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(usize, usize)>>(1);
+    let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(usize, usize, usize)>>(1);
 
     thread::Builder::new()
         .name("rimless-macos-tap".into())
@@ -484,14 +486,18 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 .inspect(|src| {
                     run_loop.add_source(src, unsafe { kCFRunLoopCommonModes });
                 });
+            let session_tap_port_raw = session_mach_port
+                .as_ref()
+                .map(|sp| sp.as_concrete_TypeRef() as usize)
+                .unwrap_or(0);
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, true);
-                if let Some(ref sp) = session_mach_port {
-                    CGEventTapEnable(sp.as_concrete_TypeRef() as *const c_void, true);
+                if session_tap_port_raw != 0 {
+                    CGEventTapEnable(session_tap_port_raw as *const c_void, true);
                 }
             }
             debug!("macOS CGEventTap active (HID input + Session DockControl 29/30)");
-            let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw)));
+            let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw, session_tap_port_raw)));
 
             CFRunLoop::run_current();
             unsafe {
@@ -507,7 +513,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
         })
         .map_err(|e| DriverError::Platform(format!("failed to spawn capture thread: {e}")))?;
 
-    let (run_loop_raw, tap_port_raw) = ready_rx
+    let (run_loop_raw, tap_port_raw, session_tap_port_raw) = ready_rx
         .recv()
         .map_err(|e| DriverError::Platform(format!("capture thread exited early: {e}")))??;
 
@@ -515,13 +521,39 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
         safety,
         run_loop_raw,
         tap_port_raw,
+        session_tap_port_raw,
     })
 }
 
-pub(crate) fn stop_capture_handle(run_loop_raw: usize, tap_port_raw: usize) {
+/// Checks whether macOS disabled either event tap (e.g. during display sleep / screen lock)
+/// and re-enables them immediately so capture resumes automatically after wake.
+pub(crate) fn ensure_tap_enabled(tap_port_raw: usize, session_tap_port_raw: usize) -> bool {
+    let mut reenabled = false;
+    unsafe {
+        if tap_port_raw != 0 && !CGEventTapIsEnabled(tap_port_raw as *const c_void) {
+            CGEventTapEnable(tap_port_raw as *const c_void, true);
+            reenabled = true;
+        }
+        if session_tap_port_raw != 0 && !CGEventTapIsEnabled(session_tap_port_raw as *const c_void)
+        {
+            CGEventTapEnable(session_tap_port_raw as *const c_void, true);
+            reenabled = true;
+        }
+    }
+    reenabled
+}
+
+pub(crate) fn stop_capture_handle(
+    run_loop_raw: usize,
+    tap_port_raw: usize,
+    session_tap_port_raw: usize,
+) {
     unsafe {
         if tap_port_raw != 0 {
             CGEventTapEnable(tap_port_raw as *const c_void, false);
+        }
+        if session_tap_port_raw != 0 {
+            CGEventTapEnable(session_tap_port_raw as *const c_void, false);
         }
         if run_loop_raw != 0 {
             CFRunLoopStop(run_loop_raw as CFRunLoopRef);

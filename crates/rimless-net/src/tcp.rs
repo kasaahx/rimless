@@ -507,7 +507,8 @@ impl TcpControlWriter {
         }
 
         let total_chunks = encoded.len().div_ceil(MAX_TCP_CHUNK_PAYLOAD).max(1);
-        let mut plaintext = Vec::with_capacity(MAX_TCP_CHUNK_PAYLOAD + 1);
+        let mut plaintext = Vec::with_capacity(MAX_TCP_CHUNK_PAYLOAD.min(encoded.len()) + 1);
+        let mut wire_buf = Vec::with_capacity(encoded.len().min(MAX_TCP_CHUNK_PAYLOAD) + 32);
 
         for (idx, slice) in encoded.chunks(MAX_TCP_CHUNK_PAYLOAD).enumerate() {
             let flag = if idx + 1 == total_chunks {
@@ -526,8 +527,12 @@ impl TcpControlWriter {
                 size: ciphertext.len(),
                 max: MAX_NOISE_MESSAGE_LEN,
             })?;
-            self.stream.write_all(&len.to_be_bytes()).await?;
-            self.stream.write_all(&ciphertext).await?;
+            // Combine 2-byte length prefix and ciphertext into a single contiguous write so
+            // TCP / Network.framework sends one segment with one completion callback per chunk.
+            wire_buf.clear();
+            wire_buf.extend_from_slice(&len.to_be_bytes());
+            wire_buf.extend_from_slice(&ciphertext);
+            self.stream.write_all(&wire_buf).await?;
         }
         self.stream.flush().await?;
         Ok(())

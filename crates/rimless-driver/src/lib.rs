@@ -52,6 +52,8 @@ pub struct CaptureHandle {
     pub(crate) run_loop_raw: usize,
     #[cfg(target_os = "macos")]
     pub(crate) tap_port_raw: usize,
+    #[cfg(target_os = "macos")]
+    pub(crate) session_tap_port_raw: usize,
     #[cfg(target_os = "windows")]
     pub(crate) thread_id: u32,
 }
@@ -59,6 +61,19 @@ pub struct CaptureHandle {
 impl CaptureHandle {
     pub fn safety(&self) -> &CaptureSafety {
         &self.safety
+    }
+
+    /// Re-enables the OS input hook if the OS disabled it (e.g. macOS display sleep / lock).
+    /// Returns `true` when a disabled hook was recovered.
+    pub fn ensure_tap_enabled(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos::hook::ensure_tap_enabled(self.tap_port_raw, self.session_tap_port_raw)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 }
 
@@ -69,7 +84,11 @@ impl Drop for CaptureHandle {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         restore_local_cursor();
         #[cfg(target_os = "macos")]
-        macos::hook::stop_capture_handle(self.run_loop_raw, self.tap_port_raw);
+        macos::hook::stop_capture_handle(
+            self.run_loop_raw,
+            self.tap_port_raw,
+            self.session_tap_port_raw,
+        );
         #[cfg(target_os = "windows")]
         windows::hook::stop_capture_handle(self.thread_id);
     }
@@ -210,6 +229,18 @@ pub fn hide_cursor() {
     macos::cursor::hide_cursor();
     #[cfg(target_os = "windows")]
     windows::cursor::hide_cursor();
+}
+
+/// Lightweight off-callback maintenance keeping the local cursor disassociated while swallowing.
+pub fn maintain_hidden_cursor() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::maintain_hidden_cursor();
+}
+
+/// Declares local user activity to wake a sleeping display when remote control enters this host.
+pub fn wake_display() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::wake_display();
 }
 
 /// Hides the stationary cursor on an inactive host without disassociating local mouse input.

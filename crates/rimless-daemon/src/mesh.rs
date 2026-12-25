@@ -31,6 +31,20 @@ use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
 use crate::ipc::{DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, RemotePeerSummary};
 use crate::kvm::{KvmAction, KvmEngine};
 
+/// Evict a half-open peer link (e.g. after display sleep / wake or AWDL radio reset) when zero
+/// TCP frames or UDP datagrams arrive for 8 seconds despite 1-second heartbeats.
+const PEER_IDLE_TIMEOUT_MS: u64 = 8_000;
+/// Coalescing window (4 ms = 250 Hz) used in `tcp-fallback` mode to slash TCP framing overhead
+/// over `awdl0` while still exceeding 120 Hz ProMotion refresh rates (`flush_on_discrete = true`
+/// guarantees 0 ms delay on clicks and key presses).
+const TCP_FALLBACK_COALESCE_US: u64 = 4_000;
+
+/// Returns `true` when a connected peer has produced no inbound traffic for longer than
+/// `timeout_ms` (e.g. half-open TCP socket left behind by OS sleep/wake).
+pub fn should_evict_stale_peer(last_rx_ms: u64, now_ms: u64, timeout_ms: u64) -> bool {
+    last_rx_ms > 0 && timeout_ms > 0 && now_ms.saturating_sub(last_rx_ms) > timeout_ms
+}
+
 /// Deterministic P2P tie-breaker preventing simultaneous duplicate dial races:
 /// when two peers discover each other, only the lexicographically smaller `host_id` dials first.
 pub fn should_initiate_dial(local_host_id: &str, remote_host_id: &str) -> bool {
@@ -128,6 +142,7 @@ struct ActivePeer {
     rx_replay_drops: Arc<AtomicU64>,
     rx_auth_failures: Arc<AtomicU64>,
     last_rtt_us: Option<u64>,
+    last_rx_ms: u64,
     last_gesture_seq: u64,
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
@@ -252,14 +267,18 @@ pub async fn spawn_symmetric_mesh_workers(
             }
         }
 
-        // Continuous LAN mDNS browser
+        // Continuous LAN mDNS browser + post-sleep reconnect cache
         if let Ok(browser) = MdnsBrowser::start(Some(local_info.host_id.clone())) {
+            type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind);
+            let known_lan: Arc<Mutex<HashMap<String, KnownLanPeerEntry>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             let tx = session_tx.clone();
             let info = local_info.clone();
             let kp = keypair.clone();
             let auth_c = auth.clone();
             let conn_ids = Arc::clone(&connected_ids);
             let dials = Arc::clone(&in_flight_dials);
+            let known_lan_b = Arc::clone(&known_lan);
             workers.push(tokio::spawn(async move {
                 while let Some(ev) = browser.next_event().await {
                     let DiscoveryEvent::Found(peer) = ev else {
@@ -268,6 +287,10 @@ pub async fn spawn_symmetric_mesh_workers(
                     if peer.host_id == info.host_id {
                         continue;
                     }
+                    known_lan_b.lock().await.insert(
+                        peer.host_id.clone(),
+                        (peer.addresses.clone(), peer.tcp_port, peer.os),
+                    );
                     // On macOS, give AWDL a 3s head-start for macOS peers, then fall back to LAN IP
                     // automatically (e.g. wired Ethernet Mac Studio without Wi-Fi/AWDL).
                     #[cfg(target_os = "macos")]
@@ -333,6 +356,89 @@ pub async fn spawn_symmetric_mesh_workers(
                     });
                 }
             }));
+
+            // Periodic reconnect nudge for known LAN peers after display sleep / wake even if
+            // mDNS does not re-emit a fresh `Found` event.
+            let tx = session_tx.clone();
+            let info = local_info.clone();
+            let kp = keypair.clone();
+            let auth_c = auth.clone();
+            let conn_ids = Arc::clone(&connected_ids);
+            let dials = Arc::clone(&in_flight_dials);
+            workers.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                loop {
+                    ticker.tick().await;
+                    let snapshot: Vec<(String, Vec<std::net::IpAddr>, u16, rimless_proto::OsKind)> =
+                        known_lan
+                            .lock()
+                            .await
+                            .iter()
+                            .map(|(k, (a, p, os))| (k.clone(), a.clone(), *p, *os))
+                            .collect();
+                    for (pid, addrs, tcp_port, os) in snapshot {
+                        if conn_ids.lock().await.contains(&pid) {
+                            continue;
+                        }
+                        if !dials.lock().await.insert(pid.clone()) {
+                            continue;
+                        }
+                        #[cfg(target_os = "macos")]
+                        let prefer_awdl_delay = enable_awdl && os == rimless_proto::OsKind::MacOS;
+                        #[cfg(not(target_os = "macos"))]
+                        let prefer_awdl_delay = {
+                            let _ = os;
+                            false
+                        };
+                        let primary_dialer = should_initiate_dial(&info.host_id, &pid);
+                        let tx2 = tx.clone();
+                        let info2 = info.clone();
+                        let kp2 = kp.clone();
+                        let auth2 = auth_c.clone();
+                        let conn_ids2 = Arc::clone(&conn_ids);
+                        let dials2 = Arc::clone(&dials);
+                        tokio::spawn(async move {
+                            let delay_ms = match (prefer_awdl_delay, primary_dialer) {
+                                (true, true) => 3_000,
+                                (true, false) => 5_500,
+                                (false, true) => 0,
+                                (false, false) => 2_500,
+                            };
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                if conn_ids2.lock().await.contains(&pid) {
+                                    dials2.lock().await.remove(&pid);
+                                    return;
+                                }
+                            }
+                            let dial_cfg = TcpControlConfig {
+                                handshake_timeout: Duration::from_secs(3),
+                                ..Default::default()
+                            };
+                            for ip in addrs {
+                                if ip.is_loopback() || conn_ids2.lock().await.contains(&pid) {
+                                    continue;
+                                }
+                                let target = SocketAddr::new(ip, tcp_port);
+                                if let Ok(sess) =
+                                    connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone())
+                                        .await
+                                {
+                                    let _ = tx2
+                                        .send(IncomingSession {
+                                            session: sess,
+                                            initiated_locally: true,
+                                        })
+                                        .await;
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                            }
+                            dials2.lock().await.remove(&pid);
+                        });
+                    }
+                }
+            }));
         }
     }
 
@@ -387,22 +493,34 @@ pub async fn spawn_symmetric_mesh_workers(
         }
 
         if let Ok(browser) = AwdlBrowser::start(Some(local_info.host_id.clone())).await {
+            let known_awdl: Arc<Mutex<HashMap<String, String>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             let tx = session_tx.clone();
             let info = local_info.clone();
             let kp = keypair.clone();
             let auth_c = auth.clone();
             let conn_ids = Arc::clone(&connected_ids);
             let dials = Arc::clone(&in_flight_dials);
+            let known_awdl_b = Arc::clone(&known_awdl);
             workers.push(tokio::spawn(async move {
                 while let Some(ev) = browser.next_event().await {
-                    let AwdlDiscoveryEvent::Found(peer) = ev else {
-                        continue;
+                    let peer = match ev {
+                        AwdlDiscoveryEvent::Found(p) => p,
+                        AwdlDiscoveryEvent::Removed { service_name } => {
+                            let rid = extract_awdl_host_id(None, &service_name);
+                            known_awdl_b.lock().await.remove(&rid);
+                            continue;
+                        }
                     };
                     let remote_id =
                         extract_awdl_host_id(peer.host_id.as_deref(), &peer.service_name);
                     if remote_id == info.host_id {
                         continue;
                     }
+                    known_awdl_b
+                        .lock()
+                        .await
+                        .insert(remote_id.clone(), peer.service_name.clone());
                     if conn_ids.lock().await.contains(&remote_id) {
                         continue;
                     }
@@ -461,6 +579,82 @@ pub async fn spawn_symmetric_mesh_workers(
                         }
                         dials2.lock().await.remove(&remote_id);
                     });
+                }
+            }));
+
+            // Periodic AWDL reconnect watchdog: re-dials known discovered peers after display
+            // sleep / wake or stale link eviction even if Bonjour does not re-emit `Found`.
+            let tx = session_tx.clone();
+            let info = local_info.clone();
+            let kp = keypair.clone();
+            let auth_c = auth.clone();
+            let conn_ids = Arc::clone(&connected_ids);
+            let dials = Arc::clone(&in_flight_dials);
+            workers.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                loop {
+                    ticker.tick().await;
+                    let snapshot: Vec<(String, String)> = known_awdl
+                        .lock()
+                        .await
+                        .iter()
+                        .map(|(id, svc)| (id.clone(), svc.clone()))
+                        .collect();
+                    for (remote_id, svc) in snapshot {
+                        if conn_ids.lock().await.contains(&remote_id) {
+                            continue;
+                        }
+                        if !dials.lock().await.insert(remote_id.clone()) {
+                            continue;
+                        }
+                        let primary_dialer = should_initiate_dial(&info.host_id, &remote_id);
+                        let tx2 = tx.clone();
+                        let info2 = info.clone();
+                        let kp2 = kp.clone();
+                        let auth2 = auth_c.clone();
+                        let conn_ids2 = Arc::clone(&conn_ids);
+                        let dials2 = Arc::clone(&dials);
+                        tokio::spawn(async move {
+                            if !primary_dialer {
+                                tokio::time::sleep(Duration::from_millis(2_500)).await;
+                                if conn_ids2.lock().await.contains(&remote_id) {
+                                    dials2.lock().await.remove(&remote_id);
+                                    return;
+                                }
+                            }
+                            if !conn_ids2.lock().await.contains(&remote_id) {
+                                match connect_peer_awdl_service(
+                                    &svc,
+                                    &kp2,
+                                    &auth2,
+                                    &TcpControlConfig::default(),
+                                    info2.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(sess) => {
+                                        if !conn_ids2.lock().await.contains(&remote_id) {
+                                            let _ = tx2
+                                                .send(IncomingSession {
+                                                    session: sess,
+                                                    initiated_locally: true,
+                                                })
+                                                .await;
+                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            %err,
+                                            service = %svc,
+                                            "periodic AWDL reconnect attempt failed"
+                                        );
+                                    }
+                                }
+                            }
+                            dials2.lock().await.remove(&remote_id);
+                        });
+                    }
                 }
             }));
         }
@@ -711,6 +905,8 @@ pub async fn run_peer_hub(
     };
 
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut safety_ticks: u64 = 0;
+    let mut last_display_wake_ms: u64 = 0;
     let mut session_channel_open = true;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -1002,6 +1198,7 @@ pub async fn run_peer_hub(
             }
             _ = safety_ticker.tick() => {
                 let now = monotonic_now_ms();
+                safety_ticks = safety_ticks.wrapping_add(1);
                 let fired = safety.enforce_deadlines_at(now) || safety.take_emergency_triggered();
                 if fired && engine.is_sending() {
                     println!("Safety guard disengaged remote control; restored local cursor.");
@@ -1016,6 +1213,57 @@ pub async fn run_peer_hub(
                         &mut cap_async_rx,
                     )
                     .await;
+                }
+
+                // Every ~200ms while swallowing, refresh cursor disassociation off the HID tap
+                // thread so foreground apps or third-party mouse drivers cannot steal the cursor.
+                if safety_ticks % 4 == 0 && engine.is_sending() {
+                    rimless_driver::maintain_hidden_cursor();
+                }
+
+                // Every ~1s: recover OS input hooks disabled by display sleep/lock and evict
+                // half-open zombie peers so the reconnect watchdog re-establishes fresh links.
+                if safety_ticks % 20 == 0 {
+                    if let Some(ref cap) = _capture_handle {
+                        if cap.ensure_tap_enabled() {
+                            println!("[Mesh] Re-enabled OS input capture tap after wake/timeout.");
+                        }
+                    }
+                    let stale_ids: Vec<String> = peers
+                        .iter()
+                        .filter(|(_, p)| {
+                            should_evict_stale_peer(p.last_rx_ms, now, PEER_IDLE_TIMEOUT_MS)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let mut evicted_last = false;
+                    for stale_id in stale_ids {
+                        if let Some(mut old) = peers.remove(&stale_id) {
+                            old.abort_tasks();
+                            connected_ids.lock().await.remove(&stale_id);
+                            println!(
+                                "[Mesh] Peer timed out (stale link after sleep/network change): {stale_id}"
+                            );
+                            let actions = engine.remove_peer(&stale_id, now);
+                            execute_hub_actions(
+                                actions,
+                                &peers,
+                                &safety,
+                                &hb_notify,
+                                opts.auto_release_secs,
+                                &mut injector,
+                                &mut cap_async_rx,
+                            )
+                            .await;
+                            if opts.exit_on_last_disconnect && peers.is_empty() {
+                                evicted_last = true;
+                                break;
+                            }
+                        }
+                    }
+                    if evicted_last {
+                        break HubOutcome::LastPeerDisconnected;
+                    }
                 }
             }
             maybe_clip = clip_broadcast_rx.recv(), if opts.enable_clipboard => {
@@ -1090,9 +1338,11 @@ pub async fn run_peer_hub(
                 let now = monotonic_now_ms();
                 match msg {
                     PeerInbound::TcpFrame { host_id, conn_gen, frame } => {
-                        if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
+                        let Some(peer) = peers.get_mut(&host_id).filter(|p| p.conn_gen == conn_gen)
+                        else {
                             continue;
-                        }
+                        };
+                        peer.last_rx_ms = now;
                         match frame {
                         ControlFrame::Ping(ts) => {
                             if engine.active_target_host_id() == Some(host_id.as_str()) {
@@ -1165,8 +1415,16 @@ pub async fn run_peer_hub(
                         }
                     }
                     PeerInbound::UdpDatagram { host_id, conn_gen, dgram } => {
-                        if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
+                        let Some(peer) = peers.get_mut(&host_id).filter(|p| p.conn_gen == conn_gen)
+                        else {
                             continue;
+                        };
+                        peer.last_rx_ms = now;
+                        // Wake a display that went to sleep while already in `Receiving` state
+                        // (throttled to once every 5s so there is zero per-event IOKit overhead).
+                        if now.saturating_sub(last_display_wake_ms) > 5_000 {
+                            last_display_wake_ms = now;
+                            rimless_driver::wake_display();
                         }
                         let dgram_seq = dgram.seq;
                         for ev in dgram.events {
@@ -1426,7 +1684,7 @@ fn spawn_peer_io(
         let tcp_input_tx = tcp_tx.clone();
         tokio::spawn(async move {
             let mut coalescer = InputCoalescer::new(CoalesceConfig {
-                window: Duration::from_micros(1_000),
+                window: Duration::from_micros(TCP_FALLBACK_COALESCE_US),
                 flush_on_discrete: true,
                 ..Default::default()
             });
@@ -1481,7 +1739,8 @@ fn spawn_peer_io(
                             }
                             if !coalescer.is_empty() {
                                 deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_micros(1_000),
+                                    tokio::time::Instant::now()
+                                        + Duration::from_micros(TCP_FALLBACK_COALESCE_US),
                                 );
                             }
                         }
@@ -1528,6 +1787,7 @@ fn spawn_peer_io(
         rx_replay_drops,
         rx_auth_failures,
         last_rtt_us: None,
+        last_rx_ms: monotonic_now_ms(),
         last_gesture_seq: 0,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: awdl_udp_listener,
@@ -1568,9 +1828,11 @@ async fn execute_hub_actions(
                 safety.arm_auto_release(auto_release_secs);
                 safety.swallowing.store(true, Ordering::SeqCst);
                 hb_notify.notify_one();
-                rimless_driver::hide_cursor();
+                // Warp to anchor BEFORE hiding/disassociating so macOS CGWarpMouseCursorPosition
+                // never wakes or re-associates the cursor right after CGDisplayHideCursor.
                 safety.mark_warp();
                 rimless_driver::warp_cursor(anchor.0, anchor.1);
+                rimless_driver::hide_cursor();
                 while cap_async_rx.try_recv().is_ok() {}
                 println!(
                     "-> Control handed to '{}': local ({}, {}) -> remote ({}, {})",
@@ -1596,6 +1858,7 @@ async fn execute_hub_actions(
                 while cap_async_rx.try_recv().is_ok() {}
             }
             KvmAction::WarpLocalCursor(x, y) => {
+                rimless_driver::wake_display();
                 rimless_driver::ensure_cursor_visible();
                 safety.mark_warp();
                 rimless_driver::warp_cursor(x, y);
@@ -1707,6 +1970,17 @@ mod tests {
         assert!(!should_initiate_dial("mac-b", "mac-a"));
         assert!(should_initiate_dial("mac-b", "win-c"));
         assert!(!should_initiate_dial("win-c", "mac-b"));
+    }
+
+    #[test]
+    fn stale_peer_eviction_detects_post_sleep_zombie_links() {
+        assert!(!should_evict_stale_peer(0, 10_000, PEER_IDLE_TIMEOUT_MS));
+        assert!(!should_evict_stale_peer(
+            5_000,
+            13_000,
+            PEER_IDLE_TIMEOUT_MS
+        ));
+        assert!(should_evict_stale_peer(5_000, 13_001, PEER_IDLE_TIMEOUT_MS));
     }
 
     #[test]

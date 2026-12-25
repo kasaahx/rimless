@@ -11,7 +11,7 @@ use rimless_proto::{
     SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
 
-use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor};
+use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor_fast};
 use crate::macos::gesture::{
     post_synthesized_dock_swipe, toggle_notification_center, trigger_app_expose,
     trigger_mission_control, CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
@@ -125,7 +125,7 @@ impl MacInjector {
                 self.cursor_x = cx;
                 self.cursor_y = cy;
                 if self.held_buttons.is_empty() {
-                    warp_cursor(self.cursor_x, self.cursor_y);
+                    warp_cursor_fast(self.cursor_x, self.cursor_y);
                 }
                 let (ev_type, btn) = self.active_move_event_type();
                 let cg = CGEvent::new_mouse_event(
@@ -146,7 +146,7 @@ impl MacInjector {
                 // Keep the visible hardware cursor strictly synced on macOS 15+ even when
                 // injecting from a background CLI process or after local typing auto-hid it.
                 if self.held_buttons.is_empty() {
-                    warp_cursor(self.cursor_x, self.cursor_y);
+                    warp_cursor_fast(self.cursor_x, self.cursor_y);
                 }
                 let (ev_type, btn) = self.active_move_event_type();
                 let cg = CGEvent::new_mouse_event(

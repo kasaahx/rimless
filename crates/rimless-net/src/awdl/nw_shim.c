@@ -189,7 +189,9 @@ static nw_parameters_t build_parameters(bool is_udp, bool include_p2p) {
             }
         );
         if (params) {
-            nw_parameters_set_service_class(params, nw_service_class_responsive_data);
+            /* Request AC_VO / low-latency AWDL availability windows even when input rides
+             * over encrypted TCP_NODELAY fallback (prevents aggressive awdl0 radio sleeping). */
+            nw_parameters_set_service_class(params, nw_service_class_interactive_voice);
         }
     }
     if (params) {
