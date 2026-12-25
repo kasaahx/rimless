@@ -1377,11 +1377,16 @@ impl KvmEngine {
             .map(|(_, x, y)| (x, y))
     }
 
-    /// Parks the local cursor at the far-right bezel midpoint of the rightmost local display
-    /// while swallowing: the arrow hotspot sits at the top-left of the sprite so the entire
-    /// arrow body extends off-screen (invisible even if macOS 26 / Logi Options+ un-hides it),
-    /// while staying vertically centered away from all 4 macOS Hot Corners, Dock, and Menu Bar.
+    /// Parks the local cursor while swallowing:
+    /// - On Windows, system cursors are already hidden via 1x1 transparent `SetSystemCursor`, so
+    ///   parking at the primary display center gives maximum unclamped room in all 4 directions
+    ///   for `WH_MOUSE_LL` relative delta computation.
+    /// - On macOS, parks at the far-right bezel midpoint so the arrow sprite extends off-screen
+    ///   even if macOS 26 / third-party mouse drivers un-hide it, while staying clear of Hot Corners.
     fn local_bezel_park_anchor(&self) -> Option<(i32, i32)> {
+        if self.local_os == OsKind::Windows {
+            return self.local_center_fallback();
+        }
         self.graph
             .displays()
             .iter()

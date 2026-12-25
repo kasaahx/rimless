@@ -207,13 +207,7 @@ impl UdpInputReceiver {
     }
 
     /// Receives the next authenticated [`InputDatagram`], including empty-event P2P punch/ACK packets.
-    #[cfg(target_os = "macos")]
     pub(crate) async fn recv_any_datagram(&mut self) -> Result<(InputDatagram, SocketAddr)> {
-        self.recv_any_datagram_inner().await
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    async fn recv_any_datagram(&mut self) -> Result<(InputDatagram, SocketAddr)> {
         self.recv_any_datagram_inner().await
     }
 

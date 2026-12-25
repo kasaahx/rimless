@@ -899,16 +899,8 @@ pub async fn run_peer_hub(
                 }
                 last_cc = cur_cc;
 
-                if let Ok(Ok(Some(text))) =
-                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
-                {
-                    if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
-                        if clip_broadcast_tx.send(frame).await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
+                // Check image formats first so copying an image from browsers/WeChat (which also
+                // places fallback URL/alt-text on the clipboard) syncs the actual image.
                 if let Ok(Ok(Some(png))) =
                     tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
                 {
@@ -917,6 +909,16 @@ pub async fn run_peer_hub(
                             if clip_broadcast_tx.send(frame).await.is_err() {
                                 return;
                             }
+                        }
+                        continue;
+                    }
+                }
+                if let Ok(Ok(Some(text))) =
+                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
+                {
+                    if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
+                        if clip_broadcast_tx.send(frame).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -1632,10 +1634,20 @@ pub async fn run_peer_hub(
                         ControlFrame::ClipboardText(text) => {
                             if opts.enable_clipboard {
                                 if let Some(to_apply) = clipboard_sync.lock().await.on_remote_text(&text) {
-                                    let _ = tokio::task::spawn_blocking(move || {
+                                    let len = to_apply.len();
+                                    match tokio::task::spawn_blocking(move || {
                                         rimless_driver::set_clipboard_text(&to_apply)
                                     })
-                                    .await;
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            tracing::debug!(peer = %host_id, bytes = len, "applied clipboard text");
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(peer = %host_id, bytes = len, %err, "failed to apply clipboard text");
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
                             }
                         }
@@ -1654,15 +1666,20 @@ pub async fn run_peer_hub(
                                     &mime,
                                     &data,
                                 ) {
-                                    let kb = png.len().div_ceil(1024);
-                                    if matches!(
-                                        tokio::task::spawn_blocking(move || {
-                                            rimless_driver::set_clipboard_image_png(&png)
-                                        })
-                                        .await,
-                                        Ok(Ok(()))
-                                    ) {
-                                        println!("[Mesh] Applied clipboard PNG from {host_id} ({kb} KB)");
+                                    let bytes = png.len();
+                                    let kb = bytes.div_ceil(1024);
+                                    match tokio::task::spawn_blocking(move || {
+                                        rimless_driver::set_clipboard_image_png(&png)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            println!("[Mesh] Applied clipboard PNG from {host_id} ({kb} KB)");
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(peer = %host_id, bytes, %err, "failed to apply clipboard PNG");
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
                             }
@@ -2232,7 +2249,9 @@ async fn execute_hub_actions(
             }
             KvmAction::InjectLocalInput(ev) => {
                 if let Some(inj) = injector.as_mut() {
-                    let _ = inj.inject(ev);
+                    if inj.inject(ev).is_ok() {
+                        tracing::debug!(?ev, "injected local input");
+                    }
                 }
             }
             KvmAction::InjectRawMacOsGesture(bytes) => {

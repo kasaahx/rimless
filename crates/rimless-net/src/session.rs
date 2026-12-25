@@ -1,7 +1,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 #[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rimless_proto::{ControlFrame, DisplayDescriptor, OsKind, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -165,7 +166,39 @@ async fn negotiate_session(
     let remote_udp_port = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
 
     let peer_udp_addr = SocketAddr::new(peer_tcp_addr.ip(), remote_udp_port);
-    let (udp_sender, udp_receiver) = udp_channel.split(peer_udp_addr);
+    let (udp_sender, mut udp_receiver) = udp_channel.split(peer_udp_addr);
+
+    // Symmetric UDP hole-punch + reachability verification:
+    // 1. Both peers send empty authenticated UDP probes immediately so stateful OS firewalls
+    //    (e.g. macOS Application Firewall / Windows Defender Firewall) open bidirectional holes.
+    // 2. Each side reports whether it actually received peer UDP via `ControlFrame::Pong(0|1)`.
+    // 3. If either direction is blocked by a strict firewall, that sender automatically falls
+    //    back to encrypted `TCP_NODELAY` (`ControlFrame::InputBatch`) with zero silent drops!
+    let punch_sender = udp_sender.clone();
+    let punch_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(25));
+        for _ in 0..20 {
+            ticker.tick().await;
+            if punch_sender.send_events(Vec::new()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let udp_rx_ready = matches!(
+        tokio::time::timeout(Duration::from_millis(350), udp_receiver.recv_any_datagram(),).await,
+        Ok(Ok(_))
+    );
+
+    tcp_writer
+        .send(&ControlFrame::Pong(u64::from(udp_rx_ready)))
+        .await?;
+
+    let udp_tx_ready = matches!(
+        tokio::time::timeout(Duration::from_millis(1_500), tcp_reader.recv()).await,
+        Ok(Ok(Some(ControlFrame::Pong(flag)))) if flag != 0
+    );
+    punch_task.abort();
 
     Ok(PeerSession {
         local_info,
@@ -180,8 +213,8 @@ async fn negotiate_session(
         tcp_writer,
         udp_sender,
         udp_receiver,
-        udp_tx_ready: true,
-        udp_rx_ready: true,
+        udp_tx_ready,
+        udp_rx_ready,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: None,
     })
@@ -886,6 +919,8 @@ mod tests {
         assert_eq!(client_sess.transport, TransportKind::Ip);
         assert_eq!(client_sess.remote_info.host_id, "win-desk");
         assert_eq!(server_sess.remote_info.host_id, "mac-pro");
+        assert_eq!(client_sess.input_transport_label(), "udp");
+        assert_eq!(server_sess.input_transport_label(), "udp");
         assert_eq!(
             client_sess.noise.session_id(),
             server_sess.noise.session_id()
@@ -913,6 +948,69 @@ mod tests {
             client_sess.tcp_reader.recv().await.unwrap(),
             Some(ControlFrame::ClipboardText("synced!".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn ip_session_falls_back_to_tcp_when_peer_reports_blocked_udp() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("654321");
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            server_kp,
+            auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Simulate a peer behind a strict firewall that never receives UDP (`Pong(0)`).
+        let srv = tokio::spawn(async move {
+            let conn = listener.accept().await.unwrap();
+            let (mut r, mut w, noise) = conn.split();
+            let _hello = r.recv().await.unwrap().unwrap();
+            let _udp = r.recv().await.unwrap().unwrap();
+            w.send(&ControlFrame::Hello {
+                version: PROTOCOL_VERSION,
+                host_id: "firewalled-mac".into(),
+                host_name: "Firewalled Mac".into(),
+                os: OsKind::MacOS,
+                displays: vec![],
+            })
+            .await
+            .unwrap();
+            w.send(&ControlFrame::UdpEndpoint {
+                port: 9, // discard port -> no UDP replies
+                session_id: noise.session_id(),
+            })
+            .await
+            .unwrap();
+            let _peer_verdict = r.recv().await.unwrap().unwrap();
+            w.send(&ControlFrame::Pong(0)).await.unwrap();
+        });
+
+        let client_info = PeerInfo {
+            host_id: "win-pc".into(),
+            host_name: "Win PC".into(),
+            os: OsKind::Windows,
+            displays: vec![],
+        };
+        let sess = connect_peer(
+            addr,
+            &client_kp,
+            &auth,
+            &TcpControlConfig::default(),
+            client_info,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+
+        assert!(!sess.udp_tx_ready);
+        assert!(!sess.udp_rx_ready);
+        assert_eq!(sess.input_transport_label(), "tcp-fallback");
     }
 
     #[cfg(target_os = "macos")]
