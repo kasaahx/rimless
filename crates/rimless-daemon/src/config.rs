@@ -151,6 +151,10 @@ pub struct SafetyConfig {
     /// so equal physical hand motion travels equal physical millimeters on mixed-size monitors.
     #[serde(default = "default_true")]
     pub normalize_pointer_speed: bool,
+    /// Game Mode: suppress automatic edge crossing while a foreground app or game is fullscreen
+    /// (manual `Ctrl+Option+Tab` instant switch continues to work).
+    #[serde(default)]
+    pub prevent_fullscreen_crossing: bool,
 }
 
 impl Default for SafetyConfig {
@@ -164,6 +168,7 @@ impl Default for SafetyConfig {
             dead_corner_mm: 8.0,
             edge_push_px: default_edge_push_px(),
             normalize_pointer_speed: true,
+            prevent_fullscreen_crossing: false,
         }
     }
 }
@@ -410,6 +415,21 @@ impl DaemonConfig {
             }
         }
         out
+    }
+
+    /// Clears all manual per-display millimeter overrides across local and trusted peers.
+    pub fn clear_display_origins(&mut self) {
+        self.local_display_origins_mm.clear();
+        for peer in self.trusted_peers.values_mut() {
+            peer.display_origins_mm.clear();
+        }
+    }
+
+    /// Records a manually entered peer IP address (`ip:port`) into `transport.direct_addrs`.
+    pub fn add_direct_addr(&mut self, addr: String) {
+        if !self.transport.direct_addrs.contains(&addr) {
+            self.transport.direct_addrs.push(addr);
+        }
     }
 }
 

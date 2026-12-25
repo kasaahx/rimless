@@ -1,7 +1,8 @@
+use std::io::Cursor;
 use std::ptr::copy_nonoverlapping;
 
 use windows::core::w;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -11,6 +12,12 @@ use windows::Win32::System::Memory::{
 };
 
 use crate::{DriverError, Result};
+
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
 
 /// Fast O(1) Windows clipboard change counter (`GetClipboardSequenceNumber`).
 pub fn clipboard_change_count() -> Option<i64> {
@@ -46,23 +53,16 @@ impl Drop for ClipboardGuard {
     }
 }
 
-/// Reads PNG image bytes from the Windows clipboard when the `"PNG"` format is present.
-pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
-    let Some(fmt) = png_clipboard_format() else {
-        return Ok(None);
+fn read_clipboard_format_bytes(fmt: u32) -> Result<Option<Vec<u8>>> {
+    let handle = match unsafe { GetClipboardData(fmt) } {
+        Ok(h) => h,
+        Err(_) => return Ok(None),
     };
-    if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
-        return Ok(None);
-    }
-
-    let _guard = ClipboardGuard::open()?;
-    let handle = unsafe { GetClipboardData(fmt) }
-        .map_err(|e| DriverError::Platform(format!("GetClipboardData(PNG): {e}")))?;
     if handle.0.is_null() {
         return Ok(None);
     }
 
-    let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+    let hmem = HGLOBAL(handle.0);
     let size = unsafe { GlobalSize(hmem) };
     if size == 0 {
         return Ok(None);
@@ -79,26 +79,412 @@ pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 
-/// Writes raw PNG bytes to the Windows clipboard under the standard `"PNG"` clipboard format.
+unsafe fn set_clipboard_format_bytes(fmt: u32, data: &[u8]) -> Result<()> {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len())
+        .map_err(|e| DriverError::Platform(format!("GlobalAlloc: {e}")))?;
+    let dst = GlobalLock(hmem) as *mut u8;
+    if dst.is_null() {
+        let _ = GlobalFree(Some(hmem));
+        return Err(DriverError::Platform("GlobalLock failed".into()));
+    }
+    copy_nonoverlapping(data.as_ptr(), dst, data.len());
+    let _ = GlobalUnlock(hmem);
+    if let Err(e) = SetClipboardData(fmt, Some(HANDLE(hmem.0))) {
+        let _ = GlobalFree(Some(hmem));
+        return Err(DriverError::Platform(format!(
+            "SetClipboardData({fmt}): {e}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads PNG image bytes from the Windows clipboard.
+///
+/// Prefers the native `"PNG"` format (zero re-encoding), and falls back to converting
+/// `CF_DIBV5` or `CF_DIB` into PNG so screenshots from Windows Snipping Tool, Paint,
+/// WeChat, Office, and Win+Shift+S sync seamlessly to macOS.
+pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
+    let png_fmt = png_clipboard_format();
+    let has_png = png_fmt
+        .map(|fmt| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok())
+        .unwrap_or(false);
+    let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5) }.is_ok();
+    let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok();
+
+    if !has_png && !has_dibv5 && !has_dib {
+        return Ok(None);
+    }
+
+    let _guard = ClipboardGuard::open()?;
+
+    if has_png {
+        if let Some(fmt) = png_fmt {
+            if let Some(bytes) = read_clipboard_format_bytes(fmt)? {
+                if !bytes.is_empty() {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+    }
+
+    if has_dibv5 {
+        if let Some(dib) = read_clipboard_format_bytes(CF_DIBV5)? {
+            if let Some(png) = dib_to_png(&dib) {
+                return Ok(Some(png));
+            }
+        }
+    }
+
+    if has_dib {
+        if let Some(dib) = read_clipboard_format_bytes(CF_DIB)? {
+            if let Some(png) = dib_to_png(&dib) {
+                return Ok(Some(png));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Writes PNG image bytes to the Windows clipboard under both `"PNG"` (for modern apps)
+/// and canonical 32-bit `CF_DIB` (for Snipping Tool, Paint, Office, WeChat, etc.).
 pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
     if png.is_empty() {
         return Ok(());
     }
-    let fmt = png_clipboard_format()
-        .ok_or_else(|| DriverError::Platform("RegisterClipboardFormatW(PNG) failed".into()))?;
+    let png_fmt = png_clipboard_format();
+    let dib = png_to_dib(png);
+    if png_fmt.is_none() && dib.is_none() {
+        return Err(DriverError::Platform(
+            "no supported clipboard image format available".into(),
+        ));
+    }
+
     let _guard = ClipboardGuard::open()?;
     unsafe {
         EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, png.len())
-            .map_err(|e| DriverError::Platform(format!("GlobalAlloc: {e}")))?;
-        let dst = GlobalLock(hmem) as *mut u8;
-        if dst.is_null() {
-            return Err(DriverError::Platform("GlobalLock failed".into()));
+        if let Some(fmt) = png_fmt {
+            set_clipboard_format_bytes(fmt, png)?;
         }
-        copy_nonoverlapping(png.as_ptr(), dst, png.len());
-        let _ = GlobalUnlock(hmem);
-        SetClipboardData(fmt, Some(HANDLE(hmem.0)))
-            .map_err(|e| DriverError::Platform(format!("SetClipboardData(PNG): {e}")))?;
+        if let Some(ref dib_bytes) = dib {
+            set_clipboard_format_bytes(CF_DIB, dib_bytes)?;
+        }
     }
     Ok(())
+}
+
+fn extract_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else if max_val == 0 {
+        0
+    } else {
+        ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+    }
+}
+
+/// Converts a Windows `CF_DIB` / `CF_DIBV5` buffer (24-bit or 32-bit, `BI_RGB` or
+/// `BI_BITFIELDS`, bottom-up or top-down) into an RGBA8 PNG byte vector.
+fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let width_i32 = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height_i32 = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    if width_i32 <= 0 || height_i32 == 0 {
+        return None;
+    }
+    let width = width_i32 as u32;
+    let height = height_i32.unsigned_abs();
+    if width > MAX_CLIPBOARD_IMAGE_DIM || height > MAX_CLIPBOARD_IMAGE_DIM {
+        return None;
+    }
+    let top_down = height_i32 < 0;
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+
+    if bit_count != 24 && bit_count != 32 {
+        return None;
+    }
+    if compression != BI_RGB && compression != BI_BITFIELDS {
+        return None;
+    }
+
+    let (pixel_offset, masks) = if compression == BI_BITFIELDS {
+        if bit_count != 32 {
+            return None;
+        }
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return None;
+            }
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            (52usize, (r, g, b, 0u32))
+        } else {
+            if header_size < 56 || dib.len() < header_size {
+                return None;
+            }
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            let a = u32::from_le_bytes(dib[52..56].try_into().ok()?);
+            (header_size, (r, g, b, a))
+        }
+    } else {
+        let palette_bytes = if header_size == 40 {
+            clr_used.saturating_mul(4)
+        } else {
+            0
+        };
+        (
+            header_size.checked_add(palette_bytes)?,
+            (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000),
+        )
+    };
+
+    let row_stride = ((width as usize * bit_count as usize).checked_add(31)? / 32) * 4;
+    let total_pixel_bytes = row_stride.checked_mul(height as usize)?;
+    if pixel_offset.checked_add(total_pixel_bytes)? > dib.len() {
+        return None;
+    }
+
+    let pixel_data = &dib[pixel_offset..pixel_offset + total_pixel_bytes];
+    let mut rgba = vec![
+        0u8;
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+    ];
+    let mut any_nonzero_alpha = false;
+
+    for dst_y in 0..height as usize {
+        let src_y = if top_down {
+            dst_y
+        } else {
+            (height as usize - 1) - dst_y
+        };
+        let src_row = &pixel_data[src_y * row_stride..(src_y + 1) * row_stride];
+        let dst_row = &mut rgba[dst_y * width as usize * 4..(dst_y + 1) * width as usize * 4];
+
+        if bit_count == 24 {
+            for x in 0..width as usize {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+                dst_row[d + 3] = 255;
+            }
+            any_nonzero_alpha = true;
+        } else {
+            let (rm, gm, bm, am) = masks;
+            for x in 0..width as usize {
+                let s = x * 4;
+                let d = x * 4;
+                let px = u32::from_le_bytes([
+                    src_row[s],
+                    src_row[s + 1],
+                    src_row[s + 2],
+                    src_row[s + 3],
+                ]);
+                dst_row[d] = extract_channel(px, rm);
+                dst_row[d + 1] = extract_channel(px, gm);
+                dst_row[d + 2] = extract_channel(px, bm);
+                let a = if am == 0 {
+                    255
+                } else {
+                    extract_channel(px, am)
+                };
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[d + 3] = a;
+            }
+        }
+    }
+
+    // Many Windows apps (Snipping Tool, Paint, GDI screenshots) emit 32-bit BI_RGB DIBs
+    // with every alpha byte zeroed; treat all-zero alpha as opaque so pasted images aren't blank.
+    if !any_nonzero_alpha {
+        for chunk in rgba.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
+/// Converts PNG bytes into a canonical bottom-up 32-bit `BI_RGB` `CF_DIB` buffer
+/// (`BITMAPINFOHEADER` + BGRA pixels).
+fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return None;
+    }
+
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut raw).ok()?;
+    let samples = &raw[..frame.buffer_size()];
+
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    match frame.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(samples),
+        png::ColorType::Rgb => {
+            for px in samples.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in samples.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in samples {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+
+    let image_size = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() < image_size {
+        return None;
+    }
+
+    let mut dib = Vec::with_capacity(40 + image_size);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
+    dib.extend_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_bytes = width as usize * 4;
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]); // BGRA
+        }
+    }
+
+    Some(dib)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_test_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(rgba).unwrap();
+        }
+        out
+    }
+
+    fn decode_test_png(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    #[test]
+    fn png_to_dib_and_back_preserves_pixels() {
+        let pixels = vec![
+            255, 0, 0, 255, // top-left: red
+            0, 255, 0, 128, // top-right: translucent green
+            0, 0, 255, 255, // bottom-left: blue
+            255, 255, 0, 255, // bottom-right: yellow
+        ];
+        let png = encode_test_png(2, 2, &pixels);
+        let dib = png_to_dib(&png).expect("png_to_dib");
+        let roundtrip_png = dib_to_png(&dib).expect("dib_to_png");
+        let (w, h, decoded) = decode_test_png(&roundtrip_png);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, pixels);
+    }
+
+    #[test]
+    fn dib_all_zero_alpha_is_treated_as_opaque() {
+        let mut dib = vec![0u8; 40 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
+        // Single BGRA pixel with alpha=0 (as emitted by Windows GDI / Paint).
+        dib[40..44].copy_from_slice(&[10, 20, 30, 0]);
+
+        let png = dib_to_png(&dib).expect("dib_to_png");
+        let (w, h, decoded) = decode_test_png(&png);
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(decoded, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn dib_24bit_top_down_decodes_cleanly() {
+        // 1x2 24-bit top-down DIB (each 3-byte row padded to 4 bytes).
+        let mut dib = vec![0u8; 40 + 8];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-2i32).to_le_bytes()); // top-down
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
+        dib[40..44].copy_from_slice(&[0, 0, 255, 0]); // row 0: red
+        dib[44..48].copy_from_slice(&[255, 0, 0, 0]); // row 1: blue
+
+        let png = dib_to_png(&dib).expect("dib_to_png");
+        let (w, h, decoded) = decode_test_png(&png);
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(decoded, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    }
 }

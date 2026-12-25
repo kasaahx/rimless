@@ -19,6 +19,7 @@ core-foundation-sys = "0.8"
 core-graphics = { version = "0.24", features = ["highsierra"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+png = "0.17"
 windows = { version = "0.59", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",

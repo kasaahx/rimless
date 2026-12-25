@@ -374,6 +374,23 @@ pub fn foreground_app() -> Option<String> {
     }
 }
 
+/// Returns `true` when the currently focused foreground window occupies a full display
+/// (e.g. fullscreen game, fullscreen video, or macOS native fullscreen Space), excluding desktop shells.
+pub fn is_foreground_fullscreen() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::is_foreground_fullscreen()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::display::is_foreground_fullscreen()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 /// Returns `true` if OS input-capture / accessibility permissions are granted.
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]

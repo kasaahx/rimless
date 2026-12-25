@@ -68,6 +68,17 @@ pub struct DisplayDescriptor {
     pub physical_mm: PhysicalSizeMm,
 }
 
+/// Synchronized millimeter canvas position for a display on a specific host,
+/// exchanged in [`ControlFrame::TopologySync`] so rearranging monitors on any
+/// machine immediately updates every connected peer's virtual display wall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncedDisplayOrigin {
+    pub host_id: String,
+    pub display_id: String,
+    pub origin_x_mm: f32,
+    pub origin_y_mm: f32,
+}
+
 /// Coalesced batch of input events transmitted over UDP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputDatagram {
@@ -143,6 +154,16 @@ pub enum ControlFrame {
     /// Coalesced encrypted input batch carried over the reliable `TCP_NODELAY` control channel
     /// when bidirectional UDP is blocked by a firewall or asymmetric AWDL return path.
     InputBatch(InputDatagram),
+    /// Synchronizes the millimeter canvas arrangement across peers so dragging a monitor
+    /// in the UI on one machine updates the entire mesh immediately.
+    TopologySync {
+        origins: Vec<SyncedDisplayOrigin>,
+    },
+    /// Notifies connected peers that the sender's display layout changed (monitor
+    /// plugged/unplugged, resolution or DPI scale changed).
+    DisplaysChanged {
+        displays: Vec<DisplayDescriptor>,
+    },
 }
 
 impl ControlFrame {
@@ -309,5 +330,48 @@ mod tests {
         };
         let encoded = frame.encode().unwrap();
         assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
+    }
+
+    #[test]
+    fn roundtrip_topology_sync_and_displays_changed() {
+        let sync = ControlFrame::TopologySync {
+            origins: vec![
+                SyncedDisplayOrigin {
+                    host_id: "mac".into(),
+                    display_id: "cg-1".into(),
+                    origin_x_mm: 0.0,
+                    origin_y_mm: 0.0,
+                },
+                SyncedDisplayOrigin {
+                    host_id: "pc".into(),
+                    display_id: "win-0".into(),
+                    origin_x_mm: -120.5,
+                    origin_y_mm: -390.0,
+                },
+            ],
+        };
+        let encoded = sync.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), sync);
+
+        let changed = ControlFrame::DisplaysChanged {
+            displays: vec![DisplayDescriptor {
+                display_id: "cg-1".into(),
+                name: "Display 1 (Main)".into(),
+                primary: true,
+                logical_rect: LogicalRect {
+                    x: 0,
+                    y: 0,
+                    width: 1728,
+                    height: 1117,
+                },
+                dpi_scale: 2.0,
+                physical_mm: PhysicalSizeMm {
+                    width_mm: 344.0,
+                    height_mm: 222.0,
+                },
+            }],
+        };
+        let encoded = changed.encode().unwrap();
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), changed);
     }
 }

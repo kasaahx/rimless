@@ -23,8 +23,17 @@ unsafe fn msg_send_ptr(obj: *const c_void, sel_name: &CStr) -> *const c_void {
     f(obj, sel)
 }
 
-/// Returns the frontmost macOS application's bundle identifier (falling back to localized name).
-pub fn foreground_app() -> Option<String> {
+unsafe fn msg_send_i32(obj: *const c_void, sel_name: &CStr) -> i32 {
+    if obj.is_null() {
+        return 0;
+    }
+    let sel = sel_registerName(sel_name.as_ptr());
+    let f: unsafe extern "C" fn(*const c_void, *const c_void) -> i32 =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel)
+}
+
+fn frontmost_app_pid_and_bundle() -> Option<(i32, Option<String>)> {
     unsafe {
         let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
         let pool = msg_send_ptr(msg_send_ptr(pool_cls, c"alloc"), c"init");
@@ -35,12 +44,13 @@ pub fn foreground_app() -> Option<String> {
         let result = if app.is_null() {
             None
         } else {
+            let pid = msg_send_i32(app, c"processIdentifier");
             let mut ns_str = msg_send_ptr(app, c"bundleIdentifier");
             if ns_str.is_null() {
                 ns_str = msg_send_ptr(app, c"localizedName");
             }
             let utf8 = msg_send_ptr(ns_str, c"UTF8String") as *const c_char;
-            if utf8.is_null() {
+            let bundle = if utf8.is_null() {
                 None
             } else {
                 let s = CStr::from_ptr(utf8).to_string_lossy().into_owned();
@@ -49,7 +59,8 @@ pub fn foreground_app() -> Option<String> {
                 } else {
                     Some(s)
                 }
-            }
+            };
+            Some((pid, bundle))
         };
 
         if !pool.is_null() {
@@ -59,11 +70,30 @@ pub fn foreground_app() -> Option<String> {
     }
 }
 
+/// Returns the frontmost macOS application's bundle identifier (falling back to localized name).
+pub fn foreground_app() -> Option<String> {
+    frontmost_app_pid_and_bundle().and_then(|(_, bundle)| bundle)
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGPointFfi {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 struct CGSizeFfi {
     width: f64,
     height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGRectFfi {
+    origin: CGPointFfi,
+    size: CGSizeFfi,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -74,6 +104,144 @@ extern "C" {
         online_displays: *mut CGDirectDisplayID,
         display_count: *mut u32,
     ) -> i32;
+    fn CGWindowListCopyWindowInfo(
+        option: u32,
+        relative_to_window: u32,
+    ) -> core_foundation_sys::array::CFArrayRef;
+    fn CGRectMakeWithDictionaryRepresentation(
+        dict: core_foundation_sys::dictionary::CFDictionaryRef,
+        rect: *mut CGRectFfi,
+    ) -> bool;
+}
+
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+fn cf_dict_get_i64(
+    dict: core_foundation_sys::dictionary::CFDictionaryRef,
+    key: &str,
+) -> Option<i64> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::dictionary::CFDictionaryGetValue;
+    use core_foundation_sys::number::{kCFNumberSInt64Type, CFNumberGetValue, CFNumberRef};
+
+    let cf_key = CFString::new(key);
+    let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_concrete_TypeRef() as *const c_void) };
+    if val.is_null() {
+        return None;
+    }
+    let mut out: i64 = 0;
+    let ok = unsafe {
+        CFNumberGetValue(
+            val as CFNumberRef,
+            kCFNumberSInt64Type,
+            (&mut out as *mut i64) as *mut c_void,
+        )
+    };
+    ok.then_some(out)
+}
+
+/// Returns `true` when the active macOS foreground application has an on-screen window
+/// covering an entire display (macOS native Spaces fullscreen or borderless fullscreen game).
+pub fn is_foreground_fullscreen() -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
+    use core_foundation_sys::base::CFRelease;
+    use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
+
+    let Some((pid, bundle)) = frontmost_app_pid_and_bundle() else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    if let Some(ref id) = bundle {
+        if matches!(
+            id.as_str(),
+            "com.apple.finder"
+                | "com.apple.dock"
+                | "com.apple.loginwindow"
+                | "com.apple.WindowManager"
+                | "com.apple.notificationcenterui"
+                | "com.apple.controlcenter"
+        ) {
+            return false;
+        }
+    }
+
+    let Ok(display_ids) = CGDisplay::active_displays() else {
+        return false;
+    };
+    let display_bounds: Vec<(f64, f64, f64, f64)> = display_ids
+        .into_iter()
+        .map(|id| {
+            let b = CGDisplay::new(id).bounds();
+            (b.origin.x, b.origin.y, b.size.width, b.size.height)
+        })
+        .filter(|(_, _, w, h)| *w > 100.0 && *h > 100.0)
+        .collect();
+    if display_bounds.is_empty() {
+        return false;
+    }
+
+    let list = unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    };
+    if list.is_null() {
+        return false;
+    }
+
+    let bounds_key = CFString::new("kCGWindowBounds");
+    let count = unsafe { CFArrayGetCount(list) };
+    let mut found = false;
+
+    for i in 0..count {
+        let dict = unsafe { CFArrayGetValueAtIndex(list, i) } as CFDictionaryRef;
+        if dict.is_null() {
+            continue;
+        }
+        let Some(owner_pid) = cf_dict_get_i64(dict, "kCGWindowOwnerPID") else {
+            continue;
+        };
+        if owner_pid != pid as i64 {
+            continue;
+        }
+        let layer = cf_dict_get_i64(dict, "kCGWindowLayer").unwrap_or(-1);
+        if layer < 0 {
+            continue;
+        }
+
+        let bounds_val = unsafe {
+            CFDictionaryGetValue(dict, bounds_key.as_concrete_TypeRef() as *const c_void)
+        } as CFDictionaryRef;
+        if bounds_val.is_null() {
+            continue;
+        }
+        let mut rect = CGRectFfi::default();
+        if !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect) } {
+            continue;
+        }
+
+        if display_bounds.iter().any(|&(dx, dy, dw, dh)| {
+            (rect.origin.x - dx).abs() <= 2.0
+                && (rect.origin.y - dy).abs() <= 2.0
+                && rect.size.width >= dw - 2.0
+                && rect.size.height >= dh - 2.0
+        }) {
+            found = true;
+            break;
+        }
+    }
+
+    unsafe {
+        CFRelease(list as *const c_void);
+    }
+    found
 }
 
 fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
@@ -221,6 +389,7 @@ mod tests {
     fn foreground_app_query_executes_without_crashing() {
         // May return Some(bundle_id) on desktop sessions or None in headless CI.
         let _ = foreground_app();
+        let _ = is_foreground_fullscreen();
         let _ = is_accessibility_trusted();
     }
 }

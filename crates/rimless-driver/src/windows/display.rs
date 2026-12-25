@@ -12,7 +12,8 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{CloseHandle, BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -26,7 +27,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
+    GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+    GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
 };
 
 use crate::edid::parse_edid_physical_mm;
@@ -278,5 +280,44 @@ pub fn foreground_app() -> Option<String> {
         Path::new(&full)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
+    }
+}
+
+/// Returns `true` when the currently focused Windows window covers an entire monitor
+/// (e.g. exclusive/borderless fullscreen game or video), ignoring desktop and taskbar shells.
+pub fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls);
+        if cls_len > 0 {
+            let class_name = String::from_utf16_lossy(&cls[..cls_len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut win_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        win_rect.left <= m.left
+            && win_rect.top <= m.top
+            && win_rect.right >= m.right
+            && win_rect.bottom >= m.bottom
     }
 }

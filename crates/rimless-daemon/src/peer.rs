@@ -81,7 +81,7 @@ pub async fn run_peer_session(
     };
 
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
-    match run_peer_hub(cfg, local_info, hub_opts, connected_ids, rx, ipc_rx).await {
+    match run_peer_hub(cfg, local_info, hub_opts, connected_ids, rx, ipc_rx, None).await {
         HubOutcome::LastPeerDisconnected => SessionOutcome::PeerDisconnected,
         HubOutcome::UserShutdown => SessionOutcome::UserShutdown,
     }

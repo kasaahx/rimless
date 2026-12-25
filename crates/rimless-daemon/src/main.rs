@@ -32,7 +32,9 @@ use crate::ipc::{
     default_socket_path, send_ipc_request, DaemonStatusSnapshot, IpcCommand, IpcRequest,
     IpcResponse, IpcServer,
 };
-use crate::mesh::{run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession};
+use crate::mesh::{
+    run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession, ManualDialContext,
+};
 use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
 use crate::transport::TransportManager;
 
@@ -1372,17 +1374,24 @@ async fn run_start(
         }
     }
     let effective_pair_code = cfg.pair_code.clone();
-    // Automatically merge remembered peer IP endpoints from previous sessions so restarts
+    // Automatically merge persisted manual peers and remembered peer IP endpoints so restarts
     // reconnect seamlessly across routed subnets / Tailscale without passing `--peer` again.
-    for remembered in cfg.remembered_peer_addrs() {
-        if !direct_peers.contains(&remembered) {
-            direct_peers.push(remembered);
+    for addr in cfg
+        .transport
+        .direct_addrs
+        .iter()
+        .cloned()
+        .chain(cfg.remembered_peer_addrs())
+    {
+        if !direct_peers.contains(&addr) {
+            direct_peers.push(addr);
         }
     }
 
     let keypair = cfg.keypair()?;
     let fingerprint = keypair.fingerprint_hex();
     let auth = PairingAuth::from_code(&effective_pair_code);
+    let shared_auth = Arc::new(std::sync::RwLock::new(auth.clone()));
     let local_info = build_local_peer_info(&cfg);
     let daemon_started_at = Instant::now();
 
@@ -1405,6 +1414,11 @@ async fn run_start(
 
     let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(16);
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
+    let dial_ctx = ManualDialContext {
+        keypair: keypair.clone(),
+        auth: shared_auth,
+        session_tx: session_tx.clone(),
+    };
     let workers = spawn_symmetric_mesh_workers(
         local_info.clone(),
         keypair,
@@ -1449,6 +1463,7 @@ async fn run_start(
         connected_ids,
         session_rx,
         &mut ipc_rx,
+        Some(dial_ctx),
     )
     .await;
 
@@ -1505,6 +1520,13 @@ fn handle_idle_ipc(
                 udp_auth_failures: 0,
                 displays: local_graph.displays().to_vec(),
                 key_rules: cfg.key_rules.clone(),
+                pair_code: cfg.pair_code.clone(),
+                shake_to_recall: cfg.safety.shake_to_recall,
+                prevent_fullscreen_crossing: cfg.safety.prevent_fullscreen_crossing,
+                fullscreen_active: false,
+                mouse_wheel_scroll: cfg.mouse_wheel_scroll,
+                trackpad_scroll: cfg.trackpad_scroll,
+                manual_peers: cfg.transport.direct_addrs.clone(),
                 uptime_secs: started_at.elapsed().as_secs(),
             };
             let _ = cmd.reply.send(IpcResponse::Ok {

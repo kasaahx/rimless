@@ -101,6 +101,35 @@ pub fn should_replace_existing_peer(
     incoming_initiated_locally == canonical_is_local
 }
 
+/// Context enabling live on-demand manual IP peer dialing (`IpcRequest::ConnectPeer`)
+/// and dynamic pair-code updates from inside [`run_peer_hub`].
+#[derive(Clone)]
+pub struct ManualDialContext {
+    pub keypair: StaticKeypair,
+    pub auth: Arc<std::sync::RwLock<PairingAuth>>,
+    pub session_tx: mpsc::Sender<IncomingSession>,
+}
+
+/// Normalizes a user-entered peer endpoint (`"10.10.10.29"`, `"[::1]:24820"`, `"my-pc:24820"`)
+/// into a dialable `host:port` string, defaulting to Rimless's standard port `24820`.
+pub fn normalize_peer_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, 24820).to_string());
+    }
+    if trimmed.contains(':') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{trimmed}:24820"))
+    }
+}
+
 /// Envelope carrying a newly established [`PeerSession`] into [`run_peer_hub`] along with
 /// whether this host initiated the outbound dial.
 pub struct IncomingSession {
@@ -733,13 +762,15 @@ pub enum HubOutcome {
 
 /// Runs the unified multi-peer KVM daemon hub supporting 0, 1, 2, 3, ..., N connected peers
 /// simultaneously with shared local capture/injection, clipboard broadcast, and local IPC.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_peer_hub(
     mut cfg: DaemonConfig,
-    local_info: PeerInfo,
+    mut local_info: PeerInfo,
     opts: HubOptions,
     connected_ids: Arc<Mutex<HashSet<String>>>,
     mut new_session_rx: mpsc::Receiver<IncomingSession>,
     ipc_rx: &mut mpsc::Receiver<IpcCommand>,
+    dial_ctx: Option<ManualDialContext>,
 ) -> HubOutcome {
     install_cursor_panic_hook();
 
@@ -830,6 +861,7 @@ pub async fn run_peer_hub(
         cfg.mouse_wheel_scroll,
         cfg.trackpad_scroll,
     );
+    engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
@@ -895,24 +927,35 @@ pub async fn run_peer_hub(
         None
     };
 
-    // Foreground app broadcast task (emits when any peer runs a different OS).
-    let (fg_broadcast_tx, mut fg_broadcast_rx) = mpsc::channel::<String>(32);
+    // Foreground app & fullscreen Game Mode monitor task (300ms interval, off the hook thread).
+    let (fg_broadcast_tx, mut fg_broadcast_rx) = mpsc::channel::<(Option<String>, bool)>(32);
     let fg_task = if opts.enable_kvm {
         Some(tokio::spawn(async move {
             let mut last_app: Option<String> = None;
+            let mut last_fs = false;
             let mut ticker = tokio::time::interval(Duration::from_millis(300));
             loop {
                 ticker.tick().await;
-                let cur = tokio::task::spawn_blocking(rimless_driver::foreground_app)
-                    .await
-                    .ok()
-                    .flatten();
-                if cur != last_app {
-                    last_app = cur.clone();
-                    if let Some(app_id) = cur {
-                        if fg_broadcast_tx.send(app_id).await.is_err() {
-                            break;
-                        }
+                let res = tokio::task::spawn_blocking(|| {
+                    (
+                        rimless_driver::foreground_app(),
+                        rimless_driver::is_foreground_fullscreen(),
+                    )
+                })
+                .await;
+                let Ok((cur_app, cur_fs)) = res else {
+                    continue;
+                };
+                if cur_app != last_app || cur_fs != last_fs {
+                    let app_changed = if cur_app != last_app {
+                        last_app = cur_app.clone();
+                        cur_app
+                    } else {
+                        None
+                    };
+                    last_fs = cur_fs;
+                    if fg_broadcast_tx.send((app_changed, cur_fs)).await.is_err() {
+                        break;
                     }
                 }
             }
@@ -920,6 +963,31 @@ pub async fn run_peer_hub(
     } else {
         drop(fg_broadcast_tx);
         None
+    };
+
+    // Display hot-plug monitor task (polls EDID & logical display bounds every 2.5s off the hook thread).
+    let (local_displays_tx, mut local_displays_rx) =
+        mpsc::channel::<Vec<rimless_proto::DisplayDescriptor>>(8);
+    let display_task = {
+        let initial = local_info.displays.clone();
+        tokio::spawn(async move {
+            let mut last = initial;
+            let mut ticker = tokio::time::interval(Duration::from_millis(2_500));
+            ticker.tick().await; // skip immediate tick
+            loop {
+                ticker.tick().await;
+                if let Ok(Ok(cur)) =
+                    tokio::task::spawn_blocking(rimless_driver::enumerate_displays).await
+                {
+                    if !cur.is_empty() && cur != last {
+                        last = cur.clone();
+                        if local_displays_tx.send(cur).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     };
 
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
@@ -1055,7 +1123,9 @@ pub async fn run_peer_hub(
                 if let Some(cmd) = maybe_ipc {
                     let now = monotonic_now_ms();
                     let capture_active = _capture_handle.is_some();
-                    let make_snapshot = |eng: &KvmEngine, peers_map: &HashMap<String, ActivePeer>| {
+                    let make_snapshot = |eng: &KvmEngine,
+                                         peers_map: &HashMap<String, ActivePeer>,
+                                         cfg_ref: &DaemonConfig| {
                         let mut peer_list: Vec<RemotePeerSummary> =
                             peers_map.values().map(ActivePeer::summary).collect();
                         peer_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
@@ -1087,22 +1157,29 @@ pub async fn run_peer_hub(
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
                             gesture_mode: eng.gesture_mode(),
-                            direction: cfg.direction,
+                            direction: cfg_ref.direction,
                             edge_push_px: eng.edge_push_px(),
-                            normalize_pointer_speed: opts.safety.normalize_pointer_speed,
+                            normalize_pointer_speed: eng.normalize_pointer_speed(),
                             udp_datagrams_sent: total_sent,
                             udp_datagrams_received: total_recv,
                             udp_replay_drops: total_replays,
                             udp_auth_failures: total_auth,
                             displays: eng.graph().displays().to_vec(),
                             key_rules: eng.key_rules().clone(),
+                            pair_code: cfg_ref.pair_code.clone(),
+                            shake_to_recall: eng.shake_to_recall(),
+                            prevent_fullscreen_crossing: eng.prevent_fullscreen_crossing(),
+                            fullscreen_active: eng.fullscreen_active(),
+                            mouse_wheel_scroll: eng.mouse_wheel_scroll(),
+                            trackpad_scroll: eng.trackpad_scroll(),
+                            manual_peers: cfg_ref.transport.direct_addrs.clone(),
                             uptime_secs: opts.daemon_started_at.elapsed().as_secs(),
                         }
                     };
 
                     match cmd.request {
                         IpcRequest::Status => {
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: None,
@@ -1124,7 +1201,7 @@ pub async fn run_peer_hub(
                                 &mut cap_async_rx,
                             )
                             .await;
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("control_state={}", engine.state_label())),
@@ -1142,7 +1219,7 @@ pub async fn run_peer_hub(
                                 &mut cap_async_rx,
                             )
                             .await;
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("cursor_locked={}", engine.cursor_locked())),
@@ -1160,7 +1237,13 @@ pub async fn run_peer_hub(
                                         .insert(display_id.clone(), origin_mm);
                                     let _ = cfg.save(&opts.config_path);
                                 }
-                                let snap = make_snapshot(&engine, &peers);
+                                let sync_frame = ControlFrame::TopologySync {
+                                    origins: engine.exported_display_origins(),
+                                };
+                                for peer in peers.values() {
+                                    let _ = peer.tcp_tx.try_send(sync_frame.clone());
+                                }
+                                let snap = make_snapshot(&engine, &peers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::Ok {
                                     snapshot: Some(Box::new(snap)),
                                     message: Some(format!("updated {host_id}/{display_id}")),
@@ -1171,11 +1254,27 @@ pub async fn run_peer_hub(
                                 });
                             }
                         }
+                        IpcRequest::ResetLayout => {
+                            engine.reset_layout();
+                            cfg.clear_display_origins();
+                            let _ = cfg.save(&opts.config_path);
+                            let sync_frame = ControlFrame::TopologySync {
+                                origins: engine.exported_display_origins(),
+                            };
+                            for peer in peers.values() {
+                                let _ = peer.tcp_tx.try_send(sync_frame.clone());
+                            }
+                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some("reset display layout".into()),
+                            });
+                        }
                         IpcRequest::SetEdgePushPx { px } => {
                             engine.set_edge_push_px(px);
                             cfg.safety.edge_push_px = px.max(0.0);
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("edge_push_px={:.1}", engine.edge_push_px())),
@@ -1192,7 +1291,7 @@ pub async fn run_peer_hub(
                                 _multitouch_handle =
                                     spawn_multitouch_for_mode(mode, &safety, &mt_async_tx);
                             }
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("gesture_mode={mode:?}")),
@@ -1202,10 +1301,126 @@ pub async fn run_peer_hub(
                             engine.set_key_rules(key_rules.clone());
                             cfg.key_rules = key_rules;
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated key_rules".into()),
+                            });
+                        }
+                        IpcRequest::SetScrollProfiles {
+                            mouse_wheel,
+                            trackpad,
+                        } => {
+                            engine.set_scroll_profiles(mouse_wheel, trackpad);
+                            cfg.mouse_wheel_scroll = mouse_wheel;
+                            cfg.trackpad_scroll = trackpad;
+                            let _ = cfg.save(&opts.config_path);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some("updated scroll profiles".into()),
+                            });
+                        }
+                        IpcRequest::SetSafety {
+                            edge_push_px,
+                            shake_to_recall,
+                            prevent_fullscreen_crossing,
+                            normalize_pointer_speed,
+                        } => {
+                            if let Some(px) = edge_push_px {
+                                engine.set_edge_push_px(px);
+                                cfg.safety.edge_push_px = px.max(0.0);
+                            }
+                            if let Some(shake) = shake_to_recall {
+                                engine.set_shake_to_recall(shake);
+                                cfg.safety.shake_to_recall = shake;
+                            }
+                            if let Some(fs) = prevent_fullscreen_crossing {
+                                engine.set_prevent_fullscreen_crossing(fs);
+                                cfg.safety.prevent_fullscreen_crossing = fs;
+                            }
+                            if let Some(norm) = normalize_pointer_speed {
+                                engine.set_normalize_pointer_speed(norm);
+                                cfg.safety.normalize_pointer_speed = norm;
+                            }
+                            let _ = cfg.save(&opts.config_path);
+                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some("updated safety settings".into()),
+                            });
+                        }
+                        IpcRequest::SetPairCode { pair_code } => {
+                            let trimmed = pair_code.trim();
+                            if trimmed.is_empty() {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "pair code cannot be empty".into(),
+                                });
+                            } else {
+                                cfg.pair_code = trimmed.to_owned();
+                                let _ = cfg.save(&opts.config_path);
+                                if let Some(ref ctx) = dial_ctx {
+                                    if let Ok(mut guard) = ctx.auth.write() {
+                                        *guard = PairingAuth::from_code(trimmed);
+                                    }
+                                }
+                                let snap = make_snapshot(&engine, &peers, &cfg);
+                                let _ = cmd.reply.send(IpcResponse::Ok {
+                                    snapshot: Some(Box::new(snap)),
+                                    message: Some(format!("pair_code updated to {trimmed}")),
+                                });
+                            }
+                        }
+                        IpcRequest::ConnectPeer { addr } => {
+                            let Some(normalized) = normalize_peer_addr(&addr) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "peer address cannot be empty".into(),
+                                });
+                                continue;
+                            };
+                            cfg.add_direct_addr(normalized.clone());
+                            let _ = cfg.save(&opts.config_path);
+                            if let Some(ctx) = dial_ctx.clone() {
+                                let info = local_info.clone();
+                                let conn_ids = Arc::clone(&connected_ids);
+                                let target = normalized.clone();
+                                tokio::spawn(async move {
+                                    let auth = ctx
+                                        .auth
+                                        .read()
+                                        .map(|g| g.clone())
+                                        .unwrap_or(PairingAuth::Unauthenticated);
+                                    let dial_cfg = TcpControlConfig {
+                                        handshake_timeout: Duration::from_secs(4),
+                                        ..Default::default()
+                                    };
+                                    match connect_peer(&target, &ctx.keypair, &auth, &dial_cfg, info)
+                                        .await
+                                    {
+                                        Ok(sess) => {
+                                            let rid = sess.remote_info.host_id.clone();
+                                            if !conn_ids.lock().await.contains(&rid) {
+                                                let _ = ctx
+                                                    .session_tx
+                                                    .send(IncomingSession {
+                                                        session: sess,
+                                                        initiated_locally: true,
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[Mesh] Manual dial to '{target}' failed: {err}"
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: Some(Box::new(snap)),
+                                message: Some(format!("dialing {normalized}")),
                             });
                         }
                         IpcRequest::Shutdown => {
@@ -1297,13 +1512,43 @@ pub async fn run_peer_hub(
                 }
             }
             maybe_fg = fg_broadcast_rx.recv(), if opts.enable_kvm => {
-                if let Some(app_id) = maybe_fg {
-                    for peer in peers.values() {
-                        if peer.remote_info.os != local_info.os {
-                            let _ = peer.tcp_tx.try_send(ControlFrame::ForegroundAppChanged {
-                                app_id: app_id.clone(),
-                            });
+                if let Some((maybe_app_id, is_fs)) = maybe_fg {
+                    engine.set_fullscreen_active(is_fs);
+                    if let Some(app_id) = maybe_app_id {
+                        for peer in peers.values() {
+                            if peer.remote_info.os != local_info.os {
+                                let _ = peer.tcp_tx.try_send(ControlFrame::ForegroundAppChanged {
+                                    app_id: app_id.clone(),
+                                });
+                            }
                         }
+                    }
+                }
+            }
+            maybe_local_displays = local_displays_rx.recv() => {
+                if let Some(new_displays) = maybe_local_displays {
+                    println!(
+                        "[Mesh] Local display layout changed ({} display(s)); updating topology & notifying peers",
+                        new_displays.len()
+                    );
+                    local_info.displays = new_displays.clone();
+                    if let Some(ref mut inj) = injector {
+                        inj.set_display_bounds(
+                            local_info.displays.iter().map(|d| d.logical_rect).collect(),
+                        );
+                    }
+                    let local_ov = cfg.local_display_origin_overrides();
+                    let peer_ov: HashMap<String, HashMap<(String, String), rimless_topology::CanvasPointMm>> =
+                        peers
+                            .keys()
+                            .map(|pid| (pid.clone(), cfg.display_origin_overrides(pid)))
+                            .collect();
+                    engine.update_local_displays(new_displays.clone(), &local_ov, &peer_ov);
+                    let frame = ControlFrame::DisplaysChanged {
+                        displays: new_displays,
+                    };
+                    for peer in peers.values() {
+                        let _ = peer.tcp_tx.try_send(frame.clone());
                     }
                 }
             }
@@ -1421,6 +1666,34 @@ pub async fn run_peer_hub(
                                     }
                                 }
                             }
+                        }
+                        ControlFrame::TopologySync { origins } => {
+                            let updated = engine.apply_synced_topology(&origins);
+                            if !updated.is_empty() {
+                                for (hid, did, pt) in &updated {
+                                    if hid == &local_info.host_id {
+                                        cfg.local_display_origins_mm.insert(did.clone(), *pt);
+                                    } else if let Some(peer_cfg) = cfg.trusted_peers.get_mut(hid) {
+                                        peer_cfg.display_origins_mm.insert(did.clone(), *pt);
+                                    }
+                                }
+                                let _ = cfg.save(&opts.config_path);
+                                println!(
+                                    "[Mesh] Synced display arrangement from '{host_id}' ({} display(s))",
+                                    updated.len()
+                                );
+                            }
+                        }
+                        ControlFrame::DisplaysChanged { displays } => {
+                            if let Some(p) = peers.get_mut(&host_id) {
+                                p.remote_info.displays = displays.clone();
+                            }
+                            let ov = cfg.display_origin_overrides(&host_id);
+                            let count = displays.len();
+                            engine.update_peer_displays(&host_id, displays, &ov);
+                            println!(
+                                "[Mesh] Updated display geometry for '{host_id}' ({count} display(s))"
+                            );
                         }
                         kvm_frame => {
                             let actions = engine.on_remote_control(&host_id, kvm_frame, now);
@@ -1551,6 +1824,7 @@ pub async fn run_peer_hub(
     if let Some(t) = fg_task {
         t.abort();
     }
+    display_task.abort();
     for (_, mut p) in peers.drain() {
         p.abort_tasks();
     }

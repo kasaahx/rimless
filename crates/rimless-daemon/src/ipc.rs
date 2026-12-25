@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rimless_pipeline::KeyRuleConfig;
+use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
 use rimless_proto::OsKind;
 use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,20 @@ pub struct DaemonStatusSnapshot {
     pub displays: Vec<DisplayNode>,
     #[serde(default)]
     pub key_rules: KeyRuleConfig,
+    #[serde(default)]
+    pub pair_code: String,
+    #[serde(default)]
+    pub shake_to_recall: bool,
+    #[serde(default)]
+    pub prevent_fullscreen_crossing: bool,
+    #[serde(default)]
+    pub fullscreen_active: bool,
+    #[serde(default)]
+    pub mouse_wheel_scroll: ScrollProfile,
+    #[serde(default)]
+    pub trackpad_scroll: ScrollProfile,
+    #[serde(default)]
+    pub manual_peers: Vec<String>,
     pub uptime_secs: u64,
 }
 
@@ -94,6 +108,28 @@ pub enum IpcRequest {
     SetGestureMode { mode: GestureMode },
     /// Hot-update cross-OS modifier & shortcut/IME chord rules and persist to config.
     SetKeyRules { key_rules: KeyRuleConfig },
+    /// Hot-update mouse wheel and trackpad scroll direction/speed profiles and persist to config.
+    SetScrollProfiles {
+        mouse_wheel: ScrollProfile,
+        trackpad: ScrollProfile,
+    },
+    /// Hot-update crossing ergonomics and safety toggles (Game Mode, Shake-to-Recall, edge resistance).
+    SetSafety {
+        #[serde(default)]
+        edge_push_px: Option<f32>,
+        #[serde(default)]
+        shake_to_recall: Option<bool>,
+        #[serde(default)]
+        prevent_fullscreen_crossing: Option<bool>,
+        #[serde(default)]
+        normalize_pointer_speed: Option<bool>,
+    },
+    /// Update the 6-digit pairing code persisted in `config.json`.
+    SetPairCode { pair_code: String },
+    /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).
+    ConnectPeer { addr: String },
+    /// Reset all display millimeter origins to clean default side-snapped positions and sync peers.
+    ResetLayout,
     /// Gracefully shut down the running daemon.
     Shutdown,
 }

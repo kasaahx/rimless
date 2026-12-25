@@ -9,7 +9,7 @@ pub use event::{
 pub use key::{KeyCode, KeyState, Modifier, ModifierKey, NativeKeyCode, PhysicalKey};
 pub use wire::{
     ControlFrame, DisplayDescriptor, Edge, InputDatagram, LogicalRect, OsKind, PhysicalSizeMm,
-    ProtoError, ReplayWindow, PROTOCOL_MAGIC, PROTOCOL_VERSION,
+    ProtoError, ReplayWindow, SyncedDisplayOrigin, PROTOCOL_MAGIC, PROTOCOL_VERSION,
 };
 
 /// Marker attached to synthetic OS input events to prevent hook loopback.

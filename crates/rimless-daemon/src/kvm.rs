@@ -6,7 +6,7 @@ use rimless_pipeline::{
 };
 use rimless_proto::{
     ControlFrame, DisplayDescriptor, Edge, InputEvent, KeyCode, OsKind, PhysicalKey, ScrollDelta,
-    TrackpadGesture,
+    SyncedDisplayOrigin, TrackpadGesture,
 };
 use rimless_topology::{
     CanvasPointMm, DisplayGraph, SeamAlign, ShakeConfig, ShakeDetector, StuckKeyGuard,
@@ -77,6 +77,9 @@ pub enum KvmAction {
 /// Per-peer translation pipeline and safety guard stored inside [`KvmEngine`].
 struct PeerKvmContext {
     direction: PeerDirection,
+    displays: Vec<DisplayDescriptor>,
+    side: Edge,
+    align: SeamAlign,
     key_engine: KeyRuleEngine,
     scroll_pipeline: ScrollPipeline,
     sent_guard: StuckKeyGuard,
@@ -105,6 +108,8 @@ pub struct KvmEngine {
     edge_push_last_ms: u64,
     edge_push_edge: Option<Edge>,
     normalize_pointer_speed: bool,
+    prevent_fullscreen_crossing: bool,
+    fullscreen_active: bool,
     active_speed_ratio: f32,
     cursor_locked: bool,
     inactive_cursor_hidden: bool,
@@ -151,6 +156,8 @@ impl KvmEngine {
             edge_push_last_ms: 0,
             edge_push_edge: None,
             normalize_pointer_speed,
+            prevent_fullscreen_crossing: false,
+            fullscreen_active: false,
             active_speed_ratio: 1.0,
             cursor_locked: false,
             inactive_cursor_hidden: false,
@@ -205,6 +212,9 @@ impl KvmEngine {
             peer_host_id,
             PeerKvmContext {
                 direction,
+                displays: remote_displays.to_vec(),
+                side: remote_side,
+                align: remote_align,
                 key_engine: KeyRuleEngine::new(self.local_os, remote_os, self.key_rules.clone()),
                 scroll_pipeline,
                 sent_guard: StuckKeyGuard::new(),
@@ -301,6 +311,195 @@ impl KvmEngine {
     pub fn set_edge_push_px(&mut self, px: f32) {
         self.edge_push_px = px.max(0.0);
         self.edge_push_accum = 0.0;
+    }
+
+    pub fn shake_to_recall(&self) -> bool {
+        self.shake_enabled
+    }
+
+    pub fn set_shake_to_recall(&mut self, enabled: bool) {
+        self.shake_enabled = enabled;
+        self.shake_detector.reset();
+    }
+
+    pub fn prevent_fullscreen_crossing(&self) -> bool {
+        self.prevent_fullscreen_crossing
+    }
+
+    pub fn set_prevent_fullscreen_crossing(&mut self, enabled: bool) {
+        self.prevent_fullscreen_crossing = enabled;
+    }
+
+    pub fn fullscreen_active(&self) -> bool {
+        self.fullscreen_active
+    }
+
+    pub fn set_fullscreen_active(&mut self, active: bool) {
+        self.fullscreen_active = active;
+        if active && self.prevent_fullscreen_crossing {
+            self.edge_push_accum = 0.0;
+            self.edge_push_edge = None;
+        }
+    }
+
+    pub fn normalize_pointer_speed(&self) -> bool {
+        self.normalize_pointer_speed
+    }
+
+    pub fn set_normalize_pointer_speed(&mut self, enabled: bool) {
+        self.normalize_pointer_speed = enabled;
+        if !enabled {
+            self.active_speed_ratio = 1.0;
+        }
+    }
+
+    pub fn mouse_wheel_scroll(&self) -> ScrollProfile {
+        self.mouse_wheel_scroll
+    }
+
+    pub fn trackpad_scroll(&self) -> ScrollProfile {
+        self.trackpad_scroll
+    }
+
+    /// Hot-reloads mouse wheel & trackpad scroll profiles across all connected peers.
+    pub fn set_scroll_profiles(&mut self, mouse_wheel: ScrollProfile, trackpad: ScrollProfile) {
+        self.mouse_wheel_scroll = mouse_wheel;
+        self.trackpad_scroll = trackpad;
+        for ctx in self.peers.values_mut() {
+            ctx.scroll_pipeline.mouse_wheel = mouse_wheel;
+            ctx.scroll_pipeline.trackpad = trackpad;
+        }
+    }
+
+    /// Exports every display's current millimeter origin for [`ControlFrame::TopologySync`].
+    pub fn exported_display_origins(&self) -> Vec<SyncedDisplayOrigin> {
+        self.graph
+            .displays()
+            .iter()
+            .map(|d| SyncedDisplayOrigin {
+                host_id: d.host_id.clone(),
+                display_id: d.display_id.clone(),
+                origin_x_mm: d.canvas_origin_mm.x,
+                origin_y_mm: d.canvas_origin_mm.y,
+            })
+            .collect()
+    }
+
+    /// Applies an incoming [`ControlFrame::TopologySync`] payload while keeping this host's
+    /// primary display anchored at `(0, 0)` so relative millimeter geometry matches 1:1 across
+    /// every peer without canvas drift. Returns all updated `(host_id, display_id, origin_mm)`.
+    pub fn apply_synced_topology(
+        &mut self,
+        synced: &[SyncedDisplayOrigin],
+    ) -> Vec<(String, String, CanvasPointMm)> {
+        if synced.is_empty() {
+            return Vec::new();
+        }
+        // Compute translation vector anchoring our primary local display at (0, 0).
+        let anchor_id = self
+            .local_displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| self.local_displays.first())
+            .map(|d| d.display_id.as_str());
+        let synced_anchor = anchor_id
+            .and_then(|aid| {
+                synced
+                    .iter()
+                    .find(|s| s.host_id == self.local_host_id && s.display_id == aid)
+            })
+            .or_else(|| synced.iter().find(|s| s.host_id == self.local_host_id));
+        let (shift_x, shift_y) = synced_anchor
+            .map(|s| (-s.origin_x_mm, -s.origin_y_mm))
+            .unwrap_or((0.0, 0.0));
+
+        let mut updated = Vec::new();
+        for item in synced {
+            let shifted = CanvasPointMm {
+                x: item.origin_x_mm + shift_x,
+                y: item.origin_y_mm + shift_y,
+            };
+            if self.update_display_origin(&item.host_id, &item.display_id, shifted) {
+                updated.push((item.host_id.clone(), item.display_id.clone(), shifted));
+            }
+        }
+        updated
+    }
+
+    /// Hot-updates the local host's display list (monitor plug/unplug or resolution change)
+    /// while preserving persisted millimeter overrides for local and remote displays.
+    pub fn update_local_displays(
+        &mut self,
+        displays: Vec<DisplayDescriptor>,
+        local_overrides: &HashMap<(String, String), CanvasPointMm>,
+        peer_overrides: &HashMap<String, HashMap<(String, String), CanvasPointMm>>,
+    ) {
+        self.local_displays = displays;
+        let dead_corner = self.graph.dead_corner_mm;
+        let mut graph = DisplayGraph::new();
+        graph.dead_corner_mm = dead_corner;
+        graph.set_local_host_displays(&self.local_host_id, &self.local_displays, local_overrides);
+        let empty = HashMap::new();
+        for (peer_id, ctx) in &self.peers {
+            let ov = peer_overrides.get(peer_id).unwrap_or(&empty);
+            graph.add_peer_displays(
+                &self.local_host_id,
+                &self.local_displays,
+                peer_id,
+                &ctx.displays,
+                ctx.side,
+                ctx.align,
+                ov,
+            );
+        }
+        self.graph = graph;
+    }
+
+    /// Hot-updates a connected peer's display list upon receiving [`ControlFrame::DisplaysChanged`].
+    pub fn update_peer_displays(
+        &mut self,
+        peer_host_id: &str,
+        displays: Vec<DisplayDescriptor>,
+        overrides: &HashMap<(String, String), CanvasPointMm>,
+    ) {
+        let Some(ctx) = self.peers.get_mut(peer_host_id) else {
+            return;
+        };
+        ctx.displays = displays;
+        let side = ctx.side;
+        let align = ctx.align;
+        let peer_displays = ctx.displays.clone();
+        self.graph.remove_host(peer_host_id);
+        self.graph.add_peer_displays(
+            &self.local_host_id,
+            &self.local_displays,
+            peer_host_id,
+            &peer_displays,
+            side,
+            align,
+            overrides,
+        );
+    }
+
+    /// Resets all displays back to clean default side-snapped millimeter positions.
+    pub fn reset_layout(&mut self) {
+        let dead_corner = self.graph.dead_corner_mm;
+        let mut graph = DisplayGraph::new();
+        graph.dead_corner_mm = dead_corner;
+        let empty = HashMap::new();
+        graph.set_local_host_displays(&self.local_host_id, &self.local_displays, &empty);
+        for (peer_id, ctx) in &self.peers {
+            graph.add_peer_displays(
+                &self.local_host_id,
+                &self.local_displays,
+                peer_id,
+                &ctx.displays,
+                ctx.side,
+                ctx.align,
+                &empty,
+            );
+        }
+        self.graph = graph;
     }
 
     /// Live hot-updates a display's physical millimeter origin on the unified 2D canvas.
@@ -518,7 +717,11 @@ impl KvmEngine {
                     self.inactive_cursor_hidden = false;
                     actions.push(KvmAction::EnsureLocalCursorVisible);
                 }
-                if self.cursor_locked {
+                if self.cursor_locked
+                    || (self.prevent_fullscreen_crossing && self.fullscreen_active)
+                {
+                    self.edge_push_accum = 0.0;
+                    self.edge_push_edge = None;
                     return actions;
                 }
                 if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
@@ -1634,5 +1837,147 @@ mod tests {
             } if target_host_id == "mac"
         )));
         assert_eq!(*win.state(), ControlState::Local);
+    }
+
+    #[test]
+    fn game_mode_blocks_edge_crossing_while_fullscreen_but_allows_hotkey_switch() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        eng.set_prevent_fullscreen_crossing(true);
+        eng.set_fullscreen_active(true);
+
+        // Automatic edge crossing is suppressed while a fullscreen game/app is active.
+        let blocked = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            500,
+        );
+        assert!(blocked.is_empty());
+        assert!(!eng.is_sending());
+
+        // Manual Ctrl+Option+Tab instant switch still works during fullscreen.
+        let switched = eng.trigger_instant_switch(Some((1000, 500)), None, 520);
+        assert!(!switched.is_empty());
+        assert_eq!(eng.active_target_host_id(), Some("mac-b"));
+
+        // Returning to local and leaving fullscreen re-enables normal edge crossing.
+        let _ = eng.trigger_instant_switch(None, Some("mac-a"), 900);
+        assert!(!eng.is_sending());
+        eng.set_fullscreen_active(false);
+        let allowed = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+            },
+            1300,
+        );
+        assert!(!allowed.is_empty());
+        assert!(eng.is_sending());
+    }
+
+    #[test]
+    fn topology_sync_preserves_exact_relative_millimeter_layout_across_peers() {
+        let mac_d = vec![make_display("mac-1", 1728, 1117, 344.0, 222.0)];
+        let win_d = vec![make_display("win-1", 3840, 2160, 600.0, 340.0)];
+
+        let mut mac = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            mac_d.clone(),
+            GestureMode::Off,
+            8.0,
+            true,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        mac.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &win_d,
+            PeerDirection::Bidirectional,
+            Edge::Right,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        let mut win = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            win_d.clone(),
+            GestureMode::Off,
+            8.0,
+            true,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        win.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &mac_d,
+            PeerDirection::Bidirectional,
+            Edge::Left,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        // User drags Windows monitor directly ABOVE Mac on Mac's UI canvas:
+        // Mac is at (0, 0) [344x222]; place Win at (-128, -340) [600x340] so Win bottom y=0 touches Mac top y=0.
+        assert!(mac.update_display_origin(
+            "win",
+            "win-1",
+            CanvasPointMm {
+                x: -128.0,
+                y: -340.0
+            }
+        ));
+        let exported = mac.exported_display_origins();
+        let applied = win.apply_synced_topology(&exported);
+        assert_eq!(applied.len(), 2);
+
+        // On Windows, Win primary stays anchored at (0, 0) and Mac moves to (+128, +340) (directly BELOW Win)!
+        let win_node = win
+            .graph()
+            .displays()
+            .iter()
+            .find(|d| d.host_id == "win")
+            .unwrap();
+        let mac_node = win
+            .graph()
+            .displays()
+            .iter()
+            .find(|d| d.host_id == "mac")
+            .unwrap();
+        assert!((win_node.canvas_origin_mm.x - 0.0).abs() < 0.01);
+        assert!((win_node.canvas_origin_mm.y - 0.0).abs() < 0.01);
+        assert!((mac_node.canvas_origin_mm.x - 128.0).abs() < 0.01);
+        assert!((mac_node.canvas_origin_mm.y - 340.0).abs() < 0.01);
+
+        // Crossing Windows bottom edge now lands on Mac!
+        let cross = win.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: 5.0 },
+                pointer_abs: Some((1920, 2159)),
+            },
+            500,
+        );
+        assert!(!cross.is_empty());
+        assert_eq!(win.active_target_host_id(), Some("mac"));
+
+        // Reset layout restores default side-snapped positions.
+        win.reset_layout();
+        let mac_reset = win
+            .graph()
+            .displays()
+            .iter()
+            .find(|d| d.host_id == "mac")
+            .unwrap();
+        assert!((mac_reset.canvas_origin_mm.x + 344.0).abs() < 0.5);
     }
 }
