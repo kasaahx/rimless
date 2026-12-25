@@ -1001,11 +1001,7 @@ pub async fn run_peer_hub(
                     .as_deref()
                     .map(|i| format!(" ({i})"))
                     .unwrap_or_default();
-                let input_mode = if session.udp_bidirectional {
-                    "udp"
-                } else {
-                    "tcp-fallback"
-                };
+                let input_mode = session.input_transport_label();
                 println!(
                     "[Mesh] Peer joined: '{}' [{}] ({:?}) via {}{} | input={} | SAS={} | displays={}",
                     session.remote_info.host_name,
@@ -1688,7 +1684,7 @@ fn spawn_peer_io(
             match udp_receiver.recv_datagram().await {
                 Ok((dgram, _)) => {
                     let st = udp_receiver.stats();
-                    d_ctr.store(st.datagrams_received, Ordering::Relaxed);
+                    d_ctr.fetch_add(1, Ordering::Relaxed);
                     r_ctr.store(st.replay_drops, Ordering::Relaxed);
                     a_ctr.store(st.auth_failures, Ordering::Relaxed);
                     if udp_in_tx
@@ -1711,7 +1707,7 @@ fn spawn_peer_io(
         }
     });
 
-    let udp_sender_wrapper = if session.udp_bidirectional {
+    let udp_sender_wrapper = if session.udp_tx_ready {
         let udp_sender_task = spawn_coalesced_sender(
             session.udp_sender,
             udp_out_rx,

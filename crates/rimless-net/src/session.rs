@@ -85,14 +85,28 @@ pub struct PeerSession {
     pub tcp_writer: TcpControlWriter,
     pub udp_sender: UdpInputSender,
     pub udp_receiver: UdpInputReceiver,
-    /// `true` when bidirectional UDP datagrams were verified (or assumed on standard IP);
-    /// `false` when one direction of UDP was blocked (e.g. corporate firewall / asymmetric AWDL),
-    /// telling the daemon to automatically carry coalesced input over encrypted `TCP_NODELAY`.
-    pub udp_bidirectional: bool,
+    /// `true` when outbound UDP datagrams to this peer were verified (or standard IP);
+    /// `false` when outbound UDP is blocked so this host automatically carries coalesced
+    /// outbound input over encrypted `TCP_NODELAY` (`ControlFrame::InputBatch`).
+    pub udp_tx_ready: bool,
+    /// `true` when inbound UDP datagrams from this peer were verified (or standard IP).
+    pub udp_rx_ready: bool,
     /// Keeps the per-session macOS `Network.framework` UDP `nw_listener` alive for the full
     /// session lifetime so cancelling it does not tear down `awdl0` UDP port delivery.
     #[cfg(target_os = "macos")]
     pub _awdl_udp_listener: Option<AwdlUdpListener>,
+}
+
+impl PeerSession {
+    /// Human-readable summary of the active input transport directions for this session.
+    pub fn input_transport_label(&self) -> &'static str {
+        match (self.udp_tx_ready, self.udp_rx_ready) {
+            (true, true) => "udp",
+            (true, false) => "udp-tx/tcp-rx",
+            (false, true) => "tcp-tx/udp-rx",
+            (false, false) => "tcp-fallback",
+        }
+    }
 }
 
 /// Accepts one incoming peer on `listener`, completes `Noise_XX` authentication, and
@@ -166,7 +180,8 @@ async fn negotiate_session(
         tcp_writer,
         udp_sender,
         udp_receiver,
-        udp_bidirectional: true,
+        udp_tx_ready: true,
+        udp_rx_ready: true,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: None,
     })
@@ -294,6 +309,7 @@ pub async fn accept_peer_awdl(
         .await?;
     let tcp_path = tcp_conn.path_info();
     let interface_name = tcp_path.interface_name.clone();
+    let tcp_remote_sa = tcp_path.remote_sockaddr.clone();
     let conn = accept_awdl_control(
         tcp_conn,
         &listener.local_keypair,
@@ -305,8 +321,8 @@ pub async fn accept_peer_awdl(
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
 
-    let udp_listener = AwdlUdpListener::bind(0).await?;
-    let local_udp_port = udp_listener.local_port();
+    let fwd_listener = AwdlUdpListener::bind(0).await?;
+    let local_udp_port = fwd_listener.local_port();
 
     let local_hello = ControlFrame::Hello {
         version: PROTOCOL_VERSION,
@@ -326,9 +342,173 @@ pub async fn accept_peer_awdl(
     let remote_info = recv_remote_hello(&mut tcp_reader).await?;
     let _remote_udp_hint = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
 
-    // Wait for an authenticated UDP punch datagram from the initiator on the P2P UDP listener.
-    let deadline = Instant::now() + listener.config.handshake_timeout;
-    let (udp_sender, udp_receiver, peer_udp_addr, local_udp_addr, udp_iface) = loop {
+    // Phase 1: Wait for an authenticated UDP punch datagram from the initiator on `fwd_listener`.
+    let fwd = accept_authenticated_awdl_udp(
+        &fwd_listener,
+        &noise,
+        listener.config.handshake_timeout,
+        &mut tcp_writer,
+        0,
+    )
+    .await?;
+
+    // Receive initiator's Phase 1 bidirectional UDP verdict (`Ping(1)` = forward flow OK both ways;
+    // `Ping(0)` = return ACK blocked, enter Phase 2 automatic reverse UDP probe).
+    let phase1_ok =
+        match tokio::time::timeout(Duration::from_millis(1_000), tcp_reader.recv()).await {
+            Ok(Ok(Some(ControlFrame::Ping(flag)))) => flag != 0,
+            _ => false,
+        };
+
+    if phase1_ok {
+        return Ok(PeerSession {
+            local_info,
+            remote_info,
+            transport: TransportKind::Awdl,
+            interface_name: fwd.interface_name.or(interface_name),
+            peer_tcp_addr,
+            peer_udp_addr: fwd.remote_addr,
+            local_udp_addr: fwd.local_addr,
+            noise,
+            tcp_reader,
+            tcp_writer,
+            udp_sender: fwd.sender,
+            udp_receiver: fwd.receiver,
+            udp_tx_ready: true,
+            udp_rx_ready: true,
+            _awdl_udp_listener: Some(fwd_listener),
+        });
+    }
+
+    // Phase 2: Forward `A -> B` UDP already succeeded, only `B -> A` return ACK was blocked.
+    // Probe reverse direction (`B` dials `A`'s temporary `AwdlUdpListener`) to recover full
+    // bidirectional UDP (either via the reverse flow or split dual-flow) before falling back to TCP.
+    let rev_port = match tokio::time::timeout(Duration::from_millis(1_000), tcp_reader.recv()).await
+    {
+        Ok(Ok(Some(ControlFrame::UdpEndpoint { port, session_id })))
+            if session_id == noise.session_id() =>
+        {
+            port
+        }
+        _ => 0,
+    };
+
+    let mut udp_sender = fwd.sender;
+    let mut udp_receiver = fwd.receiver;
+    let mut peer_udp_addr = fwd.remote_addr;
+    let mut local_udp_addr = fwd.local_addr;
+    let mut active_iface = fwd.interface_name;
+    let mut kept_listener = Some(fwd_listener);
+    let mut udp_tx_ready = false;
+    let udp_rx_ready = true; // Phase 1 already proved `A -> B` UDP works.
+
+    if rev_port > 0 {
+        if let Some(peer_sa) = fwd.remote_sockaddr.or(tcp_remote_sa) {
+            let rev_target = peer_sa.with_port(rev_port);
+            match AwdlUdpConnection::connect_raw_addr(&rev_target, Duration::from_millis(1_000))
+                .await
+            {
+                Ok(rev_conn) => {
+                    let rev_path = rev_conn.path_info();
+                    let rev_peer = rev_conn.remote_addr();
+                    let rev_local = rev_conn.local_addr();
+                    let (rev_sender, mut rev_receiver) = split_awdl_udp(rev_conn, noise.clone());
+
+                    let punch_tx = rev_sender.clone();
+                    let punch_task = tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_millis(40));
+                        loop {
+                            ticker.tick().await;
+                            if punch_tx.send_events(Vec::new()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let rev_confirmed = matches!(
+                        tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await,
+                        Ok(Ok(Some(ControlFrame::Pong(flag)))) if flag != 0
+                    );
+                    punch_task.abort();
+
+                    if rev_confirmed {
+                        // Reverse `B -> A` UDP succeeded! Check if reverse return (`A -> B`) also works.
+                        let rev_both_ways = matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(250),
+                                rev_receiver.recv_any_datagram(),
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        );
+                        udp_tx_ready = true;
+                        if rev_both_ways {
+                            let _ = tcp_writer.send(&ControlFrame::Ping(2)).await;
+                            udp_sender = rev_sender;
+                            udp_receiver = rev_receiver;
+                            peer_udp_addr = rev_peer;
+                            local_udp_addr = rev_local;
+                            active_iface = rev_path.interface_name.or(active_iface);
+                            kept_listener = None;
+                        } else {
+                            // Split dual-flow: `B -> A` uses `rev_sender`, `A -> B` keeps `fwd_receiver`.
+                            let _ = tcp_writer.send(&ControlFrame::Ping(3)).await;
+                            udp_sender = rev_sender;
+                            peer_udp_addr = rev_peer;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "reverse AWDL UDP connect failed; draining peer verdict");
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await;
+                }
+            }
+        } else {
+            let _ = tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await;
+        }
+    }
+
+    Ok(PeerSession {
+        local_info,
+        remote_info,
+        transport: TransportKind::Awdl,
+        interface_name: active_iface.or(interface_name),
+        peer_tcp_addr,
+        peer_udp_addr,
+        local_udp_addr,
+        noise,
+        tcp_reader,
+        tcp_writer,
+        udp_sender,
+        udp_receiver,
+        udp_tx_ready,
+        udp_rx_ready,
+        _awdl_udp_listener: kept_listener,
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct AcceptedAwdlUdp {
+    sender: UdpInputSender,
+    receiver: UdpInputReceiver,
+    remote_addr: SocketAddr,
+    local_addr: SocketAddr,
+    interface_name: Option<String>,
+    remote_sockaddr: Option<RawSockAddr>,
+}
+
+/// Accepts and authenticates one incoming AWDL UDP punch flow on `udp_listener`, sends 4
+/// return UDP ACKs across 60ms, and confirms via `ControlFrame::Pong(pong_flag)`.
+#[cfg(target_os = "macos")]
+async fn accept_authenticated_awdl_udp(
+    udp_listener: &AwdlUdpListener,
+    noise: &NoiseSession,
+    timeout: Duration,
+    tcp_writer: &mut TcpControlWriter,
+    pong_flag: u64,
+) -> Result<AcceptedAwdlUdp> {
+    let deadline = Instant::now() + timeout;
+    loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(NetError::HandshakeTimeout);
@@ -343,22 +523,21 @@ pub async fn accept_peer_awdl(
         let auth_wait = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(auth_wait, udp_receiver.recv_any_datagram()).await {
             Ok(Ok((_punch, _from))) => {
-                // Authenticated! Send 4 empty-event UDP ACKs across 60ms so the initiator can
-                // verify whether the return AWDL UDP path is open, plus TCP Pong(0) confirmation.
                 for delay_ms in [0u64, 15, 20, 25] {
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                     let _ = udp_sender.send_events(Vec::new()).await;
                 }
-                tcp_writer.send(&ControlFrame::Pong(0)).await?;
-                break (
-                    udp_sender,
-                    udp_receiver,
+                tcp_writer.send(&ControlFrame::Pong(pong_flag)).await?;
+                return Ok(AcceptedAwdlUdp {
+                    sender: udp_sender,
+                    receiver: udp_receiver,
                     remote_addr,
                     local_addr,
-                    udp_path.interface_name,
-                );
+                    interface_name: udp_path.interface_name,
+                    remote_sockaddr: udp_path.remote_sockaddr,
+                });
             }
             Ok(Err(err)) => {
                 tracing::debug!(%err, "ignoring non-session incoming AWDL UDP flow");
@@ -366,31 +545,7 @@ pub async fn accept_peer_awdl(
             }
             Err(_) => return Err(NetError::HandshakeTimeout),
         }
-    };
-
-    // Receive initiator's bidirectional UDP probe verdict (`Ping(1)` = UDP OK, `Ping(0)` = use TCP input fallback).
-    let udp_bidirectional =
-        match tokio::time::timeout(Duration::from_millis(800), tcp_reader.recv()).await {
-            Ok(Ok(Some(ControlFrame::Ping(flag)))) => flag != 0,
-            _ => false,
-        };
-
-    Ok(PeerSession {
-        local_info,
-        remote_info,
-        transport: TransportKind::Awdl,
-        interface_name: udp_iface.or(interface_name),
-        peer_tcp_addr,
-        peer_udp_addr,
-        local_udp_addr,
-        noise,
-        tcp_reader,
-        tcp_writer,
-        udp_sender,
-        udp_receiver,
-        udp_bidirectional,
-        _awdl_udp_listener: Some(udp_listener),
-    })
+    }
 }
 
 /// Connects to a named Bonjour `_rimless._tcp` service over macOS `Network.framework` P2P
@@ -560,33 +715,124 @@ async fn connect_awdl_established(
         Err(_) => return Err(NetError::HandshakeTimeout),
     }
 
-    // Verify whether responder's UDP ACKs actually reached us over the return AWDL path.
-    // If blocked (e.g. corporate firewall / asymmetric awdl0), report `Ping(0)` so both sides
-    // cleanly switch coalesced input batches to the encrypted TCP_NODELAY channel.
-    let udp_bidirectional = matches!(
+    // Phase 1 verdict: check whether responder's UDP ACKs reached us over the return AWDL path.
+    let phase1_ok = matches!(
         tokio::time::timeout(Duration::from_millis(300), udp_receiver.recv_any_datagram()).await,
         Ok(Ok(_))
     );
-    tcp_writer
-        .send(&ControlFrame::Ping(u64::from(udp_bidirectional)))
-        .await?;
+    if phase1_ok {
+        tcp_writer.send(&ControlFrame::Ping(1)).await?;
+        return Ok(PeerSession {
+            local_info,
+            remote_info,
+            transport: TransportKind::Awdl,
+            interface_name: udp_path.interface_name.or(interface_name),
+            peer_tcp_addr,
+            peer_udp_addr,
+            local_udp_addr,
+            noise,
+            tcp_reader,
+            tcp_writer,
+            udp_sender,
+            udp_receiver,
+            udp_tx_ready: true,
+            udp_rx_ready: true,
+            #[cfg(target_os = "macos")]
+            _awdl_udp_listener: None,
+        });
+    }
+
+    // Phase 2: Forward `A -> B` UDP already succeeded (confirmed by `Pong(0)`), only the return
+    // `B -> A` ACK was blocked. Open a reverse `AwdlUdpListener` and let `B` punch back so we
+    // automatically recover bidirectional UDP (reverse flow or split dual-flow) whenever possible,
+    // and otherwise still keep `A -> B` on pure UDP (`udp_tx_ready = true, udp_rx_ready = false`).
+    let mut active_sender = udp_sender;
+    let mut active_receiver = udp_receiver;
+    let mut active_peer_udp = peer_udp_addr;
+    let mut active_local_udp = local_udp_addr;
+    let mut active_iface = udp_path.interface_name;
+    let mut kept_listener = None;
+    let udp_tx_ready = true;
+    let mut udp_rx_ready = false;
+
+    tcp_writer.send(&ControlFrame::Ping(0)).await?;
+    match AwdlUdpListener::bind(0).await {
+        Ok(rev_listener) => {
+            let rev_port = rev_listener.local_port();
+            tcp_writer
+                .send(&ControlFrame::UdpEndpoint {
+                    port: rev_port,
+                    session_id: noise.session_id(),
+                })
+                .await?;
+
+            match accept_authenticated_awdl_udp(
+                &rev_listener,
+                &noise,
+                Duration::from_millis(1_200),
+                &mut tcp_writer,
+                1,
+            )
+            .await
+            {
+                Ok(rev) => {
+                    // Responder punched through to us! Wait for responder's flow mode verdict:
+                    // `Ping(2)` = full reverse flow; `Ping(3)` = split dual-flow.
+                    let mode =
+                        match tokio::time::timeout(Duration::from_millis(800), tcp_reader.recv())
+                            .await
+                        {
+                            Ok(Ok(Some(ControlFrame::Ping(m)))) => m,
+                            _ => 3,
+                        };
+                    udp_rx_ready = true;
+                    kept_listener = Some(rev_listener);
+                    if mode == 2 {
+                        active_sender = rev.sender;
+                        active_receiver = rev.receiver;
+                        active_peer_udp = rev.remote_addr;
+                        active_local_udp = rev.local_addr;
+                        active_iface = rev.interface_name.or(active_iface);
+                    } else {
+                        // Split dual-flow: keep `fwd_sender` for `A -> B`, use `rev.receiver` for `B -> A`.
+                        active_receiver = rev.receiver;
+                        active_local_udp = rev.local_addr;
+                    }
+                }
+                Err(_) => {
+                    // Inbound UDP to initiator is blocked; inform responder so it uses TCP fallback
+                    // for `B -> A` while initiator keeps pure UDP for `A -> B`.
+                    let _ = tcp_writer.send(&ControlFrame::Pong(0)).await;
+                }
+            }
+        }
+        Err(_) => {
+            tcp_writer
+                .send(&ControlFrame::UdpEndpoint {
+                    port: 0,
+                    session_id: noise.session_id(),
+                })
+                .await?;
+        }
+    }
 
     Ok(PeerSession {
         local_info,
         remote_info,
         transport: TransportKind::Awdl,
-        interface_name: udp_path.interface_name.or(interface_name),
+        interface_name: active_iface.or(interface_name),
         peer_tcp_addr,
-        peer_udp_addr,
-        local_udp_addr,
+        peer_udp_addr: active_peer_udp,
+        local_udp_addr: active_local_udp,
         noise,
         tcp_reader,
         tcp_writer,
-        udp_sender,
-        udp_receiver,
-        udp_bidirectional,
+        udp_sender: active_sender,
+        udp_receiver: active_receiver,
+        udp_tx_ready,
+        udp_rx_ready,
         #[cfg(target_os = "macos")]
-        _awdl_udp_listener: None,
+        _awdl_udp_listener: kept_listener,
     })
 }
 
@@ -718,6 +964,8 @@ mod tests {
 
         assert_eq!(client_sess.transport, TransportKind::Awdl);
         assert_eq!(server_sess.transport, TransportKind::Awdl);
+        assert_eq!(client_sess.input_transport_label(), "udp");
+        assert_eq!(server_sess.input_transport_label(), "udp");
         assert_eq!(client_sess.noise.sas_code(), server_sess.noise.sas_code());
 
         // Bidirectional UDP works immediately in both directions (client -> server and server -> client).
