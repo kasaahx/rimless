@@ -36,11 +36,11 @@ const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
 const IOHID_EVENT_TYPE_DOCK_SWIPE: i64 = 23;
 const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: i64 = 16;
-/// macOS HID gesture subtypes inside `CGEventType = 29` that AppKit translates to
-/// `NSEventTypeBeginGesture (19)` and `NSEventTypeEndGesture (20)` (required by Chrome's
-/// `HistorySwiper` and Safari for two-finger swipe back/forward navigation).
-const IOHID_GESTURE_SUBTYPE_BEGIN: i64 = 61;
-const IOHID_GESTURE_SUBTYPE_END: i64 = 62;
+/// `CGEvent` integer field carrying the 4-bit direction mask for `NSEventTypeSwipe`
+/// (`1 = Up`, `2 = Down`, `4 = Right / Back`, `8 = Left / Forward`).
+const GESTURE_FIELD_SWIPE_MASK: u32 = 115;
+const SWIPE_MASK_BACK: i64 = 4;
+const SWIPE_MASK_FORWARD: i64 = 8;
 
 const GESTURE_MOTION_HORIZONTAL: u32 = 1;
 const GESTURE_MOTION_VERTICAL: u32 = 2;
@@ -73,15 +73,16 @@ extern "C" {
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
 }
 
-/// Posts a macOS `NSEventTypeBeginGesture` (`begin = true`) or `NSEventTypeEndGesture`
-/// (`begin = false`) boundary event at `(x, y)` via `CGEventType = 29` (`field 110 = 61 / 62`),
-/// enabling Chrome (`HistorySwiper`) and Safari to recognize two-finger swipe back/forward.
-pub fn post_gesture_boundary(begin: bool, x: f64, y: f64) -> Result<()> {
+/// Posts a native macOS `NSEventTypeSwipe` (`type = 29, field 110 = 16, field 115 = 4/8`)
+/// at `(x, y)` so Chrome, Safari, Arc, Edge, Firefox, Finder, and Xcode trigger native
+/// Back (`forward = false`, `deltaX = +1.0`) / Forward (`forward = true`, `deltaX = -1.0`)
+/// navigation without requiring unforgeable hardware `NSTouch` objects.
+pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
     unsafe {
         let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
         if ev.is_null() {
             return Err(DriverError::Platform(
-                "CGEventCreate(gesture boundary) failed".into(),
+                "CGEventCreate(navigation swipe) failed".into(),
             ));
         }
         CGEventSetLocation(ev, CGPointGestureFfi { x, y });
@@ -90,10 +91,15 @@ pub fn post_gesture_boundary(begin: bool, x: f64, y: f64) -> Result<()> {
         CGEventSetIntegerValueField(
             ev,
             GESTURE_FIELD_HID_TYPE,
-            if begin {
-                IOHID_GESTURE_SUBTYPE_BEGIN
+            IOHID_EVENT_TYPE_NAVIGATION_SWIPE,
+        );
+        CGEventSetIntegerValueField(
+            ev,
+            GESTURE_FIELD_SWIPE_MASK,
+            if forward {
+                SWIPE_MASK_FORWARD
             } else {
-                IOHID_GESTURE_SUBTYPE_END
+                SWIPE_MASK_BACK
             },
         );
         CGEventSetIntegerValueField(

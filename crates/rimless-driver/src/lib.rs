@@ -223,12 +223,37 @@ pub fn start_capture_with_safety(
     }
 }
 
+/// Runs the macOS AppKit accessory event loop on Thread 0 so the transparent cursor shield
+/// can reliably hide & lock the cursor on macOS 15/26 (no-op on non-macOS).
+pub fn run_macos_app_loop() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::run_macos_app_loop();
+}
+
+/// Stops the macOS AppKit event loop when the daemon shuts down (no-op on non-macOS).
+pub fn stop_macos_app_loop() {
+    #[cfg(target_os = "macos")]
+    macos::cursor::stop_macos_app_loop();
+}
+
 /// Hides and disassociates the local cursor while control is handed to a remote host.
 pub fn hide_cursor() {
     #[cfg(target_os = "macos")]
     macos::cursor::hide_cursor();
     #[cfg(target_os = "windows")]
     windows::cursor::hide_cursor();
+}
+
+/// Hides and disassociates the local cursor anchored at `(x, y)` (activates the invisible
+/// macOS cursor shield when the main AppKit loop is running).
+pub fn hide_cursor_at(anchor: (i32, i32)) {
+    #[cfg(target_os = "macos")]
+    macos::cursor::hide_cursor_at(Some(anchor));
+    #[cfg(target_os = "windows")]
+    {
+        let _ = anchor;
+        windows::cursor::hide_cursor();
+    }
 }
 
 /// Lightweight off-callback maintenance keeping the local cursor hidden & disassociated while swallowing.

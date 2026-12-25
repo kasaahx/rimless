@@ -445,16 +445,49 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
     let cli = Cli::parse();
-    let config_path = cli.config.unwrap_or_else(DaemonConfig::default_path);
-    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(DaemonConfig::default_path);
+    let socket_path = cli.socket.clone().unwrap_or_else(default_socket_path);
 
+    let needs_macos_app_loop = cfg!(target_os = "macos")
+        && matches!(
+            cli.command,
+            Commands::Start { .. } | Commands::Serve { .. } | Commands::Connect { .. }
+        );
+
+    if needs_macos_app_loop {
+        let worker = std::thread::Builder::new()
+            .name("rimless-tokio".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
+                let exit_code = rt.block_on(async_main(cli, config_path, socket_path));
+                rimless_driver::stop_macos_app_loop();
+                exit_code
+            })
+            .expect("failed to spawn rimless-tokio thread");
+        rimless_driver::run_macos_app_loop();
+        let exit_code = worker.join().unwrap_or(1);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+    } else {
+        let rt = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
+        let exit_code = rt.block_on(async_main(cli, config_path, socket_path));
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+    }
+}
+
+async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32 {
     match cli.command {
         Commands::Start {
             pair_code,
@@ -497,7 +530,7 @@ async fn main() {
             .await
             {
                 eprintln!("mesh daemon failed: {err}");
-                std::process::exit(1);
+                return 1;
             }
         }
         Commands::Displays { json } => run_displays(json),
@@ -578,7 +611,7 @@ async fn main() {
             .await
             {
                 eprintln!("discovery failed: {err}");
-                std::process::exit(1);
+                return 1;
             }
         }
         Commands::Bench {
@@ -615,7 +648,7 @@ async fn main() {
             .await
             {
                 eprintln!("benchmark failed: {err}");
-                std::process::exit(1);
+                return 1;
             }
         }
         Commands::Serve {
@@ -663,7 +696,7 @@ async fn main() {
             .await
             {
                 eprintln!("serve failed: {err}");
-                std::process::exit(1);
+                return 1;
             }
         }
         Commands::Connect {
@@ -709,10 +742,11 @@ async fn main() {
             .await
             {
                 eprintln!("connect failed: {err}");
-                std::process::exit(1);
+                return 1;
             }
         }
     }
+    0
 }
 
 fn run_show_config(path: &std::path::Path) {

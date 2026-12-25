@@ -14,7 +14,7 @@ use rimless_proto::{
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor_fast};
 use crate::macos::gesture::{
-    post_gesture_boundary, post_synthesized_dock_swipe, toggle_notification_center,
+    post_navigation_swipe, post_synthesized_dock_swipe, toggle_notification_center,
     trigger_app_expose, trigger_mission_control, CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_COUNT,
     CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
@@ -74,6 +74,75 @@ impl ClickTracker {
     }
 }
 
+/// Detects deliberate horizontal two-finger trackpad swipes (`MayBegin/Began -> Changed -> Ended`)
+/// and emits a native macOS `NSEventTypeSwipe` Back/Forward navigation event on commit so
+/// Chrome, Safari, Arc, Edge, Firefox, and Finder all navigate seamlessly without requiring
+/// unforgeable hardware `NSTouch` objects.
+#[derive(Debug, Default)]
+struct TwoFingerSwipeTracker {
+    active: bool,
+    accum_mac_dx: f32,
+    accum_dy: f32,
+}
+
+impl TwoFingerSwipeTracker {
+    /// Minimum horizontal travel (px) for a deliberate browser back/forward swipe.
+    const MIN_SWIPE_PX: f32 = 60.0;
+    /// Horizontal travel must dominate vertical travel by at least this ratio.
+    const AXIS_RATIO: f32 = 2.5;
+
+    /// Feeds one phased continuous scroll step (`mac_dx > 0` = swiping fingers right = Back).
+    /// Returns `Some(false)` for Back, `Some(true)` for Forward, or `None`.
+    fn feed(&mut self, scroll_phase: u32, mac_dx: f32, dy: f32) -> Option<bool> {
+        match scroll_phase {
+            128 | 1 => {
+                // MayBegin (128) or Began (1)
+                self.active = true;
+                self.accum_mac_dx = mac_dx;
+                self.accum_dy = dy;
+                None
+            }
+            2 => {
+                // Changed (2)
+                if !self.active {
+                    self.active = true;
+                    self.accum_mac_dx = 0.0;
+                    self.accum_dy = 0.0;
+                }
+                self.accum_mac_dx += mac_dx;
+                self.accum_dy += dy;
+                None
+            }
+            4 => {
+                // Ended (4)
+                let result = if self.active
+                    && self.accum_mac_dx.abs() >= Self::MIN_SWIPE_PX
+                    && self.accum_mac_dx.abs() >= self.accum_dy.abs() * Self::AXIS_RATIO
+                {
+                    // Positive mac_dx (fingers moved right) -> Back (`false`); negative -> Forward (`true`).
+                    Some(self.accum_mac_dx < 0.0)
+                } else {
+                    None
+                };
+                self.reset();
+                result
+            }
+            8 => {
+                // Cancelled (8)
+                self.reset();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.accum_mac_dx = 0.0;
+        self.accum_dy = 0.0;
+    }
+}
+
 pub struct MacInjector {
     source: CGEventSource,
     cursor_x: f64,
@@ -82,7 +151,7 @@ pub struct MacInjector {
     held_modifiers: BTreeSet<KeyCode>,
     display_bounds: Vec<LogicalRect>,
     clicks: ClickTracker,
-    in_scroll_gesture: bool,
+    two_finger_swipe: TwoFingerSwipeTracker,
 }
 
 impl MacInjector {
@@ -99,7 +168,7 @@ impl MacInjector {
             held_modifiers: BTreeSet::new(),
             display_bounds: Vec::new(),
             clicks: ClickTracker::default(),
-            in_scroll_gesture: false,
+            two_finger_swipe: TwoFingerSwipeTracker::default(),
         })
     }
 
@@ -120,10 +189,7 @@ impl MacInjector {
         self.held_modifiers.clear();
         self.held_buttons.clear();
         self.clicks.reset();
-        if self.in_scroll_gesture {
-            let _ = post_gesture_boundary(false, self.cursor_x, self.cursor_y);
-            self.in_scroll_gesture = false;
-        }
+        self.two_finger_swipe.reset();
     }
 
     fn tag_and_post(cg_event: CGEvent) {
@@ -365,16 +431,9 @@ impl MacInjector {
             }
         };
 
-        // Chrome (`HistorySwiper`) and Safari require `NSEventTypeBeginGesture` before a
-        // phased continuous trackpad scroll sequence (`MayBegin=128` / `Began=1` / `Changed=2`)
-        // to recognize two-finger horizontal swipe back/forward navigation.
-        if is_continuous && !self.in_scroll_gesture && matches!(scroll_phase, 128 | 1 | 2) {
-            let _ = post_gesture_boundary(true, self.cursor_x, self.cursor_y);
-            self.in_scroll_gesture = true;
-        }
-
         // Wire convention has positive dx scrolling right; macOS AXIS_2 uses positive-left.
-        let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, -dx, 0)
+        let mac_dx = -dx;
+        let cg = CGEvent::new_scroll_event(self.source.clone(), unit, 2, dy, mac_dx, 0)
             .map_err(|_| DriverError::Platform("new_scroll_event failed".into()))?;
         cg.set_flags(self.current_flags());
         if is_continuous {
@@ -390,9 +449,13 @@ impl MacInjector {
         }
         Self::tag_and_post(cg);
 
-        if self.in_scroll_gesture && matches!(scroll_phase, 4 | 8) {
-            let _ = post_gesture_boundary(false, self.cursor_x, self.cursor_y);
-            self.in_scroll_gesture = false;
+        if is_continuous && scroll_phase != 0 {
+            if let Some(forward) =
+                self.two_finger_swipe
+                    .feed(scroll_phase, mac_dx as f32, dy as f32)
+            {
+                let _ = post_navigation_swipe(forward, self.cursor_x, self.cursor_y);
+            }
         }
         Ok(())
     }
@@ -593,5 +656,29 @@ mod tests {
         assert_eq!(tracker.on_press(MouseButton::Left, (120.0, 200.0), t4), 1);
         let t5 = t4 + Duration::from_millis(100);
         assert_eq!(tracker.on_press(MouseButton::Right, (120.0, 200.0), t5), 1);
+    }
+
+    #[test]
+    fn two_finger_swipe_tracker_fires_back_and_forward_only_on_deliberate_horizontal_swipes() {
+        let mut sw = TwoFingerSwipeTracker::default();
+        // Deliberate swipe right (mac_dx > 0) -> Back (Some(false)).
+        assert_eq!(sw.feed(128, 0.0, 0.0), None);
+        assert_eq!(sw.feed(1, 20.0, 2.0), None);
+        assert_eq!(sw.feed(2, 80.0, -5.0), None);
+        assert_eq!(sw.feed(4, 0.0, 0.0), Some(false));
+
+        // Deliberate swipe left (mac_dx < 0) -> Forward (Some(true)).
+        assert_eq!(sw.feed(1, -30.0, 0.0), None);
+        assert_eq!(sw.feed(2, -70.0, 8.0), None);
+        assert_eq!(sw.feed(4, 0.0, 0.0), Some(true));
+
+        // Diagonal or small scroll must NOT trigger navigation.
+        assert_eq!(sw.feed(1, 50.0, 45.0), None);
+        assert_eq!(sw.feed(2, 50.0, 45.0), None);
+        assert_eq!(sw.feed(4, 0.0, 0.0), None);
+
+        assert_eq!(sw.feed(1, 15.0, 0.0), None);
+        assert_eq!(sw.feed(2, 20.0, 0.0), None);
+        assert_eq!(sw.feed(4, 0.0, 0.0), None);
     }
 }

@@ -1871,11 +1871,10 @@ async fn execute_hub_actions(
                 safety.arm_auto_release(auto_release_secs);
                 safety.swallowing.store(true, Ordering::SeqCst);
                 hb_notify.notify_one();
-                // Warp to anchor BEFORE hiding/disassociating so macOS CGWarpMouseCursorPosition
-                // never wakes or re-associates the cursor right after CGDisplayHideCursor.
+                // Warp to anchor BEFORE hiding/disassociating and engaging the macOS cursor shield.
                 safety.mark_warp();
                 rimless_driver::warp_cursor(anchor.0, anchor.1);
-                rimless_driver::hide_cursor();
+                rimless_driver::hide_cursor_at(anchor);
                 while cap_async_rx.try_recv().is_ok() {}
                 println!(
                     "-> Control handed to '{}': local ({}, {}) -> remote ({}, {})",

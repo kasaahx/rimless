@@ -132,9 +132,40 @@ pub fn wake_display() {
     }
 }
 
+extern "C" {
+    fn rimless_cursor_shield_run_loop();
+    fn rimless_cursor_shield_stop_loop();
+    fn rimless_cursor_shield_is_running() -> bool;
+    fn rimless_cursor_shield_engage(anchor_x: f64, anchor_y: f64);
+    fn rimless_cursor_shield_maintain(anchor_x: f64, anchor_y: f64);
+    fn rimless_cursor_shield_disengage();
+}
+
+/// Runs the macOS AppKit `NSApplication` accessory event loop on Thread 0 (main thread)
+/// so the invisible cursor shield can legitimately own focus & cursor hiding while `Sending`.
+pub fn run_macos_app_loop() {
+    unsafe {
+        rimless_cursor_shield_run_loop();
+    }
+}
+
+/// Gracefully stops the macOS AppKit event loop on Thread 0 when the daemon exits.
+pub fn stop_macos_app_loop() {
+    unsafe {
+        rimless_cursor_shield_stop_loop();
+    }
+}
+
 /// Hides the local cursor (strictly balanced) and disassociates mouse motion from the local
 /// cursor position while routing input remotely.
-pub fn hide_cursor() {
+pub fn hide_cursor_at(anchor: Option<(i32, i32)>) {
+    if unsafe { rimless_cursor_shield_is_running() } {
+        let (ax, ay) = anchor.unwrap_or((0, 0));
+        unsafe {
+            rimless_cursor_shield_engage(ax as f64, ay as f64);
+        }
+        return;
+    }
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
@@ -148,10 +179,21 @@ pub fn hide_cursor() {
     }
 }
 
+pub fn hide_cursor() {
+    hide_cursor_at(None);
+}
+
 /// Lightweight off-callback maintenance called periodically while swallowing to counter
 /// foreground apps or third-party mouse drivers (e.g. Logi Options+) that re-associate or
 /// un-hide the hardware cursor. Never called inside the HID `CGEventTap` callback.
 pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+    if unsafe { rimless_cursor_shield_is_running() } {
+        let (ax, ay) = anchor.unwrap_or((0, 0));
+        unsafe {
+            rimless_cursor_shield_maintain(ax as f64, ay as f64);
+        }
+        return;
+    }
     let depth = CURSOR_HIDE_DEPTH.load(Ordering::Acquire);
     if depth == 0 {
         return;
@@ -188,6 +230,11 @@ pub fn hide_inactive_cursor() {
 
 /// Re-associates mouse motion with the local cursor and balances any prior [`hide_cursor`].
 pub fn show_cursor() {
+    if unsafe { rimless_cursor_shield_is_running() } {
+        unsafe {
+            rimless_cursor_shield_disengage();
+        }
+    }
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
@@ -202,6 +249,11 @@ pub fn show_cursor() {
 /// Explicitly wakes and ensures the hardware cursor is visible when receiving remote control
 /// (handles macOS's `setHiddenUntilMouseMoves` auto-hide after local typing).
 pub fn ensure_cursor_visible() {
+    if unsafe { rimless_cursor_shield_is_running() } {
+        unsafe {
+            rimless_cursor_shield_disengage();
+        }
+    }
     ensure_window_server_setup();
     enable_background_cursor_control();
     disable_warp_suppression();
