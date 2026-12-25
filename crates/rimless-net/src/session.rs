@@ -85,6 +85,10 @@ pub struct PeerSession {
     pub tcp_writer: TcpControlWriter,
     pub udp_sender: UdpInputSender,
     pub udp_receiver: UdpInputReceiver,
+    /// Keeps the per-session macOS `Network.framework` UDP `nw_listener` alive for the full
+    /// session lifetime so cancelling it does not tear down `awdl0` UDP port delivery.
+    #[cfg(target_os = "macos")]
+    pub _awdl_udp_listener: Option<AwdlUdpListener>,
 }
 
 /// Accepts one incoming peer on `listener`, completes `Noise_XX` authentication, and
@@ -158,6 +162,8 @@ async fn negotiate_session(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        #[cfg(target_os = "macos")]
+        _awdl_udp_listener: None,
     })
 }
 
@@ -370,6 +376,7 @@ pub async fn accept_peer_awdl(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        _awdl_udp_listener: Some(udp_listener),
     })
 }
 
@@ -554,6 +561,8 @@ async fn connect_awdl_established(
         tcp_writer,
         udp_sender,
         udp_receiver,
+        #[cfg(target_os = "macos")]
+        _awdl_udp_listener: None,
     })
 }
 

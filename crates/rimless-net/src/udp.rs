@@ -321,7 +321,9 @@ pub fn spawn_coalesced_sender(
                             Some(ev) => {
                                 coalescer.push(ev, &mut ready_batches);
                                 for batch in ready_batches.drain(..) {
-                                    sender.send_events(batch).await?;
+                                    if let Err(err) = sender.send_events(batch).await {
+                                        tracing::warn!(%err, "transient UDP input send error; continuing");
+                                    }
                                 }
                                 if coalescer.is_empty() {
                                     deadline = None;
@@ -332,7 +334,9 @@ pub fn spawn_coalesced_sender(
                     }
                     _ = sleep_until(flush_at) => {
                         if let Some(batch) = coalescer.flush() {
-                            sender.send_events(batch).await?;
+                            if let Err(err) = sender.send_events(batch).await {
+                                tracing::warn!(%err, "transient UDP input flush error; continuing");
+                            }
                         }
                         deadline = None;
                     }
@@ -342,12 +346,16 @@ pub fn spawn_coalesced_sender(
                     Some(ev) => {
                         coalescer.push(ev, &mut ready_batches);
                         for batch in ready_batches.drain(..) {
-                            sender.send_events(batch).await?;
+                            if let Err(err) = sender.send_events(batch).await {
+                                tracing::warn!(%err, "transient UDP input send error; continuing");
+                            }
                         }
                         if !coalescer.is_empty() {
                             if config.window.is_zero() {
                                 if let Some(batch) = coalescer.flush() {
-                                    sender.send_events(batch).await?;
+                                    if let Err(err) = sender.send_events(batch).await {
+                                        tracing::warn!(%err, "transient UDP immediate flush error; continuing");
+                                    }
                                 }
                             } else {
                                 deadline = Some(Instant::now() + config.window);
@@ -360,7 +368,7 @@ pub fn spawn_coalesced_sender(
         }
 
         if let Some(batch) = coalescer.flush() {
-            sender.send_events(batch).await?;
+            let _ = sender.send_events(batch).await;
         }
         Ok(coalescer.stats())
     })

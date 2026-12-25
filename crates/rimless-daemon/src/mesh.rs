@@ -129,6 +129,8 @@ struct ActivePeer {
     rx_auth_failures: Arc<AtomicU64>,
     last_rtt_us: Option<u64>,
     last_gesture_seq: u64,
+    #[cfg(target_os = "macos")]
+    _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -1286,6 +1288,8 @@ fn spawn_peer_io(
     let sas_code = session.noise.sas_code();
     let transport = session.transport;
     let interface_name = session.interface_name;
+    #[cfg(target_os = "macos")]
+    let awdl_udp_listener = session._awdl_udp_listener;
 
     let (tcp_tx, mut tcp_rx) = mpsc::channel::<ControlFrame>(256);
     let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
@@ -1354,21 +1358,29 @@ fn spawn_peer_io(
     let r_ctr = Arc::clone(&rx_replay_drops);
     let a_ctr = Arc::clone(&rx_auth_failures);
     let udp_reader_task = tokio::spawn(async move {
-        while let Ok((dgram, _)) = udp_receiver.recv_datagram().await {
-            let st = udp_receiver.stats();
-            d_ctr.store(st.datagrams_received, Ordering::Relaxed);
-            r_ctr.store(st.replay_drops, Ordering::Relaxed);
-            a_ctr.store(st.auth_failures, Ordering::Relaxed);
-            if udp_in_tx
-                .send(PeerInbound::UdpDatagram {
-                    host_id: hid_udp.clone(),
-                    conn_gen,
-                    dgram,
-                })
-                .await
-                .is_err()
-            {
-                break;
+        loop {
+            match udp_receiver.recv_datagram().await {
+                Ok((dgram, _)) => {
+                    let st = udp_receiver.stats();
+                    d_ctr.store(st.datagrams_received, Ordering::Relaxed);
+                    r_ctr.store(st.replay_drops, Ordering::Relaxed);
+                    a_ctr.store(st.auth_failures, Ordering::Relaxed);
+                    if udp_in_tx
+                        .send(PeerInbound::UdpDatagram {
+                            host_id: hid_udp.clone(),
+                            conn_gen,
+                            dgram,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[Mesh] UDP receiver for '{hid_udp}' stopped: {err}");
+                    break;
+                }
             }
         }
     });
@@ -1423,6 +1435,8 @@ fn spawn_peer_io(
         rx_auth_failures,
         last_rtt_us: None,
         last_gesture_seq: 0,
+        #[cfg(target_os = "macos")]
+        _awdl_udp_listener: awdl_udp_listener,
         tasks: vec![
             writer_task,
             tcp_reader_task,
