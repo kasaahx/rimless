@@ -268,6 +268,8 @@ pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
 pub fn wake_display() {
     #[cfg(target_os = "macos")]
     macos::cursor::wake_display();
+    #[cfg(target_os = "windows")]
+    windows::cursor::wake_display();
 }
 
 /// Hides the stationary cursor on an inactive host without disassociating local mouse input.

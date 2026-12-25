@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::c_char;
 use std::time::{Duration, Instant};
 
 use core_graphics::event::{
@@ -143,12 +144,64 @@ impl TwoFingerSwipeTracker {
     }
 }
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> *const std::ffi::c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *const std::ffi::c_void) -> u32;
+    fn IOServiceOpen(service: u32, owning_task: u32, r#type: u32, connect: *mut u32) -> i32;
+    fn IOServiceClose(connect: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
+    fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+}
+
+extern "C" {
+    fn mach_task_self() -> u32;
+}
+
+/// Toggles the real macOS HID CapsLock lock state (including the hardware keyboard LED)
+/// via IOKit `IOHIDSetModifierLockState(kIOHIDCapsLockState)`.
+fn toggle_macos_caps_lock() -> bool {
+    const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+    const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return false;
+        }
+        let mut conn: u32 = 0;
+        let ok = if IOServiceOpen(
+            service,
+            mach_task_self(),
+            K_IOHID_PARAM_CONNECT_TYPE,
+            &mut conn,
+        ) == 0
+            && conn != 0
+        {
+            let mut state = false;
+            let got = IOHIDGetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, &mut state) == 0;
+            let set = got && IOHIDSetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, !state) == 0;
+            let _ = IOServiceClose(conn);
+            set
+        } else {
+            false
+        };
+        let _ = IOObjectRelease(service);
+        ok
+    }
+}
+
 pub struct MacInjector {
     source: CGEventSource,
     cursor_x: f64,
     cursor_y: f64,
     held_buttons: BTreeSet<MouseButton>,
     held_modifiers: BTreeSet<KeyCode>,
+    held_keys: BTreeSet<PhysicalKey>,
     display_bounds: Vec<LogicalRect>,
     clicks: ClickTracker,
     two_finger_swipe: TwoFingerSwipeTracker,
@@ -166,6 +219,7 @@ impl MacInjector {
             cursor_y,
             held_buttons: BTreeSet::new(),
             held_modifiers: BTreeSet::new(),
+            held_keys: BTreeSet::new(),
             display_bounds: Vec::new(),
             clicks: ClickTracker::default(),
             two_finger_swipe: TwoFingerSwipeTracker::default(),
@@ -185,9 +239,38 @@ impl MacInjector {
         (self.cursor_x.round() as i32, self.cursor_y.round() as i32)
     }
 
+    /// Actively releases every held mouse button, key, and modifier on macOS WindowServer so
+    /// disconnects, emergency escapes, or host handoffs never leave stuck keys or modifiers.
     pub fn reset_modifiers(&mut self) {
-        self.held_modifiers.clear();
-        self.held_buttons.clear();
+        let buttons: Vec<MouseButton> =
+            std::mem::take(&mut self.held_buttons).into_iter().collect();
+        for button in buttons {
+            let _ = self.inject(InputEvent::MouseButton {
+                button,
+                state: KeyState::Released,
+            });
+        }
+        let keys: Vec<PhysicalKey> = std::mem::take(&mut self.held_keys).into_iter().collect();
+        for key in keys {
+            if let Some(scancode) = physical_key_to_scancode(key) {
+                if let Ok(cg) = CGEvent::new_keyboard_event(self.source.clone(), scancode, false) {
+                    cg.set_flags(CGEventFlags::CGEventFlagNull);
+                    Self::tag_and_post(cg);
+                }
+            }
+        }
+        let mods: Vec<KeyCode> = std::mem::take(&mut self.held_modifiers)
+            .into_iter()
+            .collect();
+        for code in mods {
+            if let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(code)) {
+                if let Ok(cg) = CGEvent::new_keyboard_event(self.source.clone(), scancode, false) {
+                    cg.set_type(CGEventType::FlagsChanged);
+                    cg.set_flags(CGEventFlags::CGEventFlagNull);
+                    Self::tag_and_post(cg);
+                }
+            }
+        }
         self.clicks.reset();
         self.two_finger_swipe.reset();
     }
@@ -382,6 +465,14 @@ impl MacInjector {
                 self.inject_semantic_gesture(gesture)?;
             }
             InputEvent::Key { key, state } => {
+                // Toggle macOS HID CapsLock natively on press so Windows CapsLock taps flip
+                // macOS CapsLock (and the hardware LED) reliably rather than acting momentary.
+                if key == PhysicalKey::Code(KeyCode::CapsLock) {
+                    if state.is_pressed() {
+                        let _ = toggle_macos_caps_lock();
+                    }
+                    return Ok(());
+                }
                 let Some(scancode) = physical_key_to_scancode(key) else {
                     return Ok(());
                 };
@@ -395,6 +486,16 @@ impl MacInjector {
                             KeyState::Released => {
                                 self.held_modifiers.remove(&code);
                             }
+                        }
+                    }
+                }
+                if !is_mod {
+                    match state {
+                        KeyState::Pressed => {
+                            self.held_keys.insert(key);
+                        }
+                        KeyState::Released => {
+                            self.held_keys.remove(&key);
                         }
                     }
                 }

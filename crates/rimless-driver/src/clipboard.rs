@@ -17,18 +17,53 @@ impl ClipboardDriver {
     /// Reads the current plain-text clipboard contents, returning `Ok(None)` when the
     /// clipboard is empty or holds non-text data (such as an image or file list).
     pub fn get_text(&mut self) -> Result<Option<String>> {
-        match self.inner.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(ArboardError::ContentNotAvailable) => Ok(None),
-            Err(err) => Err(DriverError::Platform(format!("clipboard read: {err}"))),
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match self.inner.get_text() {
+                Ok(text) => return Ok(Some(text)),
+                Err(ArboardError::ContentNotAvailable) => return Ok(None),
+                Err(ArboardError::ClipboardOccupied) if attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            }
         }
+        Err(DriverError::Platform(format!(
+            "clipboard read: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "clipboard occupied".into())
+        )))
     }
 
-    /// Writes plain UTF-8 text to the OS clipboard.
+    /// Writes plain UTF-8 text to the OS clipboard with brief lock-contention retries.
     pub fn set_text(&mut self, text: &str) -> Result<()> {
-        self.inner
-            .set_text(text.to_owned())
-            .map_err(|err| DriverError::Platform(format!("clipboard write: {err}")))
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match self.inner.set_text(text.to_owned()) {
+                Ok(()) => return Ok(()),
+                Err(ArboardError::ClipboardOccupied) if attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            }
+        }
+        Err(DriverError::Platform(format!(
+            "clipboard write: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "clipboard occupied".into())
+        )))
     }
 }
 

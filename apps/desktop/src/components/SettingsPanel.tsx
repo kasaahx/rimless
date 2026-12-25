@@ -21,6 +21,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onEdgePushChange,
   onGestureModeChange,
 }) => {
+  const inputMonOk = snapshot.input_monitoring_trusted ?? true;
+  const captureOk = snapshot.capture_active ?? true;
+  const permissionOk = snapshot.accessibility_trusted && inputMonOk && captureOk;
+
   return (
     <div className="flex flex-col gap-3.5 rounded-2xl border border-slate-800/90 bg-[#0c0f17] p-4 shadow-xl">
       <div className="flex items-center gap-2">
@@ -30,16 +34,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </h2>
       </div>
 
-      {/* OS Accessibility Permission Status */}
+      {/* OS Accessibility & Input Monitoring Permission Status */}
       <div
         className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs ${
-          snapshot.accessibility_trusted
+          permissionOk
             ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-300"
             : "border-amber-500/40 bg-amber-500/10 text-amber-200"
         }`}
       >
         <div className="flex items-center gap-2">
-          {snapshot.accessibility_trusted ? (
+          {permissionOk ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           ) : (
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -47,7 +51,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <span>Input Capture Permission</span>
         </div>
         <span className="font-mono font-semibold">
-          {snapshot.accessibility_trusted ? "GRANTED" : "MISSING"}
+          {permissionOk
+            ? "ACTIVE"
+            : !snapshot.accessibility_trusted
+              ? "NO ACCESSIBILITY"
+              : !inputMonOk
+                ? "NO INPUT MONITOR"
+                : "CAPTURE INACTIVE"}
         </span>
       </div>
 

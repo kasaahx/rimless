@@ -65,12 +65,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     };
 
     // Reconstruct 0xe000 prefix for extended keys (arrows, Win, right Ctrl/Alt, Delete, etc.).
-    let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
-    let full_scancode = if extended {
-        0xe000 | (kb.scanCode & 0x00ff)
-    } else {
-        kb.scanCode & 0x00ff
-    };
+    // Windows sets `LLKHF_EXTENDED` on Right Shift (`0x36`), even though Right Shift is NOT an
+    // extended scancode (same quirk handled in Deskflow `MSWindowsHook.cpp`).
+    let base_sc = kb.scanCode & 0x00ff;
+    let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0 && base_sc != 0x36;
+    let full_scancode = if extended { 0xe000 | base_sc } else { base_sc };
 
     let key_state = match wparam.0 as u32 {
         WM_KEYDOWN | WM_SYSKEYDOWN => Some(KeyState::Pressed),

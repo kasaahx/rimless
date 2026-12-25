@@ -40,10 +40,12 @@ fn warn_uipi_if_needed(kind: &str) {
 }
 
 pub struct WinInjector {
-    cursor_x: i32,
-    cursor_y: i32,
-    rem_x: f32,
-    rem_y: f32,
+    cursor_x: f64,
+    cursor_y: f64,
+    last_sent_x: i32,
+    last_sent_y: i32,
+    uipi_stall_count: u8,
+    uipi_fallback_remaining: u8,
     display_bounds: Vec<LogicalRect>,
     held_keys: HashSet<PhysicalKey>,
 }
@@ -58,10 +60,12 @@ impl WinInjector {
             let _ = GetCursorPos(&mut pt);
         }
         Ok(Self {
-            cursor_x: pt.x,
-            cursor_y: pt.y,
-            rem_x: 0.0,
-            rem_y: 0.0,
+            cursor_x: pt.x as f64,
+            cursor_y: pt.y as f64,
+            last_sent_x: pt.x,
+            last_sent_y: pt.y,
+            uipi_stall_count: 0,
+            uipi_fallback_remaining: 0,
             display_bounds: Vec::new(),
             held_keys: HashSet::new(),
         })
@@ -73,19 +77,70 @@ impl WinInjector {
 
     pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
         let (cx, cy) = self.clamp_to_displays(x, y);
-        self.cursor_x = cx;
-        self.cursor_y = cy;
-        self.rem_x = 0.0;
-        self.rem_y = 0.0;
+        self.cursor_x = cx as f64;
+        self.cursor_y = cy as f64;
+        self.last_sent_x = cx;
+        self.last_sent_y = cy;
+        self.uipi_stall_count = 0;
+        self.uipi_fallback_remaining = 0;
     }
 
     pub fn cursor_pos(&self) -> (i32, i32) {
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-            (pt.x, pt.y)
-        } else {
-            (self.cursor_x, self.cursor_y)
+        (self.cursor_x.round() as i32, self.cursor_y.round() as i32)
+    }
+
+    fn clamp_to_displays_f64(&self, x: f64, y: f64) -> (f64, f64) {
+        if self.display_bounds.is_empty() {
+            return (x, y);
         }
+        for rect in &self.display_bounds {
+            let x_min = rect.x as f64;
+            let y_min = rect.y as f64;
+            let x_max = (rect.x + (rect.width as i32) - 1) as f64;
+            let y_max = (rect.y + (rect.height as i32) - 1) as f64;
+            if x >= x_min && x <= x_max && y >= y_min && y <= y_max {
+                return (x, y);
+            }
+        }
+        let mut best = (x, y);
+        let mut best_dist = f64::INFINITY;
+        for rect in &self.display_bounds {
+            let x_min = rect.x as f64;
+            let y_min = rect.y as f64;
+            let x_max = (rect.x + (rect.width as i32) - 1) as f64;
+            let y_max = (rect.y + (rect.height as i32) - 1) as f64;
+            let cx = x.clamp(x_min, x_max);
+            let cy = y.clamp(y_min, y_max);
+            let dist = (cx - x).powi(2) + (cy - y).powi(2);
+            if dist < best_dist {
+                best_dist = dist;
+                best = (cx, cy);
+            }
+        }
+        best
+    }
+
+    fn send_absolute_cursor(&mut self, ix: i32, iy: i32) -> Result<()> {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        // Pixel-center mapping into Win32 [0..65535] virtual desktop space so every logical pixel
+        // across 4K and multi-monitor desktops lands with 0px rounding error and zero acceleration.
+        let norm_x = ((((ix - vx) as f64 + 0.5) * 65536.0) / (vw as f64))
+            .floor()
+            .clamp(0.0, 65535.0) as i32;
+        let norm_y = ((((iy - vy) as f64 + 0.5) * 65536.0) / (vh as f64))
+            .floor()
+            .clamp(0.0, 65535.0) as i32;
+        self.last_sent_x = ix;
+        self.last_sent_y = iy;
+        Self::send_mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            0,
+            norm_x,
+            norm_y,
+        )
     }
 
     fn clamp_to_displays(&self, x: i32, y: i32) -> (i32, i32) {
@@ -289,40 +344,53 @@ impl WinInjector {
     pub fn inject(&mut self, event: InputEvent) -> Result<()> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
-                // Preserve sub-pixel fractional remainder across high-DPI / normalized deltas.
-                self.rem_x += dx;
-                self.rem_y += dy;
-                let step_x = self.rem_x.trunc() as i32;
-                let step_y = self.rem_y.trunc() as i32;
-                self.rem_x -= step_x as f32;
-                self.rem_y -= step_y as f32;
-                if step_x != 0 || step_y != 0 {
-                    Self::send_mouse(MOUSEEVENTF_MOVE, 0, step_x, step_y)?;
-                    let (cx, cy) =
-                        self.clamp_to_displays(self.cursor_x + step_x, self.cursor_y + step_y);
-                    self.cursor_x = cx;
-                    self.cursor_y = cy;
+                // Track cursor position monotonically (matching `MacInjector`), and detect when
+                // Windows UIPI silently drops `SendInput` over an elevated/lock window so we fall
+                // back smoothly to `SetCursorPos` without ever snapping backward or trapping focus.
+                let mut cur = POINT::default();
+                if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                    let diverges = (cur.x - self.last_sent_x).abs() > 2
+                        || (cur.y - self.last_sent_y).abs() > 2;
+                    if diverges {
+                        self.uipi_stall_count = self.uipi_stall_count.saturating_add(1);
+                    } else {
+                        self.uipi_stall_count = 0;
+                    }
+                }
+                let (nx, ny) = self
+                    .clamp_to_displays_f64(self.cursor_x + dx as f64, self.cursor_y + dy as f64);
+                self.cursor_x = nx;
+                self.cursor_y = ny;
+                let ix = nx.round() as i32;
+                let iy = ny.round() as i32;
+                if ix != self.last_sent_x || iy != self.last_sent_y {
+                    // Use absolute virtual-desktop positioning (matching Deskflow desktop mode) to
+                    // bypass Windows Pointer Ballistics / mouse acceleration for crisp 1:1 parity.
+                    let res = self.send_absolute_cursor(ix, iy);
+                    if res.is_err()
+                        || self.uipi_stall_count >= 2
+                        || self.uipi_fallback_remaining > 0
+                    {
+                        if self.uipi_stall_count >= 2 {
+                            self.uipi_fallback_remaining = 32;
+                            self.uipi_stall_count = 0;
+                        } else if self.uipi_fallback_remaining > 0 {
+                            self.uipi_fallback_remaining -= 1;
+                        }
+                        // `SetCursorPos` never triggers `WH_MOUSE_LL` and still moves the cursor
+                        // across elevated/UIPI-protected windows so control is never trapped.
+                        unsafe {
+                            let _ = SetCursorPos(ix, iy);
+                        }
+                    }
+                    res?;
                 }
             }
             InputEvent::MouseMoveAbs { x, y } => {
                 let (cx, cy) = self.clamp_to_displays(x, y);
-                self.cursor_x = cx;
-                self.cursor_y = cy;
-                self.rem_x = 0.0;
-                self.rem_y = 0.0;
-
-                let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-                let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-                let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-                let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-                let norm_x = (((cx - vx) as f64 / (vw - 1).max(1) as f64) * 65535.0).round() as i32;
-                let norm_y = (((cy - vy) as f64 / (vh - 1).max(1) as f64) * 65535.0).round() as i32;
-                Self::send_mouse(
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    0,
-                    norm_x,
-                    norm_y,
-                )?;
+                self.cursor_x = cx as f64;
+                self.cursor_y = cy as f64;
+                self.send_absolute_cursor(cx, cy)?;
             }
             InputEvent::MouseButton { button, state } => {
                 let (flags, data) = match (button, state) {

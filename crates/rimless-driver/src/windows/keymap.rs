@@ -63,7 +63,7 @@ pub fn scancode_to_physical_key(scancode: u32) -> PhysicalKey {
         0xe05b => KeyCode::SuperLeft,
         0xe05c => KeyCode::SuperRight,
         0x002a => KeyCode::ShiftLeft,
-        0x0036 => KeyCode::ShiftRight,
+        0x0036 | 0xe036 => KeyCode::ShiftRight,
         0x0039 => KeyCode::Space,
         0x000f => KeyCode::Tab,
         0x0079 => KeyCode::Convert,
@@ -335,10 +335,14 @@ mod tests {
     #[test]
     fn windows_extended_scancodes_roundtrip() {
         for sc in [
-            0x001e, 0xe048, 0xe04b, 0xe04d, 0xe050, 0xe05b, 0xe01d, 0xe038,
+            0x001e, 0x0036, 0xe048, 0xe04b, 0xe04d, 0xe050, 0xe05b, 0xe01d, 0xe038,
         ] {
             let pk = scancode_to_physical_key(sc);
             assert_eq!(physical_key_to_scancode(pk), Some(sc));
         }
+        assert_eq!(
+            scancode_to_physical_key(0xe036),
+            PhysicalKey::Code(KeyCode::ShiftRight)
+        );
     }
 }

@@ -234,7 +234,11 @@ export const App: React.FC = () => {
     }
   };
 
-  const needsAttention = inTauri && (!daemonOnline || !snapshot.accessibility_trusted);
+  const inputCaptureReady =
+    snapshot.accessibility_trusted &&
+    (snapshot.input_monitoring_trusted ?? true) &&
+    (snapshot.capture_active ?? true);
+  const needsAttention = inTauri && (!daemonOnline || !inputCaptureReady);
   const setupVisible = showSetup || (needsAttention && !dismissedSetup);
 
   const handleStopDaemon = async () => {
@@ -336,7 +340,7 @@ export const App: React.FC = () => {
       {setupVisible && (
         <OnboardingBanner
           daemonOnline={daemonOnline}
-          accessibilityTrusted={snapshot.accessibility_trusted}
+          accessibilityTrusted={inputCaptureReady}
           inTauri={inTauri}
           onStartDaemon={handleStartDaemon}
           onRequestAccessibility={handleRequestAccessibility}

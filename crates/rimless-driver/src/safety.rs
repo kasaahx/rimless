@@ -191,9 +191,12 @@ impl CaptureSafety {
     }
 }
 
-/// Installs an idempotent global panic hook that restores local OS cursor association and
-/// visibility if any thread panics while remote control is active.
+/// Installs an idempotent global panic hook (and Windows console close handler) that restores
+/// local OS cursor association and visibility if any thread panics or the console closes.
 pub fn install_cursor_panic_hook() {
+    #[cfg(target_os = "windows")]
+    crate::windows::cursor::install_console_ctrl_handler();
+
     PANIC_HOOK_ONCE.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {

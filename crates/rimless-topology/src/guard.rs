@@ -75,8 +75,8 @@ pub struct ShakeConfig {
 impl Default for ShakeConfig {
     fn default() -> Self {
         Self {
-            min_leg_px: 45.0,
-            required_reversals: 4,
+            min_leg_px: 80.0,
+            required_reversals: 5,
             window_ms: 450,
         }
     }
@@ -189,11 +189,12 @@ mod tests {
     #[test]
     fn shake_detector_triggers_on_rapid_reversals_only() {
         let mut detector = ShakeDetector::new(ShakeConfig::default());
-        assert!(!detector.feed(60.0, 0));
-        assert!(!detector.feed(-60.0, 60));
-        assert!(!detector.feed(60.0, 120));
-        assert!(!detector.feed(-60.0, 180));
-        assert!(detector.feed(60.0, 240));
+        assert!(!detector.feed(90.0, 0));
+        assert!(!detector.feed(-90.0, 60));
+        assert!(!detector.feed(90.0, 120));
+        assert!(!detector.feed(-90.0, 180));
+        assert!(!detector.feed(90.0, 240));
+        assert!(detector.feed(-90.0, 300));
     }
 
     #[test]

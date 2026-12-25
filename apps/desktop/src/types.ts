@@ -90,6 +90,8 @@ export interface DaemonStatusSnapshot {
   os: OsKind;
   fingerprint: string;
   accessibility_trusted: boolean;
+  input_monitoring_trusted?: boolean;
+  capture_active?: boolean;
   connected: boolean;
   remote_peer?: RemotePeerSummary | null;
   peers: RemotePeerSummary[];

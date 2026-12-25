@@ -72,7 +72,8 @@ pub fn clipboard_change_count() -> Option<i64> {
     }
 }
 
-/// Reads compressed PNG bytes (`public.png`) from the macOS general pasteboard when present.
+/// Reads compressed PNG bytes (`public.png`, with automatic `public.tiff` -> PNG conversion
+/// for apps like Preview/Safari/Finder) from the macOS general pasteboard when present.
 pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
     unsafe {
         let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
@@ -81,7 +82,31 @@ pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
         let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
         let pb = send_0_ptr(pb_cls, c"generalPasteboard");
         let png_type = nsstring_from_cstr(c"public.png");
-        let ns_data = send_1_ptr(pb, c"dataForType:", png_type);
+        let mut ns_data = send_1_ptr(pb, c"dataForType:", png_type);
+
+        // Fallback: convert `public.tiff` pasteboard images to PNG via `NSBitmapImageRep`.
+        if ns_data.is_null() {
+            let tiff_type = nsstring_from_cstr(c"public.tiff");
+            let tiff_data = send_1_ptr(pb, c"dataForType:", tiff_type);
+            if !tiff_data.is_null() {
+                let rep_cls = objc_getClass(c"NSBitmapImageRep".as_ptr());
+                let rep = send_1_ptr(rep_cls, c"imageRepWithData:", tiff_data);
+                if !rep.is_null() {
+                    let dict_cls = objc_getClass(c"NSDictionary".as_ptr());
+                    let empty_dict = send_0_ptr(dict_cls, c"dictionary");
+                    let sel_repr =
+                        sel_registerName(c"representationUsingType:properties:".as_ptr());
+                    let make_repr: unsafe extern "C" fn(
+                        *const c_void,
+                        *const c_void,
+                        usize,
+                        *const c_void,
+                    ) -> *const c_void = std::mem::transmute(objc_msgSend as *const ());
+                    // `NSBitmapImageFileTypePNG = 4`
+                    ns_data = make_repr(rep, sel_repr, 4, empty_dict);
+                }
+            }
+        }
 
         let result = if !ns_data.is_null() {
             let len = send_0_usize(ns_data, c"length");
