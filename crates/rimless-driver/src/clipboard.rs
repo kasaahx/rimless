@@ -18,17 +18,17 @@ impl ClipboardDriver {
     /// clipboard is empty or holds non-text data (such as an image or file list).
     pub fn get_text(&mut self) -> Result<Option<String>> {
         let mut last_err = None;
-        for attempt in 0..5 {
+        for attempt in 0..10 {
             match self.inner.get_text() {
                 Ok(text) => return Ok(Some(text)),
                 Err(ArboardError::ContentNotAvailable) => return Ok(None),
-                Err(ArboardError::ClipboardOccupied) if attempt < 4 => {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                Err(ArboardError::ClipboardOccupied) if attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 Err(err) => {
                     last_err = Some(err);
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 }
             }
@@ -44,16 +44,16 @@ impl ClipboardDriver {
     /// Writes plain UTF-8 text to the OS clipboard with brief lock-contention retries.
     pub fn set_text(&mut self, text: &str) -> Result<()> {
         let mut last_err = None;
-        for attempt in 0..5 {
+        for attempt in 0..10 {
             match self.inner.set_text(text.to_owned()) {
                 Ok(()) => return Ok(()),
-                Err(ArboardError::ClipboardOccupied) if attempt < 4 => {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                Err(ArboardError::ClipboardOccupied) if attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 Err(err) => {
                     last_err = Some(err);
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 }
             }

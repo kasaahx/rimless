@@ -101,6 +101,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_digest = Some(digest);
+        self.last_image_digest = None;
         self.sent_count += 1;
         Some(ControlFrame::ClipboardText(text.to_owned()))
     }
@@ -117,6 +118,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_digest = Some(digest);
+        self.last_image_digest = None;
         self.received_count += 1;
         Some(text.to_owned())
     }
@@ -133,6 +135,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_image_digest = Some(digest);
+        self.last_digest = None;
         self.sent_count += 1;
 
         let transfer_id = self.next_transfer_id;
@@ -216,6 +219,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_image_digest = Some(digest);
+        self.last_digest = None;
         self.received_count += 1;
         Some(png)
     }
@@ -287,5 +291,13 @@ mod tests {
 
         // Re-observing applied PNG locally on host_b must NOT echo back to host_a.
         assert!(host_b.on_local_image_png(&applied).is_none());
+
+        // Switching to text and then re-copying the same image must sync again (no stale digest).
+        let txt_frame = host_a.on_local_change("between images").unwrap();
+        assert_eq!(
+            txt_frame,
+            ControlFrame::ClipboardText("between images".into())
+        );
+        assert!(host_a.on_local_image_png(&fake_png).is_some());
     }
 }

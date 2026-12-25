@@ -171,10 +171,14 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
-/// Local IPC server handle. Automatically removes Unix socket file and aborts listener on Drop.
+/// Local IPC server handle. Automatically removes Unix socket file (only if it still points
+/// to this server's own inode, preventing a dying daemon from unlinking a restarted daemon's
+/// socket) and aborts the listener on Drop.
 pub struct IpcServer {
     #[allow(dead_code)]
     socket_path: PathBuf,
+    #[cfg(unix)]
+    socket_inode: Option<(u64, u64)>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -182,7 +186,17 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.task.abort();
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.socket_path);
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_inode = self.socket_inode.is_none_or(|(dev, ino)| {
+                std::fs::symlink_metadata(&self.socket_path)
+                    .map(|m| m.dev() == dev && m.ino() == ino)
+                    .unwrap_or(false)
+            });
+            if same_inode {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
     }
 }
 
@@ -233,10 +247,13 @@ impl IpcServer {
         }
 
         let listener = UnixListener::bind(&socket_path)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
+        let socket_inode = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        }
+            std::fs::symlink_metadata(&socket_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        };
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -260,7 +277,11 @@ impl IpcServer {
             }
         });
 
-        Ok(Self { socket_path, task })
+        Ok(Self {
+            socket_path,
+            socket_inode,
+            task,
+        })
     }
 }
 

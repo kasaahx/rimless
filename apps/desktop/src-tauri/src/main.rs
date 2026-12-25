@@ -4,6 +4,23 @@ mod ipc;
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn daemon_command(bin: &PathBuf) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -114,7 +131,17 @@ async fn reset_layout() -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 async fn stop_daemon() -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::Shutdown).await
+    let reply = call_daemon(IpcRequest::Shutdown).await?;
+    // Wait briefly until the daemon finishes tearing down its IPC endpoint and TCP port so an
+    // immediate restart (e.g. changing pairing code) never races on the socket or port 24820.
+    let path = default_ipc_path();
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if send_ipc_request(&path, &IpcRequest::Status).await.is_err() {
+            break;
+        }
+    }
+    Ok(reply)
 }
 
 /// Spawns `rimless start` in the background using either the explicitly provided pair code
@@ -122,7 +149,7 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = daemon_command(&bin);
     cmd.args(["start", "--gesture-mode", "multitouch"]);
     if let Some(code) = pair_code
         .as_deref()
@@ -141,7 +168,7 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
 #[tauri::command]
 async fn request_accessibility() -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let out = Command::new(&bin)
+    let out = daemon_command(&bin)
         .arg("prompt-accessibility")
         .output()
         .map_err(|err| format!("Failed to invoke '{}' ({err})", bin.display()))?;
@@ -184,7 +211,7 @@ async fn open_input_monitoring_settings() -> Result<String, String> {
 #[tauri::command]
 async fn install_autostart(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = daemon_command(&bin);
     cmd.args(["install-service", "--role", "start", "--apply"]);
     if let Some(code) = pair_code
         .as_deref()
@@ -212,7 +239,7 @@ async fn install_autostart(pair_code: Option<String>) -> Result<String, String> 
 #[tauri::command]
 async fn uninstall_autostart() -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let out = Command::new(&bin)
+    let out = daemon_command(&bin)
         .arg("uninstall-service")
         .output()
         .map_err(|err| format!("Failed to run uninstall-service ({err})"))?;
@@ -266,7 +293,7 @@ fn ensure_daemon_running() {
             return;
         }
         let bin = resolve_daemon_binary();
-        let _ = Command::new(bin)
+        let _ = daemon_command(&bin)
             .args(["start", "--gesture-mode", "multitouch"])
             .spawn();
     });
@@ -381,7 +408,7 @@ fn main() {
                     }
                     "start_daemon" => {
                         let bin = resolve_daemon_binary();
-                        let _ = Command::new(bin)
+                        let _ = daemon_command(&bin)
                             .args(["start", "--gesture-mode", "multitouch"])
                             .spawn();
                     }
