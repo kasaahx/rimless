@@ -943,6 +943,7 @@ pub async fn run_peer_hub(
     let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
     let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut file_transfers = FileTransferManager::new(downloads_dir());
+    let (transfer_status_tx, mut transfer_status_rx) = mpsc::channel::<FileTransferSummary>(64);
     let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
     let hb_notify = Arc::new(Notify::new());
@@ -1867,7 +1868,7 @@ pub async fn run_peer_hub(
                                         peer_host_id: peer_id.clone(),
                                         file_name: file_name.clone(),
                                         direction: "send".into(),
-                                        transferred_bytes: total_bytes,
+                                        transferred_bytes: 0,
                                         total_bytes,
                                         status: "sending".into(),
                                         saved_path: Some(path.clone()),
@@ -1879,8 +1880,10 @@ pub async fn run_peer_hub(
                                     );
                                     drop(FileTransferManager::spawn_send_file(
                                         transfer_id,
+                                        peer_id.clone(),
                                         file_path,
                                         tcp_tx,
+                                        transfer_status_tx.clone(),
                                     ));
                                     let snap =
                                         make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -2064,19 +2067,26 @@ pub async fn run_peer_hub(
                                     peer_host_id: peer_id.clone(),
                                     file_name: file_name.clone(),
                                     direction: "send".into(),
-                                    transferred_bytes: total_bytes,
+                                    transferred_bytes: 0,
                                     total_bytes,
                                     status: "sending".into(),
                                     saved_path: Some(file_path.display().to_string()),
                                 });
                                 drop(FileTransferManager::spawn_send_file(
                                     transfer_id,
+                                    peer_id.clone(),
                                     file_path.clone(),
                                     peer.tcp_tx.clone(),
+                                    transfer_status_tx.clone(),
                                 ));
                             }
                         }
                     }
+                }
+            }
+            maybe_xfer_summary = transfer_status_rx.recv() => {
+                if let Some(summary) = maybe_xfer_summary {
+                    file_transfers.record_summary(summary);
                 }
             }
             maybe_fg = fg_broadcast_rx.recv(), if opts.enable_kvm => {

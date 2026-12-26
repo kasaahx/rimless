@@ -349,21 +349,53 @@ impl FileTransferManager {
     }
 
     /// Reads `path` and streams `FileTransferStart`, `FileTransferChunk*`, and `FileTransferComplete`
-    /// frames over `tcp_tx` asynchronously without blocking the main hub loop.
+    /// frames over `tcp_tx` asynchronously without blocking the main hub loop, reporting live
+    /// progress and completion/failure status back over `status_tx`.
     pub fn spawn_send_file(
         transfer_id: u64,
+        peer_host_id: String,
         path: PathBuf,
         tcp_tx: tokio::sync::mpsc::Sender<ControlFrame>,
+        status_tx: tokio::sync::mpsc::Sender<FileTransferSummary>,
     ) -> tokio::task::JoinHandle<std::result::Result<(String, u64), String>> {
         tokio::spawn(async move {
-            let path_clone = path.clone();
-            let (file_name, total_bytes, sha256) =
-                tokio::task::spawn_blocking(move || prepare_outgoing_file(&path_clone))
-                    .await
-                    .map_err(|e| format!("join error: {e}"))?
-                    .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+            let fallback_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(sanitize_file_name)
+                .unwrap_or_else(|| "rimless-file".into());
+            let saved_path = Some(path.display().to_string());
 
-            tcp_tx
+            let report_error =
+                |file_name: String, total_bytes: u64, transferred: u64, msg: &str| {
+                    let _ = status_tx.try_send(FileTransferSummary {
+                        transfer_id,
+                        peer_host_id: peer_host_id.clone(),
+                        file_name,
+                        direction: "send".into(),
+                        transferred_bytes: transferred,
+                        total_bytes,
+                        status: format!("failed: {msg}"),
+                        saved_path: saved_path.clone(),
+                    });
+                };
+
+            let path_clone = path.clone();
+            let prep = tokio::task::spawn_blocking(move || prepare_outgoing_file(&path_clone))
+                .await
+                .map_err(|e| format!("join error: {e}"))
+                .and_then(|res| {
+                    res.map_err(|e| format!("failed to read '{}': {e}", path.display()))
+                });
+            let (file_name, total_bytes, sha256) = match prep {
+                Ok(v) => v,
+                Err(err) => {
+                    report_error(fallback_name, 0, 0, &err);
+                    return Err(err);
+                }
+            };
+
+            if tcp_tx
                 .send(ControlFrame::FileTransferStart {
                     transfer_id,
                     file_name: file_name.clone(),
@@ -371,9 +403,18 @@ impl FileTransferManager {
                     sha256,
                 })
                 .await
-                .map_err(|_| "peer control channel closed".to_owned())?;
+                .is_err()
+            {
+                let err = "peer control channel closed".to_owned();
+                report_error(file_name, total_bytes, 0, &err);
+                return Err(err);
+            }
 
             let path_for_read = path.clone();
+            let progress_tx = status_tx.clone();
+            let progress_peer = peer_host_id.clone();
+            let progress_name = file_name.clone();
+            let progress_saved = saved_path.clone();
             let send_res =
                 tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
                     let mut file =
@@ -399,6 +440,16 @@ impl FileTransferManager {
                             return Err("peer control channel closed mid-transfer".into());
                         }
                         offset += n as u64;
+                        let _ = progress_tx.try_send(FileTransferSummary {
+                            transfer_id,
+                            peer_host_id: progress_peer.clone(),
+                            file_name: progress_name.clone(),
+                            direction: "send".into(),
+                            transferred_bytes: offset,
+                            total_bytes,
+                            status: "sending".into(),
+                            saved_path: progress_saved.clone(),
+                        });
                     }
                     tcp_tx
                         .blocking_send(ControlFrame::FileTransferComplete { transfer_id })
@@ -406,9 +457,29 @@ impl FileTransferManager {
                     Ok(())
                 })
                 .await
-                .map_err(|e| format!("join error: {e}"))?;
-            send_res?;
-            Ok((file_name, total_bytes))
+                .map_err(|e| format!("join error: {e}"));
+
+            match send_res {
+                Ok(Ok(())) => {
+                    let _ = status_tx
+                        .send(FileTransferSummary {
+                            transfer_id,
+                            peer_host_id,
+                            file_name: file_name.clone(),
+                            direction: "send".into(),
+                            transferred_bytes: total_bytes,
+                            total_bytes,
+                            status: "completed".into(),
+                            saved_path,
+                        })
+                        .await;
+                    Ok((file_name, total_bytes))
+                }
+                Ok(Err(err)) | Err(err) => {
+                    report_error(file_name, total_bytes, 0, &err);
+                    Err(err)
+                }
+            }
         })
     }
 }
