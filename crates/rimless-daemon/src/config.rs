@@ -404,6 +404,29 @@ impl DaemonConfig {
         Ok(StaticKeypair::from_raw(priv_bytes, pub_bytes))
     }
 
+    /// Returns `true` iff `peer_host_id` is already persisted in `trusted_peers` AND its saved
+    /// X25519 static public key matches `remote_static_key` exactly.
+    pub fn is_peer_trusted(&self, peer_host_id: &str, remote_static_key: &[u8; 32]) -> bool {
+        let Some(entry) = self.trusted_peers.get(peer_host_id) else {
+            return false;
+        };
+        entry.public_key_hex == encode_hex(remote_static_key)
+    }
+
+    /// Returns `true` when `peer_host_id` was previously trusted under a *different* static key
+    /// (key rotation or potential impersonation — surfaced as a warning in the approval prompt).
+    pub fn has_changed_key(&self, peer_host_id: &str, remote_static_key: &[u8; 32]) -> bool {
+        let Some(entry) = self.trusted_peers.get(peer_host_id) else {
+            return false;
+        };
+        entry.public_key_hex != encode_hex(remote_static_key)
+    }
+
+    /// Removes `peer_host_id` from `trusted_peers`, requiring fresh local approval on future links.
+    pub fn revoke_peer(&mut self, peer_host_id: &str) -> bool {
+        self.trusted_peers.remove(peer_host_id).is_some()
+    }
+
     /// Records or updates a successfully authenticated peer's static public key.
     pub fn remember_peer(
         &mut self,
@@ -624,5 +647,34 @@ mod tests {
             Some(TransportPreference::Bluetooth)
         );
         assert_eq!(TransportPreference::parse_str("unknown"), None);
+    }
+
+    #[test]
+    fn trust_verification_detects_unknown_changed_and_revoked_keys() {
+        let tmp =
+            std::env::temp_dir().join(format!("rimless-trust-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut cfg = DaemonConfig::load_or_create(&tmp, Some("HostA")).unwrap();
+
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+
+        assert!(!cfg.is_peer_trusted("peer-1", &key_a));
+        assert!(!cfg.has_changed_key("peer-1", &key_a));
+
+        cfg.remember_peer("peer-1", "PeerOne", &key_a, Edge::Right, SeamAlign::Center);
+        assert!(cfg.is_peer_trusted("peer-1", &key_a));
+        assert!(!cfg.has_changed_key("peer-1", &key_a));
+
+        // Different key for same host_id must NOT be trusted and MUST flag `has_changed_key`.
+        assert!(!cfg.is_peer_trusted("peer-1", &key_b));
+        assert!(cfg.has_changed_key("peer-1", &key_b));
+
+        // Revoking removes trust completely.
+        assert!(cfg.revoke_peer("peer-1"));
+        assert!(!cfg.is_peer_trusted("peer-1", &key_a));
+        assert!(!cfg.revoke_peer("peer-1"));
+
+        let _ = fs::remove_file(&tmp);
     }
 }

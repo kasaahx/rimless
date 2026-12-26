@@ -212,6 +212,10 @@ enum Commands {
         /// Disable OS text & image clipboard synchronization.
         #[arg(long)]
         no_clipboard: bool,
+        /// Automatically approve first-time peers with a matching pairing code without local confirmation
+        /// (useful for automated E2E tests or trusted headless setups).
+        #[arg(short = 'y', long = "yes", alias = "auto-approve")]
+        auto_approve: bool,
     },
     /// Print detected physical displays (EDID mm dimensions, logical bounds, DPI scale).
     Displays {
@@ -243,6 +247,21 @@ enum Commands {
     },
     /// Gracefully stop a running Rimless daemon via local IPC.
     Stop,
+    /// Approve pending pairing request(s) on a running daemon (omit `host_id` to approve all pending).
+    Approve {
+        /// Specific pending `host_id` to approve (omit to approve all pending requests).
+        host_id: Option<String>,
+    },
+    /// Reject and disconnect a pending pairing request on a running daemon.
+    Reject {
+        /// Pending `host_id` to reject.
+        host_id: String,
+    },
+    /// Revoke trust for a previously paired peer and disconnect it if active.
+    Revoke {
+        /// Trusted `host_id` to forget.
+        host_id: String,
+    },
     /// Emit a sanitized diagnostic report (displays, Accessibility permissions, awdl0, daemon IPC).
     Diagnose {
         /// Output machine-readable JSON.
@@ -513,6 +532,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             no_kvm,
             clipboard_poll_ms,
             no_clipboard,
+            auto_approve,
         } => {
             if let Err(err) = run_start(
                 &config_path,
@@ -534,6 +554,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                 !no_kvm,
                 !no_clipboard,
                 Duration::from_millis(clipboard_poll_ms),
+                auto_approve,
             )
             .await
             {
@@ -564,6 +585,15 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             run_ipc_simple(&socket_path, IpcRequest::SetCursorLock { locked }).await;
         }
         Commands::Stop => run_ipc_simple(&socket_path, IpcRequest::Shutdown).await,
+        Commands::Approve { host_id } => {
+            run_ipc_simple(&socket_path, IpcRequest::ApprovePeer { host_id }).await;
+        }
+        Commands::Reject { host_id } => {
+            run_ipc_simple(&socket_path, IpcRequest::RejectPeer { host_id }).await;
+        }
+        Commands::Revoke { host_id } => {
+            run_ipc_simple(&socket_path, IpcRequest::RevokePeer { host_id }).await;
+        }
         Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
@@ -1384,6 +1414,7 @@ async fn run_start(
     enable_kvm: bool,
     enable_clipboard: bool,
     clipboard_poll_interval: Duration,
+    auto_approve: bool,
 ) -> rimless_net::Result<()> {
     let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
     if let Some(code) = pair_code_override {
@@ -1474,6 +1505,7 @@ async fn run_start(
         gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
         safety: safety_cfg,
         auto_release_secs,
+        auto_approve,
         exit_on_last_disconnect: false,
     };
 
@@ -1526,6 +1558,7 @@ fn handle_idle_ipc(
                 connected: false,
                 remote_peer: None,
                 peers: Vec::new(),
+                pending_peers: Vec::new(),
                 active_target_host_id: None,
                 transport: None,
                 interface_name: None,
@@ -1605,6 +1638,27 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                         ""
                     },
                 );
+                if !snap.pending_peers.is_empty() {
+                    println!(
+                        "Pending pairing approvals ({}) — run `rimless approve <host_id>` or confirm in UI:",
+                        snap.pending_peers.len()
+                    );
+                    for p in &snap.pending_peers {
+                        let warn = if p.key_changed { " [KEY CHANGED!]" } else { "" };
+                        println!(
+                            "  ? '{}' [{}] ({:?}) | link={} ({}) | SAS={} | fp={} | waiting={}s{}",
+                            p.host_name,
+                            p.host_id,
+                            p.os,
+                            p.transport,
+                            p.remote_addr,
+                            p.sas_code,
+                            p.fingerprint,
+                            p.waiting_secs,
+                            warn,
+                        );
+                    }
+                }
                 if !snap.peers.is_empty() {
                     println!("Connected peers ({}):", snap.peers.len());
                     for peer in &snap.peers {

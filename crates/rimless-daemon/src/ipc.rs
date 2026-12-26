@@ -28,6 +28,21 @@ pub struct RemotePeerSummary {
     pub udp_auth_failures: u64,
 }
 
+/// Summary of a newly-authenticated peer awaiting explicit local user approval before it is
+/// allowed into the KVM mesh (prevents brute-forcing the 6-digit pairing code over LAN).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingPeerSummary {
+    pub host_id: String,
+    pub host_name: String,
+    pub os: OsKind,
+    pub sas_code: String,
+    pub fingerprint: String,
+    pub transport: String,
+    pub remote_addr: String,
+    pub key_changed: bool,
+    pub waiting_secs: u64,
+}
+
 /// Live snapshot of the running `rimless-daemon` returned by `IpcRequest::Status`.
 ///
 /// Designed as the stable contract consumed by CLI commands (`rimless status`),
@@ -49,6 +64,9 @@ pub struct DaemonStatusSnapshot {
     pub connected: bool,
     /// All currently connected peers in the P2P mesh (empty when idle).
     pub peers: Vec<RemotePeerSummary>,
+    /// Authenticated peers awaiting explicit local user approval before joining the mesh.
+    #[serde(default)]
+    pub pending_peers: Vec<PendingPeerSummary>,
     /// Convenience alias for the active/primary peer (kept for single-peer display).
     pub remote_peer: Option<RemotePeerSummary>,
     pub active_target_host_id: Option<String>,
@@ -134,6 +152,15 @@ pub enum IpcRequest {
     SetPairCode { pair_code: String },
     /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).
     ConnectPeer { addr: String },
+    /// Approve a pending pairing request (`host_id: None` approves all currently pending peers).
+    ApprovePeer {
+        #[serde(default)]
+        host_id: Option<String>,
+    },
+    /// Reject and disconnect a pending pairing request.
+    RejectPeer { host_id: String },
+    /// Revoke trust for a previously paired peer and disconnect it if active.
+    RevokePeer { host_id: String },
     /// Reset all display millimeter origins to clean default side-snapped positions and sync peers.
     ResetLayout,
     /// Gracefully shut down the running daemon.

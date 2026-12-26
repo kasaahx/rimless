@@ -17,7 +17,7 @@ export const DEFAULT_KEY_RULES: KeyRuleConfig = {
   physical_remaps: {},
   mac_to_windows_remaps: {},
   windows_to_mac_remaps: {},
-  swap_super_control_cross_os: true,
+  swap_super_control_cross_os: false,
   preserve_native_ctrl_apps: [
     "windowsterminal",
     "wt.exe",
@@ -194,6 +194,18 @@ export async function setPairCode(pairCode: string): Promise<CommandReply> {
 
 export async function connectPeer(addr: string): Promise<CommandReply> {
   return invoke<CommandReply>("connect_peer", { addr });
+}
+
+export async function approvePeer(hostId?: string | null): Promise<CommandReply> {
+  return invoke<CommandReply>("approve_peer", { hostId: hostId ?? null });
+}
+
+export async function rejectPeer(hostId: string): Promise<CommandReply> {
+  return invoke<CommandReply>("reject_peer", { hostId });
+}
+
+export async function revokePeer(hostId: string): Promise<CommandReply> {
+  return invoke<CommandReply>("revoke_peer", { hostId });
 }
 
 export async function startMeshDaemon(pairCode?: string): Promise<string> {

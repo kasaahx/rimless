@@ -28,12 +28,21 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
-use crate::ipc::{DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, RemotePeerSummary};
+use crate::ipc::{
+    DaemonStatusSnapshot, IpcCommand, IpcRequest, IpcResponse, PendingPeerSummary,
+    RemotePeerSummary,
+};
 use crate::kvm::{KvmAction, KvmEngine};
 
 /// Evict a half-open peer link (e.g. after display sleep / wake or AWDL radio reset) when zero
 /// TCP frames or UDP datagrams arrive for 8 seconds despite 1-second heartbeats.
 const PEER_IDLE_TIMEOUT_MS: u64 = 8_000;
+/// Maximum number of unapproved incoming peers held concurrently in the approval queue.
+const MAX_PENDING_PEERS: usize = 16;
+/// Automatically expire unanswered local pairing approval requests after 2 minutes.
+const PENDING_PEER_TTL: Duration = Duration::from_secs(120);
+/// Cooldown after explicitly rejecting a peer so it cannot immediately spam approval prompts.
+const REJECT_COOLDOWN: Duration = Duration::from_secs(30);
 /// Coalescing window (4 ms = 250 Hz) used in `tcp-fallback` mode to slash TCP framing overhead
 /// over `awdl0` while still exceeding 120 Hz ProMotion refresh rates (`flush_on_discrete = true`
 /// guarantees 0 ms delay on clicks and key presses).
@@ -152,7 +161,54 @@ pub struct HubOptions {
     pub gesture_mode: GestureMode,
     pub safety: SafetyConfig,
     pub auto_release_secs: u64,
+    /// When `false` (default), first-time peers whose Noise static public key is not yet in
+    /// `config.trusted_peers` are held in `pending_peers` until explicitly approved via UI or CLI.
+    /// Set to `true` via `-y` / `--auto-approve` for automated E2E tests or trusted headless labs.
+    pub auto_approve: bool,
     pub exit_on_last_disconnect: bool,
+}
+
+struct PendingPeer {
+    session: PeerSession,
+    initiated_locally: bool,
+    received_at: Instant,
+    key_changed: bool,
+}
+
+impl PendingPeer {
+    fn fingerprint_short(&self) -> String {
+        self.session
+            .noise
+            .remote_static_key()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn summary(&self) -> PendingPeerSummary {
+        PendingPeerSummary {
+            host_id: self.session.remote_info.host_id.clone(),
+            host_name: self.session.remote_info.host_name.clone(),
+            os: self.session.remote_info.os,
+            sas_code: self.session.noise.sas_code(),
+            fingerprint: self.fingerprint_short(),
+            transport: self.session.transport.to_string(),
+            remote_addr: self.session.peer_tcp_addr.to_string(),
+            key_changed: self.key_changed,
+            waiting_secs: self.received_at.elapsed().as_secs(),
+        }
+    }
+}
+
+/// Computes progressive backoff after repeated failed Noise/PSK handshakes to defeat online
+/// brute-force attempts against the 6-digit pairing code over LAN.
+fn accept_failure_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0..=3 => Duration::from_millis(250),
+        4..=6 => Duration::from_secs(1),
+        _ => Duration::from_secs(3),
+    }
 }
 
 enum PeerInbound {
@@ -287,9 +343,11 @@ pub async fn spawn_symmetric_mesh_workers(
                 let info = local_info.clone();
                 workers.push(tokio::spawn(async move {
                     let _keep_adv = advertiser;
+                    let mut consecutive_failures: u32 = 0;
                     loop {
                         match accept_peer(&listener, info.clone()).await {
                             Ok(sess) => {
+                                consecutive_failures = 0;
                                 if tx
                                     .send(IncomingSession {
                                         session: sess,
@@ -302,8 +360,18 @@ pub async fn spawn_symmetric_mesh_workers(
                                 }
                             }
                             Err(err) => {
-                                tracing::debug!(%err, "mesh IP accept failed");
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let delay = accept_failure_backoff(consecutive_failures);
+                                if consecutive_failures == 5 {
+                                    tracing::warn!(
+                                        failures = consecutive_failures,
+                                        %err,
+                                        "repeated failed pairing handshakes; engaging anti-brute-force backoff"
+                                    );
+                                } else {
+                                    tracing::debug!(%err, failures = consecutive_failures, "mesh IP accept failed");
+                                }
+                                tokio::time::sleep(delay).await;
                             }
                         }
                     }
@@ -868,6 +936,8 @@ pub async fn run_peer_hub(
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
+    let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
+    let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
     let hb_notify = Arc::new(Notify::new());
@@ -1159,114 +1229,80 @@ pub async fn run_peer_hub(
                     continue;
                 };
                 let remote_id = session.remote_info.host_id.clone();
-                if let Some(existing) = peers.get(&remote_id) {
-                    if !should_replace_existing_peer(
-                        &local_info.host_id,
-                        &remote_id,
-                        existing.initiated_locally,
-                        initiated_locally,
-                    ) {
-                        tracing::debug!(
-                            peer = %remote_id,
-                            sas = %session.noise.sas_code(),
-                            "dropping duplicate simultaneous-open session in favor of canonical connection"
-                        );
+
+                // Drop peers explicitly rejected within the cooldown window so they cannot spam prompts.
+                if let Some(&rejected_at) = rejected_cooldowns.get(&remote_id) {
+                    if rejected_at.elapsed() < REJECT_COOLDOWN {
+                        tracing::debug!(peer = %remote_id, "dropping session during post-reject cooldown");
                         continue;
                     }
-                    if let Some(mut old) = peers.remove(&remote_id) {
-                        old.abort_tasks();
+                    rejected_cooldowns.remove(&remote_id);
+                }
+
+                let already_trusted = opts.auto_approve
+                    || cfg.is_peer_trusted(&remote_id, session.noise.remote_static_key());
+                if !already_trusted {
+                    let key_changed =
+                        cfg.has_changed_key(&remote_id, session.noise.remote_static_key());
+                    // Cap the pending queue to prevent memory abuse on hostile LANs.
+                    if !pending_peers.contains_key(&remote_id)
+                        && pending_peers.len() >= MAX_PENDING_PEERS
+                    {
+                        if let Some(oldest_id) = pending_peers
+                            .iter()
+                            .min_by_key(|(_, p)| p.received_at)
+                            .map(|(id, _)| id.clone())
+                        {
+                            pending_peers.remove(&oldest_id);
+                            connected_ids.lock().await.remove(&oldest_id);
+                        }
                     }
+                    let pending = PendingPeer {
+                        session,
+                        initiated_locally,
+                        received_at: Instant::now(),
+                        key_changed,
+                    };
+                    let sum = pending.summary();
+                    let warn_tag = if sum.key_changed {
+                        " [KEY CHANGED WARNING!]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "[Security] Pending pairing approval{warn_tag}: '{}' [{}] ({:?}) via {} ({}) | SAS={} | fp={}",
+                        sum.host_name,
+                        sum.host_id,
+                        sum.os,
+                        sum.transport,
+                        sum.remote_addr,
+                        sum.sas_code,
+                        sum.fingerprint,
+                    );
+                    println!(
+                        "           Approve in the Rimless UI or run: rimless approve {}  (or: rimless reject {})",
+                        sum.host_id, sum.host_id
+                    );
+                    connected_ids.lock().await.insert(remote_id.clone());
+                    pending_peers.insert(remote_id, pending);
+                    continue;
                 }
 
-                // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
-                // so newly discovered 3rd/4th devices don't overlap on the 2D millimeter canvas.
-                let saved = cfg.trusted_peers.get(&remote_id).cloned();
-                let side = saved.as_ref().and_then(|p| p.side).unwrap_or_else(|| {
-                    let used: HashSet<Edge> = cfg
-                        .trusted_peers
-                        .iter()
-                        .filter(|(id, _)| *id != &remote_id && peers.contains_key(*id))
-                        .filter_map(|(_, p)| p.side)
-                        .collect();
-                    [opts.default_side, Edge::Right, Edge::Left, Edge::Bottom, Edge::Top]
-                        .into_iter()
-                        .find(|e| !used.contains(e))
-                        .unwrap_or(opts.default_side)
-                });
-                let align = saved.as_ref().map(|p| p.align).unwrap_or(opts.default_align);
-                let peer_dir = opts
-                    .direction_override
-                    .or_else(|| saved.as_ref().map(|p| p.direction))
-                    .unwrap_or(cfg.direction);
-                let overrides = cfg.display_origin_overrides(&remote_id);
-
-                cfg.remember_peer(
-                    &remote_id,
-                    &session.remote_info.host_name,
-                    session.noise.remote_static_key(),
-                    side,
-                    align,
-                );
-                if initiated_locally
-                    && session.transport == TransportKind::Ip
-                    && !session.peer_tcp_addr.ip().is_loopback()
-                {
-                    cfg.remember_peer_addr(&remote_id, session.peer_tcp_addr.to_string());
-                }
-                let _ = cfg.save(&opts.config_path);
-
-                let iface_label = session
-                    .interface_name
-                    .as_deref()
-                    .map(|i| format!(" ({i})"))
-                    .unwrap_or_default();
-                let input_mode = session.input_transport_label();
-                println!(
-                    "[Mesh] Peer joined: '{}' [{}] ({:?}) via {}{} | input={} | SAS={} | displays={}",
-                    session.remote_info.host_name,
-                    remote_id,
-                    session.remote_info.os,
-                    session.transport,
-                    iface_label,
-                    input_mode,
-                    session.noise.sas_code(),
-                    session.remote_info.displays.len(),
-                );
-
-                engine.add_peer(
-                    remote_id.clone(),
-                    session.remote_info.os,
-                    &session.remote_info.displays,
-                    peer_dir,
-                    side,
-                    align,
-                    &overrides,
-                );
-                connected_ids.lock().await.insert(remote_id.clone());
-
-                let watchdog_ms = match session.transport {
-                    TransportKind::Ip => opts
-                        .safety
-                        .heartbeat_timeout_ip_ms
-                        .max(opts.safety.active_heartbeat_ms.saturating_mul(4))
-                        .max(1_000),
-                    #[cfg(target_os = "macos")]
-                    TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
-                };
-
-                next_conn_gen = next_conn_gen.wrapping_add(1);
-                let active_peer = spawn_peer_io(
-                    next_conn_gen,
-                    initiated_locally,
+                admit_peer(
                     session,
-                    peer_dir,
-                    watchdog_ms,
-                    Arc::clone(&swallowing),
-                    Arc::clone(&hb_notify),
-                    &opts.safety,
-                    inbound_tx.clone(),
-                );
-                peers.insert(remote_id, active_peer);
+                    initiated_locally,
+                    &local_info,
+                    &opts,
+                    &mut cfg,
+                    &mut engine,
+                    &mut peers,
+                    &connected_ids,
+                    &mut next_conn_gen,
+                    &swallowing,
+                    &hb_notify,
+                    &inbound_tx,
+                )
+                .await;
             }
             maybe_ipc = ipc_rx.recv() => {
                 if let Some(cmd) = maybe_ipc {
@@ -1274,10 +1310,14 @@ pub async fn run_peer_hub(
                     let capture_active = _capture_handle.is_some();
                     let make_snapshot = |eng: &KvmEngine,
                                          peers_map: &HashMap<String, ActivePeer>,
+                                         pending_map: &HashMap<String, PendingPeer>,
                                          cfg_ref: &DaemonConfig| {
                         let mut peer_list: Vec<RemotePeerSummary> =
                             peers_map.values().map(ActivePeer::summary).collect();
                         peer_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+                        let mut pending_list: Vec<PendingPeerSummary> =
+                            pending_map.values().map(PendingPeer::summary).collect();
+                        pending_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
                         let primary_peer = eng
                             .active_target_host_id()
                             .and_then(|id| peer_list.iter().find(|p| p.host_id == id).cloned())
@@ -1303,6 +1343,7 @@ pub async fn run_peer_hub(
                             last_heartbeat_rtt_us: primary_peer.as_ref().and_then(|p| p.last_heartbeat_rtt_us),
                             remote_peer: primary_peer,
                             peers: peer_list,
+                            pending_peers: pending_list,
                             active_target_host_id: eng.active_target_host_id().map(str::to_owned),
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
@@ -1330,7 +1371,7 @@ pub async fn run_peer_hub(
 
                     match cmd.request {
                         IpcRequest::Status => {
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: None,
@@ -1352,7 +1393,7 @@ pub async fn run_peer_hub(
                                 &mut cap_async_rx,
                             )
                             .await;
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("control_state={}", engine.state_label())),
@@ -1370,7 +1411,7 @@ pub async fn run_peer_hub(
                                 &mut cap_async_rx,
                             )
                             .await;
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("cursor_locked={}", engine.cursor_locked())),
@@ -1394,7 +1435,7 @@ pub async fn run_peer_hub(
                                 for peer in peers.values() {
                                     let _ = peer.tcp_tx.try_send(sync_frame.clone());
                                 }
-                                let snap = make_snapshot(&engine, &peers, &cfg);
+                                let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::Ok {
                                     snapshot: Some(Box::new(snap)),
                                     message: Some(format!("updated {host_id}/{display_id}")),
@@ -1415,7 +1456,7 @@ pub async fn run_peer_hub(
                             for peer in peers.values() {
                                 let _ = peer.tcp_tx.try_send(sync_frame.clone());
                             }
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("reset display layout".into()),
@@ -1425,7 +1466,7 @@ pub async fn run_peer_hub(
                             engine.set_edge_push_px(px);
                             cfg.safety.edge_push_px = px.max(0.0);
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("edge_push_px={:.1}", engine.edge_push_px())),
@@ -1442,7 +1483,7 @@ pub async fn run_peer_hub(
                                 _multitouch_handle =
                                     spawn_multitouch_for_mode(mode, &safety, &mt_async_tx);
                             }
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("gesture_mode={mode:?}")),
@@ -1452,7 +1493,7 @@ pub async fn run_peer_hub(
                             engine.set_key_rules(key_rules.clone());
                             cfg.key_rules = key_rules;
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated key_rules".into()),
@@ -1466,7 +1507,7 @@ pub async fn run_peer_hub(
                             cfg.mouse_wheel_scroll = mouse_wheel;
                             cfg.trackpad_scroll = trackpad;
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated scroll profiles".into()),
@@ -1495,7 +1536,7 @@ pub async fn run_peer_hub(
                                 cfg.safety.normalize_pointer_speed = norm;
                             }
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated safety settings".into()),
@@ -1505,7 +1546,7 @@ pub async fn run_peer_hub(
                             engine.set_hotkeys(hotkeys.clone());
                             cfg.hotkeys = hotkeys;
                             let _ = cfg.save(&opts.config_path);
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some("updated global hotkeys".into()),
@@ -1525,7 +1566,7 @@ pub async fn run_peer_hub(
                                         *guard = PairingAuth::from_code(trimmed);
                                     }
                                 }
-                                let snap = make_snapshot(&engine, &peers, &cfg);
+                                let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::Ok {
                                     snapshot: Some(Box::new(snap)),
                                     message: Some(format!("pair_code updated to {trimmed}")),
@@ -1578,11 +1619,121 @@ pub async fn run_peer_hub(
                                     }
                                 });
                             }
-                            let snap = make_snapshot(&engine, &peers, &cfg);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::Ok {
                                 snapshot: Some(Box::new(snap)),
                                 message: Some(format!("dialing {normalized}")),
                             });
+                        }
+                        IpcRequest::ApprovePeer { host_id } => {
+                            let targets: Vec<String> = match host_id {
+                                Some(id) => vec![id],
+                                None => pending_peers.keys().cloned().collect(),
+                            };
+                            if targets.is_empty() {
+                                let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
+                                let _ = cmd.reply.send(IpcResponse::Ok {
+                                    snapshot: Some(Box::new(snap)),
+                                    message: Some("no pending pairing requests".into()),
+                                });
+                            } else {
+                                let mut approved_names = Vec::new();
+                                for id in targets {
+                                    if let Some(pending) = pending_peers.remove(&id) {
+                                        let name = pending.session.remote_info.host_name.clone();
+                                        admit_peer(
+                                            pending.session,
+                                            pending.initiated_locally,
+                                            &local_info,
+                                            &opts,
+                                            &mut cfg,
+                                            &mut engine,
+                                            &mut peers,
+                                            &connected_ids,
+                                            &mut next_conn_gen,
+                                            &swallowing,
+                                            &hb_notify,
+                                            &inbound_tx,
+                                        )
+                                        .await;
+                                        approved_names.push(format!("{name} [{id}]"));
+                                    }
+                                }
+                                if approved_names.is_empty() {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: "pending peer not found (it may have expired)"
+                                            .into(),
+                                    });
+                                } else {
+                                    let snap =
+                                        make_snapshot(&engine, &peers, &pending_peers, &cfg);
+                                    let _ = cmd.reply.send(IpcResponse::Ok {
+                                        snapshot: Some(Box::new(snap)),
+                                        message: Some(format!(
+                                            "approved {}",
+                                            approved_names.join(", ")
+                                        )),
+                                    });
+                                }
+                            }
+                        }
+                        IpcRequest::RejectPeer { host_id } => {
+                            if let Some(pending) = pending_peers.remove(&host_id) {
+                                let name = pending.session.remote_info.host_name.clone();
+                                drop(pending);
+                                connected_ids.lock().await.remove(&host_id);
+                                rejected_cooldowns.insert(host_id.clone(), Instant::now());
+                                println!("[Security] Rejected pairing request from '{name}' [{host_id}]");
+                                let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
+                                let _ = cmd.reply.send(IpcResponse::Ok {
+                                    snapshot: Some(Box::new(snap)),
+                                    message: Some(format!("rejected {name} [{host_id}]")),
+                                });
+                            } else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("no pending peer '{host_id}'"),
+                                });
+                            }
+                        }
+                        IpcRequest::RevokePeer { host_id } => {
+                            let removed_trust = cfg.revoke_peer(&host_id);
+                            if removed_trust {
+                                let _ = cfg.save(&opts.config_path);
+                            }
+                            let mut disconnected = false;
+                            if let Some(mut old) = peers.remove(&host_id) {
+                                old.abort_tasks();
+                                connected_ids.lock().await.remove(&host_id);
+                                let actions = engine.remove_peer(&host_id, now);
+                                execute_hub_actions(
+                                    actions,
+                                    &peers,
+                                    &safety,
+                                    &hb_notify,
+                                    opts.auto_release_secs,
+                                    &mut injector,
+                                    &mut cap_async_rx,
+                                )
+                                .await;
+                                disconnected = true;
+                            }
+                            if pending_peers.remove(&host_id).is_some() {
+                                connected_ids.lock().await.remove(&host_id);
+                                disconnected = true;
+                            }
+                            if removed_trust || disconnected {
+                                rejected_cooldowns.insert(host_id.clone(), Instant::now());
+                                println!("[Security] Revoked trust for peer '{host_id}'");
+                                let snap = make_snapshot(&engine, &peers, &pending_peers, &cfg);
+                                let _ = cmd.reply.send(IpcResponse::Ok {
+                                    snapshot: Some(Box::new(snap)),
+                                    message: Some(format!("revoked trust for {host_id}")),
+                                });
+                            } else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("unknown peer '{host_id}'"),
+                                });
+                            }
                         }
                         IpcRequest::Shutdown => {
                             let _ = cmd.reply.send(IpcResponse::Ok {
@@ -1628,6 +1779,19 @@ pub async fn run_peer_hub(
                             println!("[Mesh] Re-enabled OS input capture tap after wake/timeout.");
                         }
                     }
+                    // Expire stale unanswered pending approval requests and old reject cooldowns.
+                    let expired_pending: Vec<String> = pending_peers
+                        .iter()
+                        .filter(|(_, p)| p.received_at.elapsed() >= PENDING_PEER_TTL)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for expired_id in expired_pending {
+                        pending_peers.remove(&expired_id);
+                        connected_ids.lock().await.remove(&expired_id);
+                        println!("[Security] Pending pairing request from '{expired_id}' timed out");
+                    }
+                    rejected_cooldowns.retain(|_, ts| ts.elapsed() < REJECT_COOLDOWN);
+
                     let stale_ids: Vec<String> = peers
                         .iter()
                         .filter(|(_, p)| {
@@ -2020,6 +2184,141 @@ pub async fn run_peer_hub(
     }
 
     outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_peer(
+    session: PeerSession,
+    initiated_locally: bool,
+    local_info: &PeerInfo,
+    opts: &HubOptions,
+    cfg: &mut DaemonConfig,
+    engine: &mut KvmEngine,
+    peers: &mut HashMap<String, ActivePeer>,
+    connected_ids: &Arc<Mutex<HashSet<String>>>,
+    next_conn_gen: &mut u64,
+    swallowing: &Arc<AtomicBool>,
+    hb_notify: &Arc<Notify>,
+    inbound_tx: &mpsc::Sender<PeerInbound>,
+) {
+    let remote_id = session.remote_info.host_id.clone();
+    if let Some(existing) = peers.get(&remote_id) {
+        if !should_replace_existing_peer(
+            &local_info.host_id,
+            &remote_id,
+            existing.initiated_locally,
+            initiated_locally,
+        ) {
+            tracing::debug!(
+                peer = %remote_id,
+                sas = %session.noise.sas_code(),
+                "dropping duplicate simultaneous-open session in favor of canonical connection"
+            );
+            return;
+        }
+        if let Some(mut old) = peers.remove(&remote_id) {
+            old.abort_tasks();
+        }
+    }
+
+    // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
+    // so newly discovered 3rd/4th devices don't overlap on the 2D millimeter canvas.
+    let saved = cfg.trusted_peers.get(&remote_id).cloned();
+    let side = saved.as_ref().and_then(|p| p.side).unwrap_or_else(|| {
+        let used: HashSet<Edge> = cfg
+            .trusted_peers
+            .iter()
+            .filter(|(id, _)| *id != &remote_id && peers.contains_key(*id))
+            .filter_map(|(_, p)| p.side)
+            .collect();
+        [
+            opts.default_side,
+            Edge::Right,
+            Edge::Left,
+            Edge::Bottom,
+            Edge::Top,
+        ]
+        .into_iter()
+        .find(|e| !used.contains(e))
+        .unwrap_or(opts.default_side)
+    });
+    let align = saved
+        .as_ref()
+        .map(|p| p.align)
+        .unwrap_or(opts.default_align);
+    let peer_dir = opts
+        .direction_override
+        .or_else(|| saved.as_ref().map(|p| p.direction))
+        .unwrap_or(cfg.direction);
+    let overrides = cfg.display_origin_overrides(&remote_id);
+
+    cfg.remember_peer(
+        &remote_id,
+        &session.remote_info.host_name,
+        session.noise.remote_static_key(),
+        side,
+        align,
+    );
+    if initiated_locally
+        && session.transport == TransportKind::Ip
+        && !session.peer_tcp_addr.ip().is_loopback()
+    {
+        cfg.remember_peer_addr(&remote_id, session.peer_tcp_addr.to_string());
+    }
+    let _ = cfg.save(&opts.config_path);
+
+    let iface_label = session
+        .interface_name
+        .as_deref()
+        .map(|i| format!(" ({i})"))
+        .unwrap_or_default();
+    let input_mode = session.input_transport_label();
+    println!(
+        "[Mesh] Peer joined: '{}' [{}] ({:?}) via {}{} | input={} | SAS={} | displays={}",
+        session.remote_info.host_name,
+        remote_id,
+        session.remote_info.os,
+        session.transport,
+        iface_label,
+        input_mode,
+        session.noise.sas_code(),
+        session.remote_info.displays.len(),
+    );
+
+    engine.add_peer(
+        remote_id.clone(),
+        session.remote_info.os,
+        &session.remote_info.displays,
+        peer_dir,
+        side,
+        align,
+        &overrides,
+    );
+    connected_ids.lock().await.insert(remote_id.clone());
+
+    let watchdog_ms = match session.transport {
+        TransportKind::Ip => opts
+            .safety
+            .heartbeat_timeout_ip_ms
+            .max(opts.safety.active_heartbeat_ms.saturating_mul(4))
+            .max(1_000),
+        #[cfg(target_os = "macos")]
+        TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
+    };
+
+    *next_conn_gen = next_conn_gen.wrapping_add(1);
+    let active_peer = spawn_peer_io(
+        *next_conn_gen,
+        initiated_locally,
+        session,
+        peer_dir,
+        watchdog_ms,
+        Arc::clone(swallowing),
+        Arc::clone(hb_notify),
+        &opts.safety,
+        inbound_tx.clone(),
+    );
+    peers.insert(remote_id, active_peer);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2606,5 +2905,168 @@ mod tests {
                 InputEvent::MouseMoveRel { dx: 3.0, dy: 1.0 },
             ]
         );
+    }
+
+    #[test]
+    fn accept_failure_backoff_scales_progressively_against_brute_force() {
+        assert_eq!(accept_failure_backoff(1), Duration::from_millis(250));
+        assert_eq!(accept_failure_backoff(3), Duration::from_millis(250));
+        assert_eq!(accept_failure_backoff(4), Duration::from_secs(1));
+        assert_eq!(accept_failure_backoff(6), Duration::from_secs(1));
+        assert_eq!(accept_failure_backoff(7), Duration::from_secs(3));
+        assert_eq!(accept_failure_backoff(50), Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn untrusted_peer_requires_approval_and_persists_trust_after_approve() {
+        let tmp =
+            std::env::temp_dir().join(format!("rimless-approval-hub-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let cfg = DaemonConfig::load_or_create(&tmp, Some("HostA")).unwrap();
+        let kp_a = cfg.keypair().unwrap();
+        let kp_b = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("654321");
+
+        let info_a = PeerInfo {
+            host_id: cfg.host_id.clone(),
+            host_name: "HostA".into(),
+            os: rimless_proto::OsKind::MacOS,
+            displays: Vec::new(),
+        };
+        let info_b = PeerInfo {
+            host_id: "host-b-1234".into(),
+            host_name: "HostB".into(),
+            os: rimless_proto::OsKind::Windows,
+            displays: Vec::new(),
+        };
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            kp_a.clone(),
+            auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tcp_cfg = TcpControlConfig::default();
+        let accept_fut = accept_peer(&listener, info_a.clone());
+        let connect_fut = connect_peer(addr, &kp_b, &auth, &tcp_cfg, info_b.clone());
+        let (sess_a, _sess_b) = tokio::try_join!(accept_fut, connect_fut).unwrap();
+
+        let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(8);
+        let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(16);
+        let connected_ids = Arc::new(Mutex::new(HashSet::new()));
+
+        let hub_opts = HubOptions {
+            config_path: tmp.clone(),
+            key_fingerprint: kp_a.fingerprint_hex(),
+            daemon_started_at: Instant::now(),
+            enable_kvm: false,
+            enable_clipboard: false,
+            clipboard_poll_interval: Duration::from_secs(1),
+            default_side: Edge::Right,
+            default_align: SeamAlign::Center,
+            direction_override: None,
+            gesture_mode: GestureMode::Off,
+            safety: SafetyConfig::default(),
+            auto_release_secs: 0,
+            auto_approve: false,
+            exit_on_last_disconnect: false,
+        };
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let hub = tokio::task::spawn_local(async move {
+                    run_peer_hub(
+                        cfg,
+                        info_a,
+                        hub_opts,
+                        connected_ids,
+                        session_rx,
+                        &mut ipc_rx,
+                        None,
+                    )
+                    .await
+                });
+
+                let call_ipc = |req: IpcRequest| {
+                    let tx = ipc_tx.clone();
+                    async move {
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        tx.send(IpcCommand {
+                            request: req,
+                            reply: reply_tx,
+                        })
+                        .await
+                        .unwrap();
+                        reply_rx.await.unwrap()
+                    }
+                };
+
+                // 1. Untrusted session arrives -> must land in `pending_peers`, NOT `peers`!
+                session_tx
+                    .send(IncomingSession {
+                        session: sess_a,
+                        initiated_locally: false,
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let IpcResponse::Ok {
+                    snapshot: Some(snap1),
+                    ..
+                } = call_ipc(IpcRequest::Status).await
+                else {
+                    panic!("expected status snapshot");
+                };
+                assert!(!snap1.connected);
+                assert!(snap1.peers.is_empty());
+                assert_eq!(snap1.pending_peers.len(), 1);
+                assert_eq!(snap1.pending_peers[0].host_id, "host-b-1234");
+                assert!(!snap1.pending_peers[0].key_changed);
+
+                // 2. Approve peer -> immediately promotes into active `peers` & saves trust in config.json!
+                let IpcResponse::Ok {
+                    snapshot: Some(snap2),
+                    ..
+                } = call_ipc(IpcRequest::ApprovePeer {
+                    host_id: Some("host-b-1234".into()),
+                })
+                .await
+                else {
+                    panic!("expected approve ok");
+                };
+                assert!(snap2.connected);
+                assert_eq!(snap2.peers.len(), 1);
+                assert!(snap2.pending_peers.is_empty());
+
+                let reloaded = DaemonConfig::load_or_create(&tmp, None).unwrap();
+                assert!(reloaded.is_peer_trusted("host-b-1234", kp_b.public_key()));
+
+                // 3. Revoke peer -> disconnects and clears persisted trust!
+                let IpcResponse::Ok {
+                    snapshot: Some(snap3),
+                    ..
+                } = call_ipc(IpcRequest::RevokePeer {
+                    host_id: "host-b-1234".into(),
+                })
+                .await
+                else {
+                    panic!("expected revoke ok");
+                };
+                assert!(!snap3.connected);
+                assert!(snap3.peers.is_empty());
+                let reloaded2 = DaemonConfig::load_or_create(&tmp, None).unwrap();
+                assert!(!reloaded2.is_peer_trusted("host-b-1234", kp_b.public_key()));
+
+                let _ = call_ipc(IpcRequest::Shutdown).await;
+                let _ = hub.await;
+                let _ = std::fs::remove_file(&tmp);
+            })
+            .await;
     }
 }

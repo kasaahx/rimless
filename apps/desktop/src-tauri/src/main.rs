@@ -130,6 +130,21 @@ async fn connect_peer(addr: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn approve_peer(host_id: Option<String>) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ApprovePeer { host_id }).await
+}
+
+#[tauri::command]
+async fn reject_peer(host_id: String) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::RejectPeer { host_id }).await
+}
+
+#[tauri::command]
+async fn revoke_peer(host_id: String) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::RevokePeer { host_id }).await
+}
+
+#[tauri::command]
 async fn reset_layout() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::ResetLayout).await
 }
@@ -347,6 +362,9 @@ fn main() {
             set_hotkeys,
             set_pair_code,
             connect_peer,
+            approve_peer,
+            reject_peer,
+            revoke_peer,
             reset_layout,
             start_daemon,
             stop_daemon,

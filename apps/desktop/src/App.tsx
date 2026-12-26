@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   Keyboard,
   Laptop,
   Layers,
   LayoutGrid,
   Moon,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   SunMoon,
+  X,
 } from "lucide-react";
 import {
+  approvePeer,
   connectPeer,
   DEFAULT_HOTKEYS,
   DEFAULT_KEY_RULES,
@@ -20,8 +24,10 @@ import {
   installAutostart,
   isTauriRuntime,
   openInputMonitoringSettings,
+  rejectPeer,
   requestAccessibility,
   resetLayout,
+  revokePeer,
   setCursorLock,
   setDisplayOrigin,
   setGestureMode,
@@ -409,36 +415,104 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleApprovePeer = async (hostId: string) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        pending_peers: (prev.pending_peers ?? []).filter((p) => p.host_id !== hostId),
+      }));
+      showToast(t.devices.approvedToast);
+      return;
+    }
+    try {
+      const res = await approvePeer(hostId);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(t.devices.approvedToast);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleRejectPeer = async (hostId: string) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        pending_peers: (prev.pending_peers ?? []).filter((p) => p.host_id !== hostId),
+      }));
+      showToast(t.devices.rejectedToast);
+      return;
+    }
+    try {
+      const res = await rejectPeer(hostId);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(t.devices.rejectedToast);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleRevokePeer = async (hostId: string) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        peers: prev.peers.filter((p) => p.host_id !== hostId),
+      }));
+      showToast(t.devices.revokedToast);
+      return;
+    }
+    try {
+      const res = await revokePeer(hostId);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(t.devices.revokedToast);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const pendingPeers = snapshot.pending_peers ?? [];
+
   const permissionsOk =
     snapshot.accessibility_trusted &&
     (snapshot.input_monitoring_trusted ?? true) &&
     (snapshot.capture_active ?? true);
 
-  const navItems: Array<{ id: NavSection; label: string; icon: React.ReactNode; badge?: string }> =
-    [
-      {
-        id: "displays",
-        label: t.nav.displays,
-        icon: <LayoutGrid className="w-4 h-4" />,
-      },
-      {
-        id: "devices",
-        label: t.nav.devices,
-        icon: <Laptop className="w-4 h-4" />,
-        badge: snapshot.peers.length > 0 ? String(snapshot.peers.length) : undefined,
-      },
-      {
-        id: "keyboard",
-        label: t.nav.keyboard,
-        icon: <Keyboard className="w-4 h-4" />,
-      },
-      {
-        id: "general",
-        label: t.nav.general,
-        icon: <ShieldCheck className="w-4 h-4" />,
-        badge: inTauri && !permissionsOk ? "!" : undefined,
-      },
-    ];
+  const navItems: Array<{
+    id: NavSection;
+    label: string;
+    icon: React.ReactNode;
+    badge?: string;
+    badgeTone?: "amber" | "default";
+  }> = [
+    {
+      id: "displays",
+      label: t.nav.displays,
+      icon: <LayoutGrid className="w-4 h-4" />,
+    },
+    {
+      id: "devices",
+      label: t.nav.devices,
+      icon: <Laptop className="w-4 h-4" />,
+      badge:
+        pendingPeers.length > 0
+          ? `${pendingPeers.length}!`
+          : snapshot.peers.length > 0
+          ? String(snapshot.peers.length)
+          : undefined,
+      badgeTone: pendingPeers.length > 0 ? "amber" : "default",
+    },
+    {
+      id: "keyboard",
+      label: t.nav.keyboard,
+      icon: <Keyboard className="w-4 h-4" />,
+    },
+    {
+      id: "general",
+      label: t.nav.general,
+      icon: <ShieldCheck className="w-4 h-4" />,
+      badge: inTauri && !permissionsOk ? "!" : undefined,
+      badgeTone: inTauri && !permissionsOk ? "amber" : "default",
+    },
+  ];
 
   const cycleTheme = () => {
     setTheme((prev) => (prev === "auto" ? "light" : prev === "light" ? "dark" : "auto"));
@@ -503,7 +577,7 @@ export const App: React.FC = () => {
                       className={`text-[11px] font-semibold px-1.5 py-0.2 rounded-full ${
                         active
                           ? "bg-white/25 text-white"
-                          : item.badge === "!"
+                          : item.badgeTone === "amber"
                           ? "bg-[var(--amber-soft)] text-[var(--amber)]"
                           : "bg-[var(--bg-card)] text-[var(--text-secondary)]"
                       }`}
@@ -626,6 +700,66 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {/* Global Pending Pairing Approval Banner (visible across every tab) */}
+        {pendingPeers.length > 0 && (
+          <div className="mb-5 space-y-2.5">
+            {pendingPeers.map((p) => (
+              <div
+                key={p.host_id}
+                className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                  p.key_changed
+                    ? "border-[var(--red)]/50 bg-[var(--red)]/10"
+                    : "border-[var(--accent)]/40 bg-[var(--accent-soft)]"
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <ShieldAlert
+                    className={`w-4 h-4 shrink-0 ${
+                      p.key_changed ? "text-[var(--red)]" : "text-[var(--accent)]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
+                      <span>
+                        {t.devices.pendingBannerTitle}：{p.host_name} ({p.os === "MacOS" ? "macOS" : p.os})
+                      </span>
+                      <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                        SAS {p.sas_code.length === 6 ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}` : p.sas_code}
+                      </span>
+                      {p.key_changed && (
+                        <span className="text-[11px] text-[var(--red)]">
+                          {t.devices.keyChangedWarn}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[12px] text-[var(--text-secondary)] font-mono truncate">
+                      {p.remote_addr} · fp:{p.fingerprint}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleRejectPeer(p.host_id)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-strong)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {t.devices.rejectBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApprovePeer(p.host_id)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {t.devices.approveBtn}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Active Section */}
         <div className="flex-1 min-h-0">
           {section === "displays" && (
@@ -654,6 +788,9 @@ export const App: React.FC = () => {
               onSwitchHost={handleSwitchHost}
               onSavePairCode={handleSavePairCode}
               onConnectPeer={handleConnectPeer}
+              onApprovePeer={handleApprovePeer}
+              onRejectPeer={handleRejectPeer}
+              onRevokePeer={handleRevokePeer}
             />
           )}
 

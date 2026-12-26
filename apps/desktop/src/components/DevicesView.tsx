@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,11 +11,14 @@ import {
   Monitor,
   Plus,
   Radio,
+  ShieldAlert,
   ShieldCheck,
+  Trash2,
   Wifi,
+  X,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, RemotePeerSummary } from "../types";
+import type { DaemonStatusSnapshot, PendingPeerSummary, RemotePeerSummary } from "../types";
 import { SettingsGroup, SettingsRow } from "./AppleControls";
 
 interface DevicesViewProps {
@@ -23,6 +27,9 @@ interface DevicesViewProps {
   onSwitchHost: (targetHostId: string) => void;
   onSavePairCode: (code: string) => void;
   onConnectPeer: (addr: string) => void;
+  onApprovePeer: (hostId: string) => void;
+  onRejectPeer: (hostId: string) => void;
+  onRevokePeer: (hostId: string) => void;
 }
 
 function formatPairCode(code: string): string {
@@ -47,8 +54,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSwitchHost,
   onSavePairCode,
   onConnectPeer,
+  onApprovePeer,
+  onRejectPeer,
+  onRevokePeer,
 }) => {
   const t = COPY[locale];
+  const pendingPeers: PendingPeerSummary[] = snapshot.pending_peers ?? [];
   const currentCode = snapshot.pair_code ?? "123456";
   const [copied, setCopied] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
@@ -190,6 +201,74 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       </SettingsGroup>
 
+      {/* Pending Pairing Approvals (Local confirmation prevents 6-digit LAN brute-force) */}
+      {pendingPeers.length > 0 && (
+        <SettingsGroup title={t.devices.pendingTitle} subtitle={t.devices.pendingDesc}>
+          {pendingPeers.map((p) => (
+            <SettingsRow
+              key={p.host_id}
+              icon={
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center ${
+                    p.key_changed
+                      ? "bg-[var(--red)]/15 text-[var(--red)]"
+                      : "bg-[var(--amber-soft)] text-[var(--amber)]"
+                  }`}
+                >
+                  {p.key_changed ? (
+                    <AlertTriangle className="w-5 h-5" />
+                  ) : (
+                    <ShieldAlert className="w-5 h-5" />
+                  )}
+                </div>
+              }
+              title={
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>{p.host_name}</span>
+                  <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                    SAS {formatPairCode(p.sas_code)}
+                  </span>
+                  {p.key_changed && (
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[var(--red)]/15 text-[var(--red)]">
+                      {t.devices.keyChangedWarn}
+                    </span>
+                  )}
+                </div>
+              }
+              description={
+                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                  <span>{p.os === "MacOS" ? "macOS" : p.os}</span>
+                  <span>·</span>
+                  <span className="font-mono">{p.remote_addr}</span>
+                  <span>·</span>
+                  <span className="font-mono text-[11px]">fp:{p.fingerprint}</span>
+                </div>
+              }
+              right={
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onRejectPeer(p.host_id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {t.devices.rejectBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onApprovePeer(p.host_id)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {t.devices.approveBtn}
+                  </button>
+                </div>
+              }
+            />
+          ))}
+        </SettingsGroup>
+      )}
+
       {/* Connected Devices */}
       <SettingsGroup title={t.devices.connectedDevices}>
         {snapshot.peers.length === 0 ? (
@@ -242,17 +321,28 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </div>
                 }
                 right={
-                  <button
-                    type="button"
-                    onClick={() => onSwitchHost(peer.host_id)}
-                    className={`rounded-lg px-3.5 py-1.5 text-[12px] font-medium transition cursor-pointer ${
-                      isActive
-                        ? "bg-[var(--accent)] text-white"
-                        : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                    }`}
-                  >
-                    {isActive ? t.status.activeNow : t.status.focusBtn}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSwitchHost(peer.host_id)}
+                      className={`rounded-lg px-3.5 py-1.5 text-[12px] font-medium transition cursor-pointer ${
+                        isActive
+                          ? "bg-[var(--accent)] text-white"
+                          : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                      }`}
+                    >
+                      {isActive ? t.status.activeNow : t.status.focusBtn}
+                    </button>
+                    <button
+                      type="button"
+                      title={t.devices.revokeBtn}
+                      onClick={() => onRevokePeer(peer.host_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-tertiary)] px-2.5 py-1.5 text-[12px] font-medium transition cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {t.devices.revokeBtn}
+                    </button>
+                  </div>
                 }
               />
             );

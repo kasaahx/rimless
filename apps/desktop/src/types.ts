@@ -45,6 +45,18 @@ export interface RemotePeerSummary {
   udp_auth_failures: number;
 }
 
+export interface PendingPeerSummary {
+  host_id: string;
+  host_name: string;
+  os: OsKind;
+  sas_code: string;
+  fingerprint: string;
+  transport: string;
+  remote_addr: string;
+  key_changed: boolean;
+  waiting_secs: number;
+}
+
 export type DirectionScope =
   | "any"
   | "cross-os"
@@ -116,6 +128,7 @@ export interface DaemonStatusSnapshot {
   connected: boolean;
   remote_peer?: RemotePeerSummary | null;
   peers: RemotePeerSummary[];
+  pending_peers?: PendingPeerSummary[];
   active_target_host_id?: string | null;
   transport?: string | null;
   interface_name?: string | null;

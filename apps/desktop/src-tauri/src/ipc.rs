@@ -60,6 +60,16 @@ pub enum IpcRequest {
     ConnectPeer {
         addr: String,
     },
+    ApprovePeer {
+        #[serde(default)]
+        host_id: Option<String>,
+    },
+    RejectPeer {
+        host_id: String,
+    },
+    RevokePeer {
+        host_id: String,
+    },
     ResetLayout,
     Shutdown,
 }

@@ -77,6 +77,7 @@ pub async fn run_peer_session(
         gesture_mode: opts.gesture_mode,
         safety: opts.safety,
         auto_release_secs: opts.auto_release_secs,
+        auto_approve: true,
         exit_on_last_disconnect: true,
     };
 

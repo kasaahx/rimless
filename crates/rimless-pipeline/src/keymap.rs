@@ -140,9 +140,9 @@ pub struct KeyRuleConfig {
     /// `swap_super_control_cross_os`, e.g. `AltLeft -> SuperLeft`, `SuperLeft -> AltLeft`).
     #[serde(default)]
     pub windows_to_mac_remaps: HashMap<KeyCode, KeyCode>,
-    /// Stage 3: swap `Super` and `Control` when crossing between macOS and Windows for any key
-    /// not explicitly overridden in Stage 2.
-    #[serde(default = "default_true")]
+    /// Stage 3: optional legacy cross-OS swap of `Super` and `Control` for any key not explicitly
+    /// overridden in Stage 2. Disabled by default so `Ctrl` always stays `Ctrl` across OSes.
+    #[serde(default)]
     pub swap_super_control_cross_os: bool,
     /// Stage 3b: foreground app process/bundle substrings where native `Control` stays `Control`
     /// so terminal/IDE `Ctrl+C` SIGINT remains intact.
@@ -173,7 +173,7 @@ impl Default for KeyRuleConfig {
             physical_remaps: HashMap::new(),
             mac_to_windows_remaps: HashMap::new(),
             windows_to_mac_remaps: HashMap::new(),
-            swap_super_control_cross_os: true,
+            swap_super_control_cross_os: false,
             preserve_native_ctrl_apps: default_preserve_native_ctrl_apps(),
             chord_rules: Vec::new(),
         }
@@ -492,9 +492,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_config_keeps_ctrl_as_ctrl_and_native_modifiers_cross_os() {
+        let mut m2w = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, KeyRuleConfig::default());
+        assert_eq!(
+            m2w.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            m2w.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::AltLeft)
+        );
+        assert_eq!(
+            m2w.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::SuperLeft)
+        );
+
+        let mut w2m = KeyRuleEngine::new(OsKind::Windows, OsKind::MacOS, KeyRuleConfig::default());
+        assert_eq!(
+            w2m.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            w2m.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::AltLeft)
+        );
+        assert_eq!(
+            w2m.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::SuperLeft)
+        );
+    }
+
+    #[test]
     fn swaps_cmd_to_ctrl_in_browser_but_preserves_ctrl_in_terminal() {
-        let mut engine =
-            KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, KeyRuleConfig::default());
+        let cfg = KeyRuleConfig {
+            swap_super_control_cross_os: true,
+            ..Default::default()
+        };
+        let mut engine = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
 
         // Browser: Cmd -> Ctrl
         engine.set_foreground_app(Some("chrome.exe".into()));
@@ -530,8 +564,11 @@ mod tests {
 
     #[test]
     fn mid_keystroke_app_switch_never_leaks_mismatched_release() {
-        let mut engine =
-            KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, KeyRuleConfig::default());
+        let cfg = KeyRuleConfig {
+            swap_super_control_cross_os: true,
+            ..Default::default()
+        };
+        let mut engine = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
 
         // Press SuperLeft while Chrome is focused -> emits ControlLeft down.
         engine.set_foreground_app(Some("chrome.exe".into()));
@@ -604,18 +641,21 @@ mod tests {
 
         let mut engine = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
 
-        // 1. Hold physical Ctrl -> under default swap, remote receives SuperLeft down
+        // 1. Hold physical Ctrl -> under default config, remote receives ControlLeft down
         assert_eq!(
             engine.translate_events(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
-            vec![(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed)]
+            vec![(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed)]
         );
 
-        // 2. Press Space -> chord fires! SuperLeft is already held on remote, so Space taps cleanly
+        // 2. Press Space -> chord lifts conflicting ControlLeft and emits clean Win+Space tap
         assert_eq!(
             engine.translate_events(PhysicalKey::Code(KeyCode::Space), KeyState::Pressed),
             vec![
+                (PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released),
+                (PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
                 (PhysicalKey::Code(KeyCode::Space), KeyState::Pressed),
                 (PhysicalKey::Code(KeyCode::Space), KeyState::Released),
+                (PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
             ]
         );
         // Releasing Space is swallowed cleanly
@@ -623,11 +663,10 @@ mod tests {
             .translate_events(PhysicalKey::Code(KeyCode::Space), KeyState::Released)
             .is_empty());
 
-        // 3. Releasing physical Ctrl releases SuperLeft cleanly
-        assert_eq!(
-            engine.translate_events(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released),
-            vec![(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released)]
-        );
+        // 3. Releasing physical Ctrl does not emit a duplicate release since ControlLeft was already lifted
+        assert!(engine
+            .translate_events(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released)
+            .is_empty());
     }
 
     #[test]
