@@ -56,26 +56,16 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release rimless daemon binary
+      - name: Build standalone headless CLI binary
         run: cargo build --release --target ${{ matrix.target }} -p rimless-daemon
-
-      - name: Stage daemon as Tauri sidecar
-        shell: bash
-        run: |
-          mkdir -p apps/desktop/src-tauri/binaries
-          cp "target/${{ matrix.target }}/release/rimless${{ matrix.ext }}" \
-             "apps/desktop/src-tauri/binaries/rimless-${{ matrix.target }}${{ matrix.ext }}"
-          if [[ "${{ matrix.platform }}" == macos-* ]]; then
-            codesign --force --sign - "apps/desktop/src-tauri/binaries/rimless-${{ matrix.target }}"
-          fi
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
-      - name: Build Tauri v2 desktop installer with bundled sidecar
+      - name: Build unified single-binary Tauri v2 desktop installer
         working-directory: apps/desktop
-        run: pnpm tauri build --target ${{ matrix.target }} --config src-tauri/tauri.sidecar.json --features custom-protocol
+        run: pnpm tauri build --target ${{ matrix.target }} --features custom-protocol
 
       - name: Collect release assets & SHA-256 checksums
         shell: bash

@@ -2,6 +2,7 @@
 
 mod ipc;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -12,14 +13,47 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn daemon_command(bin: &PathBuf) -> Command {
+/// Builds a command that re-executes this unified single binary in `--daemon` multicall mode
+/// (suppressing any transient console window on Windows).
+fn daemon_command() -> Command {
+    let bin = resolve_daemon_binary();
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.arg("--daemon");
     cmd
+}
+
+/// Inspects process argv and returns the forwarded CLI arguments if this invocation should run
+/// the embedded `rimless-daemon` CLI/daemon entrypoint instead of launching the Tauri desktop UI.
+///
+/// Supported forms:
+/// - `<exe> --daemon [subcommand ...]` (defaults to `start --gesture-mode multitouch` when bare)
+/// - `<exe> <daemon-subcommand> ...` (e.g. `start`, `status`, `service-supervisor`, `install-service`)
+/// - `<exe> --config <path> ...` / `<exe> --socket <path> ...`
+///
+/// Desktop-only invocations (no args, `--minimized`, `--tray`, macOS `-psn_*`) return `None`.
+fn extract_daemon_cli_args(args: &[OsString]) -> Option<Vec<OsString>> {
+    let first = args.get(1)?.to_str()?;
+    if first == "--daemon" {
+        let mut forwarded = Vec::with_capacity(args.len().max(4));
+        forwarded.push(args[0].clone());
+        if args.len() > 2 {
+            forwarded.extend(args[2..].iter().cloned());
+        } else {
+            forwarded.push(OsString::from("start"));
+            forwarded.push(OsString::from("--gesture-mode"));
+            forwarded.push(OsString::from("multitouch"));
+        }
+        return Some(forwarded);
+    }
+    if first == "--config" || first == "--socket" || rimless_daemon::is_cli_subcommand(first) {
+        return Some(args.to_vec());
+    }
+    None
 }
 
 use tauri::image::Image;
@@ -232,12 +266,12 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
     Ok(reply)
 }
 
-/// Spawns `rimless start` in the background using either the explicitly provided pair code
-/// or the pair code already persisted in `config.json`.
+/// Spawns the embedded `rimless start` mesh daemon in the background using either the explicitly
+/// provided pair code or the pair code already persisted in `config.json`.
 #[tauri::command]
 async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let mut cmd = daemon_command(&bin);
+    let mut cmd = daemon_command();
     cmd.args(["start", "--gesture-mode", "multitouch"]);
     if let Some(code) = pair_code
         .as_deref()
@@ -256,7 +290,7 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
 #[tauri::command]
 async fn request_accessibility() -> Result<String, String> {
     let bin = resolve_daemon_binary();
-    let out = daemon_command(&bin)
+    let out = daemon_command()
         .arg("prompt-accessibility")
         .output()
         .map_err(|err| format!("Failed to invoke '{}' ({err})", bin.display()))?;
@@ -281,8 +315,7 @@ async fn request_accessibility() -> Result<String, String> {
 async fn open_input_monitoring_settings() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        let bin = resolve_daemon_binary();
-        let _ = Command::new(&bin).arg("prompt-accessibility").spawn();
+        let _ = daemon_command().arg("prompt-accessibility").spawn();
         let _ = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
             .spawn();
@@ -298,8 +331,7 @@ async fn open_input_monitoring_settings() -> Result<String, String> {
 /// Windows Defender Firewall allow rule + elevated Task Scheduler logon task).
 #[tauri::command]
 async fn install_autostart(pair_code: Option<String>) -> Result<String, String> {
-    let bin = resolve_daemon_binary();
-    let mut cmd = daemon_command(&bin);
+    let mut cmd = daemon_command();
     cmd.args(["install-service", "--role", "start", "--apply"]);
     if let Some(code) = pair_code
         .as_deref()
@@ -326,63 +358,22 @@ async fn install_autostart(pair_code: Option<String>) -> Result<String, String> 
 /// Removes the installed macOS LaunchAgent or Windows auto-start Scheduled Task & Firewall rule.
 #[tauri::command]
 async fn uninstall_autostart() -> Result<String, String> {
-    let bin = resolve_daemon_binary();
-    let out = daemon_command(&bin)
+    let out = daemon_command()
         .arg("uninstall-service")
         .output()
         .map_err(|err| format!("Failed to run uninstall-service ({err})"))?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Returns the path to this unified single-binary executable for multicall daemon spawning.
 fn resolve_daemon_binary() -> PathBuf {
-    let candidates_in_dir: &[&str] = if cfg!(windows) {
-        &["rimless.exe", "rimless-x86_64-pc-windows-msvc.exe"]
-    } else if cfg!(target_arch = "aarch64") {
-        &["rimless", "rimless-aarch64-apple-darwin"]
-    } else {
-        &["rimless", "rimless-x86_64-apple-darwin"]
-    };
-
-    let exe_name = if cfg!(windows) {
-        "rimless.exe"
-    } else {
-        "rimless"
-    };
-
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            for name in candidates_in_dir {
-                let sibling = dir.join(name);
-                if sibling.exists() {
-                    return sibling;
-                }
-            }
-            // Also search ancestor workspace `target/{release,debug}` so launching directly from
-            // `apps/desktop/src-tauri/target/release/rimless-desktop(.exe)` works regardless of CWD
-            // (e.g. Explorer double-click, Start Menu shortcut, or Windows Task Scheduler).
-            for anc in dir.ancestors().skip(1).take(6) {
-                for rel in ["target/release", "target/debug"] {
-                    let candidate = anc.join(rel).join(exe_name);
-                    if candidate.exists() {
-                        return candidate;
-                    }
-                }
-            }
-        }
-    }
-
-    for candidate in [
-        PathBuf::from("../../../target/release").join(exe_name),
-        PathBuf::from("../../../target/debug").join(exe_name),
-        PathBuf::from("target/release").join(exe_name),
-        PathBuf::from("target/debug").join(exe_name),
-    ] {
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-
-    PathBuf::from(exe_name)
+    std::env::current_exe().unwrap_or_else(|_| {
+        PathBuf::from(if cfg!(windows) {
+            "rimless-desktop.exe"
+        } else {
+            "rimless-desktop"
+        })
+    })
 }
 
 /// Ensures the background `rimless` mesh daemon is running when the desktop app starts.
@@ -391,8 +382,7 @@ fn ensure_daemon_running() {
         if call_daemon(IpcRequest::Status).await.is_ok() {
             return;
         }
-        let bin = resolve_daemon_binary();
-        let _ = daemon_command(&bin)
+        let _ = daemon_command()
             .args(["start", "--gesture-mode", "multitouch"])
             .spawn();
     });
@@ -558,6 +548,12 @@ fn open_or_focus_settings(app: &AppHandle) {
 }
 
 fn main() {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(daemon_args) = extract_daemon_cli_args(&raw_args) {
+        rimless_daemon::run_cli_from(daemon_args);
+        return;
+    }
+
     if notify_existing_instance_if_running() {
         return;
     }
@@ -660,8 +656,7 @@ fn main() {
                         });
                     }
                     "start_daemon" => {
-                        let bin = resolve_daemon_binary();
-                        let _ = daemon_command(&bin)
+                        let _ = daemon_command()
                             .args(["start", "--gesture-mode", "multitouch"])
                             .spawn();
                     }
@@ -699,4 +694,78 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_vec(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn multicall_dispatch_distinguishes_ui_and_daemon_invocations() {
+        assert!(extract_daemon_cli_args(&os_vec(&["rimless-desktop"])).is_none());
+        assert!(extract_daemon_cli_args(&os_vec(&["rimless-desktop", "--minimized"])).is_none());
+        assert!(extract_daemon_cli_args(&os_vec(&["rimless-desktop", "--tray"])).is_none());
+        assert!(extract_daemon_cli_args(&os_vec(&["rimless-desktop", "-psn_0_12345"])).is_none());
+
+        assert_eq!(
+            extract_daemon_cli_args(&os_vec(&["rimless-desktop", "--daemon"])),
+            Some(os_vec(&[
+                "rimless-desktop",
+                "start",
+                "--gesture-mode",
+                "multitouch"
+            ]))
+        );
+        assert_eq!(
+            extract_daemon_cli_args(&os_vec(&[
+                "rimless-desktop",
+                "--daemon",
+                "start",
+                "--pair-code",
+                "123456"
+            ])),
+            Some(os_vec(&[
+                "rimless-desktop",
+                "start",
+                "--pair-code",
+                "123456"
+            ]))
+        );
+        assert_eq!(
+            extract_daemon_cli_args(&os_vec(&["rimless-desktop", "status", "--json"])),
+            Some(os_vec(&["rimless-desktop", "status", "--json"]))
+        );
+        assert_eq!(
+            extract_daemon_cli_args(&os_vec(&[
+                "rimless-desktop",
+                "service-supervisor",
+                "--side",
+                "right"
+            ])),
+            Some(os_vec(&[
+                "rimless-desktop",
+                "service-supervisor",
+                "--side",
+                "right"
+            ]))
+        );
+        assert_eq!(
+            extract_daemon_cli_args(&os_vec(&[
+                "rimless-desktop",
+                "--config",
+                "/tmp/rimless.json",
+                "start"
+            ])),
+            Some(os_vec(&[
+                "rimless-desktop",
+                "--config",
+                "/tmp/rimless.json",
+                "start"
+            ]))
+        );
+    }
 }

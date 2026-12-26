@@ -1,10 +1,14 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
   Lock,
   Maximize2,
   Monitor,
   RotateCcw,
+  Sparkles,
   Unlock,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
@@ -16,6 +20,9 @@ interface DisplayCanvasProps {
   localHostId: string;
   localHostName: string;
   localOs: OsKind;
+  pairCode: string;
+  daemonOnline: boolean;
+  permissionsOk: boolean;
   activeHostId: string;
   cursorLocked: boolean;
   peers: RemotePeerSummary[];
@@ -35,11 +42,22 @@ const WALLPAPER_GRADIENTS = [
   { id: "wp-3", start: "#d97706", end: "#e11d48", accent: "#fbbf24" }, // Sunset (Peer 3)
 ];
 
+function formatPairCode(code: string): string {
+  const digits = code.replace(/\s+/g, "");
+  if (digits.length === 6) {
+    return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+  }
+  return code || "------";
+}
+
 export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   locale,
   localHostId,
   localHostName,
   localOs,
+  pairCode,
+  daemonOnline,
+  permissionsOk,
   activeHostId,
   cursorLocked,
   peers,
@@ -58,6 +76,17 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   const [livePositions, setLivePositions] = useState<Record<string, { x: number; y: number }>>({});
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [zoomPad, setZoomPad] = useState<number>(125);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(pairCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
 
   const effectiveDisplays = useMemo(() => {
     return displays.map((d) => {
@@ -150,6 +179,8 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     }
   };
 
+  const step1Ready = daemonOnline && permissionsOk;
+
   return (
     <div className="flex flex-col h-full gap-4">
       {/* Header Row */}
@@ -185,9 +216,86 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         </div>
       </div>
 
+      {/* First-Time 3-Step Quick Start Card (automatically hidden once connected) */}
+      {peers.length === 0 && (
+        <div
+          className="rounded-2xl border border-[var(--accent)]/25 bg-[var(--bg-card)] p-4 space-y-3"
+          style={{ boxShadow: "var(--shadow-card)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
+              <Sparkles className="w-4 h-4 text-[var(--accent)]" />
+              {t.displays.onboardingTitle}
+            </div>
+            <button
+              type="button"
+              onClick={onGoToDevices}
+              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+            >
+              {t.displays.onboardingManualLink}
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* Step 1 */}
+            <div className="rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-hairline)] p-3 space-y-1">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {step1Ready && <CheckCircle2 className="w-3.5 h-3.5 text-[var(--green)] shrink-0" />}
+                <span>{t.displays.onboardingStep1Title}</span>
+              </div>
+              <p
+                className={`text-[12px] leading-relaxed ${
+                  step1Ready ? "text-[var(--green)]" : "text-[var(--amber)]"
+                }`}
+              >
+                {step1Ready
+                  ? t.displays.onboardingStep1Ok
+                  : !daemonOnline
+                  ? t.displays.onboardingStep1NeedStart
+                  : t.displays.onboardingStep1NeedPerm}
+              </p>
+            </div>
+
+            {/* Step 2: Live Pair Code with 1-click copy */}
+            <div className="rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-hairline)] p-3 space-y-1.5">
+              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {t.displays.onboardingStep2Title}
+              </div>
+              <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                {t.displays.onboardingStep2Desc}
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <span className="font-mono text-[15px] font-semibold tracking-widest px-2.5 py-0.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
+                  {formatPairCode(pairCode)}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
+                >
+                  {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedCode ? t.devices.copied : t.devices.copy}
+                </button>
+              </div>
+            </div>
+
+            {/* Step 3 */}
+            <div className="rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-hairline)] p-3 space-y-1">
+              <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {t.displays.onboardingStep3Title}
+              </div>
+              <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                {t.displays.onboardingStep3Desc}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Apple-style Interactive Display Stage */}
       <div
-        className="relative flex-1 min-h-[380px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden flex flex-col"
+        className="relative flex-1 min-h-[320px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden flex flex-col"
         style={{ boxShadow: "var(--shadow-card)" }}
       >
         <svg
@@ -283,7 +391,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 className={isDragging ? "cursor-grabbing" : "cursor-grab"}
                 filter="url(#tile-shadow)"
               >
-                {/* Active Host Focus Ring */}
                 {isActiveHost && (
                   <rect
                     x={-6}
@@ -298,7 +405,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   />
                 )}
 
-                {/* Display Outer Bezel */}
                 <rect
                   x={0}
                   y={0}
@@ -310,7 +416,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   strokeWidth={isDragging ? 3.5 : 2}
                 />
 
-                {/* Subtle OS Chrome Cue: Mac menu bar & notch OR Windows taskbar */}
                 {isMac ? (
                   <>
                     <rect
@@ -343,7 +448,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   />
                 )}
 
-                {/* Host Badge Pill */}
                 <rect
                   x={16}
                   y={26}
@@ -352,17 +456,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   rx={14}
                   fill="rgba(0,0,0,0.28)"
                 />
-                <text
-                  x={30}
-                  y={45}
-                  fill="#ffffff"
-                  fontSize="14"
-                  fontWeight="600"
-                >
-                  {meta.name} {isLocal ? `· ${localTag}` : `· ${meta.os === "MacOS" ? "macOS" : meta.os}`}
+                <text x={30} y={45} fill="#ffffff" fontSize="14" fontWeight="600">
+                  {meta.name}{" "}
+                  {isLocal ? `· ${localTag}` : `· ${meta.os === "MacOS" ? "macOS" : meta.os}`}
                 </text>
 
-                {/* Center Display Info */}
                 <text
                   x={w / 2}
                   y={h / 2 + 2}
@@ -381,13 +479,12 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   fontSize="13"
                   fontWeight="500"
                 >
-                  {node.logical_rect.width} × {node.logical_rect.height} · {Math.round(w)}×{Math.round(h)} mm
+                  {node.logical_rect.width} × {node.logical_rect.height}
                 </text>
               </g>
             );
           })}
 
-          {/* Glowing Active Crossing Seam Indicator */}
           {seams.map((s) => (
             <line
               key={s.id}
@@ -404,10 +501,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
           ))}
         </svg>
 
-        {/* Subtle Bottom Stage Caption */}
         <div className="px-4 py-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
           <div className="flex items-center gap-2">
-            <span className="inline-block w-2 h-2 rounded-full bg-[var(--accent)]" />
+            <span className="inline-block w-2 h-2 rounded-full bg-[#38bdf8]" />
             <span>{t.displays.dragHint}</span>
           </div>
           <span className="font-medium text-[var(--text-primary)]">
@@ -422,7 +518,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         style={{ boxShadow: "var(--shadow-card)" }}
       >
         <div className="flex flex-wrap items-center gap-2">
-          {/* Local Host Pill */}
           <button
             type="button"
             onClick={() => onSwitchHost(localHostId)}
@@ -439,7 +534,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             </span>
           </button>
 
-          {/* Connected Peer Pills */}
           {peers.map((peer) => {
             const active = activeHostId === peer.host_id;
             return (
@@ -474,7 +568,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
           )}
         </div>
 
-        {/* Cursor Lock Toggle */}
         <button
           type="button"
           onClick={onToggleLock}
@@ -486,7 +579,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         >
           {cursorLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
           {cursorLocked ? t.status.locked : t.status.unlocked}
-          <span className="text-[11px] opacity-65 ml-0.5">⌃⌥L</span>
         </button>
       </div>
     </div>

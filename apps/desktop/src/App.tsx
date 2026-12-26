@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Check,
   Keyboard,
   Laptop,
   Layers,
   LayoutGrid,
   Moon,
+  Search,
+  Settings2,
   ShieldAlert,
-  ShieldCheck,
   Sun,
   SunMoon,
   X,
@@ -45,6 +47,7 @@ import {
   switchHost,
   uninstallAutostart,
 } from "./api";
+import { CrossingSyncView } from "./components/CrossingSyncView";
 import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
 import { GeneralSafetyView } from "./components/GeneralSafetyView";
@@ -59,8 +62,138 @@ import type {
   ScrollProfile,
 } from "./types";
 
-type NavSection = "displays" | "devices" | "keyboard" | "general";
+type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "general";
 type ThemePref = "auto" | "light" | "dark";
+
+interface SearchableSetting {
+  id: string;
+  section: NavSection;
+  zhLabel: string;
+  enLabel: string;
+  keywords: string;
+}
+
+const SEARCH_INDEX: SearchableSetting[] = [
+  {
+    id: "setting-pair-code",
+    section: "devices",
+    zhLabel: "6 位配对码（查看 / 修改）",
+    enLabel: "6-Digit Pairing Code",
+    keywords: "配对码 pair code 连接 密码 pin",
+  },
+  {
+    id: "setting-connected-devices",
+    section: "devices",
+    zhLabel: "已连接电脑 / 发送文件",
+    enLabel: "Connected Computers & Send File",
+    keywords: "发文件 传文件 send file 设备 列表 信任",
+  },
+  {
+    id: "setting-manual-ip",
+    section: "devices",
+    zhLabel: "手动输入 IP 连接",
+    enLabel: "Connect by IP Address",
+    keywords: "ip 手动 tailscale vlan 跨网段 地址",
+  },
+  {
+    id: "setting-trigger",
+    section: "crossing",
+    zhLabel: "鼠标切屏方式（轻推 / 停顿 / 双击）",
+    enLabel: "Screen Crossing Trigger (Push / Delay / Double-Tap)",
+    keywords: "切屏 穿越 边缘 阻力 延迟 停顿 双击 push delay double tap",
+  },
+  {
+    id: "setting-game-mode",
+    section: "crossing",
+    zhLabel: "全屏游戏防误触（游戏模式）",
+    enLabel: "Game Mode (Fullscreen Lock)",
+    keywords: "游戏 全屏 防误触 game fullscreen",
+  },
+  {
+    id: "setting-dead-corner",
+    section: "crossing",
+    zhLabel: "屏幕角落防误触（死角）",
+    enLabel: "Corner Dead Zone",
+    keywords: "死角 角落 关闭按钮 触发角 corner dead",
+  },
+  {
+    id: "setting-cursor-lock",
+    section: "crossing",
+    zhLabel: "锁定指针在本机 / 摇晃找回 / 速度统一",
+    enLabel: "Cursor Lock / Shake Recall / Pointer Speed",
+    keywords: "锁定 指针 晃动 摇晃 速度 cursor lock shake speed",
+  },
+  {
+    id: "setting-clipboard",
+    section: "crossing",
+    zhLabel: "剪贴板与复制文件自动同步",
+    enLabel: "Clipboard & Copied File Sync",
+    keywords: "剪贴板 粘贴 复制 截图 大小 上限 clipboard paste copy mb",
+  },
+  {
+    id: "setting-screen-lock",
+    section: "crossing",
+    zhLabel: "锁屏联动与大写/数字灯同步",
+    enLabel: "Screen Lock & Caps/Num Lock Sync",
+    keywords: "锁屏 锁定 指示灯 大写 caps num lock screen",
+  },
+  {
+    id: "setting-modifiers",
+    section: "keyboard",
+    zhLabel: "Mac ↔ Windows 修饰键映射（Cmd / Option / Alt / Win）",
+    enLabel: "Mac ↔ Windows Modifier Key Mapping",
+    keywords: "修饰键 cmd command option alt win ctrl 映射 键位",
+  },
+  {
+    id: "setting-quick-rules",
+    section: "keyboard",
+    zhLabel: "常用快捷键（CapsLock 中英文 / ⌘Q / Alt+Tab）",
+    enLabel: "One-Click Cross-OS Shortcuts (IME / ⌘Q / Alt+Tab)",
+    keywords: "输入法 中英文 capslock 快捷键 cmd+q alt+tab ime",
+  },
+  {
+    id: "setting-scroll",
+    section: "keyboard",
+    zhLabel: "鼠标滚轮与触控板滚动方向 / 速度",
+    enLabel: "Mouse Wheel & Trackpad Scroll",
+    keywords: "滚轮 自然滚动 反转 触控板 速度 scroll wheel trackpad",
+  },
+  {
+    id: "setting-gestures",
+    section: "keyboard",
+    zhLabel: "触控板三指手势（macOS）",
+    enLabel: "Trackpad 3-Finger Gestures (macOS)",
+    keywords: "手势 三指 切桌面 gesture multitouch dock",
+  },
+  {
+    id: "setting-shortcuts",
+    section: "keyboard",
+    zhLabel: "全局快捷键（切屏 / 锁指针 / 紧急收回）",
+    enLabel: "Global Hotkeys (Switch / Lock / Escape)",
+    keywords: "快捷键 热键 紧急 esc hotkey shortcut",
+  },
+  {
+    id: "setting-permissions",
+    section: "general",
+    zhLabel: "系统权限（辅助功能 / 输入监控 / Windows 管理员 UAC）",
+    enLabel: "System Permissions & Windows UAC Elevation",
+    keywords: "权限 辅助功能 输入监控 管理员 uac accessibility elevation",
+  },
+  {
+    id: "setting-autostart",
+    section: "general",
+    zhLabel: "开机自启、托盘最小化与重启服务",
+    enLabel: "Auto-Start, Start Minimized & Service Controls",
+    keywords: "开机 自启 托盘 菜单栏 最小化 重启 停止 防火墙 autostart tray minimized",
+  },
+  {
+    id: "setting-logs",
+    section: "general",
+    zhLabel: "实时日志、连接详情与脱敏诊断报告",
+    enLabel: "Live Logs, Link Details & Diagnostics",
+    keywords: "日志 诊断 报错 排查 sas 指纹 log diagnostics",
+  },
+];
 
 function detectInitialTheme(): ThemePref {
   if (typeof window === "undefined") return "auto";
@@ -77,10 +210,11 @@ export const App: React.FC = () => {
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
   const [toast, setToast] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [highlightId, setHighlightId] = useState<string | null>(null);
 
   const t = COPY[locale];
 
-  // Apply adaptive Apple Light / Dark mode to <html>
   useEffect(() => {
     window.localStorage.setItem("rimless-theme", theme);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -124,6 +258,32 @@ export const App: React.FC = () => {
     const timer = window.setInterval(refresh, 1500);
     return () => window.clearInterval(timer);
   }, [inTauri, refresh]);
+
+  const jumpToSetting = (targetSection: NavSection, elementId: string) => {
+    setSection(targetSection);
+    setSearchQuery("");
+    setHighlightId(elementId);
+    window.setTimeout(() => {
+      const el = document.getElementById(elementId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 60);
+    window.setTimeout(() => {
+      setHighlightId((cur) => (cur === elementId ? null : cur));
+    }, 2000);
+  };
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SEARCH_INDEX.filter(
+      (item) =>
+        item.zhLabel.toLowerCase().includes(q) ||
+        item.enLabel.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q)
+    ).slice(0, 7);
+  }, [searchQuery]);
 
   const hostMeta = useMemo(() => {
     const map: Record<string, { name: string; os: OsKind; colorIndex: number }> = {
@@ -317,7 +477,7 @@ export const App: React.FC = () => {
       showToast(
         locale === "zh"
           ? `已保存配对码 ${code} 并重启服务`
-          : `Saved pairing code ${code} & restarted daemon`
+          : `Saved pairing code ${code} & restarted service`
       );
       window.setTimeout(refresh, 1000);
     } catch (err) {
@@ -354,7 +514,7 @@ export const App: React.FC = () => {
         await stopMeshDaemon().catch(() => {});
       }
       await startMeshDaemon(snapshot.pair_code);
-      showToast(locale === "zh" ? "后台服务已启动" : "Daemon started");
+      showToast(locale === "zh" ? "后台服务已启动" : "Service started");
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
@@ -369,7 +529,7 @@ export const App: React.FC = () => {
     try {
       await stopMeshDaemon();
       setDaemonOnline(false);
-      showToast(locale === "zh" ? "后台服务已停止" : "Daemon stopped");
+      showToast(locale === "zh" ? "后台服务已停止" : "Service stopped");
     } catch (err) {
       showToast(String(err));
     }
@@ -397,7 +557,7 @@ export const App: React.FC = () => {
 
   const handleInstallAutostart = async () => {
     if (!inTauri) {
-      showToast(locale === "zh" ? "预览模式：将安装开机自启" : "Preview: installs auto-start");
+      showToast(locale === "zh" ? "预览模式：将开启开机自启" : "Preview: installs auto-start");
       return;
     }
     try {
@@ -416,7 +576,7 @@ export const App: React.FC = () => {
     }
     try {
       const msg = await uninstallAutostart();
-      showToast(msg || (locale === "zh" ? "已关闭开机自启" : "Auto-start removed"));
+      showToast(msg || (locale === "zh" ? "已取消开机自启" : "Auto-start removed"));
     } catch (err) {
       showToast(String(err));
     }
@@ -549,6 +709,11 @@ export const App: React.FC = () => {
       badgeTone: pendingPeers.length > 0 ? "amber" : "default",
     },
     {
+      id: "crossing",
+      label: t.nav.crossing,
+      icon: <ArrowLeftRight className="w-4 h-4" />,
+    },
+    {
       id: "keyboard",
       label: t.nav.keyboard,
       icon: <Keyboard className="w-4 h-4" />,
@@ -556,11 +721,13 @@ export const App: React.FC = () => {
     {
       id: "general",
       label: t.nav.general,
-      icon: <ShieldCheck className="w-4 h-4" />,
+      icon: <Settings2 className="w-4 h-4" />,
       badge: inTauri && !permissionsOk ? "!" : undefined,
       badgeTone: inTauri && !permissionsOk ? "amber" : "default",
     },
   ];
+
+  const sectionLabel = (s: NavSection) => navItems.find((n) => n.id === s)?.label ?? "";
 
   const cycleTheme = () => {
     setTheme((prev) => (prev === "auto" ? "light" : prev === "light" ? "dark" : "auto"));
@@ -583,8 +750,8 @@ export const App: React.FC = () => {
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
       {/* Apple macOS System Settings Sidebar */}
-      <aside className="w-[232px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3.5">
-        <div className="space-y-5">
+      <aside className="w-[244px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3.5">
+        <div className="space-y-4">
           {/* App Identity & Live Status */}
           <div className="flex items-center gap-2.5 px-1.5 pt-1">
             <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-[#007aff] to-[#5856d6] flex items-center justify-center shadow-sm text-white shrink-0">
@@ -599,7 +766,58 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {/* Navigation Items */}
+          {/* Quick Settings Search */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t.nav.searchPlaceholder}
+              className="w-full rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-7 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Instant Search Dropdown */}
+            {searchQuery.trim() && (
+              <div
+                className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden py-1"
+                style={{ boxShadow: "0 10px 28px rgba(0,0,0,0.18)" }}
+              >
+                {searchResults.length === 0 ? (
+                  <div className="px-3 py-2.5 text-[12px] text-[var(--text-tertiary)] text-center">
+                    {t.nav.searchEmpty}
+                  </div>
+                ) : (
+                  searchResults.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => jumpToSetting(item.section, item.id)}
+                      className="w-full text-left px-3 py-2 hover:bg-[var(--accent-soft)] transition cursor-pointer flex flex-col gap-0.5"
+                    >
+                      <span className="text-[12px] font-medium text-[var(--text-primary)] leading-snug">
+                        {locale === "zh" ? item.zhLabel : item.enLabel}
+                      </span>
+                      <span className="text-[10.5px] text-[var(--accent)]">
+                        {sectionLabel(item.section)}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 5 Clear Navigation Sections */}
           <nav className="space-y-1">
             {navItems.map((item) => {
               const active = section === item.id;
@@ -674,7 +892,7 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col min-w-0 overflow-y-auto p-6">
-        {/* Contextual Action Banner (only shown when daemon offline or macOS permission missing) */}
+        {/* Contextual Action Banner */}
         {inTauri && !daemonOnline && (
           <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -748,7 +966,7 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Global Pending Pairing Approval Banner (visible across every tab) */}
+        {/* Global Pending Pairing Approval Banner */}
         {pendingPeers.length > 0 && (
           <div className="mb-5 space-y-2.5">
             {pendingPeers.map((p) => (
@@ -769,10 +987,14 @@ export const App: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
                       <span>
-                        {t.devices.pendingBannerTitle}：{p.host_name} ({p.os === "MacOS" ? "macOS" : p.os})
+                        {t.devices.pendingBannerTitle}：{p.host_name} (
+                        {p.os === "MacOS" ? "macOS" : p.os})
                       </span>
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-hairline)]">
-                        SAS {p.sas_code.length === 6 ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}` : p.sas_code}
+                        {t.devices.securityCodeLabel}{" "}
+                        {p.sas_code.length === 6
+                          ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}`
+                          : p.sas_code}
                       </span>
                       {p.key_changed && (
                         <span className="text-[11px] text-[var(--red)]">
@@ -781,7 +1003,7 @@ export const App: React.FC = () => {
                       )}
                     </div>
                     <div className="text-[12px] text-[var(--text-secondary)] font-mono truncate">
-                      {p.remote_addr} · fp:{p.fingerprint}
+                      {p.remote_addr}
                     </div>
                   </div>
                 </div>
@@ -816,6 +1038,9 @@ export const App: React.FC = () => {
               localHostId={snapshot.host_id}
               localHostName={snapshot.host_name}
               localOs={snapshot.os}
+              pairCode={snapshot.pair_code ?? "123456"}
+              daemonOnline={daemonOnline}
+              permissionsOk={permissionsOk}
               activeHostId={activeHostId}
               cursorLocked={snapshot.cursor_locked}
               peers={snapshot.peers}
@@ -833,6 +1058,7 @@ export const App: React.FC = () => {
             <DevicesView
               locale={locale}
               snapshot={snapshot}
+              highlightId={highlightId}
               onSwitchHost={handleSwitchHost}
               onSavePairCode={handleSavePairCode}
               onConnectPeer={handleConnectPeer}
@@ -843,14 +1069,30 @@ export const App: React.FC = () => {
             />
           )}
 
+          {section === "crossing" && (
+            <CrossingSyncView
+              locale={locale}
+              snapshot={snapshot}
+              highlightId={highlightId}
+              onUpdateSafety={handleUpdateSafety}
+              onToggleLock={handleToggleLock}
+            />
+          )}
+
           {section === "keyboard" && (
             <KeyboardScrollView
               locale={locale}
+              localOs={snapshot.os}
               keyRules={snapshot.key_rules ?? DEFAULT_KEY_RULES}
               mouseWheel={snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE}
               trackpad={snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE}
+              gestureMode={snapshot.gesture_mode}
+              hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
+              highlightId={highlightId}
               onUpdateKeyRules={handleKeyRulesUpdate}
               onUpdateScroll={handleUpdateScroll}
+              onGestureModeChange={handleGestureModeChange}
+              onUpdateHotkeys={handleUpdateHotkeys}
             />
           )}
 
@@ -858,12 +1100,9 @@ export const App: React.FC = () => {
             <GeneralSafetyView
               locale={locale}
               snapshot={snapshot}
-              hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
               daemonOnline={daemonOnline}
+              highlightId={highlightId}
               onUpdateSafety={handleUpdateSafety}
-              onUpdateHotkeys={handleUpdateHotkeys}
-              onToggleLock={handleToggleLock}
-              onGestureModeChange={handleGestureModeChange}
               onRequestAccessibility={handleRequestAccessibility}
               onOpenInputMonitoring={handleOpenInputMonitoring}
               onStartDaemon={handleStartDaemon}

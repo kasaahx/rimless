@@ -106,7 +106,25 @@ input[type="range"].apple-slider::-webkit-slider-thumb:hover {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
-::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 9999px;
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-tertiary);
+}
+
+@keyframes settingFlash {
+  0% {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: var(--accent);
+  }
+  70% {
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: var(--accent);
+  }
+  100% {
+    box-shadow: var(--shadow-card);
+  }
+}
+
+.setting-highlight {
+  animation: settingFlash 1.8s ease-out;
+  border-radius: 12px;
 }
