@@ -9,6 +9,8 @@ Rimless is an open-source software KVM for macOS and Windows. Use one keyboard a
 3. In **Devices & Files**, set the same six-digit pairing code on both computers. Check the device names and security codes on both screens, then approve the expected requests. A changed device key requires approval again.
 4. Open **Desk Layout** and drag the screens into their real positions. Line up the two edges you want to cross, then push the pointer through their shared edge. Press Esc three times to recall control.
 
+Press **Ctrl+Alt+P** (Control+Option+P on Mac) or use the sidebar or tray menu to pause and resume sharing on this computer. Pausing returns control locally, cancels transfers and stops clipboard sync while keeping connections open. The pause setting survives restarts. Change the shortcut under **Keyboard & Input**.
+
 Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to stop sharing while keeping the tray, or choose **Quit Rimless and stop sharing** to close both processes.
 
 ## Find a setting
@@ -21,15 +23,15 @@ Closing settings keeps sharing active. Click the tray or menu bar icon to reopen
 | Keyboard & Input | Configure shortcut keys, directional modifier mappings, input method shortcuts, gestures and separate wheel and trackpad scroll profiles. Ctrl maps to Ctrl by default. |
 | System & Help | Check permissions, configure login startup and tray behavior, view logs or export diagnostics. Review reports before sharing them. |
 
-**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer, verifies its SHA-256 digest and saves it under `Downloads/Rimless` in the recipient’s home directory. Clipboard sharing can also send copied files to connected peers automatically, subject to its own 1–64 MiB limit. Disable sharing before copying sensitive material.
+**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer, verifies its SHA-256 digest and saves it under `Downloads/Rimless` in the recipient’s home directory. Automatic sending is off by default. In **Crossing & Sync**, turn on **Automatically send copied files** and allow each destination individually. Replacing a device key clears its authorization. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
 
 ## How it runs
 
 The desktop installer ships one Rimless executable. It runs the tray and launches itself with `--daemon` for input handling and networking. Closing the window releases the WebView. A standalone `rimless` CLI is also available for headless use.
 
 - Peers discover each other over LAN mDNS. The mesh uses encrypted TCP control and data frames and coalesced UDP input. Mac-to-Mac AWDL discovery is opt-in via `start --awdl`.
-- macOS multi-finger gesture modes use private Apple APIs. The desktop starts the engine with `--gesture-mode multitouch`. These modes are unsuitable for Mac App Store distribution.
-- On Windows, controlling apps running as administrator may require starting Rimless with elevated privileges. The optional login task runs in a user session. Control of the secure desktop or sign-in screen is not guaranteed.
+- macOS multi-finger gesture modes use private Apple APIs. The desktop uses the saved gesture mode, including `off`. These modes are unsuitable for Mac App Store distribution.
+- On Windows, controlling apps running as administrator may require starting Rimless with elevated privileges. Enabling login startup launches the tray at normal permissions and the engine through a separate elevated task. On macOS, a LaunchAgent starts the desktop app. Re-enable login startup once after upgrading an older service-only installation. Control of the secure desktop or sign-in screen is not guaranteed.
 
 ## Command line
 
@@ -39,6 +41,8 @@ From the repository root, build the standalone CLI with `cargo build --release -
 rimless start                   # Runs in the foreground using the saved configuration
 # Run the following in a second terminal
 rimless status
+rimless pause
+rimless resume
 rimless displays
 # Set PEER_ID to the host ID shown by status before approving or sending
 rimless approve "$PEER_ID"       # Verify the pending request on both computers first

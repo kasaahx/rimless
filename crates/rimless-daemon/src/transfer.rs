@@ -2,6 +2,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use rimless_proto::ControlFrame;
 use sha2::{Digest, Sha256};
@@ -149,11 +153,11 @@ impl FileTransferManager {
     }
 
     pub fn record_summary(&mut self, summary: FileTransferSummary) {
-        if let Some(existing) = self
-            .recent
-            .iter_mut()
-            .find(|s| s.transfer_id == summary.transfer_id && s.direction == summary.direction)
-        {
+        if let Some(existing) = self.recent.iter_mut().find(|s| {
+            s.transfer_id == summary.transfer_id
+                && s.direction == summary.direction
+                && s.peer_host_id == summary.peer_host_id
+        }) {
             *existing = summary;
             return;
         }
@@ -330,6 +334,14 @@ impl FileTransferManager {
         Ok(active.final_path)
     }
 
+    pub fn abort_incoming(&mut self) -> Vec<(String, u64)> {
+        let ids: Vec<_> = self.incoming.keys().cloned().collect();
+        for (peer, id) in &ids {
+            self.on_abort(peer, *id, "sharing stopped");
+        }
+        ids
+    }
+
     pub fn on_abort(&mut self, peer_host_id: &str, transfer_id: u64, reason: &str) {
         let key = (peer_host_id.to_owned(), transfer_id);
         if let Some(active) = self.incoming.remove(&key) {
@@ -357,6 +369,8 @@ impl FileTransferManager {
         path: PathBuf,
         tcp_tx: tokio::sync::mpsc::Sender<ControlFrame>,
         status_tx: tokio::sync::mpsc::Sender<FileTransferSummary>,
+        cancelled: Arc<AtomicBool>,
+        max_bytes: Option<u64>,
     ) -> tokio::task::JoinHandle<std::result::Result<(String, u64), String>> {
         tokio::spawn(async move {
             let fallback_name = path
@@ -395,6 +409,11 @@ impl FileTransferManager {
                 }
             };
 
+            if cancelled.load(Ordering::Acquire) || max_bytes.is_some_and(|max| total_bytes > max) {
+                let reason = "sharing paused or size limit exceeded";
+                report_error(file_name, total_bytes, 0, reason);
+                return Err(reason.into());
+            }
             if tcp_tx
                 .send(ControlFrame::FileTransferStart {
                     transfer_id,
@@ -425,6 +444,14 @@ impl FileTransferManager {
                         let n = file
                             .read(&mut buf)
                             .map_err(|e| format!("read failed: {e}"))?;
+                        if cancelled.load(Ordering::Acquire) || offset + n as u64 > total_bytes {
+                            let reason = "sharing paused or file changed";
+                            let _ = tcp_tx.blocking_send(ControlFrame::FileTransferAbort {
+                                transfer_id,
+                                reason: reason.into(),
+                            });
+                            return Err(reason.into());
+                        }
                         if n == 0 {
                             break;
                         }

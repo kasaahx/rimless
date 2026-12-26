@@ -125,6 +125,7 @@ export interface HotkeyBinding {
 export interface HotkeysConfig {
   switch_host: HotkeyBinding;
   cursor_lock: HotkeyBinding;
+  pause: HotkeyBinding;
 }
 
 export interface ScrollProfile {
@@ -154,6 +155,9 @@ export interface DaemonStatusSnapshot {
   interface_name?: string | null;
   control_state: string;
   cursor_locked: boolean;
+  paused?: boolean;
+  auto_send_files?: boolean;
+  auto_file_peers?: string[];
   gesture_mode: GestureMode;
   direction: PeerDirection;
   edge_push_px: number;

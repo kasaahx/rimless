@@ -77,6 +77,14 @@ const LOCK_PRESETS: { id: string; label: string; binding: HotkeyBinding }[] = [
   },
 ];
 
+const PAUSE_PRESETS = [
+  { label: "Ctrl + Alt + P", alt: true, shift: false },
+  { label: "Ctrl + Shift + P", alt: false, shift: true },
+  { label: "Ctrl + Alt + Shift + P", alt: true, shift: true },
+].map(({ label, alt, shift }) => ({
+  label, binding: { ctrl: true, alt, shift, super_key: false, key: "KeyP" },
+}));
+
 function bindingId(b: HotkeyBinding): string {
   const mods: string[] = [];
   if (b.ctrl) mods.push("ctrl");
@@ -748,6 +756,24 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                   <option key={p.id} value={p.id}>
                     {p.label}
                   </option>
+                ))}
+              </select>
+            }
+          />
+          <SettingsRow
+            title={locale === "zh" ? "暂停或恢复共享" : "Pause or resume sharing"}
+            right={
+              <select
+                aria-label={locale === "zh" ? "暂停或恢复共享" : "Pause or resume sharing"}
+                value={bindingId(hotkeys.pause ?? PAUSE_PRESETS[0].binding)}
+                onChange={(e) => {
+                  const chosen = PAUSE_PRESETS.find((p) => bindingId(p.binding) === e.target.value);
+                  if (chosen) onUpdateHotkeys({ pause: chosen.binding });
+                }}
+                className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)] cursor-pointer"
+              >
+                {PAUSE_PRESETS.map(({ label, binding }) => (
+                  <option key={label} value={bindingId(binding)}>{label}</option>
                 ))}
               </select>
             }

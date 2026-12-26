@@ -162,7 +162,13 @@ pub struct SafetyConfig {
     /// (manual `Ctrl+Option+Tab` instant switch continues to work).
     #[serde(default)]
     pub prevent_fullscreen_crossing: bool,
-    /// Enable cross-machine clipboard synchronization (text, HTML, PNG/DIB, copied files).
+    /// Pause sharing across restarts without losing the individual feature preferences.
+    #[serde(default)]
+    pub paused: bool,
+    /// Copying a file requires both this switch and consent for the destination.
+    #[serde(default)]
+    pub auto_send_files: bool,
+    /// Enable cross-machine clipboard synchronization (text, HTML, PNG/DIB).
     #[serde(default = "default_true")]
     pub clipboard_enabled: bool,
     /// Maximum clipboard payload size in MiB (1..=64 MiB).
@@ -193,6 +199,8 @@ impl Default for SafetyConfig {
             double_tap_to_switch: false,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,
+            paused: false,
+            auto_send_files: false,
             clipboard_enabled: true,
             clipboard_max_mb: default_clipboard_max_mb(),
             sync_lock_keys: true,
@@ -220,6 +228,8 @@ fn generate_random_pair_code() -> Result<String> {
 pub struct TrustedPeerConfig {
     pub host_name: String,
     pub public_key_hex: String,
+    #[serde(default)]
+    pub allow_auto_files: bool,
     pub direction: PeerDirection,
     pub side: Option<Edge>,
     #[serde(default)]
@@ -252,6 +262,13 @@ impl HotkeyBinding {
             shift: false,
             super_key: false,
             key: KeyCode::Tab,
+        }
+    }
+
+    pub fn default_pause() -> Self {
+        Self {
+            key: KeyCode::KeyP,
+            ..Self::default_switch_host()
         }
     }
 
@@ -291,6 +308,8 @@ pub struct HotkeysConfig {
     pub switch_host: HotkeyBinding,
     #[serde(default = "HotkeyBinding::default_cursor_lock")]
     pub cursor_lock: HotkeyBinding,
+    #[serde(default = "HotkeyBinding::default_pause")]
+    pub pause: HotkeyBinding,
 }
 
 impl Default for HotkeysConfig {
@@ -298,6 +317,7 @@ impl Default for HotkeysConfig {
         Self {
             switch_host: HotkeyBinding::default_switch_host(),
             cursor_lock: HotkeyBinding::default_cursor_lock(),
+            pause: HotkeyBinding::default_pause(),
         }
     }
 }
@@ -475,6 +495,7 @@ impl DaemonConfig {
             .or_insert_with(|| TrustedPeerConfig {
                 host_name: peer_host_name.to_owned(),
                 public_key_hex: new_pub_hex.clone(),
+                allow_auto_files: false,
                 direction: self.direction,
                 side: Some(side),
                 align,
@@ -482,6 +503,7 @@ impl DaemonConfig {
                 last_addrs: Vec::new(),
             });
         if entry.public_key_hex != new_pub_hex {
+            entry.allow_auto_files = false;
             tracing::warn!(
                 peer = peer_host_id,
                 old_key = %entry.public_key_hex,
@@ -496,6 +518,17 @@ impl DaemonConfig {
         entry.public_key_hex = new_pub_hex;
         entry.side = Some(side);
         entry.align = align;
+    }
+
+    pub fn automatic_file_destinations(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .trusted_peers
+            .iter()
+            .filter(|(_, peer)| peer.allow_auto_files)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Returns persisted millimeter origin overrides for local host displays.
@@ -701,6 +734,17 @@ mod tests {
         // Different key for same host_id must NOT be trusted and MUST flag `has_changed_key`.
         assert!(!cfg.is_peer_trusted("peer-1", &key_b));
         assert!(cfg.has_changed_key("peer-1", &key_b));
+
+        assert!(!cfg.safety.auto_send_files);
+        assert!(cfg.automatic_file_destinations().is_empty());
+        cfg.trusted_peers
+            .get_mut("peer-1")
+            .unwrap()
+            .allow_auto_files = true;
+        cfg.remember_peer("peer-1", "PeerOne", &key_a, Edge::Right, SeamAlign::Center);
+        assert_eq!(cfg.automatic_file_destinations(), ["peer-1"]);
+        cfg.remember_peer("peer-1", "PeerOne", &key_b, Edge::Right, SeamAlign::Center);
+        assert!(cfg.automatic_file_destinations().is_empty());
 
         // Revoking removes trust completely.
         assert!(cfg.revoke_peer("peer-1"));

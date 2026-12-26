@@ -31,7 +31,7 @@ fn daemon_command() -> Command {
 /// the embedded `rimless-daemon` CLI/daemon entrypoint instead of launching the Tauri desktop UI.
 ///
 /// Supported forms:
-/// - `<exe> --daemon [subcommand ...]` (defaults to `start --gesture-mode multitouch` when bare)
+/// - `<exe> --daemon [subcommand ...]` (defaults to `start` when bare)
 /// - `<exe> <daemon-subcommand> ...` (e.g. `start`, `status`, `service-supervisor`, `install-service`)
 /// - `<exe> --config <path> ...` / `<exe> --socket <path> ...`
 ///
@@ -45,8 +45,6 @@ fn extract_daemon_cli_args(args: &[OsString]) -> Option<Vec<OsString>> {
             forwarded.extend(args[2..].iter().cloned());
         } else {
             forwarded.push(OsString::from("start"));
-            forwarded.push(OsString::from("--gesture-mode"));
-            forwarded.push(OsString::from("multitouch"));
         }
         return Some(forwarded);
     }
@@ -85,6 +83,19 @@ async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn get_status() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::Status).await
+}
+
+#[tauri::command]
+async fn set_paused(paused: Option<bool>) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetPaused { paused }).await
+}
+
+#[tauri::command]
+async fn set_file_sharing(
+    host_id: Option<String>,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetFileSharing { host_id, enabled }).await
 }
 
 #[tauri::command]
@@ -302,7 +313,7 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     }
     let bin = resolve_daemon_binary();
     let mut cmd = daemon_command();
-    cmd.args(["start", "--gesture-mode", "multitouch"]);
+    cmd.arg("start");
     if let Some(code) = pair_code
         .as_deref()
         .map(str::trim)
@@ -363,23 +374,45 @@ async fn open_input_monitoring_settings() -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
+fn set_login_ui(enabled: bool) -> Result<(), String> {
+    // HKCU keeps WebView2 at normal integrity. Only the separate supervisor runs elevated.
+    let mut reg = Command::new("reg.exe");
+    reg.creation_flags(CREATE_NO_WINDOW);
+    reg.args([
+        if enabled { "add" } else { "delete" },
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "/v",
+        "Rimless",
+        "/f",
+    ]);
+    if enabled {
+        reg.args([
+            "/t",
+            "REG_SZ",
+            "/d",
+            &format!(r#""{}" --login"#, resolve_daemon_binary().display()),
+        ]);
+    }
+    let out = reg.output().map_err(|err| err.to_string())?;
+    if !out.status.success() && enabled {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(())
+}
+
 /// Installs and activates OS auto-start & firewall rules (macOS LaunchAgent + launchctl;
 /// Windows Defender Firewall allow rule + elevated Task Scheduler logon task).
 #[tauri::command]
-async fn install_autostart(pair_code: Option<String>) -> Result<String, String> {
+async fn install_autostart() -> Result<String, String> {
     let mut cmd = daemon_command();
-    cmd.args(["install-service", "--role", "start", "--apply"]);
-    if let Some(code) = pair_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        cmd.args(["--pair-code", code]);
-    }
+    cmd.args(["install-service", "--role", "start", "--desktop", "--apply"]);
     let out = cmd
         .output()
         .map_err(|err| format!("Failed to run install-service ({err})"))?;
     if out.status.success() {
+        #[cfg(windows)]
+        set_login_ui(true)?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -398,6 +431,11 @@ async fn uninstall_autostart() -> Result<String, String> {
         .arg("uninstall-service")
         .output()
         .map_err(|err| format!("Failed to run uninstall-service ({err})"))?;
+    if !out.status.success() {
+        return Err("Could not disable login startup".into());
+    }
+    #[cfg(windows)]
+    set_login_ui(false)?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
@@ -413,8 +451,17 @@ fn resolve_daemon_binary() -> PathBuf {
 }
 
 /// Ensures the background `rimless` mesh daemon is running when the desktop app starts.
-fn ensure_daemon_running() {
-    tauri::async_runtime::spawn(async {
+fn ensure_daemon_running(login: bool) {
+    tauri::async_runtime::spawn(async move {
+        if cfg!(windows) && login {
+            // Let the elevated logon task claim the pipe first.
+            for _ in 0..40 {
+                if get_status().await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+        }
         if let Err(err) = start_daemon(None).await {
             eprintln!("{err}");
         }
@@ -580,7 +627,83 @@ fn open_or_focus_settings(app: &AppHandle) {
         .build();
 }
 
-fn tray_menu(app: &AppHandle, english: bool, failed: bool) -> tauri::Result<Menu<tauri::Wry>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SharingStatus {
+    #[default]
+    Stopped,
+    Waiting,
+    Connected,
+    Paused,
+    NeedsAttention,
+}
+
+impl SharingStatus {
+    fn from_reply(reply: &serde_json::Value) -> Self {
+        let Some(s) = reply.get("snapshot").filter(|s| s.is_object()) else {
+            return Self::Stopped;
+        };
+        if s["paused"] == true {
+            Self::Paused
+        } else if s["capture_active"] == false {
+            Self::NeedsAttention
+        } else if s["connected"] == true {
+            Self::Connected
+        } else {
+            Self::Waiting
+        }
+    }
+
+    fn label(self, english: bool) -> &'static str {
+        let (zh, en) = match self {
+            Self::Stopped => ("服务已停止", "Service stopped"),
+            Self::Waiting => ("等待设备连接", "Waiting for devices"),
+            Self::Connected => ("已连接", "Connected"),
+            Self::Paused => ("共享已暂停", "Sharing paused"),
+            Self::NeedsAttention => ("请检查输入权限", "Check input permissions"),
+        };
+        if english {
+            en
+        } else {
+            zh
+        }
+    }
+
+    fn icon(self) -> tauri::Result<Image<'static>> {
+        let base = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+        let (w, h) = (base.width(), base.height());
+        let mut pixels = base.rgba().to_vec();
+        let color = match self {
+            Self::Connected => [40, 199, 93, 255],
+            Self::Paused => [255, 159, 10, 255],
+            Self::Waiting => [84, 172, 255, 255],
+            Self::Stopped => [142, 142, 147, 255],
+            Self::NeedsAttention => [255, 69, 58, 255],
+        };
+        // Paint a high-contrast status dot on the existing icon only on state changes.
+        for y in 0..h {
+            for x in 0..w {
+                let distance =
+                    (x as f32 / w as f32 - 0.77).powi(2) + (y as f32 / h as f32 - 0.77).powi(2);
+                if distance < 0.05 {
+                    let offset = ((y * w + x) * 4) as usize;
+                    pixels[offset..offset + 4].copy_from_slice(if distance < 0.033 {
+                        &color
+                    } else {
+                        &[255; 4]
+                    });
+                }
+            }
+        }
+        Ok(Image::new_owned(pixels, w, h))
+    }
+}
+
+fn tray_menu(
+    app: &AppHandle,
+    english: bool,
+    failed: bool,
+    state: SharingStatus,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let item = |id: &str, zh: &str, en: &str| {
         MenuItem::with_id(app, id, if english { en } else { zh }, true, None::<&str>)
     };
@@ -600,7 +723,23 @@ fn tray_menu(app: &AppHandle, english: bool, failed: bool) -> tauri::Result<Menu
     Menu::with_items(
         app,
         &[
+            &MenuItem::with_id(app, "state", state.label(english), false, None::<&str>)?,
             &item("open", "打开设置", "Open settings")?,
+            &if state == SharingStatus::Paused {
+                item("pause", "恢复共享", "Resume sharing")?
+            } else {
+                MenuItem::with_id(
+                    app,
+                    "pause",
+                    if english {
+                        "Pause sharing"
+                    } else {
+                        "暂停共享"
+                    },
+                    state != SharingStatus::Stopped,
+                    None::<&str>,
+                )?
+            },
             &item("switch", "切换控制的电脑", "Switch computer")?,
             &item("lock", "锁定或解锁鼠标跨屏", "Toggle cursor lock")?,
             &PredefinedMenuItem::separator(app)?,
@@ -614,13 +753,36 @@ fn tray_menu(app: &AppHandle, english: bool, failed: bool) -> tauri::Result<Menu
 
 struct TrayEnglish(std::sync::atomic::AtomicBool);
 
+fn watch_tray_status(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let status = SharingStatus::from_reply(&get_status().await.unwrap_or_default());
+            let changed = {
+                let state = app.state::<std::sync::Mutex<SharingStatus>>();
+                let mut previous = state.lock().unwrap();
+                std::mem::replace(&mut *previous, status) != status
+            };
+            if changed {
+                let _ = update_tray(&app, false);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
 fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
     let english = app
         .state::<TrayEnglish>()
         .0
         .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(tray) = app.tray_by_id("rimless-tray") {
-        tray.set_menu(Some(tray_menu(app, english, failed)?))?;
+        let status = *app
+            .state::<std::sync::Mutex<SharingStatus>>()
+            .lock()
+            .unwrap();
+        tray.set_menu(Some(tray_menu(app, english, failed, status)?))?;
+        tray.set_tooltip(Some(format!("Rimless · {}", status.label(english))))?;
+        tray.set_icon(Some(status.icon()?))?;
     }
     Ok(())
 }
@@ -647,6 +809,8 @@ fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_status,
+            set_paused,
+            set_file_sharing,
             set_tray_locale,
             switch_host,
             set_cursor_lock,
@@ -677,14 +841,14 @@ fn main() {
         .setup(|app| {
             let english = sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en"));
             app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
-            let menu = tray_menu(app.handle(), english, false)?;
-
-            let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))
-                .expect("valid bundled tray PNG icon");
+            let initial = SharingStatus::Stopped;
+            app.manage(std::sync::Mutex::new(initial));
+            let menu = tray_menu(app.handle(), english, false, initial)?;
+            let icon = initial.icon()?;
 
             TrayIconBuilder::with_id("rimless-tray")
                 .icon(icon)
-                .tooltip("Rimless — One Desk, Zero Borders")
+                .tooltip(format!("Rimless · {}", initial.label(english)))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -712,7 +876,12 @@ fn main() {
                             let _ = call_daemon(IpcRequest::SetCursorLock { locked: None }).await;
                         });
                     }
-                    "start_daemon" => ensure_daemon_running(),
+                    "pause" => {
+                        tauri::async_runtime::spawn(async {
+                            let _ = set_paused(None).await;
+                        });
+                    }
+                    "start_daemon" => ensure_daemon_running(false),
                     "stop_daemon" | "quit" => {
                         let app = app.clone();
                         let quit = event.id.as_ref() == "quit";
@@ -732,7 +901,8 @@ fn main() {
                 .build(app)?;
 
             // Auto-start the local mesh daemon if it is not already running.
-            ensure_daemon_running();
+            ensure_daemon_running(std::env::args().any(|arg| arg == "--login"));
+            watch_tray_status(app.handle().clone());
             // Listen for secondary launches so double-clicking focuses this existing instance.
             spawn_single_instance_listener(app.handle().clone());
             // Open the settings window once on launch unless start-minimized / `--minimized` is set;
@@ -782,6 +952,28 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn tray_reports_pause_and_permission_errors_even_when_connected() {
+        use SharingStatus::*;
+        for (value, state) in [
+            (serde_json::Value::Null, Stopped),
+            (serde_json::json!({"connected":false}), Waiting),
+            (serde_json::json!({"connected":true}), Connected),
+            (serde_json::json!({"connected":true, "paused":true}), Paused),
+            (
+                serde_json::json!({"connected":true,"capture_active":false}),
+                NeedsAttention,
+            ),
+        ] {
+            assert_eq!(
+                SharingStatus::from_reply(&serde_json::json!({"snapshot":value})),
+                state
+            );
+            assert_ne!(state.label(true), state.label(false));
+            assert!(state.icon().unwrap().width() > 0);
+        }
+    }
+
     fn os_vec(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
     }
@@ -795,12 +987,7 @@ mod tests {
 
         assert_eq!(
             extract_daemon_cli_args(&os_vec(&["rimless-desktop", "--daemon"])),
-            Some(os_vec(&[
-                "rimless-desktop",
-                "start",
-                "--gesture-mode",
-                "multitouch"
-            ]))
+            Some(os_vec(&["rimless-desktop", "start"]))
         );
         assert_eq!(
             extract_daemon_cli_args(&os_vec(&[

@@ -26,6 +26,8 @@ import {
   fetchLogs,
   fetchStatus,
   installAutostart,
+  setPaused,
+  setFileSharing,
   isTauriRuntime,
   openInputMonitoringSettings,
   pickAndSendFile,
@@ -129,7 +131,7 @@ const SEARCH_INDEX: SearchableSetting[] = [
     section: "crossing",
     zhLabel: "剪贴板与复制文件自动同步",
     enLabel: "Clipboard & Copied File Sync",
-    keywords: "剪贴板 粘贴 复制 截图 大小 上限 clipboard paste copy mb",
+    keywords: "剪贴板 粘贴 复制 截图 大小 上限 文件 自动发送 授权 file auto send clipboard paste copy mb",
   },
   {
     id: "setting-screen-lock",
@@ -171,7 +173,7 @@ const SEARCH_INDEX: SearchableSetting[] = [
     section: "keyboard",
     zhLabel: "全局快捷键（切屏 / 锁指针 / 紧急收回）",
     enLabel: "Global Hotkeys (Switch / Lock / Escape)",
-    keywords: "快捷键 热键 紧急 esc hotkey shortcut",
+    keywords: "快捷键 热键 紧急 暂停 恢复 pause resume esc hotkey shortcut",
   },
   {
     id: "setting-permissions",
@@ -341,7 +343,38 @@ export const App: React.FC = () => {
     }
   };
 
+  const handlePause = async () => {
+    const paused = !snapshot.paused;
+    if (!inTauri) return setSnapshot((prev) => ({ ...prev, paused }));
+    try {
+      const res = await setPaused(paused);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleFileSharing = async (hostId: string | null, enabled: boolean) => {
+    if (!inTauri) {
+      setSnapshot((prev) => {
+        if (hostId === null) return { ...prev, auto_send_files: enabled };
+        const peers = new Set(prev.auto_file_peers);
+        if (enabled) peers.add(hostId);
+        else peers.delete(hostId);
+        return { ...prev, auto_file_peers: [...peers] };
+      });
+      return;
+    }
+    try {
+      const res = await setFileSharing(hostId, enabled);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
   const handleSwitchHost = async (targetHostId?: string | null) => {
+    if (snapshot.paused) return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
     if (!inTauri) {
       setSnapshot((prev) => {
         const nextTarget =
@@ -563,7 +596,7 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const msg = await installAutostart(snapshot.pair_code);
+      const msg = await installAutostart();
       showToast(msg || (locale === "zh" ? "已开启开机自启" : "Auto-start enabled"));
       window.setTimeout(refresh, 1000);
     } catch (err) {
@@ -639,6 +672,7 @@ export const App: React.FC = () => {
   };
 
   const handlePickAndSendFile = async (targetHostId: string) => {
+    if (snapshot.paused) return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
     if (!inTauri) {
       showToast(t.devices.fileSentToast);
       return;
@@ -737,6 +771,8 @@ export const App: React.FC = () => {
 
   const statusDotClass = !daemonOnline
     ? "bg-[var(--red)]"
+    : snapshot.paused
+    ? "bg-[var(--amber)]"
     : snapshot.peers.length > 0
     ? "bg-[var(--green)]"
     : "bg-[var(--amber)]";
@@ -745,6 +781,8 @@ export const App: React.FC = () => {
     ? t.status.preview
     : !daemonOnline
     ? t.status.offline
+    : snapshot.paused
+    ? (locale === "zh" ? "共享已暂停" : "Sharing paused")
     : snapshot.peers.length > 0
     ? t.status.connectedCount(snapshot.peers.length)
     : t.status.waiting;
@@ -767,6 +805,17 @@ export const App: React.FC = () => {
               </div>
             </div>
           </div>
+
+          <button
+            type="button"
+            disabled={inTauri && !daemonOnline}
+            onClick={handlePause}
+            className="w-full mb-3 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] py-1.5 text-[13px] font-medium hover:opacity-80 disabled:opacity-40"
+          >
+            {snapshot.paused
+              ? (locale === "zh" ? "恢复共享" : "Resume sharing")
+              : (locale === "zh" ? "暂停共享" : "Pause sharing")}
+          </button>
 
           {/* Quick Settings Search */}
           <div className="relative">
@@ -1073,6 +1122,7 @@ export const App: React.FC = () => {
 
           {section === "crossing" && (
             <CrossingSyncView
+              onSetFileSharing={handleFileSharing}
               locale={locale}
               snapshot={snapshot}
               highlightId={highlightId}

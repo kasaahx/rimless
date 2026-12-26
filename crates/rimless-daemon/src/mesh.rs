@@ -830,6 +830,10 @@ pub enum HubOutcome {
     UserShutdown,
 }
 
+fn enabled_for_files(cfg: &DaemonConfig) -> bool {
+    cfg.safety.auto_send_files && cfg.trusted_peers.values().any(|p| p.allow_auto_files)
+}
+
 /// Runs the unified multi-peer KVM daemon hub supporting 0, 1, 2, 3, ..., N connected peers
 /// simultaneously with shared local capture/injection, clipboard broadcast, and local IPC.
 #[allow(clippy::too_many_arguments)]
@@ -937,6 +941,7 @@ pub async fn run_peer_hub(
     engine.set_switch_delay_ms(opts.safety.switch_delay_ms);
     engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
     engine.set_hotkeys(cfg.hotkeys.clone());
+    engine.set_paused(cfg.safety.paused, monotonic_now_ms());
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
@@ -949,8 +954,13 @@ pub async fn run_peer_hub(
     let hb_notify = Arc::new(Notify::new());
     let mut was_screen_locked = rimless_driver::is_screen_locked();
 
+    let mut cancel_transfers = Arc::new(AtomicBool::new(false));
+    let clip_generation = Arc::new(AtomicU64::new(0));
+    let files_enabled = Arc::new(AtomicBool::new(
+        opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg),
+    ));
     let clip_enabled_flag = Arc::new(AtomicBool::new(
-        opts.enable_clipboard && cfg.safety.clipboard_enabled,
+        opts.enable_clipboard && !engine.paused() && cfg.safety.clipboard_enabled,
     ));
     let clip_max_bytes_limit = Arc::new(AtomicUsize::new(
         (cfg.safety.clipboard_max_mb.clamp(1, 64) as usize) * 1024 * 1024,
@@ -962,8 +972,8 @@ pub async fn run_peer_hub(
         ClipboardSync::new(DEFAULT_MAX_CLIPBOARD_BYTES.min(initial_max_bytes))
             .with_max_image_bytes(initial_max_bytes),
     ));
-    let (clip_broadcast_tx, mut clip_broadcast_rx) = mpsc::channel::<ControlFrame>(128);
-    let (clip_files_tx, mut clip_files_rx) = mpsc::channel::<Vec<PathBuf>>(8);
+    let (clip_broadcast_tx, mut clip_broadcast_rx) = mpsc::channel::<(u64, ControlFrame)>(128);
+    let (clip_files_tx, mut clip_files_rx) = mpsc::channel::<(u64, Vec<PathBuf>)>(8);
     let last_applied_clip_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     if opts.enable_clipboard {
         if let Ok(Ok(Some(initial))) =
@@ -986,6 +996,9 @@ pub async fn run_peer_hub(
     let clip_task = if opts.enable_clipboard {
         let clip_state = Arc::clone(&clipboard_sync);
         let clip_on = Arc::clone(&clip_enabled_flag);
+        let files_on = Arc::clone(&files_enabled);
+        let generation = Arc::clone(&clip_generation);
+        let mut previous = generation.load(Ordering::Acquire);
         let clip_cap = Arc::clone(&clip_max_bytes_limit);
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         let interval = opts.clipboard_poll_interval.max(Duration::from_millis(100));
@@ -994,7 +1007,12 @@ pub async fn run_peer_hub(
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                if !clip_on.load(Ordering::Acquire) {
+                let epoch = generation.load(Ordering::Acquire);
+                // Never replay clipboard data copied during a pause, even a sub-poll pause.
+                if epoch != previous
+                    || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
+                {
+                    previous = epoch;
                     last_cc = rimless_driver::clipboard_change_count();
                     continue;
                 }
@@ -1011,6 +1029,10 @@ pub async fn run_peer_hub(
                     tokio::task::spawn_blocking(rimless_driver::get_clipboard_files).await
                 {
                     if !files.is_empty() {
+                        // A file URL may also expose a text fallback. Never forward that path.
+                        if !files_on.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let max_b = clip_cap.load(Ordering::Acquire) as u64;
                         let already_received = {
                             let guard = last_recv_file.lock().await;
@@ -1029,11 +1051,15 @@ pub async fn run_peer_hub(
                                 .take(5)
                                 .collect();
                             if !eligible.is_empty() {
-                                let _ = clip_files_tx.try_send(eligible);
+                                let _ = clip_files_tx.try_send((epoch, eligible));
                                 continue;
                             }
                         }
+                        continue;
                     }
+                }
+                if !clip_on.load(Ordering::Acquire) {
+                    continue;
                 }
 
                 // Check image formats first so copying an image from browsers/WeChat (which also
@@ -1047,7 +1073,7 @@ pub async fn run_peer_hub(
                                 "sending local clipboard PNG"
                             );
                             for frame in frames {
-                                if clip_broadcast_tx.send(frame).await.is_err() {
+                                if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
                                     return;
                                 }
                             }
@@ -1076,7 +1102,7 @@ pub async fn run_peer_hub(
                                 has_plain = plain.is_some(),
                                 "sending local clipboard HTML"
                             );
-                            if clip_broadcast_tx.send(frame).await.is_err() {
+                            if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
                                 break;
                             }
                             continue;
@@ -1091,7 +1117,7 @@ pub async fn run_peer_hub(
                     Ok(Ok(Some(text))) => {
                         if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
                             tracing::debug!(bytes = text.len(), "sending local clipboard text");
-                            if clip_broadcast_tx.send(frame).await.is_err() {
+                            if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
                                 break;
                             }
                         }
@@ -1132,10 +1158,14 @@ pub async fn run_peer_hub(
     }
     let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<ClipboardApplyJob>(32);
     let clip_apply_task = if opts.enable_clipboard {
+        let clip_on = Arc::clone(&clip_enabled_flag);
         let clip_state = Arc::clone(&clipboard_sync);
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         Some(tokio::spawn(async move {
             while let Some(job) = clip_apply_rx.recv().await {
+                if !clip_on.load(Ordering::Acquire) {
+                    continue;
+                }
                 match job {
                     ClipboardApplyJob::Files { host_id, paths } => {
                         if let Some(first) = paths.first() {
@@ -1304,6 +1334,36 @@ pub async fn run_peer_hub(
     tokio::pin!(ctrl_c);
 
     let outcome = loop {
+        // Both IPC and the physical hotkey transition the engine. Apply policy before
+        // processing the next event, keeping peer heartbeats and the resume hotkey alive.
+        if engine.paused() != cfg.safety.paused {
+            let paused = engine.paused();
+            cfg.safety.paused = paused;
+            clip_enabled_flag.store(
+                !paused && opts.enable_clipboard && cfg.safety.clipboard_enabled,
+                Ordering::Release,
+            );
+            files_enabled.store(
+                !paused && opts.enable_clipboard && enabled_for_files(&cfg),
+                Ordering::Release,
+            );
+            clip_generation.fetch_add(1, Ordering::AcqRel);
+            if paused {
+                cancel_transfers.store(true, Ordering::Release);
+                cancel_transfers = Arc::new(AtomicBool::new(false));
+                for (id, transfer_id) in file_transfers.abort_incoming() {
+                    if let Some(p) = peers.get(&id) {
+                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAbort {
+                            transfer_id,
+                            reason: "paused".into(),
+                        });
+                    }
+                }
+            }
+            if let Err(err) = cfg.save(&opts.config_path) {
+                tracing::warn!(%err, "could not save pause state");
+            }
+        }
         tokio::select! {
             biased;
             _ = &mut ctrl_c => {
@@ -1436,6 +1496,9 @@ pub async fn run_peer_hub(
                             active_target_host_id: eng.active_target_host_id().map(str::to_owned),
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
+                            paused: eng.paused(),
+                            auto_send_files: cfg_ref.safety.auto_send_files,
+                            auto_file_peers: cfg_ref.automatic_file_destinations(),
                             gesture_mode: eng.gesture_mode(),
                             direction: cfg_ref.direction,
                             edge_push_px: eng.edge_push_px(),
@@ -1471,6 +1534,38 @@ pub async fn run_peer_hub(
                         IpcRequest::Status => {
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), None));
+                        }
+                        IpcRequest::SetPaused { paused } => {
+                            let paused = paused.unwrap_or(!engine.paused());
+                            let actions = engine.set_paused(paused, now);
+                            execute_hub_actions(actions, &peers, &safety, &hb_notify, opts.auto_release_secs,
+                                &mut injector, &mut cap_async_rx).await;
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("paused={paused}"))));
+                        }
+                        IpcRequest::SetFileSharing { host_id, enabled } => {
+                            let mut next = cfg.clone();
+                            if let Some(id) = host_id {
+                                let Some(trusted) = next.trusted_peers.get_mut(&id) else {
+                                    let _ = cmd.reply.send(IpcResponse::Error {message: "Unknown device".into()});
+                                    continue;
+                                };
+                                trusted.allow_auto_files = enabled;
+                            } else {
+                                next.safety.auto_send_files = enabled;
+                            }
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {message: err.to_string()});
+                                continue;
+                            }
+                            cfg = next;
+                            clip_generation.fetch_add(1, Ordering::AcqRel);
+                            files_enabled.store(opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg), Ordering::Release);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), None));
+                        }
+                        IpcRequest::SwitchHost { .. } | IpcRequest::SendFile { .. } if engine.paused() => {
+                            let _ = cmd.reply.send(IpcResponse::Error { message: "Sharing is paused".into() });
                         }
                         IpcRequest::SwitchHost { target_host_id } => {
                             let actions = engine.trigger_instant_switch(
@@ -1553,9 +1648,14 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("edge_push_px={:.1}", engine.edge_push_px()))));
                         }
                         IpcRequest::SetGestureMode { mode } => {
+                            let mut next = cfg.clone();
+                            next.gesture_mode = mode;
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {message: err.to_string()});
+                                continue;
+                            }
+                            cfg = next;
                             engine.set_gesture_mode(mode);
-                            cfg.gesture_mode = mode;
-                            let _ = cfg.save(&opts.config_path);
                             #[cfg(target_os = "macos")]
                             if opts.enable_kvm {
                                 // Drop previous MultitouchHandle first, then spawn fresh engine if active.
@@ -1629,7 +1729,8 @@ pub async fn run_peer_hub(
                             if let Some(cb_on) = clipboard_enabled {
                                 cfg.safety.clipboard_enabled = cb_on;
                                 clip_enabled_flag
-                                    .store(opts.enable_clipboard && cb_on, Ordering::Release);
+                                    .store(opts.enable_clipboard && !engine.paused() && cb_on, Ordering::Release);
+                                clip_generation.fetch_add(1, Ordering::AcqRel);
                             }
                             if let Some(mb) = clipboard_max_mb {
                                 let clamped = mb.clamp(1, 64);
@@ -1795,6 +1896,10 @@ pub async fn run_peer_hub(
                         IpcRequest::RevokePeer { host_id } => {
                             let removed_trust = cfg.revoke_peer(&host_id);
                             if removed_trust {
+                                clip_generation.fetch_add(1, Ordering::AcqRel);
+                                files_enabled.store(opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg), Ordering::Release);
+                            }
+                            if removed_trust {
                                 let _ = cfg.save(&opts.config_path);
                             }
                             let mut disconnected = false;
@@ -1884,6 +1989,8 @@ pub async fn run_peer_hub(
                                         file_path,
                                         tcp_tx,
                                         transfer_status_tx.clone(),
+                                        Arc::clone(&cancel_transfers),
+                                        None,
                                     ));
                                     let snap =
                                         make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -1988,7 +2095,7 @@ pub async fn run_peer_hub(
 
                     // Optional screen-lock synchronization: when local desktop locks, notify peers.
                     let now_locked = rimless_driver::is_screen_locked();
-                    if cfg.safety.sync_screen_lock && now_locked && !was_screen_locked {
+                    if !engine.paused() && cfg.safety.sync_screen_lock && now_locked && !was_screen_locked {
                         logbuf::push_log(
                             "INFO",
                             "rimless::mesh",
@@ -2040,8 +2147,8 @@ pub async fn run_peer_hub(
                 }
             }
             maybe_clip = clip_broadcast_rx.recv(), if opts.enable_clipboard => {
-                if let Some(frame) = maybe_clip {
-                    if clip_enabled_flag.load(Ordering::Acquire) {
+                if let Some((epoch, frame)) = maybe_clip {
+                    if epoch == clip_generation.load(Ordering::Acquire) && clip_enabled_flag.load(Ordering::Acquire) {
                         for peer in peers.values() {
                             let _ = peer.tcp_tx.try_send(frame.clone());
                         }
@@ -2049,8 +2156,8 @@ pub async fn run_peer_hub(
                 }
             }
             maybe_clip_files = clip_files_rx.recv(), if opts.enable_clipboard => {
-                if let Some(files) = maybe_clip_files {
-                    if clip_enabled_flag.load(Ordering::Acquire) && !peers.is_empty() {
+                if let Some((epoch, files)) = maybe_clip_files {
+                    if epoch == clip_generation.load(Ordering::Acquire) && files_enabled.load(Ordering::Acquire) {
                         for file_path in files {
                             let file_name = file_path
                                 .file_name()
@@ -2061,6 +2168,7 @@ pub async fn run_peer_hub(
                                 .map(|m| m.len())
                                 .unwrap_or(0);
                             for (peer_id, peer) in &peers {
+                                if !cfg.trusted_peers.get(peer_id).is_some_and(|p| p.allow_auto_files) { continue; }
                                 let transfer_id = file_transfers.allocate_transfer_id();
                                 file_transfers.record_summary(FileTransferSummary {
                                     transfer_id,
@@ -2078,6 +2186,8 @@ pub async fn run_peer_hub(
                                     file_path.clone(),
                                     peer.tcp_tx.clone(),
                                     transfer_status_tx.clone(),
+                                    Arc::clone(&cancel_transfers),
+                                    Some(clip_max_bytes_limit.load(Ordering::Acquire) as u64),
                                 ));
                             }
                         }
@@ -2092,6 +2202,7 @@ pub async fn run_peer_hub(
             maybe_fg = fg_broadcast_rx.recv(), if opts.enable_kvm => {
                 if let Some((maybe_app_id, is_fs)) = maybe_fg {
                     engine.set_fullscreen_active(is_fs);
+                    if engine.paused() { continue; }
                     if let Some(app_id) = maybe_app_id {
                         for peer in peers.values() {
                             if peer.remote_info.os != local_info.os {
@@ -2145,10 +2256,7 @@ pub async fn run_peer_hub(
                     .await;
                 }
             }
-            maybe_cap = cap_async_rx.recv(), if opts.enable_kvm => {
-                let Some(captured) = maybe_cap else {
-                    continue;
-                };
+            Some(captured) = cap_async_rx.recv(), if opts.enable_kvm => {
                 let now = monotonic_now_ms();
                 if safety.take_emergency_triggered() && engine.is_sending() {
                     println!("Emergency escape triggered; restored local cursor.");
@@ -2190,6 +2298,12 @@ pub async fn run_peer_hub(
                         };
                         peer.last_rx_ms = now;
                         match frame {
+                        ControlFrame::FileTransferStart { transfer_id, .. } if engine.paused() => {
+                            let _ = peer.tcp_tx.try_send(ControlFrame::FileTransferAbort { transfer_id, reason: "paused".into() });
+                        }
+                        ControlFrame::FileTransferChunk { .. } | ControlFrame::FileTransferComplete { .. }
+                        | ControlFrame::ScreenLock { .. } | ControlFrame::LockKeyState { .. }
+                        | ControlFrame::ReleaseAllKeys if engine.paused() => {}
                         ControlFrame::Ping(ts) => {
                             if engine.active_target_host_id() == Some(host_id.as_str()) {
                                 safety.refresh_health();
@@ -2425,6 +2539,7 @@ pub async fn run_peer_hub(
                             continue;
                         };
                         peer.last_rx_ms = now;
+                        if engine.paused() { continue; }
                         // Wake a display that went to sleep while already in `Receiving` state
                         // (throttled to once every 5s so there is zero per-event IOKit overhead).
                         if now.saturating_sub(last_display_wake_ms) > 5_000 {
@@ -2508,6 +2623,8 @@ pub async fn run_peer_hub(
         }
     };
 
+    cancel_transfers.store(true, Ordering::Release);
+    file_transfers.abort_incoming();
     // Guaranteed clean teardown within <150ms.
     let cleanup = engine.on_emergency_or_disconnect(monotonic_now_ms());
     execute_hub_actions(
@@ -3038,7 +3155,8 @@ async fn execute_hub_actions(
                 } else {
                     println!("<- Control returned to local host");
                 }
-                while cap_async_rx.try_recv().is_ok() {}
+                // Keep queued key-up events (including the pause shortcut). The
+                // transition cooldown already prevents immediate edge re-entry.
             }
             KvmAction::WarpLocalCursor(x, y) => {
                 rimless_driver::wake_display();

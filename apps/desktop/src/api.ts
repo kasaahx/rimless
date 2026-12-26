@@ -9,6 +9,7 @@ import type {
 } from "./types";
 
 export const DEFAULT_HOTKEYS: HotkeysConfig = {
+  pause: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyP" },
   switch_host: { ctrl: true, alt: true, shift: false, super_key: false, key: "Tab" },
   cursor_lock: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyL" },
 };
@@ -267,8 +268,16 @@ export async function openInputMonitoringSettings(): Promise<string> {
   return invoke<string>("open_input_monitoring_settings");
 }
 
-export async function installAutostart(pairCode?: string): Promise<string> {
-  return invoke<string>("install_autostart", { pairCode: pairCode ?? null });
+export async function setPaused(paused: boolean): Promise<CommandReply> {
+  return invoke<CommandReply>("set_paused", { paused });
+}
+
+export async function setFileSharing(hostId: string | null, enabled: boolean): Promise<CommandReply> {
+  return invoke<CommandReply>("set_file_sharing", { hostId, enabled });
+}
+
+export async function installAutostart(): Promise<string> {
+  return invoke<string>("install_autostart");
 }
 
 export async function uninstallAutostart(): Promise<string> {

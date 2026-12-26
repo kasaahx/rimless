@@ -251,6 +251,10 @@ enum Commands {
     },
     /// Gracefully stop a running Rimless daemon via local IPC.
     Stop,
+    /// Pause this computer's sharing while retaining connections.
+    Pause,
+    /// Resume sharing with the previously configured settings.
+    Resume,
     /// Approve pending pairing request(s) on a running daemon (omit `host_id` to approve all pending).
     Approve {
         /// Specific pending `host_id` to approve (omit to approve all pending requests).
@@ -317,8 +321,11 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliAlign::Center)]
         align: CliAlign,
         /// Trackpad gesture mode (`off`, `multitouch`, or `multitouch-dock`).
-        #[arg(long, value_enum, default_value_t = CliGestureMode::Multitouch)]
-        gesture_mode: CliGestureMode,
+        #[arg(long, value_enum)]
+        gesture_mode: Option<CliGestureMode>,
+        /// Start the desktop UI at login alongside the engine.
+        #[arg(long, hide = true)]
+        desktop: bool,
         /// Apply & activate immediately (macOS LaunchAgent + launchctl; Windows Firewall + elevated logon task).
         #[arg(long)]
         apply: bool,
@@ -512,6 +519,8 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "switch"
             | "lock"
             | "stop"
+            | "pause"
+            | "resume"
             | "approve"
             | "reject"
             | "revoke"
@@ -663,6 +672,18 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             };
             run_ipc_simple(&socket_path, IpcRequest::SetCursorLock { locked }).await;
         }
+        Commands::Pause => {
+            run_ipc_simple(&socket_path, IpcRequest::SetPaused { paused: Some(true) }).await
+        }
+        Commands::Resume => {
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::SetPaused {
+                    paused: Some(false),
+                },
+            )
+            .await
+        }
         Commands::Stop => run_ipc_simple(&socket_path, IpcRequest::Shutdown).await,
         Commands::Approve { host_id } => {
             run_ipc_simple(&socket_path, IpcRequest::ApprovePeer { host_id }).await;
@@ -685,7 +706,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         }
         Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
         Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
-        Commands::ServiceSupervisor { args } => run_service_supervisor(&args),
+        Commands::ServiceSupervisor { args } => run_service_supervisor(&args, &socket_path).await,
         Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
@@ -714,6 +735,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             side,
             align,
             gesture_mode,
+            desktop,
             apply,
         } => {
             if let Ok(mut cfg) = DaemonConfig::load_or_create(&config_path, None) {
@@ -726,7 +748,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                     let _ = cfg.save(&config_path);
                 }
             }
-            run_install_service(role, transport, side, align, gesture_mode, apply);
+            run_install_service(role, transport, side, align, gesture_mode, desktop, apply);
         }
         Commands::UninstallService => run_uninstall_service(),
         Commands::Monitor => run_monitor(),
@@ -1227,7 +1249,7 @@ async fn run_serve(
         }
         Err(err) => {
             tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
-            None
+            return Err(err.into());
         }
     };
 
@@ -1363,7 +1385,7 @@ async fn run_connect(
         }
         Err(err) => {
             tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
-            None
+            return Err(err.into());
         }
     };
 
@@ -1551,7 +1573,7 @@ async fn run_start(
         }
         Err(err) => {
             tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
-            None
+            return Err(err.into());
         }
     };
 
@@ -1657,6 +1679,9 @@ fn handle_idle_ipc(
                 interface_name: None,
                 control_state: "local".into(),
                 cursor_locked: false,
+                paused: cfg.safety.paused,
+                auto_send_files: cfg.safety.auto_send_files,
+                auto_file_peers: cfg.automatic_file_destinations(),
                 gesture_mode: cfg.gesture_mode,
                 direction: cfg.direction,
                 edge_push_px: cfg.safety.edge_push_px,
@@ -1782,7 +1807,7 @@ async fn run_ipc_diagnostics(socket_path: &Path) {
     }
 }
 
-fn run_service_supervisor(forwarded_args: &[String]) {
+async fn run_service_supervisor(forwarded_args: &[String], socket_path: &Path) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rimless"));
     loop {
         let mut cmd = std::process::Command::new(&exe);
@@ -1792,7 +1817,7 @@ fn run_service_supervisor(forwarded_args: &[String]) {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.arg("start");
+        cmd.arg("--socket").arg(socket_path).arg("start");
         cmd.args(forwarded_args);
         match cmd.status() {
             Ok(status) if status.success() => {
@@ -1800,6 +1825,17 @@ fn run_service_supervisor(forwarded_args: &[String]) {
                 break;
             }
             Ok(status) => {
+                // A simultaneous desktop launch can already own this user's IPC endpoint.
+                if matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        send_ipc_request(socket_path, &IpcRequest::Status)
+                    )
+                    .await,
+                    Ok(Ok(IpcResponse::Ok { .. }))
+                ) {
+                    break;
+                }
                 eprintln!("[Supervisor] rimless exited with {status}; restarting in 2 seconds...");
             }
             Err(err) => {
@@ -2125,7 +2161,8 @@ fn run_install_service(
     transport: CliTransport,
     side: CliSide,
     align: CliAlign,
-    gesture_mode: CliGestureMode,
+    gesture_mode: Option<CliGestureMode>,
+    desktop: bool,
     apply: bool,
 ) {
     let exe = std::env::current_exe()
@@ -2162,10 +2199,20 @@ fn run_install_service(
         CliAlign::Start => "start",
         CliAlign::End => "end",
     };
-    let gesture_str = match gesture_mode {
+    let gesture_str = gesture_mode.map(|mode| match mode {
         CliGestureMode::Off => "off",
         CliGestureMode::Multitouch => "multitouch",
         CliGestureMode::MultitouchDock => "multitouch-dock",
+    });
+    let gesture_xml = gesture_str
+        .map(|mode| {
+            format!("        <string>--gesture-mode</string>\n        <string>{mode}</string>\n")
+        })
+        .unwrap_or_default();
+    let arguments = if desktop {
+        "        <string>--login</string>\n".to_owned()
+    } else {
+        format!("        <string>{role_str}</string>\n{transport_args}        <string>--side</string>\n        <string>{side_str}</string>\n        <string>--align</string>\n        <string>{align_str}</string>\n{gesture_xml}")
     };
 
     let home = std::env::var_os("HOME")
@@ -2187,14 +2234,7 @@ fn run_install_service(
     <key>ProgramArguments</key>
     <array>
         <string>{exe_xml}</string>
-        <string>{role_str}</string>
-{transport_args}        <string>--side</string>
-        <string>{side_str}</string>
-        <string>--align</string>
-        <string>{align_str}</string>
-        <string>--gesture-mode</string>
-        <string>{gesture_str}</string>
-    </array>
+{arguments}    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -2222,15 +2262,19 @@ fn run_install_service(
             err_log,
             exe_xml,
         );
+        let gesture_args = gesture_str
+            .map(|s| format!(" --gesture-mode {s}"))
+            .unwrap_or_default();
+        let desktop_arg = if desktop { " --desktop" } else { "" };
         let task_cmd = format!(
-            "\"{exe}\" service-supervisor --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
+            "\"{exe}\" service-supervisor --side {side_str} --align {align_str}{gesture_args}"
         );
         if apply {
             // If invoked from a non-elevated UI/shell, automatically request a native Windows UAC
             // elevation prompt so the Firewall rule & High-Integrity logon supervisor install cleanly.
             if !rimless_driver::is_process_elevated() {
                 let ps_args = format!(
-                    "Start-Process -FilePath '{exe}' -ArgumentList 'install-service --role {role_str} --side {side_str} --align {align_str} --gesture-mode {gesture_str} --apply' -Verb RunAs -Wait"
+                    "$p = Start-Process -FilePath '{}' -ArgumentList 'install-service --role {role_str} --side {side_str} --align {align_str}{gesture_args}{desktop_arg} --apply' -Verb RunAs -Wait -PassThru; exit $p.ExitCode", exe.replace('\'', "''")
                 );
                 match std::process::Command::new("powershell")
                     .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_args])
@@ -2292,6 +2336,10 @@ fn run_install_service(
             match sch {
                 Ok(s) if s.success() => {
                     println!("Installed elevated logon task 'RimlessMeshDaemon' (solves UIPI & auto-starts at login)");
+                    // The desktop already owns a live engine. Avoid a second copy until next login.
+                    if desktop {
+                        return;
+                    }
                     let _ = std::process::Command::new("schtasks")
                         .args(["/Run", "/TN", "RimlessMeshDaemon"])
                         .status();
@@ -2330,6 +2378,9 @@ fn run_install_service(
             std::process::exit(1);
         }
         println!("Installed LaunchAgent plist to {}", dest.display());
+        if desktop {
+            return;
+        } // Read at next login. Keep the current UI and connection intact.
         #[cfg(target_os = "macos")]
         {
             let uid = std::process::Command::new("id")
@@ -2361,9 +2412,18 @@ fn run_install_service(
 fn run_uninstall_service() {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("schtasks")
-            .args(["/End", "/TN", "RimlessMeshDaemon"])
-            .status();
+        if !rimless_driver::is_process_elevated() {
+            let exe = std::env::current_exe().expect("current executable");
+            let script = format!("$p = Start-Process -FilePath '{}' -ArgumentList 'uninstall-service' -Verb RunAs -Wait -PassThru; exit $p.ExitCode", exe.display().to_string().replace('\'', "''"));
+            let result = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                .status();
+            if !result.is_ok_and(|s| s.success()) {
+                std::process::exit(1);
+            }
+            return;
+        }
+        // Deleting the login trigger should not stop a running sharing session.
         let _ = std::process::Command::new("schtasks")
             .args(["/Delete", "/TN", "RimlessMeshDaemon", "/F"])
             .status();
@@ -2385,7 +2445,7 @@ fn run_uninstall_service() {
             .unwrap_or_else(|| PathBuf::from("."));
         let dest = home.join("Library/LaunchAgents/io.github.kasaahx.rimless.plist");
         #[cfg(target_os = "macos")]
-        {
+        if !std::fs::read_to_string(&dest).is_ok_and(|s| s.contains("<string>--login</string>")) {
             let uid = std::process::Command::new("id")
                 .arg("-u")
                 .output()

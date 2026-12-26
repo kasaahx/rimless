@@ -41,6 +41,6 @@ The macOS script uses the native machine architecture and `hdiutil`. On Windows,
 
 ## Release workflow
 
-Keep the app, workspace and package versions aligned before tagging. The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads workflow artifacts. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.
+Keep the app, workspace and package versions aligned before tagging. The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads verified artifacts for Apple Silicon, Intel macOS and Windows x64. The build fails if the native architecture, a required installer or a checksum is wrong. Manual runs never publish a release. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.
 
 The local scripts do not provision signing certificates or notarization credentials. Verify the published app’s signature, notarization or Authenticode status separately before describing it as signed.

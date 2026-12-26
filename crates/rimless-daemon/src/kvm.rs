@@ -143,6 +143,8 @@ pub struct KvmEngine {
     fullscreen_active: bool,
     active_speed_ratio: f32,
     cursor_locked: bool,
+    paused: bool,
+    pause_key_down: bool,
     inactive_cursor_hidden: bool,
     hotkeys: HotkeysConfig,
     local_held_mods: u8,
@@ -199,6 +201,8 @@ impl KvmEngine {
             fullscreen_active: false,
             active_speed_ratio: 1.0,
             cursor_locked: false,
+            paused: false,
+            pause_key_down: false,
             inactive_cursor_hidden: false,
             hotkeys: HotkeysConfig::default(),
             local_held_mods: 0,
@@ -226,6 +230,7 @@ impl KvmEngine {
     }
 
     pub fn set_hotkeys(&mut self, hotkeys: HotkeysConfig) {
+        self.pause_key_down = false;
         self.hotkeys = hotkeys;
     }
 
@@ -327,6 +332,45 @@ impl KvmEngine {
             ControlState::Sending { .. } => "sending",
             ControlState::Receiving { .. } => "receiving",
         }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool, now_ms: u64) -> Vec<KvmAction> {
+        if self.paused == paused {
+            return Vec::new();
+        }
+        self.paused = paused;
+        self.last_transition_ms = now_ms;
+        self.edge_push_accum = 0.0;
+        self.edge_push_edge = None;
+        self.edge_dwell_start_ms = None;
+        self.double_tap_armed_ms = None;
+        let mut actions = Vec::new();
+        if let ControlState::Receiving {
+            source_host_id,
+            epoch,
+            local_display_id,
+        } = &self.state
+        {
+            actions.push(KvmAction::SendControl {
+                target_host_id: source_host_id.clone(),
+                frame: ControlFrame::Leave {
+                    epoch: *epoch,
+                    source_display_id: local_display_id.clone(),
+                    edge: Edge::Left,
+                    offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                },
+            });
+        }
+        actions.extend(self.on_emergency_or_disconnect(now_ms));
+        if self.inactive_cursor_hidden {
+            self.inactive_cursor_hidden = false;
+            actions.push(KvmAction::EnsureLocalCursorVisible);
+        }
+        actions
     }
 
     pub fn cursor_locked(&self) -> bool {
@@ -675,6 +719,9 @@ impl KvmEngine {
         now_ms: u64,
     ) -> Vec<KvmAction> {
         let mut actions = Vec::new();
+        if self.paused {
+            return actions;
+        }
         let outgoing_peers: Vec<String> = self
             .peers
             .iter()
@@ -851,7 +898,23 @@ impl KvmEngine {
                 }
                 _ => {}
             }
-            if state.is_pressed() {
+            if code == self.hotkeys.pause.key {
+                if !state.is_pressed() && self.pause_key_down {
+                    self.pause_key_down = false;
+                    return actions;
+                }
+                if state.is_pressed()
+                    && (self.pause_key_down
+                        || hotkey_matches(&self.hotkeys.pause, code, self.local_held_mods))
+                {
+                    if self.pause_key_down {
+                        return actions;
+                    }
+                    self.pause_key_down = true;
+                    return self.set_paused(!self.paused, now_ms);
+                }
+            }
+            if !self.paused && state.is_pressed() {
                 if hotkey_matches(&self.hotkeys.cursor_lock, code, self.local_held_mods) {
                     return self.set_cursor_lock(None);
                 }
@@ -861,6 +924,9 @@ impl KvmEngine {
             }
         }
 
+        if self.paused {
+            return actions;
+        }
         match self.state.clone() {
             ControlState::Local => {
                 if self.inactive_cursor_hidden {
@@ -1138,7 +1204,7 @@ impl KvmEngine {
                     .peers
                     .get(from_host_id)
                     .is_some_and(|ctx| ctx.direction.allows_incoming());
-                if !allows_in {
+                if self.paused || !allows_in {
                     actions.push(KvmAction::SendControl {
                         target_host_id: from_host_id.to_owned(),
                         frame: ControlFrame::Leave {
@@ -1779,6 +1845,110 @@ mod tests {
         }));
     }
 
+    fn test_key(code: KeyCode, state: KeyState) -> CapturedEvent {
+        CapturedEvent {
+            event: InputEvent::Key {
+                key: PhysicalKey::Code(code),
+                state,
+            },
+            pointer_abs: None,
+        }
+    }
+
+    #[test]
+    fn repeated_crossings_release_held_inputs_on_return_pause_and_crash() {
+        let mut eng = make_engine("a", "b", Edge::Right, PeerDirection::Bidirectional);
+        for round in 1..=100 {
+            let now = round * 1000;
+            let actions = eng.on_local_captured(
+                CapturedEvent {
+                    event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
+                    pointer_abs: Some((1999, 500)),
+                },
+                now,
+            );
+            assert!(eng.is_sending());
+            let epoch = actions
+                .iter()
+                .find_map(|a| match a {
+                    KvmAction::SendControl {
+                        frame: ControlFrame::Enter { epoch, .. },
+                        ..
+                    } => Some(*epoch),
+                    _ => None,
+                })
+                .unwrap();
+            eng.on_local_captured(test_key(KeyCode::ShiftLeft, KeyState::Pressed), now + 1);
+            let returned = match round % 3 {
+                0 => eng.on_remote_control(
+                    "b",
+                    ControlFrame::Leave {
+                        epoch,
+                        source_display_id: "d2".into(),
+                        edge: Edge::Left,
+                        offset_mm: 150.0,
+                    },
+                    now + 300,
+                ),
+                1 => eng.on_emergency_or_disconnect(now + 300),
+                _ => eng.set_paused(true, now + 300),
+            };
+            assert_eq!(*eng.state(), ControlState::Local);
+            assert!(returned
+                .iter()
+                .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. })));
+            assert!(returned.contains(&KvmAction::SendUdpInput {
+                target_host_id: "b".into(),
+                event: test_key(KeyCode::ShiftLeft, KeyState::Released).event,
+            }));
+            eng.on_local_captured(test_key(KeyCode::ShiftLeft, KeyState::Released), now + 301);
+            eng.set_paused(false, now + 302);
+        }
+    }
+
+    #[test]
+    fn pause_shortcut_ignores_repeat_and_rejects_remote_control() {
+        let mut eng = make_engine("a", "b", Edge::Right, PeerDirection::Bidirectional);
+        let enter = || ControlFrame::Enter {
+            epoch: 1,
+            target_display_id: "d1".into(),
+            x: 50,
+            y: 100,
+        };
+        eng.on_remote_control("b", enter(), 500);
+        assert_eq!(eng.state_label(), "receiving");
+        let button = |state| InputEvent::MouseButton {
+            button: rimless_proto::MouseButton::Left,
+            state,
+        };
+        eng.on_remote_udp_event("b", button(KeyState::Pressed));
+        eng.on_remote_udp_event("b", test_key(KeyCode::ShiftLeft, KeyState::Pressed).event);
+        eng.on_local_captured(test_key(KeyCode::ControlLeft, KeyState::Pressed), 600);
+        eng.on_local_captured(test_key(KeyCode::AltLeft, KeyState::Pressed), 610);
+        let actions = eng.on_local_captured(test_key(KeyCode::KeyP, KeyState::Pressed), 620);
+        assert!(actions.contains(&KvmAction::InjectLocalInput(button(KeyState::Released))));
+        assert!(actions.contains(&KvmAction::InjectLocalInput(
+            test_key(KeyCode::ShiftLeft, KeyState::Released).event
+        )));
+        assert!(actions.contains(&KvmAction::ResetLocalInjectorModifiers));
+        eng.on_local_captured(test_key(KeyCode::KeyP, KeyState::Pressed), 630);
+        assert!(eng.paused());
+        assert!(eng
+            .on_remote_control("b", enter(), 640)
+            .iter()
+            .any(|a| matches!(
+                a,
+                KvmAction::SendControl {
+                    frame: ControlFrame::Leave { .. },
+                    ..
+                }
+            )));
+        assert_eq!(*eng.state(), ControlState::Local);
+        eng.on_local_captured(test_key(KeyCode::KeyP, KeyState::Released), 650);
+        eng.on_local_captured(test_key(KeyCode::KeyP, KeyState::Pressed), 660);
+        assert!(!eng.paused());
+    }
+
     #[test]
     fn simultaneous_bidirectional_crossing_breaks_tie_deterministically() {
         let mut mac_a = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
@@ -2235,6 +2405,7 @@ mod tests {
         );
 
         engine.set_hotkeys(HotkeysConfig {
+            pause: HotkeyBinding::default_pause(),
             switch_host: HotkeyBinding {
                 ctrl: false,
                 alt: true,

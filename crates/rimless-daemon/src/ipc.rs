@@ -100,6 +100,12 @@ pub struct DaemonStatusSnapshot {
     pub interface_name: Option<String>,
     pub control_state: String,
     pub cursor_locked: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub auto_send_files: bool,
+    #[serde(default)]
+    pub auto_file_peers: Vec<String>,
     pub gesture_mode: GestureMode,
     pub direction: PeerDirection,
     pub edge_push_px: f32,
@@ -155,13 +161,22 @@ pub struct DaemonStatusSnapshot {
 pub enum IpcRequest {
     /// Query current live daemon status, link health, connected peers, and 2D millimeter canvas.
     Status,
+    SetPaused {
+        paused: Option<bool>,
+    },
+    SetFileSharing {
+        host_id: Option<String>,
+        enabled: bool,
+    },
     /// Instantly switch active input focus (`target_host_id: None` cycles Local -> Peer1 -> ...).
     SwitchHost {
         #[serde(default)]
         target_host_id: Option<String>,
     },
     /// Set or toggle (`locked: None`) Cursor Lock (`Ctrl+Option+L`).
-    SetCursorLock { locked: Option<bool> },
+    SetCursorLock {
+        locked: Option<bool>,
+    },
     /// Hot-update a display's millimeter origin on the live 2D canvas and persist to config.
     SetDisplayOrigin {
         host_id: String,
@@ -169,11 +184,17 @@ pub enum IpcRequest {
         origin_mm: CanvasPointMm,
     },
     /// Hot-update edge push-through distance in logical pixels and persist to config.
-    SetEdgePushPx { px: f32 },
+    SetEdgePushPx {
+        px: f32,
+    },
     /// Hot-update gesture forwarding mode (`off`, `multitouch`, `multitouch-dock`).
-    SetGestureMode { mode: GestureMode },
+    SetGestureMode {
+        mode: GestureMode,
+    },
     /// Hot-update cross-OS modifier & shortcut/IME chord rules and persist to config.
-    SetKeyRules { key_rules: KeyRuleConfig },
+    SetKeyRules {
+        key_rules: KeyRuleConfig,
+    },
     /// Hot-update mouse wheel and trackpad scroll direction/speed profiles and persist to config.
     SetScrollProfiles {
         mouse_wheel: ScrollProfile,
@@ -208,20 +229,30 @@ pub enum IpcRequest {
         start_minimized: Option<bool>,
     },
     /// Hot-update global switch-host and cursor-lock hotkeys and persist to config.
-    SetHotkeys { hotkeys: HotkeysConfig },
+    SetHotkeys {
+        hotkeys: HotkeysConfig,
+    },
     /// Update the 6-digit pairing code persisted in `config.json`.
-    SetPairCode { pair_code: String },
+    SetPairCode {
+        pair_code: String,
+    },
     /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).
-    ConnectPeer { addr: String },
+    ConnectPeer {
+        addr: String,
+    },
     /// Approve a pending pairing request (`host_id: None` approves all currently pending peers).
     ApprovePeer {
         #[serde(default)]
         host_id: Option<String>,
     },
     /// Reject and disconnect a pending pairing request.
-    RejectPeer { host_id: String },
+    RejectPeer {
+        host_id: String,
+    },
     /// Revoke trust for a previously paired peer and disconnect it if active.
-    RevokePeer { host_id: String },
+    RevokePeer {
+        host_id: String,
+    },
     /// Send a local file over the encrypted TCP session to a connected peer (`~/Downloads/Rimless` + clipboard).
     SendFile {
         #[serde(default)]
@@ -366,11 +397,26 @@ impl IpcServer {
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
-
-        let listener = UnixListener::bind(&socket_path)?;
+        let listener = match UnixListener::bind(&socket_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                use std::os::unix::fs::FileTypeExt;
+                if !std::fs::symlink_metadata(&socket_path)?
+                    .file_type()
+                    .is_socket()
+                {
+                    return Err(err);
+                }
+                // A second launcher must not unlink the active daemon's socket.
+                match std::os::unix::net::UnixStream::connect(&socket_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(&socket_path)?;
+                        UnixListener::bind(&socket_path)?
+                    }
+                    _ => return Err(err),
+                }
+            }
+            result => result?,
+        };
         let socket_inode = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
@@ -537,6 +583,11 @@ mod tests {
             std::env::temp_dir().join(format!("rimless-ipc-test-{}.sock", std::process::id()));
         let (tx, mut rx) = mpsc::channel::<IpcCommand>(16);
         let _server = IpcServer::bind(sock.clone(), tx).unwrap();
+
+        let (second, _) = mpsc::channel(1);
+        assert!(
+            matches!(IpcServer::bind(sock.clone(), second), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+        );
 
         let handler = tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {

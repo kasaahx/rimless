@@ -362,6 +362,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={snapshot.paused}
                         onClick={() => onPickAndSendFile(peer.host_id)}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1.5 text-[12px] font-medium transition cursor-pointer"
                       >
@@ -370,6 +371,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={snapshot.paused}
                         onClick={() => onSwitchHost(peer.host_id)}
                         className={`rounded-lg px-3.5 py-1.5 text-[12px] font-medium transition cursor-pointer ${
                           isActive

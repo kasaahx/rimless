@@ -20,6 +20,7 @@ interface CrossingSyncViewProps {
   highlightId: string | null;
   onUpdateSafety: (opts: SafetyPatch) => void;
   onToggleLock: () => void;
+  onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
 }
 
 type CrossingTriggerMode = "push" | "delay" | "double-tap";
@@ -30,8 +31,14 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   highlightId,
   onUpdateSafety,
   onToggleLock,
+  onSetFileSharing,
 }) => {
   const t = COPY[locale];
+  const approved = new Set(snapshot.auto_file_peers);
+  const filePeers = new Map(snapshot.peers.map((peer) => [peer.host_id, peer.host_name]));
+  for (const id of approved) {
+    if (!filePeers.has(id)) filePeers.set(id, locale === "zh" ? "离线设备" : "Offline device");
+  }
 
   const triggerMode: CrossingTriggerMode = snapshot.double_tap_to_switch
     ? "double-tap"
@@ -319,7 +326,28 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
             }
           />
 
-          {(snapshot.clipboard_enabled ?? true) && (
+          <SettingsRow
+            title={locale === "zh" ? "自动发送复制的文件" : "Automatically send copied files"}
+            description={locale === "zh"
+              ? "只发送给下方授权的电脑。关闭后仍可在设备页手动发送。"
+              : "Only to computers you allow below. Manual sending remains available in Devices."}
+            right={<AppleSwitch checked={!!snapshot.auto_send_files} onChange={(v) => onSetFileSharing(null, v)} />}
+          />
+          {snapshot.auto_send_files && filePeers.size === 0 && (
+            <p className="px-4 py-3 text-[12px] text-[var(--text-secondary)]">
+              {locale === "zh" ? "请先连接电脑，再选择接收设备。" : "Connect a computer to choose a recipient."}
+            </p>
+          )}
+          {snapshot.auto_send_files && [...filePeers].map(([id, name]) => (
+            <SettingsRow
+              key={id}
+              title={name}
+              description={id}
+              right={<AppleSwitch checked={approved.has(id)} onChange={(v) => onSetFileSharing(id, v)} />}
+            />
+          ))}
+
+          {((snapshot.clipboard_enabled ?? true) || snapshot.auto_send_files) && (
             <div className="px-4 py-3.5 space-y-2 bg-[var(--bg-card-subtle)]">
               <div className="flex items-center justify-between gap-3">
                 <div>

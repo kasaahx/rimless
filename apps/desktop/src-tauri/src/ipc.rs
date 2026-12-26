@@ -16,6 +16,13 @@ pub struct CanvasPointMm {
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    SetPaused {
+        paused: Option<bool>,
+    },
+    SetFileSharing {
+        host_id: Option<String>,
+        enabled: bool,
+    },
     SwitchHost {
         #[serde(default)]
         target_host_id: Option<String>,
