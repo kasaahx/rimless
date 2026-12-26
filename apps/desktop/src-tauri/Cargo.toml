@@ -6,6 +6,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/kasaahx/rimless"
 description = "Rimless lightweight system tray and on-demand 2D millimeter desk layout UI"
 
+[features]
+# Production builds embed `apps/desktop/dist` via Tauri's custom protocol instead of `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
