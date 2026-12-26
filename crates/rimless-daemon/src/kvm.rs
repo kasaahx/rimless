@@ -80,7 +80,9 @@ pub enum KvmAction {
         warp_to: Option<(i32, i32)>,
     },
     WarpLocalCursor(i32, i32),
-    HideInactiveCursor,
+    HideInactiveCursor {
+        park_at: Option<(i32, i32)>,
+    },
     EnsureLocalCursorVisible,
     NotifyCursorLockChanged(bool),
     ResetLocalInjectorModifiers,
@@ -1371,7 +1373,9 @@ impl KvmEngine {
             self.state = ControlState::Local;
             self.last_transition_ms = now_ms;
             self.inactive_cursor_hidden = true;
-            actions.push(KvmAction::HideInactiveCursor);
+            actions.push(KvmAction::HideInactiveCursor {
+                park_at: self.local_inactive_park_anchor(),
+            });
             actions.push(KvmAction::SendControl {
                 target_host_id: source_host_id,
                 frame: ControlFrame::Leave {
@@ -1387,7 +1391,9 @@ impl KvmEngine {
             self.state = ControlState::Local;
             self.last_transition_ms = now_ms;
             self.inactive_cursor_hidden = true;
-            actions.push(KvmAction::HideInactiveCursor);
+            actions.push(KvmAction::HideInactiveCursor {
+                park_at: self.local_inactive_park_anchor(),
+            });
             actions.push(KvmAction::SendControl {
                 target_host_id: source_host_id,
                 frame: ControlFrame::Handoff {
@@ -1482,16 +1488,10 @@ impl KvmEngine {
             .map(|(_, x, y)| (x, y))
     }
 
-    /// Parks the local cursor while swallowing:
-    /// - On Windows, system cursors are already hidden via 1x1 transparent `SetSystemCursor`, so
-    ///   parking at the primary display center gives maximum unclamped room in all 4 directions
-    ///   for `WH_MOUSE_LL` relative delta computation.
-    /// - On macOS, parks at the far-right bezel midpoint so the arrow sprite extends off-screen
-    ///   even if macOS 26 / third-party mouse drivers un-hide it, while staying clear of Hot Corners.
-    fn local_bezel_park_anchor(&self) -> Option<(i32, i32)> {
-        if self.local_os == OsKind::Windows {
-            return self.local_center_fallback();
-        }
+    /// Parks the inactive cursor when remote control leaves this host (e.g. crossing back down
+    /// off Windows's bottom taskbar or macOS's Dock) at the far-right bezel midpoint so neither
+    /// the Windows taskbar preview popups nor macOS Dock / Hot Corners are triggered.
+    fn local_inactive_park_anchor(&self) -> Option<(i32, i32)> {
         self.graph
             .displays()
             .iter()
@@ -1502,6 +1502,19 @@ impl KvmEngine {
                 let mid_y = d.logical_rect.y + (d.logical_rect.height as i32) / 2;
                 (max_x, mid_y)
             })
+    }
+
+    /// Parks the local cursor while swallowing:
+    /// - On Windows, system cursors are already hidden via 1x1 transparent `SetSystemCursor`, so
+    ///   parking at the primary display center gives maximum unclamped room in all 4 directions
+    ///   for `WH_MOUSE_LL` relative delta computation.
+    /// - On macOS, parks at the far-right bezel midpoint so the arrow sprite extends off-screen
+    ///   even if macOS 26 / third-party mouse drivers un-hide it, while staying clear of Hot Corners.
+    fn local_bezel_park_anchor(&self) -> Option<(i32, i32)> {
+        if self.local_os == OsKind::Windows {
+            return self.local_center_fallback();
+        }
+        self.local_inactive_park_anchor()
     }
 
     fn local_primary_id(&self) -> Option<String> {
@@ -2301,5 +2314,51 @@ mod tests {
         );
         assert_eq!(engine.active_target_host_id(), Some("mac"));
         assert!(!actions.is_empty());
+    }
+
+    #[test]
+    fn receiving_leave_parks_windows_cursor_off_bottom_taskbar() {
+        let mut engine = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            vec![make_display("w0", 3840, 2160, 597.0, 336.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &[make_display("m0", 1728, 1117, 344.2, 222.5)],
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        let _ = engine.on_remote_control(
+            "mac",
+            ControlFrame::Enter {
+                epoch: 1,
+                target_display_id: "w0".into(),
+                x: 1920,
+                y: 2150,
+            },
+            100,
+        );
+        let actions = engine.check_receiving_return_edge(0.0, 12.0, (1920, 2159), 500);
+        let park_at = actions.iter().find_map(|a| match a {
+            KvmAction::HideInactiveCursor { park_at } => *park_at,
+            _ => None,
+        });
+        assert_eq!(
+            park_at,
+            Some((3839, 1080)),
+            "Windows inactive cursor must park at right bezel midpoint (off bottom taskbar), got {park_at:?}"
+        );
     }
 }

@@ -2342,12 +2342,14 @@ async fn execute_hub_actions(
                 safety.set_cursor_anchor(anchor.0, anchor.1);
                 safety.set_watchdog_timeout_ms(watchdog_ms);
                 safety.arm_auto_release(auto_release_secs);
-                safety.swallowing.store(true, Ordering::SeqCst);
-                hb_notify.notify_waiters();
-                // Warp to anchor BEFORE hiding/disassociating and engaging the macOS cursor shield.
+                // Warp off the seam/taskbar BEFORE enabling `swallowing` so Windows's `WH_MOUSE_LL`
+                // does not swallow the synthetic `SetCursorPos` and Explorer immediately dismisses
+                // any bottom-edge taskbar hover preview popup.
                 safety.mark_warp();
                 rimless_driver::warp_cursor(anchor.0, anchor.1);
                 rimless_driver::hide_cursor_at(anchor);
+                safety.swallowing.store(true, Ordering::SeqCst);
+                hb_notify.notify_waiters();
                 while cap_async_rx.try_recv().is_ok() {}
                 println!(
                     "-> Control handed to '{}': local ({}, {}) -> remote ({}, {})",
@@ -2383,7 +2385,14 @@ async fn execute_hub_actions(
                 }
                 println!("<- Receiving control at ({x}, {y})");
             }
-            KvmAction::HideInactiveCursor => {
+            KvmAction::HideInactiveCursor { park_at } => {
+                if let Some((px, py)) = park_at {
+                    safety.mark_warp();
+                    rimless_driver::warp_cursor(px, py);
+                    if let Some(inj) = injector.as_mut() {
+                        inj.set_cursor_pos(px, py);
+                    }
+                }
                 rimless_driver::hide_inactive_cursor();
             }
             KvmAction::EnsureLocalCursorVisible => {
