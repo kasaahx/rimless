@@ -251,25 +251,55 @@ async fn reset_layout() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::ResetLayout).await
 }
 
+// Serialize tray and WebView actions, including a quit during initial daemon startup.
+static DAEMON_ACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn shutdown_at(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    let absent = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
+    };
+    let mut reply = None;
+    for _ in 0..40 {
+        let request = if reply.is_some() {
+            IpcRequest::Status
+        } else {
+            IpcRequest::Shutdown
+        };
+        match send_ipc_request(path, &request).await {
+            Err(e) if absent(&e) => return Ok(reply.unwrap_or(serde_json::Value::Null)),
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(231) => {} // ERROR_PIPE_BUSY
+            Err(e) => return Err(e.to_string()),
+            Ok(IpcResponse::Error { message }) => return Err(message),
+            Ok(IpcResponse::Ok { message, .. }) if reply.is_none() => {
+                reply = Some(serde_json::json!({ "message": message }));
+            }
+            Ok(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err("Rimless is still running".into())
+}
+
 #[tauri::command]
 async fn stop_daemon() -> Result<serde_json::Value, String> {
-    let reply = call_daemon(IpcRequest::Shutdown).await?;
-    // Wait briefly until the daemon finishes tearing down its IPC endpoint and TCP port so an
-    // immediate restart (e.g. changing pairing code) never races on the socket or port 24820.
-    let path = default_ipc_path();
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if send_ipc_request(&path, &IpcRequest::Status).await.is_err() {
-            break;
-        }
-    }
-    Ok(reply)
+    let _guard = DAEMON_ACTION.lock().await;
+    tokio::time::timeout(Duration::from_secs(4), shutdown_at(&default_ipc_path()))
+        .await
+        .map_err(|_| "Timed out stopping Rimless".to_string())?
 }
 
 /// Spawns the embedded `rimless start` mesh daemon in the background using either the explicitly
 /// provided pair code or the pair code already persisted in `config.json`.
 #[tauri::command]
 async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
+    let _guard = DAEMON_ACTION.lock().await;
+    if get_status().await.is_ok() {
+        return Ok("Rimless is already running".into());
+    }
     let bin = resolve_daemon_binary();
     let mut cmd = daemon_command();
     cmd.args(["start", "--gesture-mode", "multitouch"]);
@@ -283,7 +313,13 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     cmd.spawn()
         .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
 
-    Ok(format!("Spawned Rimless mesh daemon ({})", bin.display()))
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if get_status().await.is_ok() {
+            return Ok("Rimless started".into());
+        }
+    }
+    Err("Timed out starting Rimless".into())
 }
 
 /// Triggers the native macOS Accessibility prompt and opens Privacy -> Accessibility settings.
@@ -379,12 +415,9 @@ fn resolve_daemon_binary() -> PathBuf {
 /// Ensures the background `rimless` mesh daemon is running when the desktop app starts.
 fn ensure_daemon_running() {
     tauri::async_runtime::spawn(async {
-        if call_daemon(IpcRequest::Status).await.is_ok() {
-            return;
+        if let Err(err) = start_daemon(None).await {
+            eprintln!("{err}");
         }
-        let _ = daemon_command()
-            .args(["start", "--gesture-mode", "multitouch"])
-            .spawn();
     });
 }
 
@@ -547,6 +580,59 @@ fn open_or_focus_settings(app: &AppHandle) {
         .build();
 }
 
+fn tray_menu(app: &AppHandle, english: bool, failed: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let item = |id: &str, zh: &str, en: &str| {
+        MenuItem::with_id(app, id, if english { en } else { zh }, true, None::<&str>)
+    };
+    let quit = if failed {
+        item(
+            "quit",
+            "停止失败，重试退出",
+            "Couldn’t stop sharing — retry quit",
+        )?
+    } else {
+        item(
+            "quit",
+            "完全退出 Rimless（停止跨屏）",
+            "Quit Rimless and stop sharing",
+        )?
+    };
+    Menu::with_items(
+        app,
+        &[
+            &item("open", "打开设置", "Open settings")?,
+            &item("switch", "切换控制的电脑", "Switch computer")?,
+            &item("lock", "锁定或解锁鼠标跨屏", "Toggle cursor lock")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("start_daemon", "启动跨屏服务", "Start sharing")?,
+            &item("stop_daemon", "停止跨屏服务", "Stop sharing")?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )
+}
+
+struct TrayEnglish(std::sync::atomic::AtomicBool);
+
+fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
+    let english = app
+        .state::<TrayEnglish>()
+        .0
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(tray) = app.tray_by_id("rimless-tray") {
+        tray.set_menu(Some(tray_menu(app, english, failed)?))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    app.state::<TrayEnglish>()
+        .0
+        .store(locale == "en", std::sync::atomic::Ordering::Relaxed);
+    update_tray(&app, false).map_err(|e| e.to_string())
+}
+
 fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     if let Some(daemon_args) = extract_daemon_cli_args(&raw_args) {
@@ -561,6 +647,7 @@ fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_status,
+            set_tray_locale,
             switch_host,
             set_cursor_lock,
             set_display_origin,
@@ -588,39 +675,9 @@ fn main() {
             uninstall_autostart,
         ])
         .setup(|app| {
-            let open_item = MenuItem::with_id(
-                app,
-                "open",
-                "Open Desk Layout & Settings",
-                true,
-                None::<&str>,
-            )?;
-            let switch_item =
-                MenuItem::with_id(app, "switch", "Switch Active Host", true, None::<&str>)?;
-            let lock_item =
-                MenuItem::with_id(app, "lock", "Toggle Cursor Lock", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let start_item =
-                MenuItem::with_id(app, "start_daemon", "Start Mesh Daemon", true, None::<&str>)?;
-            let stop_item =
-                MenuItem::with_id(app, "stop_daemon", "Stop Mesh Daemon", true, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let quit_item =
-                MenuItem::with_id(app, "quit", "Quit Rimless Tray", true, None::<&str>)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &open_item,
-                    &switch_item,
-                    &lock_item,
-                    &sep1,
-                    &start_item,
-                    &stop_item,
-                    &sep2,
-                    &quit_item,
-                ],
-            )?;
+            let english = sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en"));
+            app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
+            let menu = tray_menu(app.handle(), english, false)?;
 
             let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))
                 .expect("valid bundled tray PNG icon");
@@ -655,18 +712,20 @@ fn main() {
                             let _ = call_daemon(IpcRequest::SetCursorLock { locked: None }).await;
                         });
                     }
-                    "start_daemon" => {
-                        let _ = daemon_command()
-                            .args(["start", "--gesture-mode", "multitouch"])
-                            .spawn();
-                    }
-                    "stop_daemon" => {
-                        tauri::async_runtime::spawn(async {
-                            let _ = call_daemon(IpcRequest::Shutdown).await;
+                    "start_daemon" => ensure_daemon_running(),
+                    "stop_daemon" | "quit" => {
+                        let app = app.clone();
+                        let quit = event.id.as_ref() == "quit";
+                        tauri::async_runtime::spawn(async move {
+                            match stop_daemon().await {
+                                Ok(_) if quit => app.exit(0),
+                                Ok(_) => {}
+                                Err(err) => {
+                                    eprintln!("Failed to stop Rimless: {err}");
+                                    let _ = update_tray(&app, true);
+                                }
+                            }
                         });
-                    }
-                    "quit" => {
-                        app.exit(0);
                     }
                     _ => {}
                 })
@@ -699,6 +758,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_waits_for_shutdown_and_accepts_an_already_stopped_daemon() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = std::env::temp_dir().join(format!("rimless-quit-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for method in ["shutdown", "status"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                stream.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            }
+        });
+        shutdown_at(&path).await.unwrap();
+        server.await.unwrap();
+        shutdown_at(&path).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn os_vec(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()

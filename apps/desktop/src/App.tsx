@@ -42,6 +42,7 @@ import {
   setPairCode,
   setSafety,
   setScrollProfiles,
+  setTrayLocale,
   startMeshDaemon,
   stopMeshDaemon,
   switchHost,
@@ -230,7 +231,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     window.localStorage.setItem("rimless-locale", locale);
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
-  }, [locale]);
+    if (inTauri) void setTrayLocale(locale).catch(console.error);
+  }, [inTauri, locale]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);

@@ -1,41 +1,62 @@
 # Rimless
 
-**One desk, zero borders.** An open-source, low-latency software KVM for **macOS** and **Windows**, written in Rust.
+Rimless is an open-source software KVM for macOS and Windows. Use one keyboard and mouse across computers, move control in either direction, and share clipboard contents and files. Each computer keeps its own screen. Rimless does not stream video or require a cloud account.
 
-Rimless treats every **physical display**—not just every computer—as a first-class tile on a shared millimeter-scale canvas, bringing Universal Control–style spatial arrangement, macOS AWDL peer-to-peer direct links, source-aware scroll handling, and flexible cross-OS keymap & IME switching to mixed macOS + Windows desks.
+## Connect two computers
 
-## Implemented Capabilities
+1. Install **Rimless** on each computer and open it. On macOS, drag the app from the DMG to Applications first. On Windows, choose either the MSI or the setup EXE. For a source build, see [Building and checking releases](docs/RELEASING.md).
+2. Connect both computers to the same local network. Check **System & Help** for permissions. On macOS, allow Accessibility, Input Monitoring and local network access when prompted. On Windows, allow Rimless through the firewall on your trusted network.
+3. In **Devices & Files**, set the same six-digit pairing code on both computers. Check the device names and security codes on both screens, then approve the expected requests. A changed device key requires approval again.
+4. Open **Desk Layout** and drag the screens into their real positions. Line up the two edges you want to cross, then push the pointer through their shared edge. Press Esc three times to recall control.
 
-- **Symmetric N-Host P2P Mesh (`rimless start`)**: No client/server role split—every Mac and Windows PC runs the same peer command, automatically discovers peers over LAN mDNS (`_rimless._tcp.local.`) and macOS AWDL (`_rimless-awdl._tcp`), and supports seamless 3+ host A→B→C relay handoffs (`ControlFrame::Handoff`).
-- **macOS AWDL Peer-to-Peer Direct Transport**: Uses Apple's `Network.framework` (`includePeerToPeer = true`) for BLE discovery and direct 5GHz `awdl0` connections between Macs—even on separate Wi-Fi networks, without requiring the same Apple ID or any cloud relay (~2–2.5 ms one-way encrypted UDP latency, 0% loss at 2000Hz).
-- **Per-Display Physical Millimeter Topology**: Reads monitor EDID physical dimensions (mm) and per-monitor DPI on both macOS (`CGDisplayScreenSize`) and Windows (`QueryDisplayConfig` + registry EDID) so displays from different hosts can be freely interleaved with physical pointer speed parity (`px/mm`), Dead Corner suppression, and adjustable seam push resistance.
-- **4-Stage Cross-OS Keymap & IME Engine**:
-  - Global physical remaps + independent `Mac → Windows` and `Windows → Mac` modifier matrices (e.g. `Cmd ↔ Ctrl` semantic preset or `Cmd ↔ Alt` / `Option ↔ Win` physical thumb preset).
-  - Foreground-app aware terminal/IDE protection (`WindowsTerminal`, `VS Code`, `Cursor`, `iTerm`, etc. preserve native `Ctrl+C` SIGINT).
-  - Configurable shortcut & IME chord rules (`Mac Ctrl+Space → Win+Space`, `Mac Ctrl+Space / CapsLock → Win Shift tap`, `Cmd+Q → Alt+F4`, `Cmd+Space → Alt+Space`, etc.) with atomic zero-stuck-key modifier handling.
-- **Source-Aware Scroll & Clipboard Sync**: Distinguishes continuous trackpad pixels from notched mouse wheel detents with Windows sub-detent fractional accumulation, plus encrypted plain-text and chunked PNG image clipboard sync across all connected peers.
-- **5-Layer Host Fail-Safe**: Hook-thread zero-async emergency escape (`Ctrl+Option+Esc` or `3× Esc`), atomic heartbeat watchdog (`400ms` IP / `1500ms` AWDL), `ShakeDetector` recall, `StuckKeyGuard`, `Panic`/`Drop` cursor restoration, and single active cursor hiding on both macOS and Windows.
-- **Lightweight Tauri v2 Desktop App (`apps/desktop`)**: Pure Rust system tray that auto-starts the local daemon and destroys its WebView window on close—featuring a 1:1 physical millimeter drag-and-drop SVG desk canvas with 0.0 mm seam snapping, live peer/RTT health panel, **Keymap & IME Studio**, and one-click setup checklist.
-- **Built-In Diagnostics & Benchmarks**: `rimless displays`, `rimless status`, `rimless diagnose`, `rimless bench`, and cross-platform `rimless install-service` (macOS LaunchAgent + Windows Firewall & elevated logon task).
+Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to stop sharing while keeping the tray, or choose **Quit Rimless and stop sharing** to close both processes.
 
-## Platform Notes & Transparency
+## Find a setting
 
-- **macOS Permissions**: Input capture/injection requires macOS Accessibility permission (`System Settings -> Privacy & Security -> Accessibility`). Peer discovery requires Local Network permission.
-- **Optional macOS Multi-Finger Gestures**: `--gesture-mode multitouch|multitouch-dock` uses undocumented Apple APIs (`MultitouchSupport.framework`, `CoreDockSendNotification`, private `CGEvent` fields). Gesture forwarding defaults to `off` in `config.json` and cannot be distributed via the Mac App Store.
-- **Windows UIPI**: Windows blocks synthetic `SendInput` into elevated (Administrator) windows unless Rimless runs elevated (handled automatically by `rimless install-service --apply` via an elevated Task Scheduler logon task).
+| Page | What you can change |
+| --- | --- |
+| Desk Layout | Arrange individual displays on a millimeter canvas. Rimless refreshes the layout after display changes and groups macOS mirrors into one tile. |
+| Devices & Files | Pair, approve or forget computers, connect by address, send a file and review transfers. |
+| Crossing & Sync | Adjust edge resistance, dwell or double-tap switching, dead corners, fullscreen protection, pointer speed, clipboard limits and lock settings. |
+| Keyboard & Input | Configure shortcut keys, directional modifier mappings, input method shortcuts, gestures and separate wheel and trackpad scroll profiles. Ctrl maps to Ctrl by default. |
+| System & Help | Check permissions, configure login startup and tray behavior, view logs or export diagnostics. Review reports before sharing them. |
 
-## Planned Roadmap
+**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer, verifies its SHA-256 digest and saves it under `Downloads/Rimless` in the recipient’s home directory. Clipboard sharing can also send copied files to connected peers automatically, subject to its own 1–64 MiB limit. Disable sharing before copying sensitive material.
 
-- Display hot-plug & sleep/wake automatic topology re-enumeration
-- Game Mode (automatic fullscreen crossing suppression) & hold-modifier-to-cross gating
-- Event-driven foreground app hooks (`NSWorkspace` notifications / `SetWinEventHook`) replacing 300ms polling
-- Desktop UI controls for per-host scroll profiles & shared IPC schema crate
+## How it runs
 
-## Non-Goals
+The desktop installer ships one Rimless executable. It runs the tray and launches itself with `--daemon` for input handling and networking. Closing the window releases the WebView. A standalone `rimless` CLI is also available for headless use.
 
-- Linux / Wayland support in v0.x (use [Lan Mouse](https://github.com/feschber/lan-mouse) for Wayland-first desks).
-- Remote video streaming / remote desktop.
-- Cloud accounts or cloud relays.
+- Peers discover each other over LAN mDNS. The mesh uses encrypted TCP control and data frames and coalesced UDP input. Mac-to-Mac AWDL discovery is opt-in via `start --awdl`.
+- macOS multi-finger gesture modes use private Apple APIs. The desktop starts the engine with `--gesture-mode multitouch`. These modes are unsuitable for Mac App Store distribution.
+- On Windows, controlling apps running as administrator may require starting Rimless with elevated privileges. The optional login task runs in a user session. Control of the secure desktop or sign-in screen is not guaranteed.
+
+## Command line
+
+From the repository root, build the standalone CLI with `cargo build --release -p rimless-daemon`. The examples assume `target/release` is on your PATH. Skip `start` if the desktop app is already running.
+
+```sh
+rimless start                   # Runs in the foreground using the saved configuration
+# Run the following in a second terminal
+rimless status
+rimless displays
+# Set PEER_ID to the host ID shown by status before approving or sending
+rimless approve "$PEER_ID"       # Verify the pending request on both computers first
+rimless send-file ./notes.txt --target "$PEER_ID"
+rimless logs --limit 50
+rimless diagnostics
+rimless stop
+```
+
+Use the desktop pairing screen or `start --pair-code` with your own six-digit code on each machine. A code passed on the command line may remain in shell history. Avoid posting raw status output, which includes the pairing code.
+
+## Roadmap
+
+- Require a held modifier key to cross a screen edge.
+- Replace foreground application polling with native change notifications.
+- Share the IPC schema between the desktop and daemon.
+
+Linux and Wayland support are outside the current v0.x scope.
 
 ## Workspace Layout
 
@@ -47,31 +68,9 @@ Rimless treats every **physical display**—not just every computer—as a first
 - `crates/rimless-daemon` — Headless daemon, symmetric P2P `PeerHub`, local IPC (Unix socket / Windows Named Pipe), and CLI.
 - `apps/desktop` — Tauri v2 lightweight system tray + on-demand React/TypeScript/SVG desk layout & Keymap/IME Studio.
 
-## Quick Start
-
-```bash
-# Run all workspace tests
-cargo test --workspace
-
-# Start symmetric P2P mesh daemon on every Mac & Windows PC
-# (Uses the CSPRNG pair_code saved in 0600-protected config.json, or pass --pair-code once to sync)
-cargo run --release -p rimless-daemon -- start --pair-code 849201 --gesture-mode multitouch
-
-# Inspect live mesh status, displays, or run encrypted network benchmarks
-rimless status
-rimless diagnose
-rimless bench
-
-# One-command auto-start & firewall setup
-./scripts/setup-macos.sh            # macOS (builds, signs, prompts Accessibility, installs LaunchAgent)
-.\scripts\setup-windows.ps1         # Windows elevated PowerShell (builds, adds private/domain firewall rule + elevated logon task)
-
-# Launch the Tauri v2 tray & 2D millimeter layout UI
-cd apps/desktop && pnpm install && pnpm tauri dev
-```
-
 ## Documentation
 
+- [Building and checking releases](docs/RELEASING.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Wire Protocol](docs/PROTOCOL.md)
 - [Core Architecture Decisions (ADR-001)](docs/ADR/001-core-decisions.md)

@@ -48,13 +48,14 @@ When a pointer hits an outer edge of a local display:
 1. The hit coordinate is converted to its **physical millimeter offset** on the canvas.
 2. Any adjacent display from another host whose opposing edge overlaps that millimeter span—outside configured **Dead Corner** margins—becomes the target.
 3. The millimeter coordinate is projected back into the target display's **logical pixel coordinates** with a small pixel inset to prevent immediate bounce-back.
-4. *(Roadmap)* Display hot-plug and sleep/wake automatic topology re-enumeration and resync.
+
+The mesh checks for display changes every 2.5 seconds outside the input hook. A changed, nonempty list updates the injector and local topology, then travels to peers in a `DisplaysChanged` frame. On macOS the driver prefers active displays. If all displays sleep, the online list can contain multiple mirrors without an identified source. The driver keeps one tile per identical logical rectangle within the mirror set, preferring the main display.
 
 ### 2. Ergonomics & Safety Controls (`rimless-topology` + `rimless-daemon`)
 
 - **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (`400ms` IP / `1500ms` AWDL), emergency escape, or disconnect triggers synthetic `Released` events for every remaining held input.
 - **Shake to Recall (`ShakeDetector`)**: Detects rapid back-and-forth horizontal mouse movement (`>= 4` reversals within `450ms`) to immediately pull control back to the primary machine when the cursor is lost across screens.
-- **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. *(Roadmap: fullscreen Game Mode auto-suppression and hold-modifier-to-cross gating.)*
+- **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. Fullscreen protection, edge dwell and double-tap switching are configurable.
 - **Physical Pointer Speed Normalization**: Automatically scales relative pointer deltas by `target_px_per_mm / source_px_per_mm` so equal hand motion travels equal physical millimeters across mixed-size monitors.
 
 ### 3. Source-Aware Scroll & 4-Stage Keymap / IME Pipeline (`rimless-pipeline`)
@@ -65,8 +66,8 @@ When a pointer hits an outer edge of a local display:
   2. Independent per-direction cross-OS modifier matrices (`mac_to_windows_remaps`, `windows_to_mac_remaps`, e.g. `Cmd <-> Alt`, `Option <-> Win`).
   3. Foreground-app aware `Super <-> Control` semantic swap (foreground app is sampled at 300ms intervals today; event-driven hooks are on the roadmap).
   4. Shortcut & IME chord rules (`chord_rules`) with atomic modifier lifting and macOS `CapsLock` dual-edge IME toggle support.
-  3. **App-Aware foreground exceptions**: Target hosts subscribe to OS focus-change events (`NSWorkspace.didActivateApplicationNotification` on macOS, `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` on Windows) and emit a single tiny `ForegroundAppChanged` frame only on app switch (zero polling). Terminals and IDEs (`WindowsTerminal`, `iTerm2`, `Code`, `Ghostty`, `WezTerm`, `Alacritty`) automatically preserve native `Control+C`.
-  4. **In-flight symmetry**: Tracks every pressed physical key to its exact translated output key so switching apps *mid-keystroke* never leaks a mismatched `KeyUp`.
+
+The optional semantic swap can exempt terminals and IDEs to preserve native `Control+C`. The engine tracks each pressed physical key and its translated output so an application switch during a keystroke preserves the matching release.
 
 ### 4. Native Driver Guarantees (`rimless-driver`)
 
@@ -78,9 +79,9 @@ When a pointer hits an outer edge of a local display:
 
 ### 5. Headless Daemon, On-Demand Desktop UI & Diagnostics
 
-- **Daemon (`rimless-daemon`)**: Runs headless in the background (`<15 MB` RAM) owning capture, networking, topology, and clipboard sync, and exposes a local IPC endpoint (Unix domain socket on macOS, Named Pipe on Windows).
-- **Desktop UI (`apps/desktop`, Phase 3)**: Tauri v2 + React/TS system tray app providing the snap-to-edge 2D millimeter display canvas and rule editors. Closing the settings window destroys the WebView so zero browser memory stays resident.
+- **Daemon** — The `rimless-daemon` crate exposes the CLI and engine to the standalone CLI and the desktop executable. It owns capture, networking, topology, clipboard and file transfers. Local commands use a Unix socket on macOS or a named pipe on Windows.
+- **Desktop** — The Tauri process starts the same executable with `--daemon` when needed. Closing settings destroys the WebView. Stopping sharing leaves the tray available. Quitting from the tray sends a shutdown request and waits for IPC to close. The macOS LaunchAgent and Windows supervisor allow a clean stop without an automatic restart.
 - **Built-in CLI tooling**:
   - `rimless displays` — Inspect live EDID physical mm, logical bounds, and DPI scale.
-  - `rimless diagnose` — Emit a sanitized support bundle (display topology, permissions, active NIC, LAN RTT) for bug reports.
+  - `rimless diagnostics` — Export a running daemon snapshot with the pairing code redacted and recent logs.
   - `rimless bench` — Measure loopback and LAN P50/P95/P99 input latency.

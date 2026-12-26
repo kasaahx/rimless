@@ -331,6 +331,32 @@ pub fn prompt_accessibility_permission() -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DisplayCandidate {
+    id: CGDirectDisplayID,
+    primary: bool,
+    rect: LogicalRect,
+    mirrored: bool,
+    mirrors: CGDirectDisplayID,
+}
+
+fn desktop_tiles(mut displays: Vec<DisplayCandidate>) -> Vec<DisplayCandidate> {
+    // During sleep the online list can contain both mirrors with no reported source.
+    // Prefer the main display in that case. Equal geometry alone is not a mirror signal.
+    displays.sort_by_key(|d| !d.primary);
+    let mut tiles: Vec<DisplayCandidate> = Vec::new();
+    for d in &displays {
+        if d.mirrors != 0 && displays.iter().any(|source| source.id == d.mirrors) {
+            continue;
+        }
+        if d.mirrored && tiles.iter().any(|t| t.mirrored && t.rect == d.rect) {
+            continue;
+        }
+        tiles.push(*d);
+    }
+    tiles
+}
+
 /// Enumerates all active macOS displays including EDID physical dimensions (mm)
 /// and exact Retina DPI scaling factors.
 pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
@@ -340,13 +366,30 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
         ids = online_displays()?;
     }
 
-    let mut out = Vec::with_capacity(ids.len());
-    for (idx, id) in ids.into_iter().enumerate() {
+    let candidates = ids
+        .into_iter()
+        .map(|id| {
+            let disp = CGDisplay::new(id);
+            let bounds = disp.bounds();
+            DisplayCandidate {
+                id,
+                primary: disp.is_main(),
+                rect: LogicalRect {
+                    x: bounds.origin.x.round() as i32,
+                    y: bounds.origin.y.round() as i32,
+                    width: bounds.size.width.round().max(1.0) as u32,
+                    height: bounds.size.height.round().max(1.0) as u32,
+                },
+                mirrored: disp.is_in_mirror_set(),
+                mirrors: disp.mirrors_display(),
+            }
+        })
+        .collect();
+    let tiles = desktop_tiles(candidates);
+    let mut out = Vec::with_capacity(tiles.len());
+    for (idx, tile) in tiles.into_iter().enumerate() {
+        let id = tile.id;
         let disp = CGDisplay::new(id);
-        let bounds = disp.bounds();
-        let logical_w = bounds.size.width.round().max(1.0) as u32;
-        let logical_h = bounds.size.height.round().max(1.0) as u32;
-
         let dpi_scale = disp
             .display_mode()
             .map(|mode| {
@@ -362,12 +405,12 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
         } else {
             // Fallback estimate at 96 logical PPI if EDID is missing (e.g. virtual display).
             (
-                logical_w as f32 * 25.4 / 96.0,
-                logical_h as f32 * 25.4 / 96.0,
+                tile.rect.width as f32 * 25.4 / 96.0,
+                tile.rect.height as f32 * 25.4 / 96.0,
             )
         };
 
-        let primary = disp.is_main();
+        let primary = tile.primary;
         out.push(DisplayDescriptor {
             display_id: format!("cg-{id}"),
             name: if primary {
@@ -376,12 +419,7 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
                 format!("Display {}", idx + 1)
             },
             primary,
-            logical_rect: LogicalRect {
-                x: bounds.origin.x.round() as i32,
-                y: bounds.origin.y.round() as i32,
-                width: logical_w,
-                height: logical_h,
-            },
+            logical_rect: tile.rect,
             dpi_scale,
             physical_mm: PhysicalSizeMm {
                 width_mm,
@@ -431,6 +469,44 @@ pub fn lock_screen() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display(id: u32) -> DisplayCandidate {
+        DisplayCandidate {
+            id,
+            primary: id == 1,
+            rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 1117,
+            },
+            mirrored: true,
+            mirrors: 0,
+        }
+    }
+
+    #[test]
+    fn sleeping_mirrors_keep_main_and_separate_desktops() {
+        let mut extended = display(4);
+        extended.rect.x = 1728;
+        let independent = DisplayCandidate {
+            mirrored: false,
+            ..display(5)
+        };
+        let tiles = desktop_tiles(vec![display(3), display(1), extended, independent]);
+        assert_eq!(tiles.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 4, 5]);
+    }
+
+    #[test]
+    fn explicit_mirror_source_wins_even_with_different_bounds() {
+        let mut secondary = display(3);
+        secondary.mirrors = 2;
+        secondary.rect.width = 1920;
+        let tiles = desktop_tiles(vec![secondary, display(2)]);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].id, 2);
+        assert_eq!(desktop_tiles(vec![secondary]).len(), 1);
+    }
 
     #[test]
     fn foreground_app_query_executes_without_crashing() {

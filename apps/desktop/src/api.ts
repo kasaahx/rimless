@@ -39,6 +39,10 @@ export const DEFAULT_SCROLL_PROFILE: ScrollProfile = {
   pixels_per_line: 36.0,
 };
 
+export function setTrayLocale(locale: "zh" | "en"): Promise<void> {
+  return invoke("set_tray_locale", { locale });
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
