@@ -57,6 +57,25 @@ export interface PendingPeerSummary {
   waiting_secs: number;
 }
 
+export interface LogEntrySummary {
+  seq: number;
+  timestamp_ms: number;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface FileTransferSummary {
+  transfer_id: number;
+  peer_host_id: string;
+  file_name: string;
+  direction: string;
+  transferred_bytes: number;
+  total_bytes: number;
+  status: string;
+  saved_path?: string | null;
+}
+
 export type DirectionScope =
   | "any"
   | "cross-os"
@@ -125,6 +144,7 @@ export interface DaemonStatusSnapshot {
   input_monitoring_trusted?: boolean;
   capture_active?: boolean;
   secure_input_active?: boolean;
+  elevated?: boolean;
   connected: boolean;
   remote_peer?: RemotePeerSummary | null;
   peers: RemotePeerSummary[];
@@ -153,10 +173,22 @@ export interface DaemonStatusSnapshot {
   mouse_wheel_scroll?: ScrollProfile;
   trackpad_scroll?: ScrollProfile;
   manual_peers?: string[];
+  dead_corner_mm?: number;
+  switch_delay_ms?: number;
+  double_tap_to_switch?: boolean;
+  clipboard_enabled?: boolean;
+  clipboard_max_mb?: number;
+  sync_lock_keys?: boolean;
+  sync_screen_lock?: boolean;
+  start_minimized?: boolean;
+  recent_transfers?: FileTransferSummary[];
   uptime_secs: number;
 }
 
 export interface CommandReply {
   snapshot?: DaemonStatusSnapshot | null;
   message?: string | null;
+  logs?: LogEntrySummary[] | null;
+  diagnostics?: string | null;
+  cancelled?: boolean;
 }

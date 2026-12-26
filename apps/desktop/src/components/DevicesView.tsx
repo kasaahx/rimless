@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Edit3,
+  FileUp,
   Globe,
   Laptop,
   Monitor,
@@ -18,7 +19,12 @@ import {
   X,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, PendingPeerSummary, RemotePeerSummary } from "../types";
+import type {
+  DaemonStatusSnapshot,
+  FileTransferSummary,
+  PendingPeerSummary,
+  RemotePeerSummary,
+} from "../types";
 import { SettingsGroup, SettingsRow } from "./AppleControls";
 
 interface DevicesViewProps {
@@ -30,6 +36,7 @@ interface DevicesViewProps {
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
+  onPickAndSendFile: (targetHostId: string) => void;
 }
 
 function formatPairCode(code: string): string {
@@ -57,9 +64,11 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onApprovePeer,
   onRejectPeer,
   onRevokePeer,
+  onPickAndSendFile,
 }) => {
   const t = COPY[locale];
   const pendingPeers: PendingPeerSummary[] = snapshot.pending_peers ?? [];
+  const recentTransfers: FileTransferSummary[] = snapshot.recent_transfers ?? [];
   const currentCode = snapshot.pair_code ?? "123456";
   const [copied, setCopied] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
@@ -324,6 +333,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      onClick={() => onPickAndSendFile(peer.host_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1.5 text-[12px] font-medium transition cursor-pointer"
+                    >
+                      <FileUp className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      {t.devices.sendFileBtn}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onSwitchHost(peer.host_id)}
                       className={`rounded-lg px-3.5 py-1.5 text-[12px] font-medium transition cursor-pointer ${
                         isActive
@@ -349,6 +366,44 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           })
         )}
       </SettingsGroup>
+
+      {/* Recent Cross-Screen File Transfers */}
+      {recentTransfers.length > 0 && (
+        <SettingsGroup
+          title={t.devices.recentTransfersTitle}
+          subtitle={t.devices.recentTransfersDesc}
+        >
+          {recentTransfers.slice(0, 6).map((xf) => (
+            <SettingsRow
+              key={`${xf.direction}-${xf.transfer_id}`}
+              title={
+                <div className="flex items-center gap-2">
+                  <span className="truncate max-w-[320px]">{xf.file_name}</span>
+                  <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                    {xf.total_bytes >= 1024 * 1024
+                      ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`}
+                  </span>
+                </div>
+              }
+              description={xf.saved_path ?? `${xf.direction} · ${xf.peer_host_id}`}
+              right={
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                    xf.status === "completed" || xf.status === "sending"
+                      ? "bg-[var(--green-soft)] text-[var(--green)]"
+                      : xf.status.startsWith("failed") || xf.status.startsWith("aborted")
+                      ? "bg-[var(--red)]/15 text-[var(--red)]"
+                      : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                  }`}
+                >
+                  {xf.status}
+                </span>
+              }
+            />
+          ))}
+        </SettingsGroup>
+      )}
 
       {/* Manual IP Connection */}
       <SettingsGroup title={t.devices.manualTitle} subtitle={t.devices.manualDesc}>

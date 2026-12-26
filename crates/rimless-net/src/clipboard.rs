@@ -65,6 +65,12 @@ impl ClipboardSync {
         self
     }
 
+    /// Live-updates both text/HTML and image byte size caps without clearing echo-suppression digests.
+    pub fn set_limits(&mut self, max_bytes: usize, max_image_bytes: usize) {
+        self.max_bytes = max_bytes.max(1024);
+        self.max_image_bytes = max_image_bytes.max(1024);
+    }
+
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }

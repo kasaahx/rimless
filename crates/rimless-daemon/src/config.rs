@@ -125,6 +125,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_clipboard_max_mb() -> u32 {
+    16
+}
+
 /// Safety and ergonomics tuning parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
@@ -144,6 +148,12 @@ pub struct SafetyConfig {
     /// (prevents accidental jumps when clicking the Dock or Menu Bar; `0` = instant).
     #[serde(default = "default_edge_push_px")]
     pub edge_push_px: f32,
+    /// Optional edge dwell delay (ms) before crossing a seam (`0` = instant once push threshold met).
+    #[serde(default)]
+    pub switch_delay_ms: u64,
+    /// Require double-tapping a screen edge (within 600ms) to cross onto a peer host.
+    #[serde(default)]
+    pub double_tap_to_switch: bool,
     /// Automatically scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`
     /// so equal physical hand motion travels equal physical millimeters on mixed-size monitors.
     #[serde(default = "default_true")]
@@ -152,6 +162,21 @@ pub struct SafetyConfig {
     /// (manual `Ctrl+Option+Tab` instant switch continues to work).
     #[serde(default)]
     pub prevent_fullscreen_crossing: bool,
+    /// Enable cross-machine clipboard synchronization (text, HTML, PNG/DIB, copied files).
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    /// Maximum clipboard payload size in MiB (1..=64 MiB).
+    #[serde(default = "default_clipboard_max_mb")]
+    pub clipboard_max_mb: u32,
+    /// Synchronize CapsLock / NumLock / ScrollLock hardware states when switching hosts.
+    #[serde(default = "default_true")]
+    pub sync_lock_keys: bool,
+    /// Synchronize screen lock across connected hosts when the local session locks.
+    #[serde(default)]
+    pub sync_screen_lock: bool,
+    /// Start the desktop UI silently in the system tray / menu bar without opening the window.
+    #[serde(default)]
+    pub start_minimized: bool,
 }
 
 impl Default for SafetyConfig {
@@ -164,8 +189,15 @@ impl Default for SafetyConfig {
             shake_to_recall: true,
             dead_corner_mm: 8.0,
             edge_push_px: default_edge_push_px(),
+            switch_delay_ms: 0,
+            double_tap_to_switch: false,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,
+            clipboard_enabled: true,
+            clipboard_max_mb: default_clipboard_max_mb(),
+            sync_lock_keys: true,
+            sync_screen_lock: false,
+            start_minimized: false,
         }
     }
 }

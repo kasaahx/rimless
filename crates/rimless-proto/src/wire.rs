@@ -170,6 +170,40 @@ pub enum ControlFrame {
         html: String,
         plain_text: Option<String>,
     },
+    /// Synchronizes hardware lock-key indicator state (Caps Lock / Num Lock / Scroll Lock)
+    /// when control transitions across hosts.
+    LockKeyState {
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+    },
+    /// Synchronizes screen lock / sleep state across connected hosts when enabled.
+    ScreenLock {
+        locked: bool,
+    },
+    /// Announces the start of a chunked encrypted file transfer over the TCP control channel.
+    FileTransferStart {
+        transfer_id: u64,
+        file_name: String,
+        total_bytes: u64,
+        sha256: [u8; 32],
+    },
+    /// Carries a single chunk of an in-flight encrypted file transfer.
+    FileTransferChunk {
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Signals successful completion of a file transfer (receiver verifies SHA-256 and stages
+    /// the saved file in `~/Downloads/Rimless` + OS clipboard file URL).
+    FileTransferComplete {
+        transfer_id: u64,
+    },
+    /// Cancels an in-flight file transfer with a human-readable reason.
+    FileTransferAbort {
+        transfer_id: u64,
+        reason: String,
+    },
 }
 
 impl ControlFrame {
@@ -386,5 +420,33 @@ mod tests {
         };
         let encoded_html = html.encode().unwrap();
         assert_eq!(ControlFrame::decode(&encoded_html).unwrap(), html);
+
+        for frame in [
+            ControlFrame::LockKeyState {
+                caps_lock: true,
+                num_lock: true,
+                scroll_lock: false,
+            },
+            ControlFrame::ScreenLock { locked: true },
+            ControlFrame::FileTransferStart {
+                transfer_id: 42,
+                file_name: "report.pdf".into(),
+                total_bytes: 1024,
+                sha256: [0xAB; 32],
+            },
+            ControlFrame::FileTransferChunk {
+                transfer_id: 42,
+                offset: 0,
+                data: vec![1, 2, 3, 4],
+            },
+            ControlFrame::FileTransferComplete { transfer_id: 42 },
+            ControlFrame::FileTransferAbort {
+                transfer_id: 42,
+                reason: "cancelled".into(),
+            },
+        ] {
+            let encoded = frame.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
+        }
     }
 }

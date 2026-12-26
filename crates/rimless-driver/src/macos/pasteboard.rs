@@ -281,6 +281,144 @@ pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
     }
 }
 
+unsafe fn read_file_urls_from_pasteboard(pb: *const c_void) -> Vec<std::path::PathBuf> {
+    if pb.is_null() {
+        return Vec::new();
+    }
+    let items = send_0_ptr(pb, c"pasteboardItems");
+    if items.is_null() {
+        return Vec::new();
+    }
+    let count = send_0_usize(items, c"count");
+    let sel_idx = sel_registerName(c"objectAtIndex:".as_ptr());
+    let obj_at: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> *const c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let file_url_type = nsstring_from_cstr(c"public.file-url");
+    let url_cls = objc_getClass(c"NSURL".as_ptr());
+    let mut out = Vec::new();
+    for i in 0..count {
+        let item = obj_at(items, sel_idx, i);
+        let url_str = send_1_ptr(item, c"stringForType:", file_url_type);
+        if url_str.is_null() {
+            continue;
+        }
+        let ns_url = send_1_ptr(url_cls, c"URLWithString:", url_str);
+        if ns_url.is_null() {
+            continue;
+        }
+        let path_ns = send_0_ptr(ns_url, c"path");
+        if path_ns.is_null() {
+            continue;
+        }
+        let c_str = send_0_ptr(path_ns, c"UTF8String") as *const c_char;
+        if !c_str.is_null() {
+            if let Ok(s) = std::ffi::CStr::from_ptr(c_str).to_str() {
+                let p = std::path::PathBuf::from(s);
+                if p.exists() && p.is_file() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads copied regular file paths from the macOS general pasteboard (`public.file-url`).
+pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
+    unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_0_ptr(pb_cls, c"generalPasteboard");
+        let out = read_file_urls_from_pasteboard(pb);
+        if !pool.is_null() {
+            let _ = send_0_ptr(pool, c"drain");
+        }
+        Ok(out)
+    }
+}
+
+/// Reads staged drag-and-drop file paths from `NSDragPboard` when a Finder/Desktop drag is active.
+pub fn get_drag_pasteboard_files() -> Result<Vec<std::path::PathBuf>> {
+    unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let drag_name = nsstring_from_cstr(c"Apple CFPasteboard drag");
+        let pb = send_1_ptr(pb_cls, c"pasteboardWithName:", drag_name);
+        let out = read_file_urls_from_pasteboard(pb);
+        if !pool.is_null() {
+            let _ = send_0_ptr(pool, c"drain");
+        }
+        Ok(out)
+    }
+}
+
+/// Writes local file paths onto the macOS general pasteboard (`public.file-url`) so Cmd+V pastes
+/// the received file directly into Finder, Desktop, or any macOS application.
+pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
+        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_0_ptr(pb_cls, c"generalPasteboard");
+        if pb.is_null() {
+            if !pool.is_null() {
+                let _ = send_0_ptr(pool, c"drain");
+            }
+            return Err(DriverError::Platform(
+                "NSPasteboard.generalPasteboard returned null".into(),
+            ));
+        }
+
+        let _ = send_0_isize(pb, c"clearContents");
+        let arr_cls = objc_getClass(c"NSMutableArray".as_ptr());
+        let arr = send_0_ptr(arr_cls, c"array");
+        let url_cls = objc_getClass(c"NSURL".as_ptr());
+        let str_cls = objc_getClass(c"NSString".as_ptr());
+
+        for path in paths {
+            let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            let ns_path = send_1_ptr(
+                str_cls,
+                c"stringWithUTF8String:",
+                cpath.as_ptr() as *const c_void,
+            );
+            if ns_path.is_null() {
+                continue;
+            }
+            let ns_url = send_1_ptr(url_cls, c"fileURLWithPath:", ns_path);
+            if !ns_url.is_null() {
+                let _ = send_1_ptr(arr, c"addObject:", ns_url);
+            }
+        }
+
+        let sel_write = sel_registerName(c"writeObjects:".as_ptr());
+        let write_objects: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) -> bool = std::mem::transmute(objc_msgSend as *const ());
+        let ok = write_objects(pb, sel_write, arr);
+
+        if !pool.is_null() {
+            let _ = send_0_ptr(pool, c"drain");
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(DriverError::Platform(
+                "NSPasteboard writeObjects:(NSURL) failed".into(),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +428,7 @@ mod tests {
         let _ = clipboard_change_count();
         let _ = get_clipboard_image_png();
         let _ = get_clipboard_html();
+        let _ = get_clipboard_files();
+        let _ = get_drag_pasteboard_files();
     }
 }

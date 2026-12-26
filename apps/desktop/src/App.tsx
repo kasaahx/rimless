@@ -20,14 +20,18 @@ import {
   DEFAULT_KEY_RULES,
   DEFAULT_SCROLL_PROFILE,
   DEMO_SNAPSHOT,
+  exportDiagnostics,
+  fetchLogs,
   fetchStatus,
   installAutostart,
   isTauriRuntime,
   openInputMonitoringSettings,
+  pickAndSendFile,
   rejectPeer,
   requestAccessibility,
   resetLayout,
   revokePeer,
+  type SafetyPatch,
   setCursorLock,
   setDisplayOrigin,
   setGestureMode,
@@ -211,19 +215,22 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleUpdateSafety = async (opts: {
-    edgePushPx?: number | null;
-    shakeToRecall?: boolean | null;
-    preventFullscreenCrossing?: boolean | null;
-    normalizePointerSpeed?: boolean | null;
-  }) => {
+  const handleUpdateSafety = async (opts: SafetyPatch) => {
     setSnapshot((prev) => ({
       ...prev,
       edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
+      dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
+      switch_delay_ms: opts.switchDelayMs ?? prev.switch_delay_ms,
+      double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
       shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
       prevent_fullscreen_crossing:
         opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
       normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
+      clipboard_enabled: opts.clipboardEnabled ?? prev.clipboard_enabled,
+      clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
+      sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
+      sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
+      start_minimized: opts.startMinimized ?? prev.start_minimized,
     }));
     if (!inTauri) return;
     try {
@@ -468,6 +475,47 @@ export const App: React.FC = () => {
       showToast(String(err));
     }
   };
+
+  const handlePickAndSendFile = async (targetHostId: string) => {
+    if (!inTauri) {
+      showToast(t.devices.fileSentToast);
+      return;
+    }
+    try {
+      const res = await pickAndSendFile(targetHostId);
+      if (res.cancelled) return;
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(res.message || t.devices.fileSentToast);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleFetchLogs = useCallback(async () => {
+    if (!inTauri) return [];
+    try {
+      const res = await fetchLogs(0, 200);
+      return res.logs ?? [];
+    } catch {
+      return [];
+    }
+  }, [inTauri]);
+
+  const handleExportDiagnostics = useCallback(async () => {
+    if (!inTauri) {
+      showToast(t.general.diagCopiedToast);
+      return;
+    }
+    try {
+      const res = await exportDiagnostics();
+      if (res.diagnostics) {
+        await navigator.clipboard.writeText(res.diagnostics);
+        showToast(t.general.diagCopiedToast);
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, showToast, t.general.diagCopiedToast]);
 
   const pendingPeers = snapshot.pending_peers ?? [];
 
@@ -791,6 +839,7 @@ export const App: React.FC = () => {
               onApprovePeer={handleApprovePeer}
               onRejectPeer={handleRejectPeer}
               onRevokePeer={handleRevokePeer}
+              onPickAndSendFile={handlePickAndSendFile}
             />
           )}
 
@@ -821,6 +870,8 @@ export const App: React.FC = () => {
               onStopDaemon={handleStopDaemon}
               onInstallAutostart={handleInstallAutostart}
               onUninstallAutostart={handleUninstallAutostart}
+              onFetchLogs={handleFetchLogs}
+              onExportDiagnostics={handleExportDiagnostics}
             />
           )}
         </div>

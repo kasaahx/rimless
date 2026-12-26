@@ -8,6 +8,9 @@ use rimless_proto::{
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::POINT;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -257,7 +260,7 @@ impl WinInjector {
                 },
             },
         }];
-        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        let sent = send_single_input_with_desktop_recovery(&input);
         if sent != 1 {
             warn_uipi_if_needed("keyboard-vk");
             return Err(DriverError::Platform(
@@ -288,7 +291,7 @@ impl WinInjector {
                 },
             },
         }];
-        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        let sent = send_single_input_with_desktop_recovery(&input);
         if sent != 1 {
             warn_uipi_if_needed("keyboard-scancode");
             return Err(DriverError::Platform("SendInput(keyboard) failed".into()));
@@ -364,7 +367,7 @@ impl WinInjector {
                 },
             },
         }];
-        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        let sent = send_single_input_with_desktop_recovery(&input);
         if sent != 1 {
             warn_uipi_if_needed("mouse");
             return Err(DriverError::Platform("SendInput(mouse) failed".into()));
@@ -512,6 +515,89 @@ impl WinInjector {
 pub fn warp_cursor(x: i32, y: i32) {
     unsafe {
         let _ = SetCursorPos(x, y);
+    }
+}
+
+fn send_single_input_with_desktop_recovery(input: &[INPUT; 1]) -> u32 {
+    let sent = unsafe { SendInput(input, size_of::<INPUT>() as i32) };
+    if sent == 1 {
+        return 1;
+    }
+    if attach_to_active_input_desktop() {
+        return unsafe { SendInput(input, size_of::<INPUT>() as i32) };
+    }
+    sent
+}
+
+/// Best-effort thread desktop switch to the active input desktop (`Default` or `Winlogon`) so
+/// elevated/service-launched Windows daemons can continue injecting across UAC & lock screens.
+pub fn attach_to_active_input_desktop() -> bool {
+    const DESKTOP_SWITCH_RIGHTS: u32 = 0x0001 | 0x0002 | 0x0040 | 0x0080 | 0x0100;
+    unsafe {
+        let Ok(hdesk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCH_RIGHTS)
+        else {
+            return false;
+        };
+        let ok = SetThreadDesktop(hdesk).is_ok();
+        let _ = CloseDesktop(hdesk);
+        ok
+    }
+}
+
+/// Reads Windows hardware lock-key toggle states (`CapsLock`, `NumLock`, `ScrollLock`).
+pub fn get_lock_key_state() -> crate::LockKeyStates {
+    unsafe {
+        crate::LockKeyStates {
+            caps_lock: (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0,
+            num_lock: (GetKeyState(VK_NUMLOCK.0 as i32) & 1) != 0,
+            scroll_lock: (GetKeyState(VK_SCROLL.0 as i32) & 1) != 0,
+        }
+    }
+}
+
+fn toggle_windows_vk(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: WIN_MAGIC_TAG,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: WIN_MAGIC_TAG,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Synchronizes Windows CapsLock / NumLock / ScrollLock indicator states to match `target`.
+pub fn sync_lock_key_state(target: crate::LockKeyStates) {
+    let cur = get_lock_key_state();
+    if cur.caps_lock != target.caps_lock {
+        toggle_windows_vk(VK_CAPITAL);
+    }
+    if cur.num_lock != target.num_lock {
+        toggle_windows_vk(VK_NUMLOCK);
+    }
+    if cur.scroll_lock != target.scroll_lock {
+        toggle_windows_vk(VK_SCROLL);
     }
 }
 

@@ -1,16 +1,28 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
   Gamepad2,
   Power,
   RefreshCw,
   Shield,
   Sparkles,
+  Terminal,
   Trash2,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, GestureMode, HotkeyBinding, HotkeysConfig } from "../types";
+import type { SafetyPatch } from "../api";
+import type {
+  DaemonStatusSnapshot,
+  GestureMode,
+  HotkeyBinding,
+  HotkeysConfig,
+  LogEntrySummary,
+} from "../types";
 import { AppleSegmented, AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
 
 const SWITCH_PRESETS: { id: string; label: string; binding: HotkeyBinding }[] = [
@@ -41,12 +53,7 @@ interface GeneralSafetyViewProps {
   snapshot: DaemonStatusSnapshot;
   hotkeys: HotkeysConfig;
   daemonOnline: boolean;
-  onUpdateSafety: (opts: {
-    edgePushPx?: number | null;
-    shakeToRecall?: boolean | null;
-    preventFullscreenCrossing?: boolean | null;
-    normalizePointerSpeed?: boolean | null;
-  }) => void;
+  onUpdateSafety: (opts: SafetyPatch) => void;
   onUpdateHotkeys: (patch: Partial<HotkeysConfig>) => void;
   onToggleLock: () => void;
   onGestureModeChange: (mode: GestureMode) => void;
@@ -56,6 +63,8 @@ interface GeneralSafetyViewProps {
   onStopDaemon: () => void;
   onInstallAutostart: () => void;
   onUninstallAutostart: () => void;
+  onFetchLogs: () => Promise<LogEntrySummary[]>;
+  onExportDiagnostics: () => Promise<void>;
 }
 
 export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
@@ -73,11 +82,46 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   onStopDaemon,
   onInstallAutostart,
   onUninstallAutostart,
+  onFetchLogs,
+  onExportDiagnostics,
 }) => {
   const t = COPY[locale];
   const isMac = snapshot.os === "MacOS";
   const inputMonOk = snapshot.input_monitoring_trusted ?? true;
   const captureOk = snapshot.capture_active ?? true;
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logs, setLogs] = useState<LogEntrySummary[]>([]);
+  const [logLevelFilter, setLogLevelFilter] = useState<"ALL" | "INFO" | "WARN" | "ERROR">("ALL");
+
+  useEffect(() => {
+    if (!logsOpen) return;
+    let cancelled = false;
+    const load = async () => {
+      const items = await onFetchLogs();
+      if (!cancelled) setLogs(items);
+    };
+    load();
+    const id = window.setInterval(load, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [logsOpen, onFetchLogs]);
+
+  const filteredLogs = logs.filter(
+    (entry) => logLevelFilter === "ALL" || entry.level.toUpperCase() === logLevelFilter
+  );
+
+  const handleCopyLogs = async () => {
+    const text = filteredLogs
+      .map((e) => `[#${e.seq} ${e.level}] ${e.target} — ${e.message}`)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text || "(empty)");
+    } catch {
+      // ignore
+    }
+  };
 
   const statusPill = (ok: boolean, okText: string, badText: string) => (
     <span
@@ -151,6 +195,19 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
           description={t.general.captureDesc}
           right={statusPill(captureOk, t.general.active, t.general.inactive)}
         />
+
+        {!isMac && (
+          <SettingsRow
+            icon={<Shield className="w-4 h-4 text-[var(--accent)]" />}
+            title={t.general.elevatedLabel}
+            description={t.general.elevatedDesc}
+            right={statusPill(
+              Boolean(snapshot.elevated),
+              t.general.elevatedOk,
+              t.general.elevatedStandard
+            )}
+          />
+        )}
       </SettingsGroup>
 
       {/* Crossing Ergonomics & Safety */}
@@ -224,6 +281,61 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
           </div>
         </div>
 
+        {/* Edge Switch Delay */}
+        <SettingsRow
+          title={t.general.switchDelayLabel}
+          description={t.general.switchDelayDesc}
+          right={
+            <AppleSegmented<string>
+              value={String(snapshot.switch_delay_ms ?? 0)}
+              onChange={(v) => onUpdateSafety({ switchDelayMs: Number(v) })}
+              options={[
+                { value: "0", label: "0ms" },
+                { value: "150", label: "150ms" },
+                { value: "300", label: "300ms" },
+                { value: "500", label: "500ms" },
+              ]}
+            />
+          }
+        />
+
+        <SettingsRow
+          title={t.general.doubleTapLabel}
+          description={t.general.doubleTapDesc}
+          right={
+            <AppleSwitch
+              checked={Boolean(snapshot.double_tap_to_switch)}
+              onChange={(v) => onUpdateSafety({ doubleTapToSwitch: v })}
+            />
+          }
+        />
+
+        {/* Dead Corner Slider */}
+        <div className="px-4 py-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t.general.deadCornerLabel}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {t.general.deadCornerDesc}
+              </div>
+            </div>
+            <span className="font-mono text-[12px] font-medium text-[var(--accent)] shrink-0">
+              {Math.round(snapshot.dead_corner_mm ?? 8)} mm
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={30}
+            step={2}
+            value={Math.round(snapshot.dead_corner_mm ?? 8)}
+            onChange={(e) => onUpdateSafety({ deadCornerMm: Number(e.target.value) })}
+            className="apple-slider w-full"
+          />
+        </div>
+
         <SettingsRow
           title={t.general.shakeLabel}
           description={t.general.shakeDesc}
@@ -250,6 +362,78 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
           title={t.general.cursorLockLabel}
           description={t.general.cursorLockDesc}
           right={<AppleSwitch checked={snapshot.cursor_locked} onChange={onToggleLock} />}
+        />
+      </SettingsGroup>
+
+      {/* Clipboard, Lock Keys & Screen Lock Synchronization */}
+      <SettingsGroup title={t.general.syncGroupTitle}>
+        <SettingsRow
+          title={t.general.clipboardEnabledLabel}
+          description={t.general.clipboardEnabledDesc}
+          right={
+            <AppleSwitch
+              checked={snapshot.clipboard_enabled ?? true}
+              onChange={(v) => onUpdateSafety({ clipboardEnabled: v })}
+            />
+          }
+        />
+
+        <div className="px-4 py-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t.general.clipboardMaxMbLabel}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {t.general.clipboardMaxMbDesc}
+              </div>
+            </div>
+            <span className="font-mono text-[12px] font-medium text-[var(--accent)] shrink-0">
+              {snapshot.clipboard_max_mb ?? 16} MB
+            </span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={64}
+            step={1}
+            value={snapshot.clipboard_max_mb ?? 16}
+            onChange={(e) => onUpdateSafety({ clipboardMaxMb: Number(e.target.value) })}
+            className="apple-slider w-full"
+          />
+        </div>
+
+        <SettingsRow
+          title={t.general.syncLockKeysLabel}
+          description={t.general.syncLockKeysDesc}
+          right={
+            <AppleSwitch
+              checked={snapshot.sync_lock_keys ?? true}
+              onChange={(v) => onUpdateSafety({ syncLockKeys: v })}
+            />
+          }
+        />
+
+        <SettingsRow
+          title={t.general.syncScreenLockLabel}
+          description={t.general.syncScreenLockDesc}
+          right={
+            <AppleSwitch
+              checked={Boolean(snapshot.sync_screen_lock)}
+              onChange={(v) => onUpdateSafety({ syncScreenLock: v })}
+            />
+          }
+        />
+
+        <SettingsRow
+          title={t.general.startMinimizedLabel}
+          description={t.general.startMinimizedDesc}
+          right={
+            <AppleSwitch
+              checked={Boolean(snapshot.start_minimized)}
+              onChange={(v) => onUpdateSafety({ startMinimized: v })}
+            />
+          }
         />
       </SettingsGroup>
 
@@ -372,6 +556,102 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
             </kbd>
           }
         />
+      </SettingsGroup>
+
+      {/* Collapsible Live Daemon Logs & One-Click Redacted Diagnostics Export */}
+      <SettingsGroup>
+        <button
+          type="button"
+          onClick={() => setLogsOpen((v) => !v)}
+          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <Terminal className="w-4 h-4 text-[var(--accent)]" />
+            <div>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t.general.logsTitle}
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {t.general.logsDesc}
+              </div>
+            </div>
+          </div>
+          {logsOpen ? (
+            <ChevronDown className="w-4 h-4 text-[var(--text-secondary)]" />
+          ) : (
+            <ChevronRight className="w-4 h-4 text-[var(--text-secondary)]" />
+          )}
+        </button>
+
+        {logsOpen && (
+          <div className="p-4 space-y-3 bg-[var(--bg-card-subtle)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <AppleSegmented<"ALL" | "INFO" | "WARN" | "ERROR">
+                value={logLevelFilter}
+                onChange={setLogLevelFilter}
+                options={[
+                  { value: "ALL", label: "ALL" },
+                  { value: "INFO", label: "INFO" },
+                  { value: "WARN", label: "WARN" },
+                  { value: "ERROR", label: "ERROR" },
+                ]}
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => setLogs(await onFetchLogs())}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-input)] transition cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  {t.general.refreshLogs}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyLogs}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-input)] transition cursor-pointer"
+                >
+                  <Copy className="w-3 h-3" />
+                  {t.general.copyLogs}
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportDiagnostics}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[12px] font-medium transition cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  {t.general.exportDiag}
+                </button>
+              </div>
+            </div>
+
+            <div className="h-56 overflow-y-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2.5 font-mono text-[11px] leading-relaxed space-y-1">
+              {filteredLogs.length === 0 ? (
+                <div className="text-[var(--text-tertiary)] text-center py-8">
+                  No log entries matching filter.
+                </div>
+              ) : (
+                filteredLogs.map((entry) => (
+                  <div key={entry.seq} className="break-all">
+                    <span className="text-[var(--text-tertiary)] mr-1.5">#{entry.seq}</span>
+                    <span
+                      className={`font-semibold mr-1.5 ${
+                        entry.level === "ERROR"
+                          ? "text-[var(--red)]"
+                          : entry.level === "WARN"
+                          ? "text-[var(--amber)]"
+                          : "text-[var(--accent)]"
+                      }`}
+                    >
+                      [{entry.level}]
+                    </span>
+                    <span className="text-[var(--text-secondary)] mr-1.5">{entry.target}</span>
+                    <span className="text-[var(--text-primary)]">{entry.message}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </SettingsGroup>
     </div>
   );

@@ -393,6 +393,41 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
     Ok(out)
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> core_foundation_sys::dictionary::CFDictionaryRef;
+}
+
+/// Returns `true` when the macOS user session screen is currently locked (`CGSSessionScreenIsLocked`).
+pub fn is_screen_locked() -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::base::CFRelease;
+    use core_foundation_sys::dictionary::CFDictionaryGetValue;
+    use core_foundation_sys::number::kCFBooleanTrue;
+
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key = CFString::new("CGSSessionScreenIsLocked");
+        let val = CFDictionaryGetValue(dict, key.as_concrete_TypeRef() as *const c_void);
+        let locked = val == (kCFBooleanTrue as *const c_void);
+        CFRelease(dict as *const c_void);
+        locked
+    }
+}
+
+/// Triggers macOS display sleep / lock screen via `pmset displaysleepnow`.
+pub fn lock_screen() -> Result<()> {
+    let _ = std::process::Command::new("pmset")
+        .arg("displaysleepnow")
+        .spawn()
+        .map_err(|e| DriverError::Platform(format!("pmset displaysleepnow failed: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +439,6 @@ mod tests {
         let _ = is_foreground_fullscreen();
         let _ = is_secure_input_enabled();
         let _ = is_accessibility_trusted();
+        let _ = is_screen_locked();
     }
 }

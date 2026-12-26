@@ -43,6 +43,30 @@ pub struct PendingPeerSummary {
     pub waiting_secs: u64,
 }
 
+/// Single structured log record retained in the daemon's in-memory ring buffer for UI inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogEntrySummary {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+/// Progress and completion summary for an encrypted cross-machine file transfer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileTransferSummary {
+    pub transfer_id: u64,
+    pub peer_host_id: String,
+    pub file_name: String,
+    pub direction: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+}
+
 /// Live snapshot of the running `rimless-daemon` returned by `IpcRequest::Status`.
 ///
 /// Designed as the stable contract consumed by CLI commands (`rimless status`),
@@ -61,6 +85,8 @@ pub struct DaemonStatusSnapshot {
     pub capture_active: bool,
     #[serde(default)]
     pub secure_input_active: bool,
+    #[serde(default)]
+    pub elevated: bool,
     pub connected: bool,
     /// All currently connected peers in the P2P mesh (empty when idle).
     pub peers: Vec<RemotePeerSummary>,
@@ -102,6 +128,24 @@ pub struct DaemonStatusSnapshot {
     pub trackpad_scroll: ScrollProfile,
     #[serde(default)]
     pub manual_peers: Vec<String>,
+    #[serde(default)]
+    pub dead_corner_mm: f32,
+    #[serde(default)]
+    pub switch_delay_ms: u64,
+    #[serde(default)]
+    pub double_tap_to_switch: bool,
+    #[serde(default)]
+    pub clipboard_enabled: bool,
+    #[serde(default)]
+    pub clipboard_max_mb: u32,
+    #[serde(default)]
+    pub sync_lock_keys: bool,
+    #[serde(default)]
+    pub sync_screen_lock: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub recent_transfers: Vec<FileTransferSummary>,
     pub uptime_secs: u64,
 }
 
@@ -135,16 +179,33 @@ pub enum IpcRequest {
         mouse_wheel: ScrollProfile,
         trackpad: ScrollProfile,
     },
-    /// Hot-update crossing ergonomics and safety toggles (Game Mode, Shake-to-Recall, edge resistance).
+    /// Hot-update crossing ergonomics and safety toggles (Game Mode, Shake-to-Recall, edge resistance,
+    /// edge dwell delay, double-tap, dead corner, clipboard policy, lock-key & screen-lock sync).
     SetSafety {
         #[serde(default)]
         edge_push_px: Option<f32>,
+        #[serde(default)]
+        dead_corner_mm: Option<f32>,
+        #[serde(default)]
+        switch_delay_ms: Option<u64>,
+        #[serde(default)]
+        double_tap_to_switch: Option<bool>,
         #[serde(default)]
         shake_to_recall: Option<bool>,
         #[serde(default)]
         prevent_fullscreen_crossing: Option<bool>,
         #[serde(default)]
         normalize_pointer_speed: Option<bool>,
+        #[serde(default)]
+        clipboard_enabled: Option<bool>,
+        #[serde(default)]
+        clipboard_max_mb: Option<u32>,
+        #[serde(default)]
+        sync_lock_keys: Option<bool>,
+        #[serde(default)]
+        sync_screen_lock: Option<bool>,
+        #[serde(default)]
+        start_minimized: Option<bool>,
     },
     /// Hot-update global switch-host and cursor-lock hotkeys and persist to config.
     SetHotkeys { hotkeys: HotkeysConfig },
@@ -161,6 +222,21 @@ pub enum IpcRequest {
     RejectPeer { host_id: String },
     /// Revoke trust for a previously paired peer and disconnect it if active.
     RevokePeer { host_id: String },
+    /// Send a local file over the encrypted TCP session to a connected peer (`~/Downloads/Rimless` + clipboard).
+    SendFile {
+        #[serde(default)]
+        target_host_id: Option<String>,
+        path: String,
+    },
+    /// Fetch live structured daemon log entries from the in-memory ring buffer.
+    GetLogs {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+    },
+    /// Export a sanitized JSON diagnostics report (no private keys) for troubleshooting.
+    ExportDiagnostics,
     /// Reset all display millimeter origins to clean default side-snapped positions and sync peers.
     ResetLayout,
     /// Gracefully shut down the running daemon.
@@ -176,10 +252,25 @@ pub enum IpcResponse {
         snapshot: Option<Box<DaemonStatusSnapshot>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logs: Option<Vec<LogEntrySummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<String>,
     },
     Error {
         message: String,
     },
+}
+
+impl IpcResponse {
+    pub fn ok(snapshot: Option<Box<DaemonStatusSnapshot>>, message: Option<String>) -> Self {
+        Self::Ok {
+            snapshot,
+            message,
+            logs: None,
+            diagnostics: None,
+        }
+    }
 }
 
 /// In-process command envelope forwarded from [`IpcServer`] into the daemon session loop.
@@ -454,12 +545,16 @@ mod tests {
                         let _ = cmd.reply.send(IpcResponse::Ok {
                             snapshot: None,
                             message: Some(format!("locked={locked:?}")),
+                            logs: None,
+                            diagnostics: None,
                         });
                     }
                     IpcRequest::Shutdown => {
                         let _ = cmd.reply.send(IpcResponse::Ok {
                             snapshot: None,
                             message: Some("bye".into()),
+                            logs: None,
+                            diagnostics: None,
                         });
                         break;
                     }
@@ -480,6 +575,8 @@ mod tests {
             IpcResponse::Ok {
                 snapshot: None,
                 message: Some("locked=Some(true)".into()),
+                logs: None,
+                diagnostics: None,
             }
         );
 
@@ -491,6 +588,8 @@ mod tests {
             IpcResponse::Ok {
                 snapshot: None,
                 message: Some("bye".into()),
+                logs: None,
+                diagnostics: None,
             }
         );
 

@@ -50,8 +50,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace clippy & tests
+      - name: Run workspace fmt, clippy & tests
         run: |
+          cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
@@ -74,7 +75,7 @@ jobs:
 
       - name: Build Tauri v2 desktop installer with bundled sidecar
         working-directory: apps/desktop
-        run: pnpm tauri build --target ${{ matrix.target }} --config src-tauri/tauri.sidecar.json
+        run: pnpm tauri build --target ${{ matrix.target }} --config src-tauri/tauri.sidecar.json --features custom-protocol
 
       - name: Collect release assets & SHA-256 checksums
         shell: bash

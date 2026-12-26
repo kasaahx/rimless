@@ -45,11 +45,27 @@ pub enum IpcRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         edge_push_px: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        dead_corner_mm: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        switch_delay_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        double_tap_to_switch: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         shake_to_recall: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prevent_fullscreen_crossing: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         normalize_pointer_speed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clipboard_enabled: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clipboard_max_mb: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sync_lock_keys: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sync_screen_lock: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_minimized: Option<bool>,
     },
     SetHotkeys {
         hotkeys: serde_json::Value,
@@ -70,6 +86,18 @@ pub enum IpcRequest {
     RevokePeer {
         host_id: String,
     },
+    SendFile {
+        #[serde(default)]
+        target_host_id: Option<String>,
+        path: String,
+    },
+    GetLogs {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+    },
+    ExportDiagnostics,
     ResetLayout,
     Shutdown,
 }
@@ -82,6 +110,10 @@ pub enum IpcResponse {
         snapshot: Option<serde_json::Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logs: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<String>,
     },
     Error {
         message: String,
@@ -188,13 +220,22 @@ mod tests {
 
         let safety = serde_json::to_value(IpcRequest::SetSafety {
             edge_push_px: Some(8.0),
+            dead_corner_mm: Some(10.0),
+            switch_delay_ms: Some(150),
+            double_tap_to_switch: Some(false),
             shake_to_recall: Some(true),
             prevent_fullscreen_crossing: Some(true),
             normalize_pointer_speed: None,
+            clipboard_enabled: Some(true),
+            clipboard_max_mb: Some(16),
+            sync_lock_keys: Some(true),
+            sync_screen_lock: Some(false),
+            start_minimized: Some(false),
         })
         .unwrap();
         assert_eq!(safety["method"], "set_safety");
         assert_eq!(safety["prevent_fullscreen_crossing"], true);
+        assert_eq!(safety["switch_delay_ms"], 150);
         assert!(safety.get("normalize_pointer_speed").is_none());
 
         let cp = serde_json::to_value(IpcRequest::ConnectPeer {

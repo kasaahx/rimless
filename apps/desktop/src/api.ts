@@ -152,17 +152,35 @@ export async function setEdgePushPx(px: number): Promise<CommandReply> {
   return invoke<CommandReply>("set_edge_push_px", { px });
 }
 
-export async function setSafety(opts: {
+export interface SafetyPatch {
   edgePushPx?: number | null;
+  deadCornerMm?: number | null;
+  switchDelayMs?: number | null;
+  doubleTapToSwitch?: boolean | null;
   shakeToRecall?: boolean | null;
   preventFullscreenCrossing?: boolean | null;
   normalizePointerSpeed?: boolean | null;
-}): Promise<CommandReply> {
+  clipboardEnabled?: boolean | null;
+  clipboardMaxMb?: number | null;
+  syncLockKeys?: boolean | null;
+  syncScreenLock?: boolean | null;
+  startMinimized?: boolean | null;
+}
+
+export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
   return invoke<CommandReply>("set_safety", {
     edgePushPx: opts.edgePushPx ?? null,
+    deadCornerMm: opts.deadCornerMm ?? null,
+    switchDelayMs: opts.switchDelayMs ?? null,
+    doubleTapToSwitch: opts.doubleTapToSwitch ?? null,
     shakeToRecall: opts.shakeToRecall ?? null,
     preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
     normalizePointerSpeed: opts.normalizePointerSpeed ?? null,
+    clipboardEnabled: opts.clipboardEnabled ?? null,
+    clipboardMaxMb: opts.clipboardMaxMb ?? null,
+    syncLockKeys: opts.syncLockKeys ?? null,
+    syncScreenLock: opts.syncScreenLock ?? null,
+    startMinimized: opts.startMinimized ?? null,
   });
 }
 
@@ -206,6 +224,27 @@ export async function rejectPeer(hostId: string): Promise<CommandReply> {
 
 export async function revokePeer(hostId: string): Promise<CommandReply> {
   return invoke<CommandReply>("revoke_peer", { hostId });
+}
+
+export async function sendFile(path: string, targetHostId?: string | null): Promise<CommandReply> {
+  return invoke<CommandReply>("send_file", {
+    targetHostId: targetHostId ?? null,
+    path,
+  });
+}
+
+export async function pickAndSendFile(targetHostId?: string | null): Promise<CommandReply> {
+  return invoke<CommandReply>("pick_and_send_file", {
+    targetHostId: targetHostId ?? null,
+  });
+}
+
+export async function fetchLogs(sinceSeq = 0, limit = 200): Promise<CommandReply> {
+  return invoke<CommandReply>("get_logs", { sinceSeq, limit });
+}
+
+export async function exportDiagnostics(): Promise<CommandReply> {
+  return invoke<CommandReply>("export_diagnostics");
 }
 
 export async function startMeshDaemon(pairCode?: string): Promise<string> {

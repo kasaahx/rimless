@@ -159,6 +159,76 @@ extern "C" {
     fn mach_task_self() -> u32;
 }
 
+/// Reads the real macOS HID CapsLock state via IOKit `IOHIDGetModifierLockState`.
+pub fn get_lock_key_state() -> crate::LockKeyStates {
+    const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+    const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
+    let mut caps_lock = false;
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if !matching.is_null() {
+            let service = IOServiceGetMatchingService(0, matching);
+            if service != 0 {
+                let mut conn: u32 = 0;
+                if IOServiceOpen(
+                    service,
+                    mach_task_self(),
+                    K_IOHID_PARAM_CONNECT_TYPE,
+                    &mut conn,
+                ) == 0
+                    && conn != 0
+                {
+                    let mut state = false;
+                    if IOHIDGetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, &mut state) == 0 {
+                        caps_lock = state;
+                    }
+                    let _ = IOServiceClose(conn);
+                }
+                let _ = IOObjectRelease(service);
+            }
+        }
+    }
+    crate::LockKeyStates {
+        caps_lock,
+        num_lock: false,
+        scroll_lock: false,
+    }
+}
+
+/// Synchronizes macOS HID CapsLock state to match `target.caps_lock`.
+pub fn sync_lock_key_state(target: crate::LockKeyStates) {
+    const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+    const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() {
+            return;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return;
+        }
+        let mut conn: u32 = 0;
+        if IOServiceOpen(
+            service,
+            mach_task_self(),
+            K_IOHID_PARAM_CONNECT_TYPE,
+            &mut conn,
+        ) == 0
+            && conn != 0
+        {
+            let mut cur = false;
+            if IOHIDGetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, &mut cur) == 0
+                && cur != target.caps_lock
+            {
+                let _ = IOHIDSetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, target.caps_lock);
+            }
+            let _ = IOServiceClose(conn);
+        }
+        let _ = IOObjectRelease(service);
+    }
+}
+
 /// Toggles the real macOS HID CapsLock lock state (including the hardware keyboard LED)
 /// via IOKit `IOHIDSetModifierLockState(kIOHIDCapsLockState)`.
 fn toggle_macos_caps_lock() -> bool {

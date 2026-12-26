@@ -473,6 +473,135 @@ pub fn prompt_input_monitoring_permission() -> bool {
     }
 }
 
+/// Hardware keyboard lock-key indicator state synced across hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockKeyStates {
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub scroll_lock: bool,
+}
+
+/// Reads the local OS hardware lock-key state (Caps Lock / Num Lock / Scroll Lock).
+pub fn get_lock_key_state() -> LockKeyStates {
+    #[cfg(target_os = "macos")]
+    {
+        macos::injector::get_lock_key_state()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::injector::get_lock_key_state()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        LockKeyStates::default()
+    }
+}
+
+/// Synchronizes local OS lock-key indicators to match `target`.
+pub fn sync_lock_key_state(target: LockKeyStates) {
+    #[cfg(target_os = "macos")]
+    macos::injector::sync_lock_key_state(target);
+    #[cfg(target_os = "windows")]
+    windows::injector::sync_lock_key_state(target);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = target;
+}
+
+/// Returns `true` when the local OS desktop session is currently locked.
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::is_screen_locked()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::display::is_screen_locked()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Locks the local OS screen/session (used when screen-lock synchronization is enabled).
+pub fn lock_screen() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::display::lock_screen()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::display::lock_screen()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(DriverError::UnsupportedPlatform)
+    }
+}
+
+/// Returns `true` when the daemon has elevated OS privileges (Windows Admin/SYSTEM token
+/// enabling UAC/Administrator window injection; macOS Accessibility + Input Monitoring granted).
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::display::is_process_elevated()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        is_accessibility_trusted() && is_input_monitoring_trusted()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Reads copied file paths from the OS clipboard (`public.file-url` on macOS, `CF_HDROP` on Windows).
+pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::get_clipboard_files()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::get_clipboard_files()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Reads staged drag-and-drop file paths from the OS drag pasteboard when available (macOS `NSDragPboard`).
+pub fn get_drag_pasteboard_files() -> Result<Vec<std::path::PathBuf>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::get_drag_pasteboard_files()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Writes received file paths onto the OS clipboard (`public.file-url` on macOS, `CF_HDROP` on Windows)
+/// so the user can immediately Cmd+V / Ctrl+V them into Finder, Explorer, Desktop, or any app.
+pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pasteboard::set_clipboard_files(paths)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard::set_clipboard_files(paths)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = paths;
+        Ok(())
+    }
+}
+
 /// Returns `true` when macOS Secure Event Input is currently active (password field, Terminal
 /// Secure Keyboard Entry, or login window), which blocks global keyboard capture on macOS.
 pub fn is_secure_input_enabled() -> bool {

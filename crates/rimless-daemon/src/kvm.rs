@@ -131,6 +131,13 @@ pub struct KvmEngine {
     edge_push_accum: f32,
     edge_push_last_ms: u64,
     edge_push_edge: Option<Edge>,
+    switch_delay_ms: u64,
+    edge_dwell_start_ms: Option<u64>,
+    edge_dwell_edge: Option<Edge>,
+    double_tap_to_switch: bool,
+    double_tap_armed_ms: Option<u64>,
+    double_tap_edge: Option<Edge>,
+    double_tap_seen_gap: bool,
     normalize_pointer_speed: bool,
     prevent_fullscreen_crossing: bool,
     fullscreen_active: bool,
@@ -180,6 +187,13 @@ impl KvmEngine {
             edge_push_accum: 0.0,
             edge_push_last_ms: 0,
             edge_push_edge: None,
+            switch_delay_ms: 0,
+            edge_dwell_start_ms: None,
+            edge_dwell_edge: None,
+            double_tap_to_switch: false,
+            double_tap_armed_ms: None,
+            double_tap_edge: None,
+            double_tap_seen_gap: false,
             normalize_pointer_speed,
             prevent_fullscreen_crossing: false,
             fullscreen_active: false,
@@ -358,6 +372,35 @@ impl KvmEngine {
     pub fn set_edge_push_px(&mut self, px: f32) {
         self.edge_push_px = px.max(0.0);
         self.edge_push_accum = 0.0;
+    }
+
+    pub fn dead_corner_mm(&self) -> f32 {
+        self.graph.dead_corner_mm
+    }
+
+    pub fn set_dead_corner_mm(&mut self, mm: f32) {
+        self.graph.dead_corner_mm = mm.clamp(0.0, 60.0);
+    }
+
+    pub fn switch_delay_ms(&self) -> u64 {
+        self.switch_delay_ms
+    }
+
+    pub fn set_switch_delay_ms(&mut self, ms: u64) {
+        self.switch_delay_ms = ms.min(2_000);
+        self.edge_dwell_start_ms = None;
+        self.edge_dwell_edge = None;
+    }
+
+    pub fn double_tap_to_switch(&self) -> bool {
+        self.double_tap_to_switch
+    }
+
+    pub fn set_double_tap_to_switch(&mut self, enabled: bool) {
+        self.double_tap_to_switch = enabled;
+        self.double_tap_armed_ms = None;
+        self.double_tap_edge = None;
+        self.double_tap_seen_gap = false;
     }
 
     pub fn shake_to_recall(&self) -> bool {
@@ -846,16 +889,25 @@ impl KvmEngine {
                 else {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
+                    self.edge_dwell_start_ms = None;
+                    self.edge_dwell_edge = None;
+                    if self.double_tap_armed_ms.is_some() {
+                        self.double_tap_seen_gap = true;
+                    }
                     return actions;
                 };
                 let Some(peer_ctx) = self.peers.get(&crossing.target_host_id) else {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
+                    self.edge_dwell_start_ms = None;
+                    self.edge_dwell_edge = None;
                     return actions;
                 };
                 if !peer_ctx.direction.allows_outgoing() {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
+                    self.edge_dwell_start_ms = None;
+                    self.edge_dwell_edge = None;
                     return actions;
                 }
                 let outward = outward_delta(crossing.exit_edge, dx, dy);
@@ -866,8 +918,59 @@ impl KvmEngine {
                     if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
                         self.edge_push_accum = 0.0;
                         self.edge_push_edge = None;
+                        self.edge_dwell_start_ms = None;
+                        self.edge_dwell_edge = None;
+                        if self.double_tap_armed_ms.is_some() {
+                            self.double_tap_seen_gap = true;
+                        }
                     }
                     return actions;
+                }
+
+                // Optional Deskflow-parity Double-Tap-to-Switch: first outward tap arms the edge;
+                // a second outward tap after a brief pause (>= 60ms) or pullback within 600ms crosses.
+                if self.double_tap_to_switch {
+                    let armed_same_edge = self.double_tap_edge == Some(crossing.exit_edge);
+                    let elapsed = self
+                        .double_tap_armed_ms
+                        .map(|t0| now_ms.saturating_sub(t0))
+                        .unwrap_or(u64::MAX);
+                    if armed_same_edge
+                        && elapsed <= 600
+                        && (self.double_tap_seen_gap
+                            || now_ms.saturating_sub(self.edge_push_last_ms) >= 60)
+                    {
+                        self.double_tap_armed_ms = None;
+                        self.double_tap_edge = None;
+                        self.double_tap_seen_gap = false;
+                    } else {
+                        if !armed_same_edge || elapsed > 600 {
+                            self.double_tap_armed_ms = Some(now_ms);
+                            self.double_tap_edge = Some(crossing.exit_edge);
+                            self.double_tap_seen_gap = false;
+                        }
+                        self.edge_push_last_ms = now_ms;
+                        return actions;
+                    }
+                }
+
+                // Optional Deskflow-parity Edge Switch Delay: require holding outward pressure
+                // against the seam for `switch_delay_ms` before transitioning.
+                if self.switch_delay_ms > 0 {
+                    if self.edge_dwell_edge != Some(crossing.exit_edge)
+                        || now_ms.saturating_sub(self.edge_push_last_ms) > 400
+                    {
+                        self.edge_dwell_start_ms = Some(now_ms);
+                        self.edge_dwell_edge = Some(crossing.exit_edge);
+                    }
+                    self.edge_push_last_ms = now_ms;
+                    let dwell_elapsed = self
+                        .edge_dwell_start_ms
+                        .map(|t0| now_ms.saturating_sub(t0))
+                        .unwrap_or(0);
+                    if dwell_elapsed < self.switch_delay_ms {
+                        return actions;
+                    }
                 }
 
                 if self.edge_push_px > 0.0 {
@@ -885,6 +988,8 @@ impl KvmEngine {
                 }
                 self.edge_push_accum = 0.0;
                 self.edge_push_edge = None;
+                self.edge_dwell_start_ms = None;
+                self.edge_dwell_edge = None;
 
                 let epoch = self.allocate_epoch();
                 let target_host_id = crossing.target_host_id.clone();
@@ -2360,5 +2465,104 @@ mod tests {
             Some((3839, 1080)),
             "Windows inactive cursor must park at right bezel midpoint (off bottom taskbar), got {park_at:?}"
         );
+    }
+
+    #[test]
+    fn switch_delay_ms_requires_dwell_before_crossing() {
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            vec![make_display("m0", 1728, 1117, 344.2, 222.5)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &[make_display("w0", 3840, 2160, 597.0, 336.0)],
+            PeerDirection::Bidirectional,
+            Edge::Top,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        engine.set_switch_delay_ms(200);
+
+        let push = || CapturedEvent {
+            event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
+            pointer_abs: Some((864, 0)),
+        };
+        assert!(engine.on_local_captured(push(), 500).is_empty());
+        assert!(engine.on_local_captured(push(), 650).is_empty());
+        assert_eq!(engine.active_target_host_id(), None);
+        let actions = engine.on_local_captured(push(), 710);
+        assert_eq!(engine.active_target_host_id(), Some("win"));
+        assert!(!actions.is_empty());
+    }
+
+    #[test]
+    fn double_tap_to_switch_crosses_on_second_edge_tap() {
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            vec![make_display("m0", 1728, 1117, 344.2, 222.5)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &[make_display("w0", 3840, 2160, 597.0, 336.0)],
+            PeerDirection::Bidirectional,
+            Edge::Top,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        engine.set_double_tap_to_switch(true);
+
+        // First tap arms the top edge without crossing
+        assert!(engine
+            .on_local_captured(
+                CapturedEvent {
+                    event: InputEvent::MouseMoveRel { dx: 0.0, dy: -5.0 },
+                    pointer_abs: Some((864, 0)),
+                },
+                500,
+            )
+            .is_empty());
+        assert_eq!(engine.active_target_host_id(), None);
+
+        // Pull back slightly off the seam
+        assert!(engine
+            .on_local_captured(
+                CapturedEvent {
+                    event: InputEvent::MouseMoveRel { dx: 0.0, dy: 12.0 },
+                    pointer_abs: Some((864, 15)),
+                },
+                620,
+            )
+            .is_empty());
+
+        // Second tap within 600ms crosses cleanly!
+        let actions = engine.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: -6.0 },
+                pointer_abs: Some((864, 0)),
+            },
+            760,
+        );
+        assert_eq!(engine.active_target_host_id(), Some("win"));
+        assert!(!actions.is_empty());
     }
 }

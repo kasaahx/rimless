@@ -1,8 +1,10 @@
 mod config;
 mod ipc;
 mod kvm;
+mod logbuf;
 mod mesh;
 mod peer;
+mod transfer;
 mod transport;
 
 use std::collections::HashSet;
@@ -25,6 +27,8 @@ use rimless_proto::Edge;
 use rimless_topology::{DisplayGraph, SeamAlign};
 use serde::Serialize;
 use tokio::sync::{mpsc, Mutex};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, TransportPreference};
@@ -262,6 +266,31 @@ enum Commands {
         /// Trusted `host_id` to forget.
         host_id: String,
     },
+    /// Send a local file over the encrypted control channel to a connected peer.
+    SendFile {
+        /// Local file path to send (up to 256 MiB, SHA-256 verified, staged in ~/Downloads/Rimless + clipboard).
+        path: PathBuf,
+        /// Optional target `host_id` (omit to send to the active or first connected peer).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// View recent live daemon log entries from the in-memory ring buffer.
+    Logs {
+        /// Maximum number of recent entries to print.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a sanitized JSON diagnostics report from the running daemon.
+    Diagnostics,
+    /// Supervises `rimless start` in an auto-restarting watchdog loop (used by elevated OS services).
+    ServiceSupervisor {
+        /// Forwarded CLI arguments passed directly to `rimless start`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Emit a sanitized diagnostic report (displays, Accessibility permissions, awdl0, daemon IPC).
     Diagnose {
         /// Output machine-readable JSON.
@@ -471,9 +500,16 @@ enum Commands {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+    tracing_subscriber::registry()
+        .with(EnvFilter::from_default_env())
+        .with(tracing_subscriber::fmt::layer())
+        .with(logbuf::RingBufferLayer)
         .init();
+    logbuf::push_log(
+        "INFO",
+        "rimless::main",
+        format!("Rimless v{} starting", env!("CARGO_PKG_VERSION")),
+    );
 
     let cli = Cli::parse();
     let config_path = cli
@@ -594,6 +630,19 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         Commands::Revoke { host_id } => {
             run_ipc_simple(&socket_path, IpcRequest::RevokePeer { host_id }).await;
         }
+        Commands::SendFile { path, target } => {
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::SendFile {
+                    target_host_id: target,
+                    path: path.display().to_string(),
+                },
+            )
+            .await;
+        }
+        Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
+        Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
+        Commands::ServiceSupervisor { args } => run_service_supervisor(&args),
         Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
@@ -1555,6 +1604,7 @@ fn handle_idle_ipc(
                 input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
                 capture_active: false,
                 secure_input_active: rimless_driver::is_secure_input_enabled(),
+                elevated: rimless_driver::is_process_elevated(),
                 connected: false,
                 remote_peer: None,
                 peers: Vec::new(),
@@ -1583,19 +1633,36 @@ fn handle_idle_ipc(
                 mouse_wheel_scroll: cfg.mouse_wheel_scroll,
                 trackpad_scroll: cfg.trackpad_scroll,
                 manual_peers: cfg.transport.direct_addrs.clone(),
+                dead_corner_mm: cfg.safety.dead_corner_mm,
+                switch_delay_ms: cfg.safety.switch_delay_ms,
+                double_tap_to_switch: cfg.safety.double_tap_to_switch,
+                clipboard_enabled: cfg.safety.clipboard_enabled,
+                clipboard_max_mb: cfg.safety.clipboard_max_mb,
+                sync_lock_keys: cfg.safety.sync_lock_keys,
+                sync_screen_lock: cfg.safety.sync_screen_lock,
+                start_minimized: cfg.safety.start_minimized,
+                recent_transfers: Vec::new(),
                 uptime_secs: started_at.elapsed().as_secs(),
             };
+            let _ = cmd.reply.send(IpcResponse::ok(
+                Some(Box::new(snap)),
+                Some("waiting for peer".into()),
+            ));
+            false
+        }
+        IpcRequest::GetLogs { since_seq, limit } => {
             let _ = cmd.reply.send(IpcResponse::Ok {
-                snapshot: Some(Box::new(snap)),
-                message: Some("waiting for peer".into()),
+                snapshot: None,
+                message: None,
+                logs: Some(logbuf::query_logs(since_seq, limit)),
+                diagnostics: None,
             });
             false
         }
         IpcRequest::Shutdown => {
-            let _ = cmd.reply.send(IpcResponse::Ok {
-                snapshot: None,
-                message: Some("shutting down daemon".into()),
-            });
+            let _ = cmd
+                .reply
+                .send(IpcResponse::ok(None, Some("shutting down daemon".into())));
             true
         }
         _ => {
@@ -1604,6 +1671,93 @@ fn handle_idle_ipc(
             });
             false
         }
+    }
+}
+
+async fn run_ipc_logs(socket_path: &Path, limit: usize, json: bool) {
+    match send_ipc_request(
+        socket_path,
+        &IpcRequest::GetLogs {
+            since_seq: 0,
+            limit,
+        },
+    )
+    .await
+    {
+        Ok(IpcResponse::Ok {
+            logs: Some(entries),
+            ..
+        }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entries).expect("serialize logs")
+                );
+            } else if entries.is_empty() {
+                println!("No log entries captured yet.");
+            } else {
+                for e in entries {
+                    println!("[#{} {}] {} — {}", e.seq, e.level, e.target, e.message);
+                }
+            }
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("Daemon rejected logs request: {message}");
+            std::process::exit(1);
+        }
+        Ok(_) => println!("No logs returned."),
+        Err(err) => {
+            eprintln!(
+                "No running Rimless daemon reachable at {} ({err})",
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_ipc_diagnostics(socket_path: &Path) {
+    match send_ipc_request(socket_path, &IpcRequest::ExportDiagnostics).await {
+        Ok(IpcResponse::Ok {
+            diagnostics: Some(bundle),
+            ..
+        }) => {
+            println!("{bundle}");
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("Daemon rejected diagnostics export: {message}");
+            std::process::exit(1);
+        }
+        Ok(_) => println!("{{}}"),
+        Err(err) => {
+            eprintln!(
+                "No running Rimless daemon reachable at {} ({err})",
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_service_supervisor(forwarded_args: &[String]) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rimless"));
+    loop {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("start");
+        cmd.args(forwarded_args);
+        match cmd.status() {
+            Ok(status) if status.success() => {
+                // Clean IPC shutdown -> stop supervising cleanly.
+                break;
+            }
+            Ok(status) => {
+                eprintln!("[Supervisor] rimless exited with {status}; restarting in 2 seconds...");
+            }
+            Err(err) => {
+                eprintln!("[Supervisor] failed to spawn rimless ({err}); retrying in 2 seconds...");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -2017,9 +2171,29 @@ fn run_install_service(
             exe_xml,
         );
         let task_cmd = format!(
-            "\"{exe}\" {role_str} --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
+            "\"{exe}\" service-supervisor --side {side_str} --align {align_str} --gesture-mode {gesture_str}"
         );
         if apply {
+            // If invoked from a non-elevated UI/shell, automatically request a native Windows UAC
+            // elevation prompt so the Firewall rule & High-Integrity logon supervisor install cleanly.
+            if !rimless_driver::is_process_elevated() {
+                let ps_args = format!(
+                    "Start-Process -FilePath '{exe}' -ArgumentList 'install-service --role {role_str} --side {side_str} --align {align_str} --gesture-mode {gesture_str} --apply' -Verb RunAs -Wait"
+                );
+                match std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_args])
+                    .status()
+                {
+                    Ok(s) if s.success() => {
+                        println!("Installed elevated Rimless service supervisor & Firewall rule via UAC.");
+                        return;
+                    }
+                    _ => {
+                        eprintln!("Elevation cancelled or failed; re-run as Administrator to install elevated UAC service.");
+                        std::process::exit(1);
+                    }
+                }
+            }
             let fw = std::process::Command::new("netsh")
                 .args([
                     "advfirewall",

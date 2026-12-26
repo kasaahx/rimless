@@ -15,6 +15,7 @@ use crate::{DriverError, Result};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -543,6 +544,101 @@ fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(dib)
 }
 
+/// Encodes a slice of local file paths into a Windows `CF_HDROP` (`DROPFILES` + double-null UTF-16LE)
+/// payload compatible with Explorer, Desktop, Office, and browsers.
+fn encode_cf_hdrop(paths: &[std::path::PathBuf]) -> Vec<u8> {
+    // `DROPFILES` header is 20 bytes: pFiles(u32=20), pt.x(i32=0), pt.y(i32=0), fNC(u32=0), fWide(u32=1).
+    let mut out = Vec::with_capacity(20 + paths.len() * 64);
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE (UTF-16LE)
+    for path in paths {
+        let s = path.to_string_lossy();
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    // Final double-null terminator.
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Decodes a Windows `CF_HDROP` (`DROPFILES`) byte buffer into local file paths.
+fn decode_cf_hdrop(raw: &[u8]) -> Vec<std::path::PathBuf> {
+    if raw.len() < 20 {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let f_wide = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) != 0;
+    if p_files >= raw.len() {
+        return Vec::new();
+    }
+    let body = &raw[p_files..];
+    let mut out = Vec::new();
+    if f_wide {
+        let mut units = Vec::with_capacity(body.len() / 2);
+        for chunk in body.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let mut start = 0;
+        while start < units.len() {
+            let rel_end = units[start..]
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(units.len() - start);
+            if rel_end == 0 {
+                break;
+            }
+            let s = String::from_utf16_lossy(&units[start..start + rel_end]);
+            out.push(std::path::PathBuf::from(s));
+            start += rel_end + 1;
+        }
+    } else {
+        for part in body.split(|&b| b == 0) {
+            if part.is_empty() {
+                break;
+            }
+            out.push(std::path::PathBuf::from(
+                String::from_utf8_lossy(part).into_owned(),
+            ));
+        }
+    }
+    out
+}
+
+/// Reads copied regular file paths from the Windows clipboard (`CF_HDROP`).
+pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_err() {
+        return Ok(Vec::new());
+    }
+    let _guard = ClipboardGuard::open()?;
+    let Some(raw) = read_clipboard_format_bytes(CF_HDROP)? else {
+        return Ok(Vec::new());
+    };
+    Ok(decode_cf_hdrop(&raw)
+        .into_iter()
+        .filter(|p| p.exists() && p.is_file())
+        .collect())
+}
+
+/// Writes local file paths onto the Windows clipboard (`CF_HDROP`) so Ctrl+V pastes received
+/// files directly into Explorer, Desktop, or any Windows app.
+pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let hdrop = encode_cf_hdrop(paths);
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
+        set_clipboard_format_bytes(CF_HDROP, &hdrop)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +723,16 @@ mod tests {
         let encoded = encode_cf_html(fragment);
         let decoded = decode_cf_html(&encoded).expect("decode_cf_html");
         assert_eq!(decoded, fragment);
+    }
+
+    #[test]
+    fn cf_hdrop_roundtrips_unicode_paths() {
+        let paths = vec![
+            std::path::PathBuf::from(r"C:\Users\Cheng\Downloads\Rimless\测试报告.pdf"),
+            std::path::PathBuf::from(r"D:\Code\rimless\README.md"),
+        ];
+        let encoded = encode_cf_hdrop(&paths);
+        let decoded = decode_cf_hdrop(&encoded);
+        assert_eq!(decoded, paths);
     }
 }

@@ -32,9 +32,16 @@ use crate::ipc::{default_ipc_path, send_ipc_request, CanvasPointMm, IpcRequest, 
 async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
     let path = default_ipc_path();
     match send_ipc_request(&path, &request).await {
-        Ok(IpcResponse::Ok { snapshot, message }) => Ok(serde_json::json!({
+        Ok(IpcResponse::Ok {
+            snapshot,
+            message,
+            logs,
+            diagnostics,
+        }) => Ok(serde_json::json!({
             "snapshot": snapshot,
             "message": message,
+            "logs": logs,
+            "diagnostics": diagnostics,
         })),
         Ok(IpcResponse::Error { message }) => Err(message),
         Err(err) => Err(format!("Daemon unreachable at {} ({err})", path.display())),
@@ -99,17 +106,34 @@ async fn set_scroll_profiles(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn set_safety(
     edge_push_px: Option<f32>,
+    dead_corner_mm: Option<f32>,
+    switch_delay_ms: Option<u64>,
+    double_tap_to_switch: Option<bool>,
     shake_to_recall: Option<bool>,
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
+    clipboard_enabled: Option<bool>,
+    clipboard_max_mb: Option<u32>,
+    sync_lock_keys: Option<bool>,
+    sync_screen_lock: Option<bool>,
+    start_minimized: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetSafety {
         edge_push_px,
+        dead_corner_mm,
+        switch_delay_ms,
+        double_tap_to_switch,
         shake_to_recall,
         prevent_fullscreen_crossing,
         normalize_pointer_speed,
+        clipboard_enabled,
+        clipboard_max_mb,
+        sync_lock_keys,
+        sync_screen_lock,
+        start_minimized,
     })
     .await
 }
@@ -142,6 +166,50 @@ async fn reject_peer(host_id: String) -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn revoke_peer(host_id: String) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::RevokePeer { host_id }).await
+}
+
+#[tauri::command]
+async fn send_file(
+    target_host_id: Option<String>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SendFile {
+        target_host_id,
+        path,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pick_and_send_file(target_host_id: Option<String>) -> Result<serde_json::Value, String> {
+    let picked = tokio::task::spawn_blocking(pick_local_file_path)
+        .await
+        .map_err(|e| format!("file picker failed: {e}"))??;
+    let Some(path) = picked else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    call_daemon(IpcRequest::SendFile {
+        target_host_id,
+        path,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_logs(
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::GetLogs {
+        since_seq: since_seq.unwrap_or(0),
+        limit: limit.unwrap_or(200),
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_diagnostics() -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ExportDiagnostics).await
 }
 
 #[tauri::command]
@@ -330,6 +398,148 @@ fn ensure_daemon_running() {
     });
 }
 
+fn pick_local_file_path() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose file with prompt "Select a file to send via Rimless")"#,
+            ])
+            .output()
+            .map_err(|e| format!("failed to open file picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select a file to send via Rimless'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let mut cmd = Command::new("powershell");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd
+            .args(["-STA", "-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| format!("failed to open file picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
+fn should_start_minimized() -> bool {
+    if std::env::args().any(|a| a == "--minimized" || a == "--tray") {
+        return true;
+    }
+    let cfg_path = {
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("rimless").join("config.json")
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("safety")?.get("start_minimized")?.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn single_instance_socket_path() -> PathBuf {
+    default_ipc_path()
+        .parent()
+        .map(|p| p.join("desktop-ui.sock"))
+        .unwrap_or_else(|| PathBuf::from("desktop-ui.sock"))
+}
+
+/// Checks if another `rimless-desktop` instance is already running; if so, signals it to focus
+/// its settings window and returns `true` so this duplicate process can exit immediately.
+fn notify_existing_instance_if_running() -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let sock = single_instance_socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.write_all(b"FOCUS\n");
+            return true;
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        if let Ok(mut pipe) = OpenOptions::new()
+            .write(true)
+            .open(r"\\.\pipe\rimless-desktop-ui")
+        {
+            let _ = pipe.write_all(b"FOCUS\n");
+            return true;
+        }
+        false
+    }
+}
+
+/// Spawns a lightweight background listener that wakes & focuses the settings window whenever
+/// a second `rimless-desktop` instance is launched (single-instance Deskflow/macOS behavior).
+fn spawn_single_instance_listener(app: AppHandle) {
+    #[cfg(unix)]
+    {
+        let sock = single_instance_socket_path();
+        if let Some(parent) = sock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&sock);
+        tauri::async_runtime::spawn(async move {
+            let Ok(listener) = tokio::net::UnixListener::bind(&sock) else {
+                return;
+            };
+            while let Ok((_stream, _)) = listener.accept().await {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    open_or_focus_settings(&handle);
+                });
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn(async move {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            loop {
+                let Ok(server) = ServerOptions::new().create(r"\\.\pipe\rimless-desktop-ui") else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                };
+                if server.connect().await.is_ok() {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        open_or_focus_settings(&handle);
+                    });
+                }
+            }
+        });
+    }
+}
+
 /// Opens (or focuses) the on-demand React/SVG settings & 2D desk layout WebView window.
 /// Closing the window completely destroys the WebView so only the lightweight Rust tray remains.
 fn open_or_focus_settings(app: &AppHandle) {
@@ -348,6 +558,10 @@ fn open_or_focus_settings(app: &AppHandle) {
 }
 
 fn main() {
+    if notify_existing_instance_if_running() {
+        return;
+    }
+
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -365,6 +579,10 @@ fn main() {
             approve_peer,
             reject_peer,
             revoke_peer,
+            send_file,
+            pick_and_send_file,
+            get_logs,
+            export_diagnostics,
             reset_layout,
             start_daemon,
             stop_daemon,
@@ -461,9 +679,13 @@ fn main() {
 
             // Auto-start the local mesh daemon if it is not already running.
             ensure_daemon_running();
-            // Open the settings window once on launch; closing it destroys the WebView
-            // while keeping the pure Rust tray resident.
-            open_or_focus_settings(app.handle());
+            // Listen for secondary launches so double-clicking focuses this existing instance.
+            spawn_single_instance_listener(app.handle().clone());
+            // Open the settings window once on launch unless start-minimized / `--minimized` is set;
+            // closing it destroys the WebView while keeping the pure Rust tray resident.
+            if !should_start_minimized() {
+                open_or_focus_settings(app.handle());
+            }
 
             Ok(())
         })

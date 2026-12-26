@@ -10,17 +10,23 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{CloseHandle, BOOL, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     REG_VALUE_TYPE,
 };
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -319,5 +325,68 @@ pub fn is_foreground_fullscreen() -> bool {
             && win_rect.top <= m.top
             && win_rect.right >= m.right
             && win_rect.bottom >= m.bottom
+    }
+}
+
+/// Returns `true` when this Windows process is running elevated (Administrator / SYSTEM token),
+/// enabling `SendInput` into elevated apps and UAC prompts without UIPI drops.
+pub fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Returns `true` when Windows is currently on the lock/secure desktop (`Winlogon`) rather than
+/// the normal interactive `"Default"` desktop.
+pub fn is_screen_locked() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    unsafe {
+        let Ok(hdesk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        else {
+            // Non-elevated process cannot open the `Winlogon` desktop while locked/UAC is active.
+            return true;
+        };
+        let mut name_buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let ok = GetUserObjectInformationW(
+            HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(name_buf.as_mut_ptr() as *mut _),
+            (name_buf.len() * 2) as u32,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseDesktop(hdesk);
+        if !ok {
+            return false;
+        }
+        let end = name_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(name_buf.len());
+        let name = String::from_utf16_lossy(&name_buf[..end]);
+        !name.eq_ignore_ascii_case("Default")
+    }
+}
+
+/// Locks the Windows workstation immediately via `LockWorkStation()`.
+pub fn lock_screen() -> Result<()> {
+    unsafe {
+        LockWorkStation().map_err(|e| DriverError::Platform(format!("LockWorkStation failed: {e}")))
     }
 }
