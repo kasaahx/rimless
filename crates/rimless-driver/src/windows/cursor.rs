@@ -1,7 +1,9 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+use std::thread;
 
+use crossbeam_channel::{bounded, Sender};
 use rimless_proto::RIMLESS_MAGIC_TAG;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -14,13 +16,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, SetSystemCursor, SystemParametersInfoW, OCR_APPSTARTING, OCR_CROSS, OCR_HAND,
     OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
-    OCR_WAIT, SPIF_SENDCHANGE, SPI_SETCURSORS, SYSTEM_CURSOR_ID,
+    OCR_WAIT, SPI_SETCURSORS, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 const WIN_MAGIC_TAG: usize = (RIMLESS_MAGIC_TAG as u32) as usize;
 
-static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_DESIRED_HIDDEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_APPLIED_HIDDEN: AtomicBool = AtomicBool::new(false);
 static CONSOLE_HANDLER_ONCE: Once = Once::new();
+static CURSOR_WORKER_TX: OnceLock<Sender<()>> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     // Always restore Windows system cursors synchronously if the console window is closed (`X`),
@@ -73,22 +77,32 @@ const SYSTEM_CURSORS: [SYSTEM_CURSOR_ID; 12] = [
     OCR_APPSTARTING,
 ];
 
-/// Replaces standard Windows system cursors with a 1x1 transparent cursor so only ONE active
-/// cursor is visible across the entire multi-computer desk.
-///
-/// Always paired with [`show_cursor`] (which calls `SystemParametersInfoW(SPI_SETCURSORS)`),
-/// invoked unconditionally on `CaptureHandle::Drop`, emergency escape, and panic hook.
-pub fn hide_cursor() {
-    if CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
-        return;
+fn restore_system_cursors_fast() {
+    // Pass flags `0` (not `SPIF_SENDCHANGE`) so Windows reloads the cursor scheme immediately
+    // without blocking 100-300ms waiting on synchronous `WM_SETTINGCHANGE` top-level broadcasts.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
     }
+}
+
+fn apply_hidden_cursors_interruptible() {
     // 1x1 transparent monochrome cursor: AND mask = 0xFF (preserve screen), XOR mask = 0x00.
     let and_mask = [0xFFu8; 4];
     let xor_mask = [0x00u8; 4];
+    CURSOR_APPLIED_HIDDEN.store(true, Ordering::SeqCst);
     unsafe {
         for cursor_id in SYSTEM_CURSORS {
-            // Each `SetSystemCursor` takes ownership of the passed HCURSOR and destroys it later,
-            // so we create a fresh 1x1 transparent cursor handle per slot.
+            // Abort immediately and restore if control already returned while hiding.
+            if !CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire) {
+                CURSOR_APPLIED_HIDDEN.store(false, Ordering::SeqCst);
+                restore_system_cursors_fast();
+                return;
+            }
             if let Ok(blank) = CreateCursor(
                 None,
                 0,
@@ -104,6 +118,42 @@ pub fn hide_cursor() {
     }
 }
 
+fn cursor_worker() -> &'static Sender<()> {
+    CURSOR_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = bounded::<()>(4);
+        let _ = thread::Builder::new()
+            .name("rimless-win-cursor".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    // Drain coalesced notifications so rapid cross/return only applies latest state.
+                    while rx.try_recv().is_ok() {}
+                    let want_hidden = CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire);
+                    if want_hidden {
+                        if !CURSOR_APPLIED_HIDDEN.load(Ordering::Acquire) {
+                            apply_hidden_cursors_interruptible();
+                        }
+                    } else if CURSOR_APPLIED_HIDDEN.swap(false, Ordering::SeqCst) {
+                        restore_system_cursors_fast();
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Replaces standard Windows system cursors with a 1x1 transparent cursor on a dedicated worker
+/// thread so `EnterRemoteSwallowing` never blocks the KVM forwarding loop for 150-250ms while
+/// `SetSystemCursor` runs 12 times.
+///
+/// Always paired with [`show_cursor`], invoked unconditionally on `CaptureHandle::Drop`,
+/// emergency escape, and panic hook.
+pub fn hide_cursor() {
+    if CURSOR_DESIRED_HIDDEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = cursor_worker().try_send(());
+}
+
 /// Hides the stationary Windows cursor when another host owns active input focus.
 pub fn hide_inactive_cursor() {
     hide_cursor();
@@ -111,10 +161,10 @@ pub fn hide_inactive_cursor() {
 
 /// Unconditionally restores all standard Windows system cursors from the active OS scheme.
 pub fn show_cursor() {
-    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        unsafe {
-            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE);
-        }
+    let was_desired = CURSOR_DESIRED_HIDDEN.swap(false, Ordering::SeqCst);
+    let was_applied = CURSOR_APPLIED_HIDDEN.swap(false, Ordering::SeqCst);
+    if was_desired || was_applied {
+        restore_system_cursors_fast();
     }
 }
 
