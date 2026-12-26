@@ -169,7 +169,11 @@ enum Commands {
         /// Optional explicit remote IP peers (`<ip:port>`) to dial directly alongside mDNS/AWDL.
         #[arg(long = "peer")]
         peers: Vec<String>,
-        /// Disable macOS AWDL P2P discovery & listener (`_rimless-awdl._tcp`).
+        /// Enable macOS AWDL P2P discovery & listener (`_rimless-awdl._tcp`) for router-less Mac-to-Mac setups.
+        /// Disabled by default because active AWDL discovery triggers ~60ms/500ms Wi-Fi channel-hop spikes on shared LANs.
+        #[arg(long)]
+        awdl: bool,
+        /// Explicitly disable macOS AWDL P2P discovery & listener (`_rimless-awdl._tcp`).
         #[arg(long)]
         no_awdl: bool,
         /// Disable LAN IP TCP/mDNS discovery & listener (`_rimless._tcp.local.`).
@@ -495,6 +499,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             pair_code,
             bind,
             peers,
+            awdl,
             no_awdl,
             no_lan,
             host_name,
@@ -515,7 +520,8 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                 pair_code.as_deref(),
                 &bind,
                 peers,
-                !no_awdl,
+                awdl,
+                no_awdl,
                 !no_lan,
                 host_name,
                 side.into(),
@@ -1344,6 +1350,19 @@ async fn run_connect(
     }
 }
 
+fn should_enable_mesh_awdl(
+    explicit_awdl: bool,
+    no_awdl: bool,
+    transport: &config::TransportPolicy,
+) -> bool {
+    if no_awdl {
+        return false;
+    }
+    explicit_awdl
+        || (transport.mode == config::TransportMode::Manual
+            && transport.priority.first() == Some(&TransportPreference::Awdl))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_start(
     config_path: &Path,
@@ -1351,7 +1370,8 @@ async fn run_start(
     pair_code_override: Option<&str>,
     bind: &str,
     mut direct_peers: Vec<String>,
-    enable_awdl: bool,
+    explicit_awdl: bool,
+    no_awdl: bool,
     enable_lan: bool,
     host_name: Option<String>,
     default_side: Edge,
@@ -1419,6 +1439,7 @@ async fn run_start(
         auth: shared_auth,
         session_tx: session_tx.clone(),
     };
+    let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let workers = spawn_symmetric_mesh_workers(
         local_info.clone(),
         keypair,
@@ -2099,5 +2120,39 @@ fn run_uninstall_service() {
         }
         let _ = std::fs::remove_file(&dest);
         println!("Removed macOS LaunchAgent ({})", dest.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{TransportMode, TransportPolicy};
+
+    #[test]
+    fn mesh_awdl_is_opt_in_even_for_legacy_auto_configs() {
+        // Legacy configs persisted `mode: auto, priority: [awdl, lan, direct]` before AWDL was
+        // made opt-in to eliminate macOS 512 TU (~500ms) Wi-Fi channel-hop spikes on shared LANs.
+        let legacy_auto = TransportPolicy {
+            mode: TransportMode::Auto,
+            priority: vec![
+                TransportPreference::Awdl,
+                TransportPreference::Lan,
+                TransportPreference::Direct,
+            ],
+            preferred_interface: None,
+            direct_addrs: Vec::new(),
+        };
+        assert!(!should_enable_mesh_awdl(false, false, &legacy_auto));
+        assert!(should_enable_mesh_awdl(true, false, &legacy_auto));
+        assert!(!should_enable_mesh_awdl(true, true, &legacy_auto));
+
+        let manual_awdl = TransportPolicy {
+            mode: TransportMode::Manual,
+            priority: vec![TransportPreference::Awdl],
+            preferred_interface: None,
+            direct_addrs: Vec::new(),
+        };
+        assert!(should_enable_mesh_awdl(false, false, &manual_awdl));
+        assert!(!should_enable_mesh_awdl(false, true, &manual_awdl));
     }
 }

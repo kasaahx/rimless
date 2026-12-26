@@ -102,13 +102,10 @@ pub struct TransportPolicy {
 
 impl Default for TransportPolicy {
     fn default() -> Self {
-        #[cfg(target_os = "macos")]
-        let priority = vec![
-            TransportPreference::Awdl,
-            TransportPreference::Lan,
-            TransportPreference::Direct,
-        ];
-        #[cfg(not(target_os = "macos"))]
+        // Default to LAN IP + Direct on all platforms (including macOS). Keeping an AWDL
+        // `includePeerToPeer` listener/browser open forces macOS Wi-Fi to hop off-channel for
+        // ~60ms every 512 TU (~0.5s), causing rhythmic mouse stutter over shared Wi-Fi LANs.
+        // Router-less Mac-to-Mac users can explicitly opt into AWDL via `--awdl` or config.
         let priority = vec![TransportPreference::Lan, TransportPreference::Direct];
 
         Self {
