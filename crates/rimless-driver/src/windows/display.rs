@@ -22,7 +22,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS,
+    DESKTOP_CONTROL_FLAGS, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -356,8 +357,11 @@ pub fn is_process_elevated() -> bool {
 pub fn is_screen_locked() -> bool {
     const DESKTOP_READOBJECTS: u32 = 0x0001;
     unsafe {
-        let Ok(hdesk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
-        else {
+        let Ok(hdesk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
+        ) else {
             // Non-elevated process cannot open the `Winlogon` desktop while locked/UAC is active.
             return true;
         };
@@ -368,7 +372,7 @@ pub fn is_screen_locked() -> bool {
             UOI_NAME,
             Some(name_buf.as_mut_ptr() as *mut _),
             (name_buf.len() * 2) as u32,
-            &mut needed,
+            Some(&mut needed),
         )
         .is_ok();
         let _ = CloseDesktop(hdesk);

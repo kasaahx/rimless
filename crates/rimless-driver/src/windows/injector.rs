@@ -9,7 +9,7 @@ use rimless_proto::{
 use tracing::{info, warn};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -534,8 +534,11 @@ fn send_single_input_with_desktop_recovery(input: &[INPUT; 1]) -> u32 {
 pub fn attach_to_active_input_desktop() -> bool {
     const DESKTOP_SWITCH_RIGHTS: u32 = 0x0001 | 0x0002 | 0x0040 | 0x0080 | 0x0100;
     unsafe {
-        let Ok(hdesk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCH_RIGHTS)
-        else {
+        let Ok(hdesk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_SWITCH_RIGHTS),
+        ) else {
             return false;
         };
         let ok = SetThreadDesktop(hdesk).is_ok();
