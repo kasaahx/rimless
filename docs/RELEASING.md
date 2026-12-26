@@ -39,6 +39,12 @@ The macOS script uses the native machine architecture and `hdiutil`. On Windows,
 4. Close settings and confirm sharing continues. Reopen the app, change the language and check the tray menu. Stop sharing, start it again, then quit from the tray. Check that both the UI and the daemon exit, including when quitting with sharing already stopped.
 5. If upgrading an older macOS LaunchAgent with unconditional `KeepAlive`, disable and re-enable login startup once in System & Help to regenerate the plist. The new agent restarts a failed process and leaves a clean shutdown alone until the next login or manual start.
 
+## Check reconnects and settings
+
+Run `python3 scripts/test-reconnect.py` on macOS or `py -3 scripts/test-reconnect.py` on Windows after building the release CLI. Pass the path to a packaged desktop executable as the first argument to test its embedded daemon instead. This starts two loopback peers with temporary profiles and separate IPC endpoints. Capture, injection and OS clipboard polling stay disabled. The test compares manual file contents, checks pause and device permissions, kills and restarts both sides, and compares the full saved configuration. On macOS it also suspends the peer until the idle timeout, then checks recovery. In a noninteractive Windows session (session 0) it performs 100 control handoffs, including 20 returns via pause, then kills each peer during active control. Interactive desktops skip these cursor operations.
+
+For input load, run `rimless bench --transport ip --rate-hz 8000 --events 40000 --json` and repeat at 1000 and 2000 Hz with five seconds of events per run. Compare requested and achieved rates, datagram loss, authentication failures and replay drops. The benchmark measures RTT with separate probes before the high-rate stream. These figures do not measure physical input-to-display latency.
+
 ## Release workflow
 
 Keep the app, workspace and package versions aligned before tagging. The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads verified artifacts for Apple Silicon, Intel macOS and Windows x64. The build fails if the native architecture, a required installer or a checksum is wrong. Manual runs never publish a release. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.

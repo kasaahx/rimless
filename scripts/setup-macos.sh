@@ -3,11 +3,11 @@ set -euo pipefail
 
 # Rimless one-command macOS installer & auto-start setup
 # Usage: ./scripts/setup-macos.sh [PAIR_CODE] [GESTURE_MODE]
-#   PAIR_CODE     default: 123456
-#   GESTURE_MODE  default: multitouch (off | multitouch | multitouch-dock)
+#   PAIR_CODE     default: saved or generated pairing code
+#   GESTURE_MODE  default: saved preference (off | multitouch | multitouch-dock)
 
 PAIR_CODE="${1:-}"
-GESTURE_MODE="${2:-multitouch}"
+GESTURE_MODE="${2:-}"
 SIGN_ID="${RIMLESS_CODESIGN_ID:--}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${HOME}/.local/bin"
@@ -37,7 +37,10 @@ else
 fi
 
 echo "==> [5/5] Installing & activating LaunchAgent auto-start service..."
-SERVICE_ARGS=(install-service --role start --gesture-mode "${GESTURE_MODE}" --apply)
+SERVICE_ARGS=(install-service --role start --apply)
+if [[ -n "${GESTURE_MODE}" ]]; then
+  SERVICE_ARGS+=(--gesture-mode "${GESTURE_MODE}")
+fi
 if [[ -n "${PAIR_CODE}" ]]; then
   SERVICE_ARGS+=(--pair-code "${PAIR_CODE}")
 fi
