@@ -235,6 +235,19 @@ impl KvmEngine {
             remote_align,
             origin_overrides,
         );
+        if !origin_overrides.is_empty() && !self.graph.host_has_any_seam(&peer_host_id) {
+            let empty = HashMap::new();
+            self.graph.remove_host(&peer_host_id);
+            self.graph.add_peer_displays(
+                &self.local_host_id,
+                &self.local_displays,
+                &peer_host_id,
+                remote_displays,
+                remote_side,
+                remote_align,
+                &empty,
+            );
+        }
 
         let mut scroll_pipeline = ScrollPipeline::new(self.local_os);
         scroll_pipeline.mouse_wheel = self.mouse_wheel_scroll;
@@ -2230,5 +2243,63 @@ mod tests {
             (0..2560).contains(&rx) && (1425..1440).contains(&ry),
             "entry ({rx},{ry}) outside updated 2560x1440 bottom edge!"
         );
+    }
+
+    #[test]
+    fn add_peer_auto_resnaps_when_persisted_override_is_detached_by_monitor_swap() {
+        // Real-world monitor swap between sessions: PC previously used a 698x392mm TV and saved
+        // Mac at y=392mm, then restarted on a 597x336mm 27" 4K monitor. `add_peer` must detect the
+        // 56mm gap and auto-resnap Mac flush to y=336mm so bottom-edge crossing works immediately.
+        let mut engine = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            vec![make_display("w0", 3840, 2160, 597.0, 336.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        let mut stale_tv_ov = HashMap::new();
+        stale_tv_ov.insert(
+            ("mac".into(), "m0".into()),
+            CanvasPointMm {
+                x: 176.88,
+                y: 392.0,
+            },
+        );
+        engine.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &[make_display("m0", 1728, 1117, 344.2, 222.5)],
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &stale_tv_ov,
+        );
+
+        let mac_node = engine
+            .graph()
+            .displays()
+            .iter()
+            .find(|d| d.host_id == "mac")
+            .unwrap();
+        assert!(
+            (mac_node.canvas_origin_mm.y - 336.0).abs() < 0.5,
+            "expected auto-resnap to y=336mm, got {}",
+            mac_node.canvas_origin_mm.y
+        );
+        let actions = engine.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: 7.0 },
+                pointer_abs: Some((1920, 2165)),
+            },
+            500,
+        );
+        assert_eq!(engine.active_target_host_id(), Some("mac"));
+        assert!(!actions.is_empty());
     }
 }
