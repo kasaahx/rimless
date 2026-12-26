@@ -11,8 +11,8 @@ use rimless_net::{
     AwdlControlListener, RawSockAddr, TransportKind,
 };
 use rimless_proto::{
-    ControlFrame, InputEvent, KeyCode, KeyState, MouseButton, OsKind, PhysicalKey, ProtoError,
-    ScrollDelta, ScrollSource,
+    ControlFrame, DisplayDescriptor, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton,
+    OsKind, PhysicalKey, PhysicalSizeMm, ProtoError, ScrollDelta, ScrollSource,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -385,4 +385,162 @@ async fn awdl_loopback_bench_produces_complete_metrics() {
     assert_eq!(report.clipboard_bytes, 64 * 1024);
     assert_eq!(report.udp_auth_failures, 0);
     assert_eq!(report.udp_replay_drops, 0);
+}
+
+/// Optional dual-machine live probe (`--ignored`) that connects to a real remote `rimless`
+/// daemon (`RIMLESS_LIVE_PEER=ip:port`, `RIMLESS_LIVE_PAIR=849201`), sends real encrypted
+/// `ControlFrame::DisplaysChanged` plug & unplug frames, and verifies `ControlEnter` entry
+/// coordinates adapt to the hot-plugged resolution.
+#[tokio::test]
+#[ignore = "requires a live remote rimless daemon specified via RIMLESS_LIVE_PEER"]
+async fn live_peer_displays_changed_hotplug() {
+    let addr = std::env::var("RIMLESS_LIVE_PEER").expect("set RIMLESS_LIVE_PEER=<ip:port>");
+    let pair = std::env::var("RIMLESS_LIVE_PAIR").unwrap_or_else(|_| "849201".into());
+    let kp = StaticKeypair::generate().unwrap();
+    let initial = DisplayDescriptor {
+        display_id: "hotplug-1".into(),
+        name: "Mac Initial".into(),
+        primary: true,
+        logical_rect: LogicalRect {
+            x: 0,
+            y: 0,
+            width: 1728,
+            height: 1117,
+        },
+        dpi_scale: 2.0,
+        physical_mm: PhysicalSizeMm {
+            width_mm: 344.0,
+            height_mm: 222.0,
+        },
+    };
+    let local_info = PeerInfo {
+        host_id: "hotplug-probe-mac".into(),
+        host_name: "HotplugProbe".into(),
+        os: OsKind::MacOS,
+        displays: vec![initial.clone()],
+    };
+    let mut sess = connect_peer(
+        &addr,
+        &kp,
+        &PairingAuth::from_code(&pair),
+        &TcpControlConfig::default(),
+        local_info,
+    )
+    .await
+    .expect("connect to live peer");
+
+    // Keep-alive reader / state reporter coordinated via marker file if requested
+    let stage_file = std::env::var("RIMLESS_HOTPLUG_STAGE").ok();
+    let wait_stage = |expected: &str| {
+        if let Some(ref path) = stage_file {
+            for _ in 0..100 {
+                if std::fs::read_to_string(path)
+                    .map(|s| s.trim() == expected)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let write_ack = |ack: &str| {
+        if let Some(ref path) = stage_file {
+            let _ = std::fs::write(format!("{path}.ack"), ack);
+        }
+    };
+
+    write_ack("connected");
+    wait_stage("send_plug");
+
+    // Stage 1: Hot-plug resolution/DPI change + 2nd external display
+    let resized = DisplayDescriptor {
+        display_id: "hotplug-1".into(),
+        name: "Mac 5K Scaled".into(),
+        primary: true,
+        logical_rect: LogicalRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        dpi_scale: 2.0,
+        physical_mm: PhysicalSizeMm {
+            width_mm: 527.0,
+            height_mm: 296.0,
+        },
+    };
+    let second = DisplayDescriptor {
+        display_id: "hotplug-2".into(),
+        name: "Studio External".into(),
+        primary: false,
+        logical_rect: LogicalRect {
+            x: 2560,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        dpi_scale: 1.0,
+        physical_mm: PhysicalSizeMm {
+            width_mm: 476.0,
+            height_mm: 268.0,
+        },
+    };
+    sess.tcp_writer
+        .send(&ControlFrame::DisplaysChanged {
+            displays: vec![resized, second],
+        })
+        .await
+        .expect("send DisplaysChanged plug");
+    write_ack("plugged");
+
+    // Pump control frames while remote triggers `rimless switch` and verify Enter lands in 2560x1440!
+    let mut saw_enter: Option<(String, i32, i32)> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(frame))) =
+            tokio::time::timeout(Duration::from_millis(200), sess.tcp_reader.recv()).await
+        {
+            match frame {
+                ControlFrame::Ping(ts) => {
+                    let _ = sess.tcp_writer.send(&ControlFrame::Pong(ts)).await;
+                }
+                ControlFrame::Enter {
+                    target_display_id,
+                    x,
+                    y,
+                    ..
+                } => {
+                    saw_enter = Some((target_display_id, x, y));
+                    write_ack(&format!("entered:{x},{y}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref path) = stage_file {
+            if std::fs::read_to_string(path)
+                .map(|s| s.trim() == "send_unplug")
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+    }
+
+    let (disp_id, ex, ey) = saw_enter.expect("expected ControlFrame::Enter from live Windows peer");
+    assert_eq!(disp_id, "hotplug-1");
+    assert!(
+        (0..2560).contains(&ex) && (0..1440).contains(&ey),
+        "Enter ({ex},{ey}) outside hot-plugged 2560x1440 display!"
+    );
+
+    // Stage 2: Unplug 2nd monitor & restore original display
+    sess.tcp_writer
+        .send(&ControlFrame::DisplaysChanged {
+            displays: vec![initial],
+        })
+        .await
+        .expect("send DisplaysChanged unplug");
+    write_ack("unplugged");
+    wait_stage("done");
 }

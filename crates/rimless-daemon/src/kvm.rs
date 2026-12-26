@@ -460,6 +460,8 @@ impl KvmEngine {
 
     /// Hot-updates the local host's display list (monitor plug/unplug or resolution change)
     /// while preserving persisted millimeter overrides for local and remote displays.
+    /// Automatically re-snaps any peer whose stale override would leave a seam gap after a
+    /// monitor size or scaling change.
     pub fn update_local_displays(
         &mut self,
         displays: Vec<DisplayDescriptor>,
@@ -483,11 +485,25 @@ impl KvmEngine {
                 ctx.align,
                 ov,
             );
+            if !ov.is_empty() && !graph.host_has_any_seam(peer_id) {
+                graph.remove_host(peer_id);
+                graph.add_peer_displays(
+                    &self.local_host_id,
+                    &self.local_displays,
+                    peer_id,
+                    &ctx.displays,
+                    ctx.side,
+                    ctx.align,
+                    &empty,
+                );
+            }
         }
         self.graph = graph;
+        self.refresh_active_speed_ratio();
     }
 
     /// Hot-updates a connected peer's display list upon receiving [`ControlFrame::DisplaysChanged`].
+    /// Automatically re-snaps the peer if a stale persisted override would detach its crossing seam.
     pub fn update_peer_displays(
         &mut self,
         peer_host_id: &str,
@@ -511,6 +527,42 @@ impl KvmEngine {
             align,
             overrides,
         );
+        if !overrides.is_empty() && !self.graph.host_has_any_seam(peer_host_id) {
+            let empty = HashMap::new();
+            self.graph.remove_host(peer_host_id);
+            self.graph.add_peer_displays(
+                &self.local_host_id,
+                &self.local_displays,
+                peer_host_id,
+                &peer_displays,
+                side,
+                align,
+                &empty,
+            );
+        }
+        self.refresh_active_speed_ratio();
+    }
+
+    fn refresh_active_speed_ratio(&mut self) {
+        if !self.normalize_pointer_speed {
+            self.active_speed_ratio = 1.0;
+            return;
+        }
+        if let ControlState::Sending {
+            ref target_host_id,
+            ref remote_display_id,
+            ..
+        } = self.state
+        {
+            if let Some(src_disp) = self.local_displays.first() {
+                self.active_speed_ratio = self.graph.pointer_speed_ratio(
+                    &self.local_host_id,
+                    &src_disp.display_id,
+                    target_host_id,
+                    remote_display_id,
+                );
+            }
+        }
     }
 
     /// Resets all displays back to clean default side-snapped millimeter positions.
@@ -2101,5 +2153,82 @@ mod tests {
         assert!(!engine.cursor_locked());
         engine.on_local_captured(key_ev(KeyCode::ScrollLock, true), 200);
         assert!(engine.cursor_locked());
+    }
+
+    #[test]
+    fn display_hotplug_updates_crossing_boundaries_and_auto_resnaps_stale_overrides() {
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            vec![make_display("m0", 1728, 1117, 344.0, 222.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        // Initially PC has a 698x392mm 4K display above Mac with persisted override y = -392.0
+        let mut stale_ov = HashMap::new();
+        stale_ov.insert(
+            ("win".into(), "w0".into()),
+            CanvasPointMm {
+                x: -177.0,
+                y: -392.0,
+            },
+        );
+        engine.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &[make_display("w0", 3840, 2160, 698.0, 392.0)],
+            PeerDirection::Bidirectional,
+            Edge::Top,
+            SeamAlign::Center,
+            &stale_ov,
+        );
+
+        // Hot-plug / resolution change: PC switches to a 2560x1440 (527x296mm) monitor + second 1920x1080 display!
+        // With stale y = -392.0, bottom edge would be -96mm (detached!). Auto-resnap MUST keep crossing alive!
+        let mut second = make_display("w1", 1920, 1080, 476.0, 268.0);
+        second.primary = false;
+        second.logical_rect.x = 2560;
+        engine.update_peer_displays(
+            "win",
+            vec![make_display("w0", 2560, 1440, 527.0, 296.0), second],
+            &stale_ov,
+        );
+
+        assert_eq!(engine.graph().displays().len(), 3);
+        let w0 = engine
+            .graph()
+            .displays()
+            .iter()
+            .find(|d| d.display_id == "w0")
+            .unwrap();
+        assert!(
+            (w0.canvas_origin_mm.y + 296.0).abs() < 0.5,
+            "expected auto-resnap to y=-296mm, got {}",
+            w0.canvas_origin_mm.y
+        );
+
+        // Crossing Mac top edge must now land inside the new 2560x1440 bounds (y <= 1439)!
+        let actions = engine.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
+                pointer_abs: Some((864, 0)),
+            },
+            500,
+        );
+        let enter_to = actions.iter().find_map(|a| match a {
+            KvmAction::EnterRemoteSwallowing { to, .. } => Some(*to),
+            _ => None,
+        });
+        let (rx, ry) = enter_to.expect("expected crossing after display hot-plug");
+        assert!(
+            (0..2560).contains(&rx) && (1425..1440).contains(&ry),
+            "entry ({rx},{ry}) outside updated 2560x1440 bottom edge!"
+        );
     }
 }

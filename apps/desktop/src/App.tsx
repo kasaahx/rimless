@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Keyboard,
@@ -228,11 +228,20 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleUpdateHotkeys = async (hotkeys: HotkeysConfig) => {
-    setSnapshot((prev) => ({ ...prev, hotkeys }));
+  const hotkeysRef = useRef<HotkeysConfig>(DEFAULT_HOTKEYS);
+  useEffect(() => {
+    if (snapshot.hotkeys) {
+      hotkeysRef.current = snapshot.hotkeys;
+    }
+  }, [snapshot.hotkeys]);
+
+  const handleUpdateHotkeys = async (patch: Partial<HotkeysConfig>) => {
+    const nextHotkeys: HotkeysConfig = { ...hotkeysRef.current, ...patch };
+    hotkeysRef.current = nextHotkeys;
+    setSnapshot((prev) => ({ ...prev, hotkeys: nextHotkeys }));
     if (!inTauri) return;
     try {
-      const res = await setHotkeys(hotkeys);
+      const res = await setHotkeys(nextHotkeys);
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));

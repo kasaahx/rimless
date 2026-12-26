@@ -181,6 +181,40 @@ impl DisplayGraph {
         &self.displays
     }
 
+    /// Returns `true` if any display belonging to `host_id` shares an active crossing seam
+    /// (within 2.0 mm gap and >= 1.0 mm overlap) with a display of any other host.
+    pub fn host_has_any_seam(&self, host_id: &str) -> bool {
+        const GAP_TOL_MM: f32 = 2.0;
+        const MIN_OVERLAP_MM: f32 = 1.0;
+
+        for a in self.displays.iter().filter(|d| d.host_id == host_id) {
+            let a_left = a.canvas_origin_mm.x;
+            let a_right = a_left + a.physical_mm.width_mm;
+            let a_top = a.canvas_origin_mm.y;
+            let a_bottom = a_top + a.physical_mm.height_mm;
+
+            for b in self.displays.iter().filter(|d| d.host_id != host_id) {
+                let b_left = b.canvas_origin_mm.x;
+                let b_right = b_left + b.physical_mm.width_mm;
+                let b_top = b.canvas_origin_mm.y;
+                let b_bottom = b_top + b.physical_mm.height_mm;
+
+                let x_overlap = a_right.min(b_right) - a_left.max(b_left);
+                let y_overlap = a_bottom.min(b_bottom) - a_top.max(b_top);
+                let horiz_touch = ((a_right - b_left).abs() <= GAP_TOL_MM
+                    || (b_right - a_left).abs() <= GAP_TOL_MM)
+                    && y_overlap >= MIN_OVERLAP_MM;
+                let vert_touch = ((a_bottom - b_top).abs() <= GAP_TOL_MM
+                    || (b_bottom - a_top).abs() <= GAP_TOL_MM)
+                    && x_overlap >= MIN_OVERLAP_MM;
+                if horiz_touch || vert_touch {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Computes the physical pointer speed normalization multiplier when moving from
     /// `source_display_id` on `source_host_id` to `target_display_id` on `target_host_id`
     /// so equal physical hand motion travels equal physical millimeters on both screens.

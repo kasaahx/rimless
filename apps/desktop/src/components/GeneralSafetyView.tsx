@@ -47,7 +47,7 @@ interface GeneralSafetyViewProps {
     preventFullscreenCrossing?: boolean | null;
     normalizePointerSpeed?: boolean | null;
   }) => void;
-  onUpdateHotkeys: (hotkeys: HotkeysConfig) => void;
+  onUpdateHotkeys: (patch: Partial<HotkeysConfig>) => void;
   onToggleLock: () => void;
   onGestureModeChange: (mode: GestureMode) => void;
   onRequestAccessibility: () => void;
@@ -329,7 +329,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
               onChange={(e) => {
                 const chosen = SWITCH_PRESETS.find((p) => p.id === e.target.value);
                 if (chosen) {
-                  onUpdateHotkeys({ ...hotkeys, switch_host: chosen.binding });
+                  onUpdateHotkeys({ switch_host: chosen.binding });
                 }
               }}
               className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)] cursor-pointer"
@@ -351,7 +351,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
               onChange={(e) => {
                 const chosen = LOCK_PRESETS.find((p) => p.id === e.target.value);
                 if (chosen) {
-                  onUpdateHotkeys({ ...hotkeys, cursor_lock: chosen.binding });
+                  onUpdateHotkeys({ cursor_lock: chosen.binding });
                 }
               }}
               className="font-mono text-[12px] px-2.5 py-1 rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] text-[var(--text-primary)] cursor-pointer"
