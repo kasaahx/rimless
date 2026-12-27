@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::event::InputEvent;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -151,8 +151,7 @@ pub enum ControlFrame {
     MacOsRawGesture(Vec<u8>),
     Ping(u64),
     Pong(u64),
-    /// Coalesced encrypted input batch carried over the reliable `TCP_NODELAY` control channel
-    /// when bidirectional UDP is blocked by a firewall or asymmetric AWDL return path.
+    /// Ordered key/button transitions and fallback input when UDP is unavailable.
     InputBatch(InputDatagram),
     /// Synchronizes the millimeter canvas arrangement across peers so dragging a monitor
     /// in the UI on one machine updates the entire mesh immediately.
@@ -199,10 +198,23 @@ pub enum ControlFrame {
     FileTransferComplete {
         transfer_id: u64,
     },
-    /// Cancels an in-flight file transfer with a human-readable reason.
+    /// Sender cancels its own offer or in-flight transmission.
     FileTransferAbort {
         transfer_id: u64,
         reason: String,
+    },
+    /// Receiver accepted a pending incoming file; the sender may start streaming chunks.
+    FileTransferAccept {
+        transfer_id: u64,
+    },
+    /// Receiver declined the offer or failed to persist the file.
+    FileTransferReject {
+        transfer_id: u64,
+        reason: String,
+    },
+    /// Receiver has verified the digest and published the destination file.
+    FileTransferSaved {
+        transfer_id: u64,
     },
 }
 
@@ -443,6 +455,12 @@ mod tests {
             ControlFrame::FileTransferAbort {
                 transfer_id: 42,
                 reason: "cancelled".into(),
+            },
+            ControlFrame::FileTransferAccept { transfer_id: 42 },
+            ControlFrame::FileTransferSaved { transfer_id: 42 },
+            ControlFrame::FileTransferReject {
+                transfer_id: 42,
+                reason: "declined".into(),
             },
         ] {
             let encoded = frame.encode().unwrap();

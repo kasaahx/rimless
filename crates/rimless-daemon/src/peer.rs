@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,7 +82,19 @@ pub async fn run_peer_session(
     };
 
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
-    match run_peer_hub(cfg, local_info, hub_opts, connected_ids, rx, ipc_rx, None).await {
+    match run_peer_hub(
+        cfg,
+        local_info,
+        hub_opts,
+        connected_ids,
+        rx,
+        ipc_rx,
+        None,
+        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(HashSet::new())),
+    )
+    .await
+    {
         HubOutcome::LastPeerDisconnected => SessionOutcome::PeerDisconnected,
         HubOutcome::UserShutdown => SessionOutcome::UserShutdown,
     }

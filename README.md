@@ -23,13 +23,13 @@ Closing settings keeps sharing active. Click the tray or menu bar icon to reopen
 | Keyboard & Input | Configure shortcut keys, directional modifier mappings, input method shortcuts, gestures and separate wheel and trackpad scroll profiles. Ctrl maps to Ctrl by default. |
 | System & Help | Check permissions, configure login startup and tray behavior, view logs or export diagnostics. Review reports before sharing them. |
 
-**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer, verifies its SHA-256 digest and saves it under `Downloads/Rimless` in the recipient’s home directory. Automatic sending is off by default. In **Crossing & Sync**, turn on **Automatically send copied files** and allow each destination individually. Replacing a device key clears its authorization. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
+**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer and verifies its SHA-256 digest. Incoming files wait for local approval before they are saved under `Downloads/Rimless`. Automatic sending is off by default. In **Crossing & Sync**, turn on **Automatically send copied files** and allow each destination individually. You can also allow a trusted computer to deliver files without a prompt. Replacing a device key clears those authorizations. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
 
 ## How it runs
 
 The desktop installer ships one Rimless executable. It runs the tray and launches itself with `--daemon` for input handling and networking. Closing the window releases the WebView. A standalone `rimless` CLI is also available for headless use.
 
-- Peers discover each other over LAN mDNS. The mesh uses encrypted TCP control and data frames and coalesced UDP input. Mac-to-Mac AWDL discovery is opt-in via `start --awdl`.
+- Peers discover each other over LAN mDNS. The mesh uses encrypted TCP for control, keys, clicks, and file transfer, plus coalesced UDP pointer motion. Mac-to-Mac AWDL discovery is opt-in via `start --awdl`.
 - macOS multi-finger gesture modes use private Apple APIs. The desktop uses the saved gesture mode, including `off`. These modes are unsuitable for Mac App Store distribution.
 - On Windows, controlling apps running as administrator may require starting Rimless with elevated privileges. Enabling login startup launches the tray at normal permissions and the engine through a separate elevated task. On macOS, a LaunchAgent starts the desktop app. Re-enable login startup once after upgrading an older service-only installation. Control of the secure desktop or sign-in screen is not guaranteed.
 

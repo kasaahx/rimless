@@ -7,7 +7,10 @@ use thiserror::Error;
 
 mod clipboard;
 pub mod edid;
+pub mod raw_motion;
 mod safety;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod win_inject;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -42,6 +45,30 @@ pub struct CapturedEvent {
     pub event: InputEvent,
     /// Current OS logical cursor coordinates when applicable.
     pub pointer_abs: Option<(i32, i32)>,
+    /// Transition epoch at capture time (used by the hub to drop stale pre-transition moves).
+    pub capture_epoch: u64,
+}
+
+impl CapturedEvent {
+    pub fn new(event: InputEvent, pointer_abs: Option<(i32, i32)>) -> Self {
+        Self {
+            event,
+            pointer_abs,
+            capture_epoch: 0,
+        }
+    }
+
+    pub fn with_epoch(
+        event: InputEvent,
+        pointer_abs: Option<(i32, i32)>,
+        capture_epoch: u64,
+    ) -> Self {
+        Self {
+            event,
+            pointer_abs,
+            capture_epoch,
+        }
+    }
 }
 
 /// Handle to a running OS input capture thread. Dropping cleanly disables the hook and
@@ -250,17 +277,16 @@ pub fn hide_cursor_at(anchor: (i32, i32)) {
     #[cfg(target_os = "macos")]
     macos::cursor::hide_cursor_at(Some(anchor));
     #[cfg(target_os = "windows")]
-    {
-        let _ = anchor;
-        windows::cursor::hide_cursor();
-    }
+    windows::cursor::hide_cursor_at(Some(anchor));
 }
 
 /// Lightweight off-callback maintenance keeping the local cursor hidden & disassociated while swallowing.
 pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
     #[cfg(target_os = "macos")]
     macos::cursor::maintain_hidden_cursor(anchor);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    windows::cursor::maintain_hidden_cursor(anchor);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = anchor;
 }
 
@@ -274,10 +300,20 @@ pub fn wake_display() {
 
 /// Hides the stationary cursor on an inactive host without disassociating local mouse input.
 pub fn hide_inactive_cursor() {
+    hide_inactive_cursor_at(None);
+}
+
+/// Hides the inactive cursor and, on Windows, parks the Deskflow-style hider at `anchor`.
+pub fn hide_inactive_cursor_at(anchor: Option<(i32, i32)>) {
     #[cfg(target_os = "macos")]
-    macos::cursor::hide_inactive_cursor();
+    {
+        let _ = anchor;
+        macos::cursor::hide_inactive_cursor();
+    }
     #[cfg(target_os = "windows")]
-    windows::cursor::hide_inactive_cursor();
+    windows::cursor::hide_inactive_cursor_at(anchor);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = anchor;
 }
 
 /// Fast OS clipboard change counter when available (avoids re-reading unchanged payloads).
@@ -385,11 +421,31 @@ pub fn ensure_cursor_visible() {
 }
 
 /// Warps the local cursor to logical coordinates `(x, y)`.
+///
+/// On Windows this also injects a tagged absolute `SendInput` move so Explorer dismisses
+/// taskbar hover previews that `SetCursorPos` alone would leave stuck on screen.
 pub fn warp_cursor(x: i32, y: i32) {
     #[cfg(target_os = "macos")]
     macos::cursor::warp_cursor(x as f64, y as f64);
     #[cfg(target_os = "windows")]
     windows::injector::warp_cursor(x, y);
+}
+
+/// Current hardware cursor position in logical pixels, if the OS reports one.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = macos::cursor::current_cursor_pos();
+        Some((x.round() as i32, y.round() as i32))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::injector::cursor_position()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
 }
 
 /// Returns the foreground application's process/bundle identifier when available.

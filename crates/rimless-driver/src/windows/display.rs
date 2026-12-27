@@ -38,17 +38,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
 };
 
-use crate::edid::parse_edid_physical_mm;
+use crate::edid::{parse_edid_identity, parse_edid_physical_mm};
 use crate::{DriverError, Result};
 
 struct EdidLookup {
     friendly_name: Option<String>,
     physical_mm: Option<PhysicalSizeMm>,
+    stable_id: Option<String>,
 }
 
 /// Reads the monitor's EDID blob from `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\...`
 /// given the `\\?\DISPLAY#<vendor>#<instance>#{guid}` device interface path.
-fn read_edid_from_registry(monitor_device_path: &str) -> Option<PhysicalSizeMm> {
+fn read_edid_from_registry(monitor_device_path: &str) -> Option<Vec<u8>> {
     let trimmed = monitor_device_path.trim_start_matches(r"\\?\");
     let parts: Vec<&str> = trimmed.split('#').collect();
     if parts.len() < 3 {
@@ -87,7 +88,35 @@ fn read_edid_from_registry(monitor_device_path: &str) -> Option<PhysicalSizeMm> 
     if !query_ok || (len as usize) < 128 {
         return None;
     }
-    parse_edid_physical_mm(&buf[..len as usize])
+    Some(buf[..len as usize].to_vec())
+}
+
+fn windows_stable_display_id(
+    monitor_device_path: &str,
+    edid: Option<&[u8]>,
+    fallback: &str,
+) -> String {
+    if let Some(identity) = edid.and_then(parse_edid_identity) {
+        if identity.serial != 0 {
+            return identity.stable_id();
+        }
+        let instance = monitor_device_path
+            .trim_start_matches(r"\\?\")
+            .split('#')
+            .nth(2)
+            .unwrap_or("unknown");
+        return format!("{}-{}", identity.stable_id(), instance.to_ascii_lowercase());
+    }
+    if !monitor_device_path.is_empty() {
+        return format!(
+            "win-{}",
+            monitor_device_path
+                .trim_start_matches(r"\\?\")
+                .replace(['\\', '#', '{', '}'], "-")
+                .to_ascii_lowercase()
+        );
+    }
+    fallback.to_owned()
 }
 
 /// Queries active Win32 DisplayConfig paths to map GDI device names (`\\.\DISPLAY1`)
@@ -165,13 +194,20 @@ fn query_edid_map() -> HashMap<String, EdidLookup> {
             .position(|&c| c == 0)
             .unwrap_or(tgt_name.monitorDevicePath.len());
         let dev_path = String::from_utf16_lossy(&tgt_name.monitorDevicePath[..path_len]);
-        let physical_mm = read_edid_from_registry(&dev_path);
+        let edid = read_edid_from_registry(&dev_path);
+        let physical_mm = edid.as_deref().and_then(parse_edid_physical_mm);
+        let stable_id = Some(windows_stable_display_id(
+            &dev_path,
+            edid.as_deref(),
+            &gdi_name,
+        ));
 
         map.insert(
             gdi_name,
             EdidLookup {
                 friendly_name,
                 physical_mm,
+                stable_id,
             },
         );
     }
@@ -221,7 +257,9 @@ unsafe extern "system" fn enum_monitor_cb(
             .unwrap_or_else(|| dev_name.clone());
 
         ctx.displays.push(DisplayDescriptor {
-            display_id: dev_name,
+            display_id: edid
+                .and_then(|e| e.stable_id.clone())
+                .unwrap_or_else(|| dev_name.clone()),
             name: display_name,
             primary,
             logical_rect: LogicalRect {

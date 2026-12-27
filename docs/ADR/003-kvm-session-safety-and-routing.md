@@ -18,8 +18,8 @@ Taking over local OS input (`CGEventTap` / `SetWindowsHookEx`) introduces two cr
 
 Each peer runs an identical 3-state machine (`KvmEngine`):
 - `Local`: Local HID input controls the local OS normally (`swallowing = false`).
-- `Sending { epoch, remote_display_id }`: Local input is swallowed (`swallowing = true`), local cursor is hidden & disassociated, and events are routed over coalesced UDP to the remote peer.
-- `Receiving { epoch, local_display_id }`: Incoming remote UDP events are transformed via `ScrollPipeline` and `KeyRuleEngine` and injected locally; hitting a return edge sends `ControlFrame::Leave` to hand control back. Moving the local physical mouse/keyboard while `Receiving` immediately allows local reclaim.
+- `Sending { epoch, remote_display_id }`: Local input is swallowed (`swallowing = true`), local cursor is hidden & disassociated, pointer motion is routed over coalesced UDP, and key/button transitions travel on the ordered TCP control channel.
+- `Receiving { epoch, local_display_id }`: Incoming remote events are transformed via `ScrollPipeline` and `KeyRuleEngine` and injected locally; hitting a return edge sends `ControlFrame::Leave` to hand control back. Moving the local physical mouse/keyboard while `Receiving` immediately allows local reclaim.
 
 Each peer configuration carries `PeerDirection::{Bidirectional, OutgoingOnly, IncomingOnly}` (default `Bidirectional`).
 
@@ -36,9 +36,9 @@ To guarantee the host machine never becomes unusable under any failure mode:
    - Never forwarded to the remote host and cannot be disabled by config.
 2. **Layer 2 — Hook-Level Atomic Heartbeat Watchdog**:
    - The daemon updates an atomic monotonic timestamp (`last_healthy_ms`) on every `ControlFrame::Pong`.
-   - On every input event while `swallowing == true`, the hook callback checks `now_ms - last_healthy_ms > watchdog_timeout_ms` (default `300 ms` on IP, `600 ms` on AWDL). On expiration, the hook immediately disengages swallowing and restores the cursor even if the async runtime is stalled.
+   - On every input event while `swallowing == true`, the hook callback checks `now_ms - last_healthy_ms > watchdog_timeout_ms` (default `1200 ms` on IP, `1500 ms` on AWDL). On expiration, the hook immediately disengages swallowing and restores the cursor even if the async runtime is stalled.
 3. **Layer 3 — Shake to Recall (`ShakeDetector`)**:
-   - Rapid horizontal back-and-forth mouse movement (`>= 4` reversals within `450 ms`) snaps control back to `Local` and releases all held remote inputs via `StuckKeyGuard`.
+   - Rapid horizontal back-and-forth mouse movement (`>= 5` reversals within `450 ms`) snaps control back to `Local` and releases all held remote inputs via `StuckKeyGuard`.
 4. **Layer 4 — Process Lifecycle Cleanup**:
    - `CaptureHandle::Drop` disables the event tap, stops its runloop, and calls `restore_local_cursor()`.
    - A global `std::panic::set_hook` and `Ctrl+C` / `SIGTERM` handler unconditionally restore cursor association and visibility.

@@ -23,6 +23,18 @@ pub enum IpcRequest {
         host_id: Option<String>,
         enabled: bool,
     },
+    SetIncomingFileSharing {
+        host_id: String,
+        enabled: bool,
+    },
+    AcceptIncomingFile {
+        peer_host_id: String,
+        transfer_id: u64,
+    },
+    RejectIncomingFile {
+        peer_host_id: String,
+        transfer_id: u64,
+    },
     SwitchHost {
         #[serde(default)]
         target_host_id: Option<String>,

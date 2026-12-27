@@ -197,6 +197,28 @@ const SLOT_KEYCODES: Record<ModifierSlotId, { left: string; right?: string }> = 
   caps: { left: "CapsLock" },
 };
 
+function labelForTarget(
+  target: string,
+  os: "mac" | "windows",
+  locale: Locale
+): string {
+  const zh = locale === "zh";
+  switch (target) {
+    case "ctrl":
+      return "Ctrl";
+    case "alt":
+      return os === "mac" ? (zh ? "Option" : "Option") : "Alt";
+    case "super":
+      return os === "mac" ? "Cmd" : "Win";
+    case "caps":
+      return "Caps Lock";
+    case "escape":
+      return "Esc";
+    default:
+      return target;
+  }
+}
+
 function targetCodeForSide(target: ModifierTargetId, isRight: boolean): string {
   switch (target) {
     case "ctrl":
@@ -510,6 +532,34 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
         </div>
       </section>
 
+      <SettingsGroup title={t.keyboard.keymapTableTitle} subtitle={t.keyboard.keymapTableDesc}>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-[12.5px]">
+            <thead>
+              <tr className="text-[var(--text-secondary)]">
+                <th className="px-4 py-2 font-medium">{t.keyboard.keymapColPress}</th>
+                <th className="px-4 py-2 font-medium">{t.keyboard.keymapColMacToWin}</th>
+                <th className="px-4 py-2 font-medium">{t.keyboard.keymapColWinToMac}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[
+                ["Ctrl", resolveEffectiveTarget("mac_to_windows_remaps", "ctrl"), resolveEffectiveTarget("windows_to_mac_remaps", "ctrl")],
+                ["Option / Alt", resolveEffectiveTarget("mac_to_windows_remaps", "alt"), resolveEffectiveTarget("windows_to_mac_remaps", "alt")],
+                ["Cmd / Win", resolveEffectiveTarget("mac_to_windows_remaps", "super"), resolveEffectiveTarget("windows_to_mac_remaps", "super")],
+                ["Caps Lock", resolveEffectiveTarget("mac_to_windows_remaps", "caps"), resolveEffectiveTarget("windows_to_mac_remaps", "caps")],
+              ].map(([press, macToWin, winToMac]) => (
+                <tr key={press} className="border-t border-[var(--border-hairline)]">
+                  <td className="px-4 py-2 text-[var(--text-primary)]">{press}</td>
+                  <td className="px-4 py-2">{labelForTarget(macToWin, "windows", locale)}</td>
+                  <td className="px-4 py-2">{labelForTarget(winToMac, "mac", locale)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </SettingsGroup>
+
       {/* 2. Per-Direction Custom Modifier Mapper */}
       <SettingsGroup title={t.keyboard.customMapTitle} subtitle={t.keyboard.customMapDesc}>
         <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card-subtle)]">
@@ -708,6 +758,31 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                   />
                 }
               />
+              <div className="px-4 pb-4">
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)] mb-2">
+                  {t.keyboard.gestureTableTitle}
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+                  <table className="w-full text-left text-[12px]">
+                    <thead>
+                      <tr className="text-[var(--text-secondary)] bg-[var(--bg-card-subtle)]">
+                        <th className="px-3 py-2 font-medium">{t.keyboard.gestureColAction}</th>
+                        <th className="px-3 py-2 font-medium">{t.keyboard.gestureColResult}</th>
+                        <th className="px-3 py-2 font-medium">{t.keyboard.gestureColWhen}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {t.keyboard.gestureRows.map(([action, result, when]) => (
+                        <tr key={action} className="border-t border-[var(--border-hairline)]">
+                          <td className="px-3 py-2 text-[var(--text-primary)]">{action}</td>
+                          <td className="px-3 py-2">{result}</td>
+                          <td className="px-3 py-2 text-[var(--text-secondary)]">{when}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           )}
         </SettingsGroup>

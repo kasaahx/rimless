@@ -68,7 +68,7 @@ This ensures macOS 15+ properly presents the Local Network permission prompt ins
 
 ### 6. Heartbeat & Jitter Considerations
 
-AWDL time-division-multiplexes the Wi-Fi radio between the primary SSID and the P2P channel. Under heavy background Wi-Fi load, occasional 10–30 ms channel-switch spikes can occur. While the 64-slot `ReplayWindow` absorbs reordering seamlessly, interactive daemon sessions over AWDL should use a slightly wider heartbeat failure threshold (500–600 ms instead of 300 ms) to prevent false `StuckKeyGuard` disconnects.
+AWDL time-division-multiplexes the Wi-Fi radio between the primary SSID and the P2P channel. Under heavy background Wi-Fi load, occasional 10–30 ms channel-switch spikes can occur. While the 64-slot `ReplayWindow` absorbs reordering seamlessly, interactive daemon sessions over AWDL use a wider heartbeat failure threshold (1500 ms instead of 1200 ms on LAN IP) to prevent false `StuckKeyGuard` disconnects.
 
 ## Future Extensibility
 

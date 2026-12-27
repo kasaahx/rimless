@@ -21,6 +21,7 @@ import type {
   DaemonStatusSnapshot,
   FileTransferSummary,
   PendingPeerSummary,
+  KnownPeerSummary,
   RemotePeerSummary,
 } from "../types";
 import { SettingsGroup, SettingsRow } from "./AppleControls";
@@ -36,6 +37,8 @@ interface DevicesViewProps {
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
   onPickAndSendFile: (targetHostId: string) => void;
+  onAcceptIncomingFile: (peerHostId: string, transferId: number) => void;
+  onRejectIncomingFile: (peerHostId: string, transferId: number) => void;
 }
 
 function formatPairCode(code: string): string {
@@ -57,10 +60,20 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onRejectPeer,
   onRevokePeer,
   onPickAndSendFile,
+  onAcceptIncomingFile,
+  onRejectIncomingFile,
 }) => {
   const t = COPY[locale];
   const pendingPeers: PendingPeerSummary[] = snapshot.pending_peers ?? [];
+  const knownPeers: KnownPeerSummary[] = snapshot.known_peers ?? [];
   const recentTransfers: FileTransferSummary[] = snapshot.recent_transfers ?? [];
+  const pendingIncoming: FileTransferSummary[] = snapshot.pending_incoming_files ?? [];
+  const connectedIds = new Set(snapshot.peers.map((peer) => peer.host_id));
+  const groupedKnown = {
+    connecting: knownPeers.filter((peer) => peer.presence === "connecting" && !connectedIds.has(peer.host_id)),
+    available: knownPeers.filter((peer) => peer.presence === "available" && !connectedIds.has(peer.host_id)),
+    offline: knownPeers.filter((peer) => peer.presence === "offline" && !connectedIds.has(peer.host_id)),
+  };
   const currentCode = snapshot.pair_code ?? "123456";
   const [copied, setCopied] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
@@ -100,6 +113,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       return {
         label: t.devices.transferStatusCompleted,
         tone: "bg-[var(--green-soft)] text-[var(--green)]",
+      };
+    }
+    if (s === "awaiting_approval") {
+      return {
+        label: xf.direction === "receive" ? t.devices.transferStatusPendingLocal : t.devices.transferStatusAwaiting,
+        tone: "bg-[var(--amber-soft)] text-[var(--amber)]",
       };
     }
     if (s === "sending") {
@@ -307,10 +326,79 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       )}
 
+      {groupedKnown.connecting.length > 0 && (
+        <SettingsGroup title={t.devices.connectingDevices}>
+          {groupedKnown.connecting.map((peer) => (
+            <SettingsRow
+              key={peer.host_id}
+              title={peer.host_name}
+              description={`${peer.os === "MacOS" ? "macOS" : peer.os} · ${t.devices.statusConnecting}`}
+            />
+          ))}
+        </SettingsGroup>
+      )}
+
+      {groupedKnown.available.length > 0 && (
+        <SettingsGroup title={t.devices.availableDevices}>
+          {groupedKnown.available.map((peer) => (
+            <SettingsRow
+              key={peer.host_id}
+              title={peer.host_name}
+              description={`${peer.os === "MacOS" ? "macOS" : peer.os}${peer.last_addr ? ` · ${peer.last_addr}` : ""}`}
+              right={
+                peer.last_addr ? (
+                  <button
+                    type="button"
+                    onClick={() => onConnectPeer(peer.last_addr ?? "")}
+                    className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+                  >
+                    {t.devices.connectKnownBtn}
+                  </button>
+                ) : null
+              }
+            />
+          ))}
+        </SettingsGroup>
+      )}
+
+      {groupedKnown.offline.length > 0 && (
+        <SettingsGroup title={t.devices.offlineDevices}>
+          {groupedKnown.offline.map((peer) => (
+            <SettingsRow
+              key={peer.host_id}
+              title={peer.host_name}
+              description={`${peer.os === "MacOS" ? "macOS" : peer.os} · ${t.devices.statusOffline}${peer.last_addr ? ` · ${peer.last_addr}` : ""}`}
+              right={
+                <div className="flex items-center gap-2">
+                  {peer.last_addr && (
+                    <button
+                      type="button"
+                      onClick={() => onConnectPeer(peer.last_addr ?? "")}
+                      className="rounded-lg bg-[var(--bg-input)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                    >
+                      {t.devices.connectKnownBtn}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title={t.devices.revokeBtn}
+                    onClick={() => onRevokePeer(peer.host_id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-tertiary)] px-2.5 py-1.5 text-[12px] font-medium transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {t.devices.revokeBtn}
+                  </button>
+                </div>
+              }
+            />
+          ))}
+        </SettingsGroup>
+      )}
+
       {/* 3. Connected Computers */}
       <div id="setting-connected-devices" className={hl("setting-connected-devices")}>
         <SettingsGroup title={t.devices.connectedDevices}>
-          {snapshot.peers.length === 0 ? (
+          {snapshot.peers.length === 0 && groupedKnown.offline.length === 0 && groupedKnown.available.length === 0 ? (
             <div className="p-6 flex flex-col items-center text-center space-y-3">
               <div className="w-11 h-11 rounded-full bg-[var(--accent-soft)] flex items-center justify-center text-[var(--accent)]">
                 <Radio className="w-5 h-5 animate-pulse" />
@@ -398,6 +486,45 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           )}
         </SettingsGroup>
       </div>
+
+      {pendingIncoming.length > 0 && (
+        <div id="setting-pending-files" className={hl("setting-pending-files")}>
+          <SettingsGroup
+            title={t.devices.pendingIncomingTitle}
+            subtitle={t.devices.pendingIncomingDesc}
+          >
+            {pendingIncoming.map((xf) => (
+              <SettingsRow
+                key={`pending-${xf.peer_host_id}-${xf.transfer_id}`}
+                title={xf.file_name}
+                description={`${xf.peer_host_id} · ${
+                  xf.total_bytes >= 1024 * 1024
+                    ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`
+                }`}
+                right={
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onRejectIncomingFile(xf.peer_host_id, xf.transfer_id)}
+                      className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[12px] font-medium"
+                    >
+                      {t.devices.rejectFileBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAcceptIncomingFile(xf.peer_host_id, xf.transfer_id)}
+                      className="rounded-lg bg-[var(--accent)] text-white px-2.5 py-1.5 text-[12px] font-medium"
+                    >
+                      {t.devices.acceptFileBtn}
+                    </button>
+                  </div>
+                }
+              />
+            ))}
+          </SettingsGroup>
+        </div>
+      )}
 
       {/* 4. Recent File Transfers */}
       {recentTransfers.length > 0 && (

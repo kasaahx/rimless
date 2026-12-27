@@ -310,6 +310,14 @@ pub fn spawn_coalesced_sender(
             if let Some(flush_at) = deadline {
                 tokio::select! {
                     biased;
+                    _ = sleep_until(flush_at) => {
+                        if let Some(batch) = coalescer.flush() {
+                            if let Err(err) = sender.send_events(batch).await {
+                                tracing::warn!(%err, "transient UDP input flush error; continuing");
+                            }
+                        }
+                        deadline = None;
+                    }
                     maybe_ev = rx.recv() => {
                         match maybe_ev {
                             Some(ev) => {
@@ -321,18 +329,17 @@ pub fn spawn_coalesced_sender(
                                 }
                                 if coalescer.is_empty() {
                                     deadline = None;
+                                } else if Instant::now() >= flush_at {
+                                    if let Some(batch) = coalescer.flush() {
+                                        if let Err(err) = sender.send_events(batch).await {
+                                            tracing::warn!(%err, "transient UDP input flush error; continuing");
+                                        }
+                                    }
+                                    deadline = None;
                                 }
                             }
                             None => break,
                         }
-                    }
-                    _ = sleep_until(flush_at) => {
-                        if let Some(batch) = coalescer.flush() {
-                            if let Err(err) = sender.send_events(batch).await {
-                                tracing::warn!(%err, "transient UDP input flush error; continuing");
-                            }
-                        }
-                        deadline = None;
                     }
                 }
             } else {
@@ -516,5 +523,62 @@ mod tests {
             }
         }
         assert!((total_dx - 15.0).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn coalesced_udp_sender_flushes_on_deadline_under_continuous_high_rate_stream() {
+        let (init_sess, resp_sess) = make_paired_sessions();
+        let ch_a = UdpInputChannel::bind("127.0.0.1:0", init_sess)
+            .await
+            .unwrap();
+        let ch_b = UdpInputChannel::bind("127.0.0.1:0", resp_sess)
+            .await
+            .unwrap();
+        let addr_a = ch_a.local_addr().unwrap();
+        let addr_b = ch_b.local_addr().unwrap();
+
+        let (sender_a, _) = ch_a.split(addr_b);
+        let (_, mut receiver_b) = ch_b.split(addr_a);
+
+        let (tx, rx) = mpsc::channel(4096);
+        let handle = spawn_coalesced_sender(
+            sender_a,
+            rx,
+            CoalesceConfig {
+                window: Duration::from_millis(2),
+                flush_on_discrete: true,
+                ..Default::default()
+            },
+        );
+
+        // Keep `rx` continuously saturated for ~100ms without sending any discrete key/button:
+        // deadline-first select must flush multiple datagrams BEFORE `tx` drops instead of
+        // starving `sleep_until` until the stream stops.
+        let producer = tokio::spawn(async move {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                for _ in 0..8 {
+                    let _ = tx.try_send(InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 });
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut received_datagrams = 0usize;
+        let collect_deadline = Instant::now() + Duration::from_millis(85);
+        while Instant::now() < collect_deadline && received_datagrams < 3 {
+            if let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(40), receiver_b.recv_datagram()).await
+            {
+                received_datagrams += 1;
+            }
+        }
+        assert!(
+            received_datagrams >= 3,
+            "coalescer starved flush deadline under continuous stream (only {received_datagrams} datagrams)"
+        );
+
+        producer.await.unwrap();
+        let _ = handle.await.unwrap().unwrap();
     }
 }

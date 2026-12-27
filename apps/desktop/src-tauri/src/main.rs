@@ -214,6 +214,38 @@ async fn revoke_peer(host_id: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn set_incoming_file_sharing(
+    host_id: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetIncomingFileSharing { host_id, enabled }).await
+}
+
+#[tauri::command]
+async fn accept_incoming_file(
+    peer_host_id: String,
+    transfer_id: u64,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::AcceptIncomingFile {
+        peer_host_id,
+        transfer_id,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reject_incoming_file(
+    peer_host_id: String,
+    transfer_id: u64,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::RejectIncomingFile {
+        peer_host_id,
+        transfer_id,
+    })
+    .await
+}
+
+#[tauri::command]
 async fn send_file(
     target_host_id: Option<String>,
     path: String,
@@ -826,6 +858,9 @@ fn main() {
             approve_peer,
             reject_peer,
             revoke_peer,
+            set_incoming_file_sharing,
+            accept_incoming_file,
+            reject_incoming_file,
             send_file,
             pick_and_send_file,
             get_logs,

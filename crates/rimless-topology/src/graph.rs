@@ -683,6 +683,7 @@ mod tests {
             dpi_scale: 1.0,
             physical_mm: mm,
             canvas_origin_mm: origin,
+            online: true,
         }
     }
 

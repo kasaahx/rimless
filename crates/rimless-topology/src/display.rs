@@ -22,6 +22,13 @@ pub struct DisplayNode {
     pub physical_mm: PhysicalSizeMm,
     /// Top-left origin of this physical monitor on the unified desk canvas (mm).
     pub canvas_origin_mm: CanvasPointMm,
+    /// `false` when this tile is a remembered offline screen kept for layout restore.
+    #[serde(default = "default_display_online")]
+    pub online: bool,
+}
+
+fn default_display_online() -> bool {
+    true
 }
 
 impl DisplayNode {
@@ -38,6 +45,7 @@ impl DisplayNode {
             dpi_scale: desc.dpi_scale,
             physical_mm: desc.physical_mm,
             canvas_origin_mm,
+            online: true,
         }
     }
 

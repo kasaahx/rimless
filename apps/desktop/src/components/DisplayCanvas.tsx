@@ -27,6 +27,7 @@ interface DisplayCanvasProps {
   cursorLocked: boolean;
   peers: RemotePeerSummary[];
   displays: DisplayNode[];
+  layoutRestored?: boolean;
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
   onCommitOrigin: (hostId: string, displayId: string, xMm: number, yMm: number) => void;
   onResetLayout: () => void;
@@ -62,6 +63,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   cursorLocked,
   peers,
   displays,
+  layoutRestored = false,
   hostMeta,
   onCommitOrigin,
   onResetLayout,
@@ -135,6 +137,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent, node: DisplayNode) => {
+    if (node.online === false) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = clientToMm(e.clientX, e.clientY);
     const key = `${node.host_id}:${node.display_id}`;
@@ -388,8 +391,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 key={key}
                 transform={`translate(${x}, ${y})`}
                 onPointerDown={(e) => handlePointerDown(e, node)}
-                className={isDragging ? "cursor-grabbing" : "cursor-grab"}
+                className={node.online === false ? "cursor-default" : isDragging ? "cursor-grabbing" : "cursor-grab"}
                 filter="url(#tile-shadow)"
+                opacity={node.online === false ? 0.45 : 1}
               >
                 {isActiveHost && (
                   <rect
@@ -479,7 +483,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   fontSize="13"
                   fontWeight="500"
                 >
-                  {node.logical_rect.width} × {node.logical_rect.height}
+                  {node.online === false
+                    ? locale === "zh"
+                      ? "离线 · 已记住位置"
+                      : "Offline · position remembered"
+                    : `${node.logical_rect.width} × ${node.logical_rect.height}`}
                 </text>
               </g>
             );
@@ -504,7 +512,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         <div className="px-4 py-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
           <div className="flex items-center gap-2">
             <span className="inline-block w-2 h-2 rounded-full bg-[#38bdf8]" />
-            <span>{t.displays.dragHint}</span>
+            <span>{layoutRestored ? t.devices.layoutRestoredHint : t.displays.dragHint}</span>
           </div>
           <span className="font-medium text-[var(--text-primary)]">
             {t.displays.seamsCount(seams.length)}

@@ -1,11 +1,11 @@
-# Wire Protocol (v1 Draft)
+# Wire Protocol (v3)
 
 ## Transport Split
 
 | Channel | Transport | Purpose | Characteristics |
 | :--- | :--- | :--- | :--- |
-| **Input** | UDP | Mouse moves, clicks, scrolls, key presses/releases | Lowest latency, no head-of-line blocking, 1ms coalescing, sliding-window anti-replay |
-| **Control & Bulk** | TCP | Handshake, topology sync, foreground app updates, clipboard, heartbeats | Ordered, reliable, length-prefixed framing |
+| **Pointer motion** | UDP | Mouse moves and other continuous input | Lowest latency, no head-of-line blocking, 1ms coalescing, sliding-window anti-replay |
+| **Keys, clicks, control & bulk** | TCP | Key/button transitions, handshake, topology sync, clipboard, file transfer, heartbeats | Ordered, reliable, length-prefixed framing |
 
 ## Discovery, Network Selection & Multi-Transport Backends
 
@@ -13,20 +13,22 @@
   - Zero-config LAN discovery via `mDNS` (`_rimless._tcp.local.`).
   - Users can pin a preferred network interface or address (e.g. Ethernet over Wi-Fi) and configure direct peer IP fallback for routed networks where multicast mDNS is unavailable.
 - **macOS AWDL P2P backend (`awdl`, macOS ↔ macOS)**:
-  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless-awdl._tcp` (distinct from LAN mDNS `_rimless._tcp.local.` to prevent cross-transport handshake collisions).
+  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless._tcp` (peer-to-peer flag enabled; LAN discovery still uses `_rimless._tcp.local.`).
   - Automatically discovers nearby Macs via BLE and establishes a direct 5GHz peer-to-peer Wi-Fi (`awdl0`) link **without requiring the same Wi-Fi network, same Apple ID, or any VPN/virtual NIC**, while preferring standard LAN automatically when both Macs share a network.
   - Carries the exact same `Noise_XX` handshake, TCP `ControlFrame` channel, and UDP `InputDatagram` channel (`nw_service_class_signaling` QoS). During session setup, the initiator sends Noise-authenticated empty-event `InputDatagram` punch packets to the responder's negotiated P2P UDP listener until an authenticated empty-event ACK is returned, establishing bidirectional UDP flow state over `awdl0`. See [ADR-002](ADR/002-macos-awdl-p2p-transport.md).
 
 ## Protocol Versioning & Encryption
 
-- Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` protocol version (`PROTOCOL_VERSION = 1`).
+- Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` protocol version (`PROTOCOL_VERSION = 3`).
 - **Session encryption**: `Noise_XXpsk3_25519_ChaChaPoly_SHA256` (or `Noise_XX_25519_ChaChaPoly_SHA256` in unauthenticated SAS mode, via `snow`), binding `RMLS || PROTOCOL_VERSION` as the Noise prologue and deriving a 32-byte PSK from the 6-digit pairing code. TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
 - **UDP anti-replay**: Every `InputDatagram` carries a 64-bit monotonic `seq` validated against a 64-packet sliding replay window (`ReplayWindow`) so minor Wi-Fi packet reordering does not drop valid pointer movement. Receivers check `ReplayWindow::would_accept(seq)` before AEAD verification and commit `ReplayWindow::check_and_accept(seq)` only after ChaCha20-Poly1305 authentication succeeds, preventing spoofed sequence numbers from advancing the window.
 
 ## Input Coalescing & Fail-Safe Heartbeats
 
-- **High-polling-rate coalescing**: Pointer moves captured at 1000Hz+ are coalesced per ~1ms tick (summing relative `dx`/`dy`) into a single `InputDatagram` batch while preserving ordering of clicks and key transitions.
-- **Heartbeat fail-safe**: TCP heartbeats (`Ping`/`Pong`) run continuously while a remote host owns control. If no response arrives within **300ms** (or TCP disconnects), both peers trigger `ReleaseAllKeys` via `StuckKeyGuard` and return control safely to the primary host.
+- **High-polling-rate coalescing**: Pointer moves captured at 1000Hz+ are coalesced per ~1ms tick (summing relative `dx`/`dy`) into a single UDP `InputDatagram`. Key and mouse-button transitions travel on the ordered TCP control channel so a delayed press cannot arrive after its matching release.
+- **TCP fallback**: If UDP is unavailable, continuous input also uses the same TCP FIFO.
+- **Heartbeat fail-safe**: TCP heartbeats (`Ping`/`Pong`) run continuously while a remote host owns control. If no response arrives within **1200ms** on LAN IP or **1500ms** on AWDL (or TCP disconnects), both peers trigger `ReleaseAllKeys` via `StuckKeyGuard` and return control safely to the local host.
+- **File transfer approval**: The sender snapshots the selected file, hashes that snapshot, and offers `FileTransferStart`. Payload is written only after `FileTransferAccept`. A decline is `FileTransferReject`. After the receiver verifies SHA-256 and publishes the file it answers `FileTransferSaved`. Replies are accepted only from the same peer and connection generation. Trusted peers can be configured to auto-accept.
 
 ## Frame Definitions
 
@@ -43,3 +45,11 @@
   - `ClipboardImageChunk { transfer_id, chunk_index, total_chunks, mime, data }` *(chunked PNG image clipboard sync)*
   - `MacOsRawGesture(Vec<u8>)`
   - `Ping(u64)` / `Pong(u64)`
+  - `InputBatch(InputDatagram)` *(ordered key/button transitions, plus fallback input when UDP is unavailable)*
+  - `FileTransferStart { transfer_id, file_name, total_bytes, sha256 }`
+  - `FileTransferAccept { transfer_id }`
+  - `FileTransferReject { transfer_id, reason }`
+  - `FileTransferChunk { transfer_id, offset, data }`
+  - `FileTransferComplete { transfer_id }`
+  - `FileTransferSaved { transfer_id }`
+  - `FileTransferAbort { transfer_id, reason }`

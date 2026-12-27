@@ -1,4 +1,5 @@
 mod config;
+mod diagnostics;
 mod ipc;
 mod kvm;
 mod logbuf;
@@ -7,7 +8,7 @@ mod peer;
 mod transfer;
 mod transport;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -255,10 +256,20 @@ enum Commands {
     Pause,
     /// Resume sharing with the previously configured settings.
     Resume,
-    /// Approve pending pairing request(s) on a running daemon (omit `host_id` to approve all pending).
+    /// Approve one pending pairing request on a running daemon.
     Approve {
-        /// Specific pending `host_id` to approve (omit to approve all pending requests).
-        host_id: Option<String>,
+        /// Pending `host_id` to approve.
+        host_id: String,
+    },
+    /// Accept a pending incoming file offer.
+    AcceptFile {
+        peer_host_id: String,
+        transfer_id: u64,
+    },
+    /// Decline a pending incoming file offer.
+    RejectFile {
+        peer_host_id: String,
+        transfer_id: u64,
     },
     /// Reject and disconnect a pending pairing request on a running daemon.
     Reject {
@@ -686,7 +697,39 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         }
         Commands::Stop => run_ipc_simple(&socket_path, IpcRequest::Shutdown).await,
         Commands::Approve { host_id } => {
-            run_ipc_simple(&socket_path, IpcRequest::ApprovePeer { host_id }).await;
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::ApprovePeer {
+                    host_id: Some(host_id),
+                },
+            )
+            .await;
+        }
+        Commands::AcceptFile {
+            peer_host_id,
+            transfer_id,
+        } => {
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::AcceptIncomingFile {
+                    peer_host_id,
+                    transfer_id,
+                },
+            )
+            .await;
+        }
+        Commands::RejectFile {
+            peer_host_id,
+            transfer_id,
+        } => {
+            run_ipc_simple(
+                &socket_path,
+                IpcRequest::RejectIncomingFile {
+                    peer_host_id,
+                    transfer_id,
+                },
+            )
+            .await;
         }
         Commands::Reject { host_id } => {
             run_ipc_simple(&socket_path, IpcRequest::RejectPeer { host_id }).await;
@@ -707,7 +750,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
         Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
         Commands::ServiceSupervisor { args } => run_service_supervisor(&args, &socket_path).await,
-        Commands::Diagnose { json } => run_diagnose(&config_path, &socket_path, json).await,
+        Commands::Diagnose { json } => run_diagnose(&socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
             let input_mon = rimless_driver::prompt_input_monitoring_permission();
@@ -1579,6 +1622,8 @@ async fn run_start(
 
     let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(16);
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
+    let discovered_peers = Arc::new(Mutex::new(HashMap::new()));
+    let in_flight_dials = Arc::new(Mutex::new(HashSet::new()));
     let dial_ctx = ManualDialContext {
         keypair: keypair.clone(),
         auth: shared_auth,
@@ -1595,6 +1640,8 @@ async fn run_start(
         direct_peers,
         Arc::clone(&connected_ids),
         session_tx,
+        Arc::clone(&discovered_peers),
+        Arc::clone(&in_flight_dials),
     )
     .await?;
 
@@ -1631,6 +1678,8 @@ async fn run_start(
         session_rx,
         &mut ipc_rx,
         Some(dial_ctx),
+        discovered_peers,
+        in_flight_dials,
     )
     .await;
 
@@ -1650,7 +1699,7 @@ fn handle_idle_ipc(
     started_at: Instant,
 ) -> bool {
     match cmd.request {
-        IpcRequest::Status => {
+        IpcRequest::Status | IpcRequest::ExportDiagnostics => {
             let local_graph = DisplayGraph::build_adjacent_layout(
                 &local_info.host_id,
                 &local_info.displays,
@@ -1660,6 +1709,7 @@ fn handle_idle_ipc(
                 &std::collections::HashMap::new(),
             );
             let snap = DaemonStatusSnapshot {
+                protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 host_id: local_info.host_id.clone(),
                 host_name: local_info.host_name.clone(),
@@ -1674,6 +1724,41 @@ fn handle_idle_ipc(
                 remote_peer: None,
                 peers: Vec::new(),
                 pending_peers: Vec::new(),
+                known_peers: cfg
+                    .trusted_peers
+                    .iter()
+                    .map(|(host_id, peer)| crate::ipc::KnownPeerSummary {
+                        protocol_version: None,
+                        host_id: host_id.clone(),
+                        host_name: peer.host_name.clone(),
+                        os: peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS),
+                        presence: "offline".into(),
+                        trusted: true,
+                        last_addr: peer.last_addrs.first().cloned(),
+                        key_changed: false,
+                    })
+                    .collect(),
+                offline_displays: cfg
+                    .trusted_peers
+                    .iter()
+                    .flat_map(|(host_id, peer)| {
+                        peer.last_displays.iter().map(|desc| {
+                            let origin = peer
+                                .display_origins_mm
+                                .get(&desc.display_id)
+                                .copied()
+                                .unwrap_or(rimless_topology::CanvasPointMm { x: 0.0, y: 0.0 });
+                            let mut node = rimless_topology::DisplayNode::from_descriptor(
+                                host_id.clone(),
+                                desc.clone(),
+                                origin,
+                            );
+                            node.online = false;
+                            node
+                        })
+                    })
+                    .collect(),
+                layout_restored: !cfg.local_display_origins_mm.is_empty(),
                 active_target_host_id: None,
                 transport: None,
                 interface_name: None,
@@ -1682,6 +1767,8 @@ fn handle_idle_ipc(
                 paused: cfg.safety.paused,
                 auto_send_files: cfg.safety.auto_send_files,
                 auto_file_peers: cfg.automatic_file_destinations(),
+                auto_accept_file_peers: cfg.automatic_incoming_file_peers(),
+                pending_incoming_files: Vec::new(),
                 gesture_mode: cfg.gesture_mode,
                 direction: cfg.direction,
                 edge_push_px: cfg.safety.edge_push_px,
@@ -1712,10 +1799,12 @@ fn handle_idle_ipc(
                 recent_transfers: Vec::new(),
                 uptime_secs: started_at.elapsed().as_secs(),
             };
-            let _ = cmd.reply.send(IpcResponse::ok(
-                Some(Box::new(snap)),
-                Some("waiting for peer".into()),
-            ));
+            let reply = if matches!(cmd.request, IpcRequest::ExportDiagnostics) {
+                diagnostics::export(&snap)
+            } else {
+                IpcResponse::ok(Some(Box::new(snap)), Some("waiting for peer".into()))
+            };
+            let _ = cmd.reply.send(reply);
             false
         }
         IpcRequest::GetLogs { since_seq, limit } => {
@@ -1898,6 +1987,21 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                         );
                     }
                 }
+                if !snap.known_peers.is_empty() {
+                    println!("Known peers ({}):", snap.known_peers.len());
+                    for peer in &snap.known_peers {
+                        let addr = peer.last_addr.as_deref().unwrap_or("-");
+                        println!(
+                            "  - '{}' [{}] ({:?}) | {} | trusted={} | addr={}",
+                            peer.host_name,
+                            peer.host_id,
+                            peer.os,
+                            peer.presence,
+                            peer.trusted,
+                            addr
+                        );
+                    }
+                }
                 if !snap.peers.is_empty() {
                     println!("Connected peers ({}):", snap.peers.len());
                     for peer in &snap.peers {
@@ -1999,27 +2103,24 @@ struct DiagnoseBundle {
     version: &'static str,
     os: &'static str,
     arch: &'static str,
-    config_path: String,
-    socket_path: String,
-    host_id: Option<String>,
-    key_fingerprint: Option<String>,
+    protocol_version: u16,
     accessibility_trusted: bool,
     input_monitoring_trusted: bool,
     secure_input_active: bool,
     awdl0_present: bool,
-    displays: Vec<rimless_proto::DisplayDescriptor>,
-    daemon_status: Option<DaemonStatusSnapshot>,
+    displays: Vec<diagnostics::Display>,
+    daemon_status: Option<diagnostics::Status>,
 }
 
-async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
-    let cfg = DaemonConfig::load_or_create(config_path, None).ok();
-    let fingerprint = cfg
-        .as_ref()
-        .and_then(|c| c.keypair().ok().map(|kp| kp.fingerprint_hex()));
-    let displays = rimless_driver::enumerate_displays().unwrap_or_default();
+async fn run_diagnose(socket_path: &Path, json: bool) {
+    let displays = rimless_driver::enumerate_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(diagnostics::Display::from)
+        .collect();
     let awdl0_present = check_awdl0_present();
     let daemon_status = match send_ipc_request(socket_path, &IpcRequest::Status).await {
-        Ok(IpcResponse::Ok { snapshot, .. }) => snapshot.map(|b| *b),
+        Ok(IpcResponse::Ok { snapshot, .. }) => snapshot.as_deref().map(diagnostics::Status::from),
         _ => None,
     };
 
@@ -2027,10 +2128,7 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
         version: env!("CARGO_PKG_VERSION"),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        config_path: config_path.display().to_string(),
-        socket_path: socket_path.display().to_string(),
-        host_id: cfg.as_ref().map(|c| c.host_id.clone()),
-        key_fingerprint: fingerprint,
+        protocol_version: rimless_proto::PROTOCOL_VERSION,
         accessibility_trusted: rimless_driver::is_accessibility_trusted(),
         input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
         secure_input_active: rimless_driver::is_secure_input_enabled(),
@@ -2050,13 +2148,7 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
             "Version       : {} ({}/{})",
             bundle.version, bundle.os, bundle.arch
         );
-        println!("Config        : {}", bundle.config_path);
-        println!("IPC Socket    : {}", bundle.socket_path);
-        println!(
-            "Host Identity : {} (fingerprint: {})",
-            bundle.host_id.as_deref().unwrap_or("-"),
-            bundle.key_fingerprint.as_deref().unwrap_or("-")
-        );
+        println!("Protocol      : {}", bundle.protocol_version);
         println!(
             "Accessibility : {}",
             if bundle.accessibility_trusted {
@@ -2090,11 +2182,10 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
             }
         );
         println!("Displays      : {}", bundle.displays.len());
-        for d in &bundle.displays {
+        for (index, d) in bundle.displays.iter().enumerate() {
             println!(
-                "  - {} [{}] {}x{}@({},{}) dpi={:.2}x {:.1}x{:.1}mm{}",
-                d.name,
-                d.display_id,
+                "  - #{} {}x{}@({},{}) dpi={:.2}x {:.1}x{:.1}mm{}",
+                index + 1,
                 d.logical_rect.width,
                 d.logical_rect.height,
                 d.logical_rect.x,
@@ -2109,8 +2200,7 @@ async fn run_diagnose(config_path: &Path, socket_path: &Path, json: bool) {
             "Live Daemon   : {}",
             match &bundle.daemon_status {
                 Some(s) if s.connected => format!(
-                    "running & connected ({}, state={}, capture={})",
-                    s.interface_name.as_deref().unwrap_or("-"),
+                    "running & connected (state={}, capture={})",
                     s.control_state,
                     if s.capture_active {
                         "active"

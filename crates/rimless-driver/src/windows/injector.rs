@@ -183,26 +183,9 @@ impl WinInjector {
     }
 
     fn send_absolute_cursor(&mut self, ix: i32, iy: i32) -> Result<()> {
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-        // Pixel-center mapping into Win32 [0..65535] virtual desktop space so every logical pixel
-        // across 4K and multi-monitor desktops lands with 0px rounding error and zero acceleration.
-        let norm_x = ((((ix - vx) as f64 + 0.5) * 65536.0) / (vw as f64))
-            .floor()
-            .clamp(0.0, 65535.0) as i32;
-        let norm_y = ((((iy - vy) as f64 + 0.5) * 65536.0) / (vh as f64))
-            .floor()
-            .clamp(0.0, 65535.0) as i32;
         self.last_sent_x = ix;
         self.last_sent_y = iy;
-        Self::send_mouse(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            0,
-            norm_x,
-            norm_y,
-        )
+        inject_absolute_move(ix, iy)
     }
 
     fn clamp_to_displays(&self, x: i32, y: i32) -> (i32, i32) {
@@ -512,9 +495,67 @@ impl WinInjector {
     }
 }
 
+/// Pixel-center mapping into Win32 `[0..65535]` virtual desktop space so every logical pixel
+/// across 4K and multi-monitor desktops lands with 0px rounding error and zero acceleration.
+fn absolute_virtual_desk_coords(
+    ix: i32,
+    iy: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let vw = vw.max(1);
+    let vh = vh.max(1);
+    let norm_x = ((((ix - vx) as f64 + 0.5) * 65536.0) / (vw as f64))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    let norm_y = ((((iy - vy) as f64 + 0.5) * 65536.0) / (vh as f64))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    (norm_x, norm_y)
+}
+
+/// Injects a tagged absolute mouse move so Explorer and the taskbar receive a real
+/// `WM_MOUSEMOVE` / mouse-leave. `SetCursorPos` alone relocates the pointer without
+/// notifying shell hover tracking, which leaves taskbar thumbnail previews stuck open.
+fn inject_absolute_move(ix: i32, iy: i32) -> Result<()> {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    let (norm_x, norm_y) = absolute_virtual_desk_coords(ix, iy, vx, vy, vw, vh);
+    WinInjector::send_mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        0,
+        norm_x,
+        norm_y,
+    )
+}
+
+/// Returns the current hardware cursor position in physical pixels.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y)) }
+}
+
+/// Moves the hardware cursor and notifies the shell so hover UI under the old position
+/// (Windows taskbar button previews, tray flyouts) dismisses immediately.
+///
+/// Retries if the first warp is ignored, which otherwise leaves a returning pointer
+/// stranded at the hidden center park position.
 pub fn warp_cursor(x: i32, y: i32) {
-    unsafe {
-        let _ = SetCursorPos(x, y);
+    for _ in 0..3 {
+        // Inject the absolute move first. `SetCursorPos` relocates the pointer without a
+        // shell mouse-move; a following `SendInput` to the same pixel is often treated as
+        // a no-op, so Explorer never dismisses the taskbar thumbnail that opened on leave.
+        let _ = inject_absolute_move(x, y);
+        unsafe {
+            let _ = SetCursorPos(x, y);
+        }
+        if cursor_position().is_some_and(|(cx, cy)| (cx - x).abs() <= 2 && (cy - y).abs() <= 2) {
+            return;
+        }
     }
 }
 
@@ -647,6 +688,21 @@ mod tests {
             assert_eq!(tracker.decide_fallback(true), (false, false, false));
         }
         assert_eq!(tracker.fallback_moves, fb_before);
+    }
+
+    #[test]
+    fn absolute_virtual_desk_coords_map_pixel_centers_without_rounding_drift() {
+        // Primary 1920x1080 at origin: pixel (0,0) and (1919,1079) stay inside 0..=65535.
+        let (x0, y0) = absolute_virtual_desk_coords(0, 0, 0, 0, 1920, 1080);
+        let (x1, y1) = absolute_virtual_desk_coords(1919, 1079, 0, 0, 1920, 1080);
+        assert!(x0 < x1 && y0 < y1);
+        assert!((0..=65535).contains(&x0) && (0..=65535).contains(&y0));
+        assert!((0..=65535).contains(&x1) && (0..=65535).contains(&y1));
+
+        // Secondary monitor to the left of the primary (negative virtual origin).
+        let (nx, _) = absolute_virtual_desk_coords(-1920, 0, -1920, 0, 3840, 1080);
+        let (px, _) = absolute_virtual_desk_coords(0, 0, -1920, 0, 3840, 1080);
+        assert!(nx < px);
     }
 
     #[test]

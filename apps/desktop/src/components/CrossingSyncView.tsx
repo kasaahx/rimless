@@ -21,6 +21,7 @@ interface CrossingSyncViewProps {
   onUpdateSafety: (opts: SafetyPatch) => void;
   onToggleLock: () => void;
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
+  onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
 }
 
 type CrossingTriggerMode = "push" | "delay" | "double-tap";
@@ -32,11 +33,18 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   onUpdateSafety,
   onToggleLock,
   onSetFileSharing,
+  onSetIncomingFileSharing,
 }) => {
   const t = COPY[locale];
   const approved = new Set(snapshot.auto_file_peers);
+  const incomingApproved = new Set(snapshot.auto_accept_file_peers);
   const filePeers = new Map(snapshot.peers.map((peer) => [peer.host_id, peer.host_name]));
-  for (const id of approved) {
+  for (const peer of snapshot.known_peers ?? []) {
+    if (peer.trusted && !filePeers.has(peer.host_id)) {
+      filePeers.set(peer.host_id, peer.host_name);
+    }
+  }
+  for (const id of [...approved, ...incomingApproved]) {
     if (!filePeers.has(id)) filePeers.set(id, locale === "zh" ? "离线设备" : "Offline device");
   }
 
@@ -344,6 +352,20 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
               title={name}
               description={id}
               right={<AppleSwitch checked={approved.has(id)} onChange={(v) => onSetFileSharing(id, v)} />}
+            />
+          ))}
+          <SettingsRow
+            title={locale === "zh" ? "自动接收对方发来的文件" : "Automatically accept incoming files"}
+            description={locale === "zh"
+              ? "默认关闭。打开后，下方授权的电脑发来的文件会直接写入下载目录。"
+              : "Off by default. When enabled, files from the computers you allow below are saved without a prompt."}
+          />
+          {[...filePeers].map(([id, name]) => (
+            <SettingsRow
+              key={`incoming-${id}`}
+              title={name}
+              description={id}
+              right={<AppleSwitch checked={incomingApproved.has(id)} onChange={(v) => onSetIncomingFileSharing(id, v)} />}
             />
           ))}
 

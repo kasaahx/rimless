@@ -28,6 +28,9 @@ import {
   installAutostart,
   setPaused,
   setFileSharing,
+  setIncomingFileSharing,
+  acceptIncomingFile,
+  rejectIncomingFile,
   isTauriRuntime,
   openInputMonitoringSettings,
   pickAndSendFile,
@@ -166,7 +169,7 @@ const SEARCH_INDEX: SearchableSetting[] = [
     section: "keyboard",
     zhLabel: "触控板三指手势（macOS）",
     enLabel: "Trackpad 3-Finger Gestures (macOS)",
-    keywords: "手势 三指 切桌面 gesture multitouch dock",
+    keywords: "手势 三指 切桌面 捏合 调度中心 通知中心 gesture multitouch dock pinch",
   },
   {
     id: "setting-shortcuts",
@@ -296,6 +299,11 @@ export const App: React.FC = () => {
     snapshot.peers.forEach((p, idx) => {
       map[p.host_id] = { name: p.host_name, os: p.os, colorIndex: idx + 1 };
     });
+    (snapshot.known_peers ?? []).forEach((p, idx) => {
+      if (!map[p.host_id]) {
+        map[p.host_id] = { name: p.host_name, os: p.os, colorIndex: idx + 1 };
+      }
+    });
     return map;
   }, [snapshot]);
 
@@ -348,6 +356,42 @@ export const App: React.FC = () => {
     if (!inTauri) return setSnapshot((prev) => ({ ...prev, paused }));
     try {
       const res = await setPaused(paused);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleIncomingFileSharing = async (hostId: string, enabled: boolean) => {
+    if (!inTauri) {
+      setSnapshot((prev) => {
+        const peers = new Set(prev.auto_accept_file_peers);
+        if (enabled) peers.add(hostId);
+        else peers.delete(hostId);
+        return { ...prev, auto_accept_file_peers: [...peers] };
+      });
+      return;
+    }
+    try {
+      const res = await setIncomingFileSharing(hostId, enabled);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleAcceptIncomingFile = async (peerHostId: string, transferId: number) => {
+    try {
+      const res = await acceptIncomingFile(peerHostId, transferId);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleRejectIncomingFile = async (peerHostId: string, transferId: number) => {
+    try {
+      const res = await rejectIncomingFile(peerHostId, transferId);
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
@@ -1095,7 +1139,8 @@ export const App: React.FC = () => {
               activeHostId={activeHostId}
               cursorLocked={snapshot.cursor_locked}
               peers={snapshot.peers}
-              displays={snapshot.displays}
+              displays={[...snapshot.displays, ...(snapshot.offline_displays ?? [])]}
+              layoutRestored={Boolean(snapshot.layout_restored)}
               hostMeta={hostMeta}
               onCommitOrigin={handleCommitOrigin}
               onResetLayout={handleResetLayout}
@@ -1117,12 +1162,15 @@ export const App: React.FC = () => {
               onRejectPeer={handleRejectPeer}
               onRevokePeer={handleRevokePeer}
               onPickAndSendFile={handlePickAndSendFile}
+              onAcceptIncomingFile={handleAcceptIncomingFile}
+              onRejectIncomingFile={handleRejectIncomingFile}
             />
           )}
 
           {section === "crossing" && (
             <CrossingSyncView
               onSetFileSharing={handleFileSharing}
+              onSetIncomingFileSharing={handleIncomingFileSharing}
               locale={locale}
               snapshot={snapshot}
               highlightId={highlightId}

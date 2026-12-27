@@ -28,6 +28,48 @@ pub struct RemotePeerSummary {
     pub udp_auth_failures: u64,
 }
 
+/// A peer currently visible on LAN mDNS or macOS AWDL discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredPeerRecord {
+    pub protocol_version: Option<u16>,
+    pub host_id: String,
+    pub host_name: String,
+    pub os: OsKind,
+    pub addresses: Vec<String>,
+    pub tcp_port: u16,
+    /// mDNS fullname or AWDL service name used to match later removal events.
+    #[serde(default)]
+    pub fullname: String,
+}
+
+/// Returns `true` when a discovery-removal `fullname` refers to this cached peer.
+pub fn discovery_removal_matches(peer_fullname: &str, peer_host_id: &str, removed: &str) -> bool {
+    if !peer_fullname.is_empty() && peer_fullname == removed {
+        return true;
+    }
+    let removed_instance = removed.split('.').next().unwrap_or(removed);
+    removed_instance == peer_host_id
+        || removed_instance == format!("rimless-{peer_host_id}")
+        || removed_instance.strip_prefix("rimless-") == Some(peer_host_id)
+}
+
+/// Presence of a nearby, connecting, pending, connected, or remembered offline peer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownPeerSummary {
+    #[serde(default)]
+    pub protocol_version: Option<u16>,
+    pub host_id: String,
+    pub host_name: String,
+    pub os: OsKind,
+    /// `incompatible`, `connected`, `pending`, `connecting`, `available`, or `offline`.
+    pub presence: String,
+    pub trusted: bool,
+    #[serde(default)]
+    pub last_addr: Option<String>,
+    #[serde(default)]
+    pub key_changed: bool,
+}
+
 /// Summary of a newly-authenticated peer awaiting explicit local user approval before it is
 /// allowed into the KVM mesh (prevents brute-forcing the 6-digit pairing code over LAN).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +115,8 @@ pub struct FileTransferSummary {
 /// Raycast/automation scripts, and the Phase 3 Tauri v2 tray & N-host 2D millimeter canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
+    #[serde(default)]
+    pub protocol_version: Option<u16>,
     pub version: String,
     pub host_id: String,
     pub host_name: String,
@@ -93,6 +137,15 @@ pub struct DaemonStatusSnapshot {
     /// Authenticated peers awaiting explicit local user approval before joining the mesh.
     #[serde(default)]
     pub pending_peers: Vec<PendingPeerSummary>,
+    /// Nearby, connecting, pending, connected, and remembered offline computers.
+    #[serde(default)]
+    pub known_peers: Vec<KnownPeerSummary>,
+    /// Remembered screens from paired computers that are currently offline.
+    #[serde(default)]
+    pub offline_displays: Vec<DisplayNode>,
+    /// `true` when the current canvas reused a previously saved arrangement.
+    #[serde(default)]
+    pub layout_restored: bool,
     /// Convenience alias for the active/primary peer (kept for single-peer display).
     pub remote_peer: Option<RemotePeerSummary>,
     pub active_target_host_id: Option<String>,
@@ -106,6 +159,10 @@ pub struct DaemonStatusSnapshot {
     pub auto_send_files: bool,
     #[serde(default)]
     pub auto_file_peers: Vec<String>,
+    #[serde(default)]
+    pub auto_accept_file_peers: Vec<String>,
+    #[serde(default)]
+    pub pending_incoming_files: Vec<FileTransferSummary>,
     pub gesture_mode: GestureMode,
     pub direction: PeerDirection,
     pub edge_push_px: f32,
@@ -167,6 +224,21 @@ pub enum IpcRequest {
     SetFileSharing {
         host_id: Option<String>,
         enabled: bool,
+    },
+    /// Allow or deny writing incoming files from a trusted peer without a prompt.
+    SetIncomingFileSharing {
+        host_id: String,
+        enabled: bool,
+    },
+    /// Accept a pending incoming file offer and begin writing it to disk.
+    AcceptIncomingFile {
+        peer_host_id: String,
+        transfer_id: u64,
+    },
+    /// Decline a pending incoming file offer.
+    RejectIncomingFile {
+        peer_host_id: String,
+        transfer_id: u64,
     },
     /// Instantly switch active input focus (`target_host_id: None` cycles Local -> Peer1 -> ...).
     SwitchHost {
@@ -240,7 +312,8 @@ pub enum IpcRequest {
     ConnectPeer {
         addr: String,
     },
-    /// Approve a pending pairing request (`host_id: None` approves all currently pending peers).
+    /// Approve one pending pairing request. A missing `host_id` is rejected so a single
+    /// click cannot admit every waiting device.
     ApprovePeer {
         #[serde(default)]
         host_id: Option<String>,
@@ -456,16 +529,79 @@ impl IpcServer {
 }
 
 #[cfg(windows)]
+fn create_user_only_pipe(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn win_err(err: windows::core::Error) -> std::io::Error {
+        std::io::Error::other(err.to_string())
+    }
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(win_err)?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(win_err)?;
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str = PWSTR::null();
+        ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str).map_err(win_err)?;
+        let sid = sid_str
+            .to_string()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let _ = LocalFree(Some(HLOCAL(sid_str.0 as _)));
+        let _ = CloseHandle(token);
+
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None)
+            .map_err(win_err)?;
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let mut opts = ServerOptions::new();
+        if first_instance {
+            opts.first_pipe_instance(true);
+        }
+        let created =
+            opts.create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut c_void);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        created
+    }
+}
+
+#[cfg(windows)]
 impl IpcServer {
     /// Binds a Windows Named Pipe server at `socket_path` (e.g. `\\.\pipe\rimless-ipc`).
     pub fn bind(socket_path: PathBuf, cmd_tx: mpsc::Sender<IpcCommand>) -> std::io::Result<Self> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::windows::named_pipe::ServerOptions;
 
         let pipe_name = socket_path.to_string_lossy().into_owned();
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)?;
+        let mut server = create_user_only_pipe(&pipe_name, true)?;
 
         let task = tokio::spawn(async move {
             loop {
@@ -473,7 +609,7 @@ impl IpcServer {
                     break;
                 }
                 let connected = server;
-                server = match ServerOptions::new().create(&pipe_name) {
+                server = match create_user_only_pipe(&pipe_name, false) {
                     Ok(next) => next,
                     Err(_) => break,
                 };
@@ -645,5 +781,35 @@ mod tests {
         );
 
         handler.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod discovery_match_tests {
+    use super::discovery_removal_matches;
+
+    #[test]
+    fn mdns_removal_matches_fullname_not_unrelated_substring() {
+        assert!(discovery_removal_matches(
+            "rimless-czcc-276c8667._rimless._tcp.local.",
+            "czcc-276c8667",
+            "rimless-czcc-276c8667._rimless._tcp.local."
+        ));
+        assert!(discovery_removal_matches(
+            "",
+            "czcc-276c8667",
+            "rimless-czcc-276c8667._rimless._tcp.local."
+        ));
+        // A shorter host_id must not match a longer instance name via substring.
+        assert!(!discovery_removal_matches(
+            "rimless-desk-aaa._rimless._tcp.local.",
+            "desk-aaa",
+            "rimless-desk-aaaa._rimless._tcp.local."
+        ));
+        assert!(!discovery_removal_matches(
+            "rimless-host-win-01._rimless._tcp.local.",
+            "host-win-01",
+            "rimless-host-win-010._rimless._tcp.local."
+        ));
     }
 }

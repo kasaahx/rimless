@@ -99,6 +99,10 @@ struct CGRectFfi {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGDisplayScreenSize(display: CGDirectDisplayID) -> CGSizeFfi;
+    fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
+    fn CGDisplayModelNumber(display: CGDirectDisplayID) -> u32;
+    fn CGDisplaySerialNumber(display: CGDirectDisplayID) -> u32;
+    fn CGDisplayUnitNumber(display: CGDirectDisplayID) -> u32;
     fn CGGetOnlineDisplayList(
         max_displays: u32,
         online_displays: *mut CGDirectDisplayID,
@@ -412,7 +416,7 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
 
         let primary = tile.primary;
         out.push(DisplayDescriptor {
-            display_id: format!("cg-{id}"),
+            display_id: macos_stable_display_id(id),
             name: if primary {
                 format!("Display {} (Main)", idx + 1)
             } else {
@@ -429,6 +433,19 @@ pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
     }
 
     Ok(out)
+}
+
+/// Hardware identity that survives `CGDirectDisplayID` changes across reboot or cable swaps.
+pub fn macos_stable_display_id(id: CGDirectDisplayID) -> String {
+    let vendor = unsafe { CGDisplayVendorNumber(id) };
+    let model = unsafe { CGDisplayModelNumber(id) };
+    let serial = unsafe { CGDisplaySerialNumber(id) };
+    let unit = unsafe { CGDisplayUnitNumber(id) };
+    if vendor != 0 || model != 0 || serial != 0 {
+        format!("mac-{vendor:04x}-{model:04x}-{serial:08x}-{unit}")
+    } else {
+        format!("cg-{id}")
+    }
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

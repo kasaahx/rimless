@@ -13,8 +13,8 @@ use rimless_driver::{
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 use rimless_net::{
     accept_peer, connect_peer, spawn_coalesced_sender, ClipboardSync, CoalesceConfig,
-    DiscoveryEvent, InputCoalescer, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement,
-    PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
+    DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement, PeerInfo,
+    PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
     UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
 };
 #[cfg(target_os = "macos")]
@@ -29,12 +29,12 @@ use tokio::task::JoinHandle;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
 use crate::ipc::{
-    DaemonStatusSnapshot, FileTransferSummary, IpcCommand, IpcRequest, IpcResponse,
-    PendingPeerSummary, RemotePeerSummary,
+    discovery_removal_matches, DaemonStatusSnapshot, DiscoveredPeerRecord, FileTransferSummary,
+    IpcCommand, IpcRequest, IpcResponse, KnownPeerSummary, PendingPeerSummary, RemotePeerSummary,
 };
 use crate::kvm::{KvmAction, KvmEngine};
 use crate::logbuf;
-use crate::transfer::{downloads_dir, FileTransferManager};
+use crate::transfer::{downloads_dir, FileTransferManager, TransferReply, MAX_FILE_TRANSFER_BYTES};
 
 /// Evict a half-open peer link (e.g. after display sleep / wake or AWDL radio reset) when zero
 /// TCP frames or UDP datagrams arrive for 8 seconds despite 1-second heartbeats.
@@ -54,6 +54,50 @@ const TCP_FALLBACK_COALESCE_US: u64 = 4_000;
 /// `timeout_ms` (e.g. half-open TCP socket left behind by OS sleep/wake).
 pub fn should_evict_stale_peer(last_rx_ms: u64, now_ms: u64, timeout_ms: u64) -> bool {
     last_rx_ms > 0 && timeout_ms > 0 && now_ms.saturating_sub(last_rx_ms) > timeout_ms
+}
+
+fn input_event_is_reliable(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Key { .. } | InputEvent::MouseButton { .. }
+    )
+}
+
+/// Enter, discrete input and release frames share one FIFO. If a critical
+/// frame cannot queue, close this session so both sides release held keys.
+struct PeerOutput {
+    control: mpsc::Sender<ControlFrame>,
+    motion: Option<mpsc::Sender<InputEvent>>,
+    seq: AtomicU64,
+    stalled: Arc<Notify>,
+}
+
+impl PeerOutput {
+    fn send_control(&self, frame: ControlFrame) -> bool {
+        if self.control.try_send(frame).is_err() {
+            self.stalled.notify_one();
+            return false;
+        }
+        true
+    }
+
+    fn send_input(&self, event: InputEvent) {
+        let reliable = input_event_is_reliable(&event);
+        if !reliable {
+            if let Some(tx) = &self.motion {
+                let _ = tx.try_send(event);
+                return;
+            }
+            // Reserve room for releases and control traffic in TCP fallback mode.
+            if self.control.capacity() <= 32 {
+                return;
+            }
+        }
+        self.send_control(ControlFrame::InputBatch(InputDatagram {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            events: vec![event],
+        }));
+    }
 }
 
 /// Merges consecutive `MouseMoveRel` events across backlogged `InputBatch` datagrams
@@ -219,7 +263,7 @@ enum PeerInbound {
         conn_gen: u64,
         frame: ControlFrame,
     },
-    UdpDatagram {
+    InputBatch {
         host_id: String,
         conn_gen: u64,
         dgram: InputDatagram,
@@ -241,7 +285,8 @@ struct ActivePeer {
     direction: PeerDirection,
     watchdog_ms: u64,
     tcp_tx: mpsc::Sender<ControlFrame>,
-    udp_out_tx: mpsc::Sender<InputEvent>,
+    output: PeerOutput,
+    file_tx: mpsc::Sender<ControlFrame>,
     udp_sender_metrics: UdpInputSender,
     rx_dgrams: Arc<AtomicU64>,
     rx_replay_drops: Arc<AtomicU64>,
@@ -251,7 +296,7 @@ struct ActivePeer {
     last_gesture_seq: u64,
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 impl ActivePeer {
@@ -293,9 +338,10 @@ pub async fn spawn_symmetric_mesh_workers(
     direct_addrs: Vec<String>,
     connected_ids: Arc<Mutex<HashSet<String>>>,
     session_tx: mpsc::Sender<IncomingSession>,
+    discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
+    in_flight_dials: Arc<Mutex<HashSet<String>>>,
 ) -> rimless_net::Result<Vec<JoinHandle<()>>> {
     let mut workers = Vec::new();
-    let in_flight_dials: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     // 1. LAN IP TCP listener + mDNS advertiser (`_rimless._tcp.local.`) — works across macOS & Windows!
     if enable_lan {
@@ -386,7 +432,7 @@ pub async fn spawn_symmetric_mesh_workers(
 
         // Continuous LAN mDNS browser + post-sleep reconnect cache
         if let Ok(browser) = MdnsBrowser::start(Some(local_info.host_id.clone())) {
-            type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind);
+            type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind, String);
             let known_lan: Arc<Mutex<HashMap<String, KnownLanPeerEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             let tx = session_tx.clone();
@@ -396,8 +442,24 @@ pub async fn spawn_symmetric_mesh_workers(
             let conn_ids = Arc::clone(&connected_ids);
             let dials = Arc::clone(&in_flight_dials);
             let known_lan_b = Arc::clone(&known_lan);
+            let discovered_b = Arc::clone(&discovered_peers);
             workers.push(tokio::spawn(async move {
                 while let Some(ev) = browser.next_event().await {
+                    match ev {
+                        DiscoveryEvent::Removed { fullname } => {
+                            discovered_b.lock().await.retain(|_, peer| {
+                                !discovery_removal_matches(&peer.fullname, &peer.host_id, &fullname)
+                            });
+                            known_lan_b
+                                .lock()
+                                .await
+                                .retain(|host_id, (_, _, _, peer_fullname)| {
+                                    !discovery_removal_matches(peer_fullname, host_id, &fullname)
+                                });
+                            continue;
+                        }
+                        DiscoveryEvent::Found(_) => {}
+                    }
                     let DiscoveryEvent::Found(peer) = ev else {
                         continue;
                     };
@@ -406,8 +468,29 @@ pub async fn spawn_symmetric_mesh_workers(
                     }
                     known_lan_b.lock().await.insert(
                         peer.host_id.clone(),
-                        (peer.addresses.clone(), peer.tcp_port, peer.os),
+                        (
+                            peer.addresses.clone(),
+                            peer.tcp_port,
+                            peer.os,
+                            peer.fullname.clone(),
+                        ),
                     );
+                    discovered_b.lock().await.insert(
+                        peer.host_id.clone(),
+                        DiscoveredPeerRecord {
+                            protocol_version: Some(peer.protocol_version),
+                            host_id: peer.host_id.clone(),
+                            host_name: peer.host_name.clone(),
+                            os: peer.os,
+                            addresses: peer.addresses.iter().map(ToString::to_string).collect(),
+                            tcp_port: peer.tcp_port,
+                            fullname: peer.fullname.clone(),
+                        },
+                    );
+                    if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
+                        known_lan_b.lock().await.remove(&peer.host_id);
+                        continue;
+                    }
                     // On macOS, give AWDL a 3s head-start for macOS peers, then fall back to LAN IP
                     // automatically (e.g. wired Ethernet Mac Studio without Wi-Fi/AWDL).
                     #[cfg(target_os = "macos")]
@@ -491,7 +574,7 @@ pub async fn spawn_symmetric_mesh_workers(
                             .lock()
                             .await
                             .iter()
-                            .map(|(k, (a, p, os))| (k.clone(), a.clone(), *p, *os))
+                            .map(|(k, (a, p, os, _))| (k.clone(), a.clone(), *p, *os))
                             .collect();
                     for (pid, addrs, tcp_port, os) in snapshot {
                         if conn_ids.lock().await.contains(&pid) {
@@ -619,6 +702,7 @@ pub async fn spawn_symmetric_mesh_workers(
             let conn_ids = Arc::clone(&connected_ids);
             let dials = Arc::clone(&in_flight_dials);
             let known_awdl_b = Arc::clone(&known_awdl);
+            let discovered_awdl = Arc::clone(&discovered_peers);
             workers.push(tokio::spawn(async move {
                 while let Some(ev) = browser.next_event().await {
                     let peer = match ev {
@@ -626,6 +710,7 @@ pub async fn spawn_symmetric_mesh_workers(
                         AwdlDiscoveryEvent::Removed { service_name } => {
                             let rid = extract_awdl_host_id(None, &service_name);
                             known_awdl_b.lock().await.remove(&rid);
+                            discovered_awdl.lock().await.remove(&rid);
                             continue;
                         }
                     };
@@ -638,6 +723,25 @@ pub async fn spawn_symmetric_mesh_workers(
                         .lock()
                         .await
                         .insert(remote_id.clone(), peer.service_name.clone());
+                    discovered_awdl.lock().await.insert(
+                        remote_id.clone(),
+                        DiscoveredPeerRecord {
+                            protocol_version: peer.protocol_version,
+                            host_id: remote_id.clone(),
+                            host_name: peer
+                                .host_name
+                                .clone()
+                                .unwrap_or_else(|| remote_id.clone()),
+                            os: peer.os.unwrap_or(rimless_proto::OsKind::MacOS),
+                            addresses: Vec::new(),
+                            tcp_port: 0,
+                            fullname: peer.service_name.clone(),
+                        },
+                    );
+                    if peer.protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
+                        known_awdl_b.lock().await.remove(&remote_id);
+                        continue;
+                    }
                     if conn_ids.lock().await.contains(&remote_id) {
                         continue;
                     }
@@ -834,6 +938,160 @@ fn enabled_for_files(cfg: &DaemonConfig) -> bool {
     cfg.safety.auto_send_files && cfg.trusted_peers.values().any(|p| p.allow_auto_files)
 }
 
+fn build_known_peers(
+    cfg: &DaemonConfig,
+    peers: &HashMap<String, ActivePeer>,
+    pending: &HashMap<String, PendingPeer>,
+    discovered: &HashMap<String, DiscoveredPeerRecord>,
+    connecting: &HashSet<String>,
+) -> Vec<KnownPeerSummary> {
+    let mut ids: HashSet<String> = HashSet::new();
+    ids.extend(peers.keys().cloned());
+    ids.extend(pending.keys().cloned());
+    ids.extend(discovered.keys().cloned());
+    ids.extend(connecting.iter().cloned());
+    ids.extend(cfg.trusted_peers.keys().cloned());
+
+    let mut out = Vec::new();
+    for host_id in ids {
+        let trusted = cfg.trusted_peers.get(&host_id);
+        let discovered_peer = discovered.get(&host_id);
+        let pending_peer = pending.get(&host_id);
+        let connected = peers.get(&host_id);
+        let (host_name, os) = if let Some(peer) = connected {
+            (peer.remote_info.host_name.clone(), peer.remote_info.os)
+        } else if let Some(peer) = pending_peer {
+            (
+                peer.session.remote_info.host_name.clone(),
+                peer.session.remote_info.os,
+            )
+        } else if let Some(peer) = discovered_peer {
+            (peer.host_name.clone(), peer.os)
+        } else if let Some(peer) = trusted {
+            (
+                peer.host_name.clone(),
+                peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS),
+            )
+        } else {
+            (host_id.clone(), rimless_proto::OsKind::MacOS)
+        };
+        let protocol_version = if connected.is_some() || pending_peer.is_some() {
+            Some(rimless_proto::PROTOCOL_VERSION)
+        } else {
+            discovered_peer.and_then(|peer| peer.protocol_version)
+        };
+        let presence = if protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
+            "incompatible"
+        } else if pending_peer.is_some() {
+            "pending"
+        } else if connected.is_some() {
+            "connected"
+        } else if connecting.contains(&host_id) {
+            "connecting"
+        } else if discovered_peer.is_some() {
+            "available"
+        } else {
+            "offline"
+        };
+        let last_addr = discovered_peer
+            .and_then(|peer| {
+                peer.addresses
+                    .first()
+                    .and_then(|addr| addr.parse().ok())
+                    .map(|ip| SocketAddr::new(ip, peer.tcp_port).to_string())
+            })
+            .or_else(|| trusted.and_then(|peer| peer.last_addrs.first().cloned()));
+        out.push(KnownPeerSummary {
+            protocol_version,
+            host_id,
+            host_name,
+            os,
+            presence: presence.to_owned(),
+            trusted: trusted.is_some(),
+            last_addr,
+            key_changed: pending_peer.is_some_and(|peer| peer.key_changed),
+        });
+    }
+    out.sort_by(|a, b| {
+        presence_rank(&a.presence)
+            .cmp(&presence_rank(&b.presence))
+            .then(a.host_name.cmp(&b.host_name))
+    });
+    out
+}
+
+fn dispatch_transfer_frames(
+    peers: &HashMap<String, ActivePeer>,
+    frames: Vec<(String, ControlFrame)>,
+) {
+    for (host_id, frame) in frames {
+        if let Some(peer) = peers.get(&host_id) {
+            let _ = peer.tcp_tx.try_send(frame);
+        }
+    }
+}
+
+fn cancel_peer_transfers(
+    peers: &HashMap<String, ActivePeer>,
+    file_transfers: &mut FileTransferManager,
+    peer: Option<&str>,
+    reason: &str,
+) {
+    dispatch_transfer_frames(peers, file_transfers.cancel(peer, reason));
+}
+
+fn presence_rank(presence: &str) -> u8 {
+    match presence {
+        "pending" => 0,
+        "connected" => 1,
+        "connecting" => 2,
+        "available" => 3,
+        _ => 4,
+    }
+}
+
+fn persist_graph_origins(cfg: &mut DaemonConfig, engine: &KvmEngine) {
+    for origin in engine.exported_display_origins() {
+        let point = rimless_topology::CanvasPointMm {
+            x: origin.origin_x_mm,
+            y: origin.origin_y_mm,
+        };
+        if origin.host_id == cfg.host_id {
+            cfg.local_display_origins_mm
+                .insert(origin.display_id, point);
+        } else if let Some(peer) = cfg.trusted_peers.get_mut(&origin.host_id) {
+            peer.display_origins_mm.insert(origin.display_id, point);
+        }
+    }
+}
+
+fn build_offline_displays(
+    cfg: &DaemonConfig,
+    peers: &HashMap<String, ActivePeer>,
+) -> Vec<rimless_topology::DisplayNode> {
+    let mut out = Vec::new();
+    for (host_id, peer) in &cfg.trusted_peers {
+        if peers.contains_key(host_id) {
+            continue;
+        }
+        for desc in &peer.last_displays {
+            let origin = peer
+                .display_origins_mm
+                .get(&desc.display_id)
+                .copied()
+                .unwrap_or(rimless_topology::CanvasPointMm { x: 0.0, y: 0.0 });
+            let mut node = rimless_topology::DisplayNode::from_descriptor(
+                host_id.clone(),
+                desc.clone(),
+                origin,
+            );
+            node.online = false;
+            out.push(node);
+        }
+    }
+    out
+}
+
 /// Runs the unified multi-peer KVM daemon hub supporting 0, 1, 2, 3, ..., N connected peers
 /// simultaneously with shared local capture/injection, clipboard broadcast, and local IPC.
 #[allow(clippy::too_many_arguments)]
@@ -845,6 +1103,8 @@ pub async fn run_peer_hub(
     mut new_session_rx: mpsc::Receiver<IncomingSession>,
     ipc_rx: &mut mpsc::Receiver<IpcCommand>,
     dial_ctx: Option<ManualDialContext>,
+    discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
+    in_flight_dials: Arc<Mutex<HashSet<String>>>,
 ) -> HubOutcome {
     install_cursor_panic_hook();
 
@@ -942,7 +1202,17 @@ pub async fn run_peer_hub(
     engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
     engine.set_hotkeys(cfg.hotkeys.clone());
     engine.set_paused(cfg.safety.paused, monotonic_now_ms());
+    if cfg.migrate_local_display_ids(&local_info.displays) {
+        let _ = cfg.save(&opts.config_path);
+    } else {
+        cfg.last_local_displays = local_info.displays.clone();
+    }
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
+    let layout_restored = !cfg.local_display_origins_mm.is_empty()
+        || cfg
+            .trusted_peers
+            .values()
+            .any(|peer| !peer.display_origins_mm.is_empty());
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
     let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
@@ -954,7 +1224,6 @@ pub async fn run_peer_hub(
     let hb_notify = Arc::new(Notify::new());
     let mut was_screen_locked = rimless_driver::is_screen_locked();
 
-    let mut cancel_transfers = Arc::new(AtomicBool::new(false));
     let clip_generation = Arc::new(AtomicU64::new(0));
     let files_enabled = Arc::new(AtomicBool::new(
         opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg),
@@ -1349,16 +1618,7 @@ pub async fn run_peer_hub(
             );
             clip_generation.fetch_add(1, Ordering::AcqRel);
             if paused {
-                cancel_transfers.store(true, Ordering::Release);
-                cancel_transfers = Arc::new(AtomicBool::new(false));
-                for (id, transfer_id) in file_transfers.abort_incoming() {
-                    if let Some(p) = peers.get(&id) {
-                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAbort {
-                            transfer_id,
-                            reason: "paused".into(),
-                        });
-                    }
-                }
+                cancel_peer_transfers(&peers, &mut file_transfers, None, "paused");
             }
             if let Err(err) = cfg.save(&opts.config_path) {
                 tracing::warn!(%err, "could not save pause state");
@@ -1443,6 +1703,7 @@ pub async fn run_peer_hub(
                     &mut cfg,
                     &mut engine,
                     &mut peers,
+                    &mut file_transfers,
                     &connected_ids,
                     &mut next_conn_gen,
                     &swallowing,
@@ -1466,6 +1727,22 @@ pub async fn run_peer_hub(
                         let mut pending_list: Vec<PendingPeerSummary> =
                             pending_map.values().map(PendingPeer::summary).collect();
                         pending_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+                        let discovered = discovered_peers
+                            .try_lock()
+                            .map(|guard| guard.clone())
+                            .unwrap_or_default();
+                        let connecting = in_flight_dials
+                            .try_lock()
+                            .map(|guard| guard.clone())
+                            .unwrap_or_default();
+                        let known_peers = build_known_peers(
+                            cfg_ref,
+                            peers_map,
+                            pending_map,
+                            &discovered,
+                            &connecting,
+                        );
+                        let offline_displays = build_offline_displays(cfg_ref, peers_map);
                         let primary_peer = eng
                             .active_target_host_id()
                             .and_then(|id| peer_list.iter().find(|p| p.host_id == id).cloned())
@@ -1476,6 +1753,7 @@ pub async fn run_peer_hub(
                         let total_auth: u64 = peer_list.iter().map(|p| p.udp_auth_failures).sum();
 
                         DaemonStatusSnapshot {
+                            protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             host_id: local_info.host_id.clone(),
                             host_name: local_info.host_name.clone(),
@@ -1493,12 +1771,17 @@ pub async fn run_peer_hub(
                             remote_peer: primary_peer,
                             peers: peer_list,
                             pending_peers: pending_list,
+                            known_peers,
+                            offline_displays,
+                            layout_restored,
                             active_target_host_id: eng.active_target_host_id().map(str::to_owned),
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
                             paused: eng.paused(),
                             auto_send_files: cfg_ref.safety.auto_send_files,
                             auto_file_peers: cfg_ref.automatic_file_destinations(),
+                            auto_accept_file_peers: cfg_ref.automatic_incoming_file_peers(),
+                            pending_incoming_files: transfers.pending_summaries(),
                             gesture_mode: eng.gesture_mode(),
                             direction: cfg_ref.direction,
                             edge_push_px: eng.edge_push_px(),
@@ -1542,6 +1825,71 @@ pub async fn run_peer_hub(
                                 &mut injector, &mut cap_async_rx).await;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("paused={paused}"))));
+                        }
+                        IpcRequest::SetIncomingFileSharing { host_id, enabled } => {
+                            let mut next = cfg.clone();
+                            let Some(trusted) = next.trusted_peers.get_mut(&host_id) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {message: "Unknown device".into()});
+                                continue;
+                            };
+                            trusted.allow_incoming_files = enabled;
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {message: err.to_string()});
+                                continue;
+                            }
+                            cfg = next;
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), None));
+                        }
+                        IpcRequest::AcceptIncomingFile { peer_host_id, transfer_id } => {
+                            let Some((file_name, total_bytes, sha256)) =
+                                file_transfers.take_pending_offer(&peer_host_id, transfer_id)
+                            else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "no pending incoming file with that id".into(),
+                                });
+                                continue;
+                            };
+                            if let Err(err) = file_transfers.on_start(
+                                &peer_host_id,
+                                transfer_id,
+                                &file_name,
+                                total_bytes,
+                                sha256,
+                            ) {
+                                if let Some(p) = peers.get(&peer_host_id) {
+                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                        transfer_id,
+                                        reason: err.clone(),
+                                    });
+                                }
+                                let _ = cmd.reply.send(IpcResponse::Error { message: err });
+                                continue;
+                            }
+                            if let Some(p) = peers.get(&peer_host_id) {
+                                let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAccept { transfer_id });
+                            }
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("receiving '{file_name}'")),
+                            ));
+                        }
+                        IpcRequest::RejectIncomingFile { peer_host_id, transfer_id } => {
+                            if !file_transfers.reject_pending(&peer_host_id, transfer_id, "declined") {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "no pending incoming file with that id".into(),
+                                });
+                                continue;
+                            }
+                            if let Some(p) = peers.get(&peer_host_id) {
+                                let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                    transfer_id,
+                                    reason: "declined".into(),
+                                });
+                            }
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("declined incoming file".into())));
                         }
                         IpcRequest::SetFileSharing { host_id, enabled } => {
                             let mut next = cfg.clone();
@@ -1780,7 +2128,7 @@ pub async fn run_peer_hub(
                                     }
                                 }
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
-                                let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("pair_code updated to {trimmed}"))));
+                                let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("pairing code updated".into())));
                             }
                         }
                         IpcRequest::ConnectPeer { addr } => {
@@ -1833,10 +2181,13 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("dialing {normalized}"))));
                         }
                         IpcRequest::ApprovePeer { host_id } => {
-                            let targets: Vec<String> = match host_id {
-                                Some(id) => vec![id],
-                                None => pending_peers.keys().cloned().collect(),
+                            let Some(id) = host_id else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "approve requires a specific host_id".into(),
+                                });
+                                continue;
                             };
+                            let targets: Vec<String> = vec![id];
                             if targets.is_empty() {
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("no pending pairing requests".into())));
@@ -1853,6 +2204,7 @@ pub async fn run_peer_hub(
                                             &mut cfg,
                                             &mut engine,
                                             &mut peers,
+                                            &mut file_transfers,
                                             &connected_ids,
                                             &mut next_conn_gen,
                                             &swallowing,
@@ -1902,6 +2254,12 @@ pub async fn run_peer_hub(
                             if removed_trust {
                                 let _ = cfg.save(&opts.config_path);
                             }
+                            cancel_peer_transfers(
+                                &peers,
+                                &mut file_transfers,
+                                Some(&host_id),
+                                "revoked",
+                            );
                             let mut disconnected = false;
                             if let Some(mut old) = peers.remove(&host_id) {
                                 old.abort_tasks();
@@ -1939,20 +2297,23 @@ pub async fn run_peer_hub(
                             path,
                         } => {
                             let target_peer = match target_host_id.as_deref() {
-                                Some(id) => peers.get(id).map(|p| (id.to_owned(), p.tcp_tx.clone())),
+                                Some(id) => peers.get(id).map(|p| {
+                                    (id.to_owned(), p.conn_gen, p.file_tx.clone())
+                                }),
                                 None => engine
                                     .active_target_host_id()
                                     .and_then(|id| {
-                                        peers.get(id).map(|p| (id.to_owned(), p.tcp_tx.clone()))
+                                        peers.get(id).map(|p| {
+                                            (id.to_owned(), p.conn_gen, p.file_tx.clone())
+                                        })
                                     })
                                     .or_else(|| {
-                                        peers
-                                            .iter()
-                                            .next()
-                                            .map(|(id, p)| (id.clone(), p.tcp_tx.clone()))
+                                        peers.iter().next().map(|(id, p)| {
+                                            (id.clone(), p.conn_gen, p.file_tx.clone())
+                                        })
                                     }),
                             };
-                            let Some((peer_id, tcp_tx)) = target_peer else {
+                            let Some((peer_id, conn_gen, file_tx)) = target_peer else {
                                 let _ = cmd.reply.send(IpcResponse::Error {
                                     message: "no connected peer available for file transfer".into(),
                                 });
@@ -1967,31 +2328,19 @@ pub async fn run_peer_hub(
                                         .and_then(|s| s.to_str())
                                         .unwrap_or("file")
                                         .to_owned();
-                                    let transfer_id = file_transfers.allocate_transfer_id();
-                                    file_transfers.record_summary(FileTransferSummary {
-                                        transfer_id,
-                                        peer_host_id: peer_id.clone(),
-                                        file_name: file_name.clone(),
-                                        direction: "send".into(),
-                                        transferred_bytes: 0,
-                                        total_bytes,
-                                        status: "sending".into(),
-                                        saved_path: Some(path.clone()),
-                                    });
                                     logbuf::push_log(
                                         "INFO",
                                         "rimless::transfer",
-                                        format!("Sending '{file_name}' ({total_bytes} B) to {peer_id}"),
+                                        format!("Offering '{file_name}' ({total_bytes} B) to {peer_id}"),
                                     );
-                                    drop(FileTransferManager::spawn_send_file(
-                                        transfer_id,
-                                        peer_id.clone(),
+                                    file_transfers.start_send(
+                                        &peer_id,
+                                        conn_gen,
                                         file_path,
-                                        tcp_tx,
+                                        MAX_FILE_TRANSFER_BYTES,
+                                        file_tx,
                                         transfer_status_tx.clone(),
-                                        Arc::clone(&cancel_transfers),
-                                        None,
-                                    ));
+                                    );
                                     let snap =
                                         make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                                     let _ = cmd.reply.send(IpcResponse::ok(
@@ -2021,23 +2370,8 @@ pub async fn run_peer_hub(
                             });
                         }
                         IpcRequest::ExportDiagnostics => {
-                            let mut snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
-                            // Redact pairing code in exported diagnostics bundles.
-                            snap.pair_code = "<redacted>".into();
-                            let recent_logs = logbuf::query_logs(0, 150);
-                            let bundle = serde_json::json!({
-                                "generated_at_unix_ms": now_micros() / 1000,
-                                "snapshot": snap,
-                                "logs": recent_logs,
-                            });
-                            let text = serde_json::to_string_pretty(&bundle)
-                                .unwrap_or_else(|_| "{}".into());
-                            let _ = cmd.reply.send(IpcResponse::Ok {
-                                snapshot: None,
-                                message: Some("diagnostics bundle exported".into()),
-                                logs: None,
-                                diagnostics: Some(text),
-                            });
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(crate::diagnostics::export(&snap));
                         }
                         IpcRequest::Shutdown => {
                             let _ = cmd.reply.send(IpcResponse::ok(None, Some("shutting down daemon".into())));
@@ -2118,6 +2452,12 @@ pub async fn run_peer_hub(
                         .collect();
                     let mut evicted_last = false;
                     for stale_id in stale_ids {
+                        cancel_peer_transfers(
+                            &peers,
+                            &mut file_transfers,
+                            Some(&stale_id),
+                            "disconnected",
+                        );
                         if let Some(mut old) = peers.remove(&stale_id) {
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&stale_id);
@@ -2159,36 +2499,17 @@ pub async fn run_peer_hub(
                 if let Some((epoch, files)) = maybe_clip_files {
                     if epoch == clip_generation.load(Ordering::Acquire) && files_enabled.load(Ordering::Acquire) {
                         for file_path in files {
-                            let file_name = file_path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("file")
-                                .to_owned();
-                            let total_bytes = std::fs::metadata(&file_path)
-                                .map(|m| m.len())
-                                .unwrap_or(0);
+                            let max_bytes = clip_max_bytes_limit.load(Ordering::Acquire) as u64;
                             for (peer_id, peer) in &peers {
                                 if !cfg.trusted_peers.get(peer_id).is_some_and(|p| p.allow_auto_files) { continue; }
-                                let transfer_id = file_transfers.allocate_transfer_id();
-                                file_transfers.record_summary(FileTransferSummary {
-                                    transfer_id,
-                                    peer_host_id: peer_id.clone(),
-                                    file_name: file_name.clone(),
-                                    direction: "send".into(),
-                                    transferred_bytes: 0,
-                                    total_bytes,
-                                    status: "sending".into(),
-                                    saved_path: Some(file_path.display().to_string()),
-                                });
-                                drop(FileTransferManager::spawn_send_file(
-                                    transfer_id,
-                                    peer_id.clone(),
+                                file_transfers.start_send(
+                                    peer_id,
+                                    peer.conn_gen,
                                     file_path.clone(),
-                                    peer.tcp_tx.clone(),
+                                    max_bytes,
+                                    peer.file_tx.clone(),
                                     transfer_status_tx.clone(),
-                                    Arc::clone(&cancel_transfers),
-                                    Some(clip_max_bytes_limit.load(Ordering::Acquire) as u64),
-                                ));
+                                );
                             }
                         }
                     }
@@ -2196,7 +2517,7 @@ pub async fn run_peer_hub(
             }
             maybe_xfer_summary = transfer_status_rx.recv() => {
                 if let Some(summary) = maybe_xfer_summary {
-                    file_transfers.record_summary(summary);
+                    file_transfers.send_update(summary);
                 }
             }
             maybe_fg = fg_broadcast_rx.recv(), if opts.enable_kvm => {
@@ -2221,6 +2542,8 @@ pub async fn run_peer_hub(
                         new_displays.len()
                     );
                     local_info.displays = new_displays.clone();
+                    let _ = cfg.migrate_local_display_ids(&local_info.displays);
+                    let _ = cfg.save(&opts.config_path);
                     if let Some(ref mut inj) = injector {
                         inj.set_display_bounds(
                             local_info.displays.iter().map(|d| d.logical_rect).collect(),
@@ -2257,6 +2580,14 @@ pub async fn run_peer_hub(
                 }
             }
             Some(captured) = cap_async_rx.recv(), if opts.enable_kvm => {
+                // Drop stale pointer motion captured before the most recent Enter/Leave
+                // transition (e.g. still sitting in the sync->async bridge) while preserving
+                // discrete key/button release events.
+                if matches!(captured.event, InputEvent::MouseMoveRel { .. })
+                    && captured.capture_epoch < safety.capture_epoch()
+                {
+                    continue;
+                }
                 let now = monotonic_now_ms();
                 if safety.take_emergency_triggered() && engine.is_sending() {
                     println!("Emergency escape triggered; restored local cursor.");
@@ -2299,7 +2630,7 @@ pub async fn run_peer_hub(
                         peer.last_rx_ms = now;
                         match frame {
                         ControlFrame::FileTransferStart { transfer_id, .. } if engine.paused() => {
-                            let _ = peer.tcp_tx.try_send(ControlFrame::FileTransferAbort { transfer_id, reason: "paused".into() });
+                            let _ = peer.tcp_tx.try_send(ControlFrame::FileTransferReject { transfer_id, reason: "paused".into() });
                         }
                         ControlFrame::FileTransferChunk { .. } | ControlFrame::FileTransferComplete { .. }
                         | ControlFrame::ScreenLock { .. } | ControlFrame::LockKeyState { .. }
@@ -2417,16 +2748,40 @@ pub async fn run_peer_hub(
                             total_bytes,
                             sha256,
                         } => {
-                            if let Err(err) = file_transfers.on_start(
+                            if cfg.accepts_incoming_files_without_prompt(&host_id) {
+                                if let Err(err) = file_transfers.on_start(
+                                    &host_id,
+                                    transfer_id,
+                                    &file_name,
+                                    total_bytes,
+                                    sha256,
+                                ) {
+                                    tracing::warn!(peer = %host_id, transfer_id, %err, "rejected incoming file transfer");
+                                    if let Some(p) = peers.get(&host_id) {
+                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                            transfer_id,
+                                            reason: err,
+                                        });
+                                    }
+                                } else {
+                                    if let Some(p) = peers.get(&host_id) {
+                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAccept { transfer_id });
+                                    }
+                                    logbuf::push_log(
+                                        "INFO",
+                                        "rimless::transfer",
+                                        format!("Receiving '{file_name}' ({total_bytes} B) from {host_id}"),
+                                    );
+                                }
+                            } else if let Err(err) = file_transfers.offer_incoming(
                                 &host_id,
                                 transfer_id,
                                 &file_name,
                                 total_bytes,
                                 sha256,
                             ) {
-                                tracing::warn!(peer = %host_id, transfer_id, %err, "rejected incoming file transfer");
                                 if let Some(p) = peers.get(&host_id) {
-                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAbort {
+                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
                                         transfer_id,
                                         reason: err,
                                     });
@@ -2435,9 +2790,25 @@ pub async fn run_peer_hub(
                                 logbuf::push_log(
                                     "INFO",
                                     "rimless::transfer",
-                                    format!("Receiving '{file_name}' ({total_bytes} B) from {host_id}"),
+                                    format!(
+                                        "Incoming file '{file_name}' ({total_bytes} B) from {host_id} is waiting for local approval"
+                                    ),
                                 );
                             }
+                        }
+                        ControlFrame::FileTransferAccept { transfer_id } => {
+                            file_transfers.reply(&host_id, conn_gen, transfer_id, TransferReply::Accept);
+                        }
+                        ControlFrame::FileTransferReject { transfer_id, reason } => {
+                            file_transfers.reply(
+                                &host_id,
+                                conn_gen,
+                                transfer_id,
+                                TransferReply::Reject(reason),
+                            );
+                        }
+                        ControlFrame::FileTransferSaved { transfer_id } => {
+                            file_transfers.reply(&host_id, conn_gen, transfer_id, TransferReply::Saved);
                         }
                         ControlFrame::FileTransferChunk {
                             transfer_id,
@@ -2449,7 +2820,7 @@ pub async fn run_peer_hub(
                             {
                                 file_transfers.on_abort(&host_id, transfer_id, &err);
                                 if let Some(p) = peers.get(&host_id) {
-                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAbort {
+                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
                                         transfer_id,
                                         reason: err,
                                     });
@@ -2472,6 +2843,11 @@ pub async fn run_peer_hub(
                                             saved_path.display()
                                         ),
                                     );
+                                    if let Some(p) = peers.get(&host_id) {
+                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferSaved {
+                                            transfer_id,
+                                        });
+                                    }
                                     if clip_enabled_flag.load(Ordering::Acquire) {
                                         let _ = clip_apply_tx.try_send(ClipboardApplyJob::Files {
                                             host_id: host_id.clone(),
@@ -2481,6 +2857,12 @@ pub async fn run_peer_hub(
                                 }
                                 Err(err) => {
                                     tracing::warn!(peer = %host_id, transfer_id, %err, "file transfer completion failed");
+                                    if let Some(p) = peers.get(&host_id) {
+                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                            transfer_id,
+                                            reason: err,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2489,6 +2871,12 @@ pub async fn run_peer_hub(
                             reason,
                         } => {
                             file_transfers.on_abort(&host_id, transfer_id, &reason);
+                            file_transfers.reply(
+                                &host_id,
+                                conn_gen,
+                                transfer_id,
+                                TransferReply::Reject(reason),
+                            );
                         }
                         ControlFrame::TopologySync { origins } => {
                             let updated = engine.apply_synced_topology(&origins);
@@ -2511,6 +2899,8 @@ pub async fn run_peer_hub(
                             if let Some(p) = peers.get_mut(&host_id) {
                                 p.remote_info.displays = displays.clone();
                             }
+                            let _ = cfg.remember_peer_displays(&host_id, &displays);
+                            let _ = cfg.save(&opts.config_path);
                             let ov = cfg.display_origin_overrides(&host_id);
                             let count = displays.len();
                             engine.update_peer_displays(&host_id, displays, &ov);
@@ -2533,13 +2923,15 @@ pub async fn run_peer_hub(
                         }
                         }
                     }
-                    PeerInbound::UdpDatagram { host_id, conn_gen, dgram } => {
+                    PeerInbound::InputBatch { host_id, conn_gen, dgram } => {
                         let Some(peer) = peers.get_mut(&host_id).filter(|p| p.conn_gen == conn_gen)
                         else {
                             continue;
                         };
                         peer.last_rx_ms = now;
-                        if engine.paused() { continue; }
+                        if engine.paused() {
+                            continue;
+                        }
                         // Wake a display that went to sleep while already in `Receiving` state
                         // (throttled to once every 5s so there is zero per-event IOKit overhead).
                         if now.saturating_sub(last_display_wake_ms) > 5_000 {
@@ -2562,11 +2954,12 @@ pub async fn run_peer_hub(
                                     }
                                 }
                             }
-                            let move_delta = match ev {
-                                InputEvent::MouseMoveRel { dx, dy } => Some((dx, dy)),
+                            let actions = engine.on_remote_input(&host_id, ev);
+                            // Only the movement accepted for injection can drive a return.
+                            let move_delta = actions.iter().find_map(|action| match action {
+                                KvmAction::InjectLocalInput(InputEvent::MouseMoveRel { dx, dy }) => Some((*dx, *dy)),
                                 _ => None,
-                            };
-                            let actions = engine.on_remote_udp_event(&host_id, ev);
+                            });
                             execute_hub_actions(
                                 actions,
                                 &peers,
@@ -2598,10 +2991,18 @@ pub async fn run_peer_hub(
                         if peers.get(&host_id).is_none_or(|p| p.conn_gen != conn_gen) {
                             continue;
                         }
+                        cancel_peer_transfers(
+                            &peers,
+                            &mut file_transfers,
+                            Some(&host_id),
+                            "disconnected",
+                        );
                         if let Some(mut old) = peers.remove(&host_id) {
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&host_id);
                             println!("[Mesh] Peer left: {host_id} ({reason})");
+                            persist_graph_origins(&mut cfg, &engine);
+                            let _ = cfg.save(&opts.config_path);
                             let actions = engine.remove_peer(&host_id, now);
                             execute_hub_actions(
                                 actions,
@@ -2623,8 +3024,7 @@ pub async fn run_peer_hub(
         }
     };
 
-    cancel_transfers.store(true, Ordering::Release);
-    file_transfers.abort_incoming();
+    cancel_peer_transfers(&peers, &mut file_transfers, None, "shutdown");
     // Guaranteed clean teardown within <150ms.
     let cleanup = engine.on_emergency_or_disconnect(monotonic_now_ms());
     execute_hub_actions(
@@ -2670,6 +3070,7 @@ async fn admit_peer(
     cfg: &mut DaemonConfig,
     engine: &mut KvmEngine,
     peers: &mut HashMap<String, ActivePeer>,
+    file_transfers: &mut FileTransferManager,
     connected_ids: &Arc<Mutex<HashSet<String>>>,
     next_conn_gen: &mut u64,
     swallowing: &Arc<AtomicBool>,
@@ -2691,6 +3092,7 @@ async fn admit_peer(
             );
             return;
         }
+        cancel_peer_transfers(peers, file_transfers, Some(&remote_id), "reconnected");
         if let Some(mut old) = peers.remove(&remote_id) {
             old.abort_tasks();
         }
@@ -2725,8 +3127,6 @@ async fn admit_peer(
         .direction_override
         .or_else(|| saved.as_ref().map(|p| p.direction))
         .unwrap_or(cfg.direction);
-    let overrides = cfg.display_origin_overrides(&remote_id);
-
     cfg.remember_peer(
         &remote_id,
         &session.remote_info.host_name,
@@ -2734,6 +3134,11 @@ async fn admit_peer(
         side,
         align,
     );
+    let _ = cfg.remember_peer_displays(&remote_id, &session.remote_info.displays);
+    if let Some(peer) = cfg.trusted_peers.get_mut(&remote_id) {
+        peer.last_os = Some(session.remote_info.os);
+    }
+    let overrides = cfg.display_origin_overrides(&remote_id);
     if initiated_locally
         && session.transport == TransportKind::Ip
         && !session.peer_tcp_addr.ip().is_loopback()
@@ -2769,6 +3174,8 @@ async fn admit_peer(
         align,
         &overrides,
     );
+    persist_graph_origins(cfg, engine);
+    let _ = cfg.save(&opts.config_path);
     connected_ids.lock().await.insert(remote_id.clone());
 
     let watchdog_ms = match session.transport {
@@ -2816,7 +3223,12 @@ fn spawn_peer_io(
     #[cfg(target_os = "macos")]
     let awdl_udp_listener = session._awdl_udp_listener;
 
-    let (tcp_tx, mut tcp_rx) = mpsc::channel::<ControlFrame>(256);
+    let (tcp_tx, mut tcp_rx) = mpsc::channel::<ControlFrame>(2048);
+    let (file_tx, mut file_rx) = mpsc::channel::<ControlFrame>(8);
+    let stalled = Arc::new(Notify::new());
+    let writer_stalled = stalled.clone();
+    let writer_events = inbound_tx.clone();
+    let writer_host = host_id.clone();
     let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
     let udp_sender_metrics = session.udp_sender.clone();
     let mut tcp_writer = session.tcp_writer;
@@ -2828,40 +3240,61 @@ fn spawn_peer_io(
     let rx_auth_failures = Arc::new(AtomicU64::new(0));
 
     let writer_task = tokio::spawn(async move {
-        let mut pending: Option<ControlFrame> = None;
-        loop {
-            let first = match pending.take() {
-                Some(f) => f,
-                None => match tcp_rx.recv().await {
+        let write = async {
+            let mut pending = None;
+            loop {
+                let first = match pending.take() {
                     Some(f) => f,
-                    None => break,
-                },
-            };
-            let to_send = match first {
-                ControlFrame::InputBatch(mut batch) => {
-                    // Collapse any additional `InputBatch` frames that queued up while an
-                    // `awdl0` radio hop stalled the previous TCP send (eliminates rubber-band
-                    // catch-up bursts while preserving strict order for non-input control frames).
-                    while batch.events.len() < 64 {
-                        match tcp_rx.try_recv() {
-                            Ok(ControlFrame::InputBatch(next)) => {
-                                merge_input_datagram(&mut batch, next);
+                    None => tokio::select! {
+                        biased;
+                        frame = tcp_rx.recv() => match frame { Some(frame) => frame, None => break },
+                        Some(frame) = file_rx.recv() => frame,
+                    },
+                };
+                let frame = match first {
+                    ControlFrame::InputBatch(mut batch) => {
+                        // Only continuous fallback input waits for the coalescing deadline.
+                        // A discrete event flushes immediately in its original FIFO position.
+                        let deadline = tokio::time::Instant::now()
+                            + Duration::from_micros(TCP_FALLBACK_COALESCE_US);
+                        while batch.events.len() < 64
+                            && !batch.events.last().is_some_and(input_event_is_reliable)
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            match tokio::time::timeout_at(deadline, tcp_rx.recv()).await {
+                                Ok(Some(ControlFrame::InputBatch(next))) => {
+                                    merge_input_datagram(&mut batch, next)
+                                }
+                                Ok(Some(other)) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                _ => break,
                             }
-                            Ok(other) => {
-                                pending = Some(other);
-                                break;
-                            }
-                            Err(_) => break,
                         }
+                        ControlFrame::InputBatch(batch)
                     }
-                    ControlFrame::InputBatch(batch)
+                    frame => frame,
+                };
+                if let Err(err) = tcp_writer.send(&frame).await {
+                    return err.to_string();
                 }
-                other => other,
-            };
-            if tcp_writer.send(&to_send).await.is_err() {
-                break;
             }
-        }
+            "control queue closed".to_owned()
+        };
+        let reason = tokio::select! {
+            biased;
+            _ = writer_stalled.notified() => "control queue saturated".to_owned(),
+            reason = write => reason,
+        };
+        drop(tcp_writer);
+        let _ = writer_events
+            .send(PeerInbound::Disconnected {
+                host_id: writer_host,
+                conn_gen,
+                reason,
+            })
+            .await;
     });
 
     let tcp_in_tx = inbound_tx.clone();
@@ -2873,7 +3306,7 @@ fn spawn_peer_io(
                 Ok(Some(ControlFrame::InputBatch(dgram))) => {
                     d_ctr_tcp.fetch_add(1, Ordering::Relaxed);
                     if tcp_in_tx
-                        .send(PeerInbound::UdpDatagram {
+                        .send(PeerInbound::InputBatch {
                             host_id: hid_tcp.clone(),
                             conn_gen,
                             dgram,
@@ -2930,12 +3363,16 @@ fn spawn_peer_io(
         loop {
             match udp_receiver.recv_datagram().await {
                 Ok((dgram, _)) => {
+                    // Key/button transitions are legal only on the ordered TCP stream.
+                    if dgram.events.iter().any(input_event_is_reliable) {
+                        continue;
+                    }
                     let st = udp_receiver.stats();
                     d_ctr.fetch_add(1, Ordering::Relaxed);
                     r_ctr.store(st.replay_drops, Ordering::Relaxed);
                     a_ctr.store(st.auth_failures, Ordering::Relaxed);
                     if udp_in_tx
-                        .send(PeerInbound::UdpDatagram {
+                        .send(PeerInbound::InputBatch {
                             host_id: hid_udp.clone(),
                             conn_gen,
                             dgram,
@@ -2954,91 +3391,25 @@ fn spawn_peer_io(
         }
     });
 
-    let udp_sender_wrapper = if session.udp_tx_ready {
-        let udp_sender_task = spawn_coalesced_sender(
-            session.udp_sender,
-            udp_out_rx,
-            CoalesceConfig {
-                window: Duration::from_micros(1_000),
-                flush_on_discrete: true,
-                ..Default::default()
-            },
+    let mut tasks = vec![
+        writer_task.abort_handle(),
+        tcp_reader_task.abort_handle(),
+        udp_reader_task.abort_handle(),
+    ];
+    let motion = if session.udp_tx_ready {
+        tasks.push(
+            spawn_coalesced_sender(session.udp_sender, udp_out_rx, CoalesceConfig::default())
+                .abort_handle(),
         );
-        tokio::spawn(async move {
-            let _ = udp_sender_task.await;
-        })
+        Some(udp_out_tx)
     } else {
-        // Automatic encrypted TCP_NODELAY input fallback when bidirectional UDP is blocked
-        // (e.g. corporate firewall or asymmetric AWDL return path).
-        let mut rx = udp_out_rx;
-        let tcp_input_tx = tcp_tx.clone();
-        tokio::spawn(async move {
-            let mut coalescer = InputCoalescer::new(CoalesceConfig {
-                window: Duration::from_micros(TCP_FALLBACK_COALESCE_US),
-                flush_on_discrete: true,
-                ..Default::default()
-            });
-            let mut ready = Vec::with_capacity(4);
-            let mut seq: u64 = 1;
-            let mut deadline: Option<tokio::time::Instant> = None;
-            loop {
-                if let Some(flush_at) = deadline {
-                    tokio::select! {
-                        biased;
-                        maybe_ev = rx.recv() => match maybe_ev {
-                            Some(ev) => {
-                                coalescer.push(ev, &mut ready);
-                                for batch in ready.drain(..) {
-                                    let dgram = InputDatagram { seq, events: batch };
-                                    seq = seq.wrapping_add(1);
-                                    if tcp_input_tx.send(ControlFrame::InputBatch(dgram)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                if coalescer.is_empty() {
-                                    deadline = None;
-                                }
-                            }
-                            None => break,
-                        },
-                        _ = tokio::time::sleep_until(flush_at) => {
-                            if let Some(batch) = coalescer.flush() {
-                                let dgram = InputDatagram { seq, events: batch };
-                                seq = seq.wrapping_add(1);
-                                if tcp_input_tx.send(ControlFrame::InputBatch(dgram)).await.is_err() {
-                                    return;
-                                }
-                            }
-                            deadline = None;
-                        }
-                    }
-                } else {
-                    match rx.recv().await {
-                        Some(ev) => {
-                            coalescer.push(ev, &mut ready);
-                            for batch in ready.drain(..) {
-                                let dgram = InputDatagram { seq, events: batch };
-                                seq = seq.wrapping_add(1);
-                                if tcp_input_tx
-                                    .send(ControlFrame::InputBatch(dgram))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            if !coalescer.is_empty() {
-                                deadline = Some(
-                                    tokio::time::Instant::now()
-                                        + Duration::from_micros(TCP_FALLBACK_COALESCE_US),
-                                );
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        })
+        None
+    };
+    let output = PeerOutput {
+        control: tcp_tx.clone(),
+        motion,
+        stalled,
+        seq: AtomicU64::new(1),
     };
 
     let hb_tx = tcp_tx.clone();
@@ -3061,6 +3432,7 @@ fn spawn_peer_io(
         }
     });
 
+    tasks.push(hb_task.abort_handle());
     ActivePeer {
         conn_gen,
         initiated_locally,
@@ -3071,7 +3443,8 @@ fn spawn_peer_io(
         direction,
         watchdog_ms,
         tcp_tx,
-        udp_out_tx,
+        output,
+        file_tx,
         udp_sender_metrics,
         rx_dgrams,
         rx_replay_drops,
@@ -3081,17 +3454,10 @@ fn spawn_peer_io(
         last_gesture_seq: 0,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: awdl_udp_listener,
-        tasks: vec![
-            writer_task,
-            tcp_reader_task,
-            udp_reader_task,
-            udp_sender_wrapper,
-            hb_task,
-        ],
+        tasks,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_hub_actions(
     actions: Vec<KvmAction>,
     peers: &HashMap<String, ActivePeer>,
@@ -3116,13 +3482,15 @@ async fn execute_hub_actions(
                 safety.set_cursor_anchor(anchor.0, anchor.1);
                 safety.set_watchdog_timeout_ms(watchdog_ms);
                 safety.arm_auto_release(auto_release_secs);
-                // Warp off the seam/taskbar BEFORE enabling `swallowing` so Windows's `WH_MOUSE_LL`
-                // does not swallow the synthetic `SetCursorPos` and Explorer immediately dismisses
-                // any bottom-edge taskbar hover preview popup.
+                // Deskflow order: hide first so the park warp is invisible, then move off the
+                // seam/taskbar BEFORE enabling `swallowing`. Windows `warp_cursor` issues both
+                // `SetCursorPos` and a tagged absolute `SendInput` move so Explorer receives a
+                // real mouse-leave and dismisses taskbar button hover previews.
+                rimless_driver::hide_cursor_at(anchor);
                 safety.mark_warp();
                 rimless_driver::warp_cursor(anchor.0, anchor.1);
                 rimless_driver::hide_cursor_at(anchor);
-                safety.swallowing.store(true, Ordering::SeqCst);
+                safety.begin_swallowing();
                 hb_notify.notify_waiters();
                 while cap_async_rx.try_recv().is_ok() {}
                 // Sync source hardware lock-key state (Caps/Num/Scroll Lock) to the newly entered peer.
@@ -3140,18 +3508,30 @@ async fn execute_hub_actions(
                 );
             }
             KvmAction::ExitRemoteSwallowing { warp_to } => {
-                safety.swallowing.store(false, Ordering::SeqCst);
                 safety.set_watchdog_timeout_ms(0);
                 safety.disarm_auto_release();
-                restore_local_cursor();
+                // Warp back to the return seam BEFORE showing the cursor. Windows parks the
+                // hidden pointer at the primary display center while sending; revealing it
+                // first made the returning pointer appear to start from the screen center.
                 if let Some((x, y)) = warp_to {
+                    safety.set_cursor_anchor(x, y);
                     safety.mark_warp();
                     rimless_driver::warp_cursor(x, y);
                     if let Some(inj) = injector.as_mut() {
                         inj.set_cursor_pos(x, y);
                         let _ = inj.inject(InputEvent::MouseMoveAbs { x, y });
                     }
-                    println!("<- Control returned to local host at ({x}, {y})");
+                }
+                safety.end_swallowing();
+                restore_local_cursor();
+                if let Some((x, y)) = warp_to {
+                    safety.mark_warp();
+                    rimless_driver::warp_cursor(x, y);
+                    if let Some(inj) = injector.as_mut() {
+                        inj.set_cursor_pos(x, y);
+                    }
+                    let landed = rimless_driver::cursor_position();
+                    println!("<- Control returned to local host at ({x}, {y}) actual={landed:?}");
                 } else {
                     println!("<- Control returned to local host");
                 }
@@ -3170,14 +3550,17 @@ async fn execute_hub_actions(
                 println!("<- Receiving control at ({x}, {y})");
             }
             KvmAction::HideInactiveCursor { park_at } => {
+                // Hide before parking so the inactive pointer never flashes across the desktop.
+                rimless_driver::hide_inactive_cursor_at(park_at);
                 if let Some((px, py)) = park_at {
                     safety.mark_warp();
                     rimless_driver::warp_cursor(px, py);
                     if let Some(inj) = injector.as_mut() {
                         inj.set_cursor_pos(px, py);
+                        let _ = inj.inject(InputEvent::MouseMoveAbs { x: px, y: py });
                     }
+                    rimless_driver::hide_inactive_cursor_at(park_at);
                 }
-                rimless_driver::hide_inactive_cursor();
             }
             KvmAction::EnsureLocalCursorVisible => {
                 rimless_driver::ensure_cursor_visible();
@@ -3202,15 +3585,15 @@ async fn execute_hub_actions(
                 frame,
             } => {
                 if let Some(peer) = peers.get(&target_host_id) {
-                    let _ = peer.tcp_tx.send(frame).await;
+                    peer.output.send_control(frame);
                 }
             }
-            KvmAction::SendUdpInput {
+            KvmAction::SendInput {
                 target_host_id,
                 event,
             } => {
                 if let Some(peer) = peers.get(&target_host_id) {
-                    let _ = peer.udp_out_tx.try_send(event);
+                    peer.output.send_input(event);
                 }
             }
             KvmAction::InjectLocalInput(ev) => {
@@ -3350,6 +3733,65 @@ mod tests {
     }
 
     #[test]
+    fn discrete_input_bypasses_udp_and_keeps_release_order() {
+        use rimless_proto::{KeyState, MouseButton};
+        let (control, mut frames) = mpsc::channel(4);
+        let (motion, mut udp) = mpsc::channel(1);
+        let output = PeerOutput {
+            control,
+            motion: Some(motion),
+            seq: AtomicU64::new(1),
+            stalled: Arc::new(Notify::new()),
+        };
+        let movement = InputEvent::MouseMoveRel { dx: 4.0, dy: 1.0 };
+        output.send_input(movement);
+        let key = |state| InputEvent::Key {
+            key: rimless_proto::PhysicalKey::Code(rimless_proto::KeyCode::ShiftLeft),
+            state,
+        };
+        let click = |state| InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        };
+        let events = [
+            key(KeyState::Pressed),
+            click(KeyState::Pressed),
+            click(KeyState::Released),
+            key(KeyState::Released),
+        ];
+        for event in events {
+            output.send_input(event);
+        }
+        assert_eq!(udp.try_recv().unwrap(), movement);
+        assert!(udp.try_recv().is_err());
+        let mut guard = rimless_topology::StuckKeyGuard::new();
+        for event in events {
+            let ControlFrame::InputBatch(batch) = frames.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(batch.events, vec![event]);
+            guard.observe(&batch.events[0]);
+        }
+        assert!(!guard.has_held_inputs());
+    }
+
+    #[tokio::test]
+    async fn full_control_queue_fails_closed_without_blocking_hub() {
+        let (control, _frames) = mpsc::channel(1);
+        let output = PeerOutput {
+            control,
+            motion: None,
+            seq: AtomicU64::new(1),
+            stalled: Arc::new(Notify::new()),
+        };
+        assert!(output.send_control(ControlFrame::Ping(1)));
+        assert!(!output.send_control(ControlFrame::ReleaseAllKeys));
+        tokio::time::timeout(Duration::from_millis(100), output.stalled.notified())
+            .await
+            .unwrap();
+    }
+
+    #[test]
     fn merge_input_datagram_collapses_moves_while_preserving_clicks() {
         use rimless_proto::{KeyState, MouseButton};
 
@@ -3473,6 +3915,8 @@ mod tests {
                         session_rx,
                         &mut ipc_rx,
                         None,
+                        Arc::new(Mutex::new(HashMap::new())),
+                        Arc::new(Mutex::new(HashSet::new())),
                     )
                     .await
                 });

@@ -2,7 +2,7 @@
 
 ## Design Priorities
 
-1. **Zero perceived input lag**: Non-blocking OS hook callbacks feeding a UDP input channel with 1ms high-polling-rate coalescing.
+1. **Zero perceived input lag**: Non-blocking OS hook callbacks feeding coalesced UDP pointer motion, with key and mouse-button transitions on the ordered TCP control channel.
 2. **Physical display parity**: Every monitor is modeled independently in millimeters (`mm`) on a shared 2D canvas, decoupling logical DPI scaling from physical desk geometry.
 3. **Fail-safe input reliability**: No stuck modifier keys, no runaway cursor loops, instant recall on lost pointers, and automatic recovery from macOS `CGEventTap` timeouts, sleep/wake, or network drops.
 4. **Testability & maintainability first**: Core protocol, topology math, and input transformation live in pure-Rust crates with full headless test coverage; diagnostics and latency benchmarks are built in.
@@ -53,8 +53,8 @@ The mesh checks for display changes every 2.5 seconds outside the input hook. A 
 
 ### 2. Ergonomics & Safety Controls (`rimless-topology` + `rimless-daemon`)
 
-- **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (`400ms` IP / `1500ms` AWDL), emergency escape, or disconnect triggers synthetic `Released` events for every remaining held input.
-- **Shake to Recall (`ShakeDetector`)**: Detects rapid back-and-forth horizontal mouse movement (`>= 4` reversals within `450ms`) to immediately pull control back to the primary machine when the cursor is lost across screens.
+- **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (`1200ms` IP / `1500ms` AWDL), emergency escape, or disconnect triggers synthetic `Released` events for every remaining held input.
+- **Shake to Recall (`ShakeDetector`)**: Detects rapid back-and-forth horizontal mouse movement (`>= 5` reversals within `450ms`) to immediately pull control back to the local machine when the cursor is lost across screens.
 - **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. Fullscreen protection, edge dwell and double-tap switching are configurable.
 - **Physical Pointer Speed Normalization**: Automatically scales relative pointer deltas by `target_px_per_mm / source_px_per_mm` so equal hand motion travels equal physical millimeters across mixed-size monitors.
 

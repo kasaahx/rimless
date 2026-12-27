@@ -230,6 +230,9 @@ pub struct TrustedPeerConfig {
     pub public_key_hex: String,
     #[serde(default)]
     pub allow_auto_files: bool,
+    /// When `true`, incoming files from this trusted peer are written without a local prompt.
+    #[serde(default)]
+    pub allow_incoming_files: bool,
     pub direction: PeerDirection,
     pub side: Option<Edge>,
     #[serde(default)]
@@ -238,6 +241,11 @@ pub struct TrustedPeerConfig {
     pub display_origins_mm: HashMap<String, CanvasPointMm>,
     #[serde(default)]
     pub last_addrs: Vec<String>,
+    /// Last seen remote displays so an offline peer can keep its remembered desk position.
+    #[serde(default)]
+    pub last_displays: Vec<rimless_proto::DisplayDescriptor>,
+    #[serde(default)]
+    pub last_os: Option<rimless_proto::OsKind>,
 }
 
 /// Configurable global hotkey binding (modifiers + trigger key).
@@ -350,6 +358,9 @@ pub struct DaemonConfig {
     pub key_rules: KeyRuleConfig,
     #[serde(default)]
     pub local_display_origins_mm: HashMap<String, CanvasPointMm>,
+    /// Last enumerated local displays, used to migrate layout keys after a display-id change.
+    #[serde(default)]
+    pub last_local_displays: Vec<rimless_proto::DisplayDescriptor>,
     #[serde(default)]
     pub trusted_peers: HashMap<String, TrustedPeerConfig>,
 }
@@ -379,12 +390,22 @@ impl DaemonConfig {
     pub fn load_or_create(path: &Path, host_name_override: Option<&str>) -> Result<Self> {
         if path.exists() {
             let raw = fs::read_to_string(path)?;
-            let mut cfg: DaemonConfig = serde_json::from_str(&raw).map_err(|e| {
+            let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 NetError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("failed to parse {}: {e}", path.display()),
                 ))
             })?;
+            let mut cfg: DaemonConfig = serde_json::from_value(value.clone()).map_err(|e| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to parse {}: {e}", path.display()),
+                ))
+            })?;
+            if value.get("pair_code").and_then(|v| v.as_str()).is_none() {
+                cfg.pair_code = generate_random_pair_code()?;
+                let _ = cfg.save(path);
+            }
             if let Some(name) = host_name_override {
                 cfg.host_name = name.to_owned();
             }
@@ -412,6 +433,7 @@ impl DaemonConfig {
             trackpad_scroll: ScrollProfile::default(),
             key_rules: KeyRuleConfig::default(),
             local_display_origins_mm: HashMap::new(),
+            last_local_displays: Vec::new(),
             trusted_peers: HashMap::new(),
         };
         let _ = cfg.save(path);
@@ -496,14 +518,18 @@ impl DaemonConfig {
                 host_name: peer_host_name.to_owned(),
                 public_key_hex: new_pub_hex.clone(),
                 allow_auto_files: false,
+                allow_incoming_files: false,
                 direction: self.direction,
                 side: Some(side),
                 align,
                 display_origins_mm: HashMap::new(),
                 last_addrs: Vec::new(),
+                last_displays: Vec::new(),
+                last_os: None,
             });
         if entry.public_key_hex != new_pub_hex {
             entry.allow_auto_files = false;
+            entry.allow_incoming_files = false;
             tracing::warn!(
                 peer = peer_host_id,
                 old_key = %entry.public_key_hex,
@@ -529,6 +555,23 @@ impl DaemonConfig {
             .collect();
         ids.sort();
         ids
+    }
+
+    pub fn automatic_incoming_file_peers(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .trusted_peers
+            .iter()
+            .filter(|(_, peer)| peer.allow_incoming_files)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn accepts_incoming_files_without_prompt(&self, peer_host_id: &str) -> bool {
+        self.trusted_peers
+            .get(peer_host_id)
+            .is_some_and(|peer| peer.allow_incoming_files)
     }
 
     /// Returns persisted millimeter origin overrides for local host displays.
@@ -585,12 +628,149 @@ impl DaemonConfig {
         }
     }
 
+    /// Copies saved origins from previous display IDs onto the current stable IDs.
+    pub fn migrate_local_display_ids(&mut self, live: &[rimless_proto::DisplayDescriptor]) -> bool {
+        let changed = migrate_origin_keys(
+            &mut self.local_display_origins_mm,
+            &self.last_local_displays,
+            live,
+        );
+        self.last_local_displays = live.to_vec();
+        changed
+    }
+
+    /// Remembers the latest remote display list and migrates saved origins onto stable IDs.
+    pub fn remember_peer_displays(
+        &mut self,
+        peer_host_id: &str,
+        live: &[rimless_proto::DisplayDescriptor],
+    ) -> bool {
+        let Some(peer) = self.trusted_peers.get_mut(peer_host_id) else {
+            return false;
+        };
+        let changed = migrate_origin_keys(&mut peer.display_origins_mm, &peer.last_displays, live);
+        peer.last_displays = live.to_vec();
+        changed
+    }
+
     /// Records a manually entered peer IP address (`ip:port`) into `transport.direct_addrs`.
     pub fn add_direct_addr(&mut self, addr: String) {
         if !self.transport.direct_addrs.contains(&addr) {
             self.transport.direct_addrs.push(addr);
         }
     }
+}
+
+fn migrate_origin_keys(
+    origins: &mut HashMap<String, CanvasPointMm>,
+    previous: &[rimless_proto::DisplayDescriptor],
+    live: &[rimless_proto::DisplayDescriptor],
+) -> bool {
+    if origins.is_empty() || live.is_empty() {
+        return false;
+    }
+
+    let mut remapped = HashMap::new();
+    let mut used_previous = std::collections::HashSet::new();
+
+    for live_disp in live {
+        if let Some(origin) = origins.get(&live_disp.display_id).copied() {
+            remapped.insert(live_disp.display_id.clone(), origin);
+            used_previous.insert(live_disp.display_id.clone());
+        }
+    }
+
+    for live_disp in live {
+        if remapped.contains_key(&live_disp.display_id) {
+            continue;
+        }
+        let mut best: Option<(u8, &rimless_proto::DisplayDescriptor)> = None;
+        for old in previous {
+            if used_previous.contains(&old.display_id) || !origins.contains_key(&old.display_id) {
+                continue;
+            }
+            let Some(score) = panel_match_score(old, live_disp) else {
+                continue;
+            };
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, old));
+            }
+        }
+        if let Some((_, old)) = best {
+            if let Some(origin) = origins.get(&old.display_id).copied() {
+                remapped.insert(live_disp.display_id.clone(), origin);
+                used_previous.insert(old.display_id.clone());
+            }
+        }
+    }
+
+    if remapped.is_empty() && origins.len() == 1 && live.len() == 1 {
+        let previous_matches = previous
+            .first()
+            .is_none_or(|old| displays_look_like_same_panel(old, &live[0]));
+        if previous_matches {
+            if let Some((old_id, origin)) = origins.iter().next() {
+                used_previous.insert(old_id.clone());
+                let origin = *origin;
+                remapped.insert(live[0].display_id.clone(), origin);
+            }
+        }
+    }
+    if remapped.is_empty() || remapped == *origins {
+        return false;
+    }
+    // A missing panel may only be unplugged. Retire keys only for panels
+    // positively matched to a new ID, leaving the other saved positions intact.
+    let before = origins.clone();
+    for old_id in used_previous {
+        if !remapped.contains_key(&old_id) {
+            origins.remove(&old_id);
+        }
+    }
+    origins.extend(remapped);
+    *origins != before
+}
+
+fn panel_match_score(
+    old: &rimless_proto::DisplayDescriptor,
+    new: &rimless_proto::DisplayDescriptor,
+) -> Option<u8> {
+    if old.display_id == new.display_id {
+        return Some(100);
+    }
+    if !displays_look_like_same_panel(old, new) {
+        return None;
+    }
+    let mut score = 1u8;
+    if !old.name.is_empty() && old.name.eq_ignore_ascii_case(&new.name) {
+        score = score.saturating_add(10);
+    }
+    let size_close = (old.physical_mm.width_mm - new.physical_mm.width_mm).abs() <= 8.0
+        && (old.physical_mm.height_mm - new.physical_mm.height_mm).abs() <= 8.0;
+    let pixels_close = old.logical_rect.width.abs_diff(new.logical_rect.width) <= 16
+        && old.logical_rect.height.abs_diff(new.logical_rect.height) <= 16;
+    if size_close {
+        score = score.saturating_add(5);
+    }
+    if pixels_close {
+        score = score.saturating_add(5);
+    }
+    Some(score)
+}
+
+fn displays_look_like_same_panel(
+    old: &rimless_proto::DisplayDescriptor,
+    new: &rimless_proto::DisplayDescriptor,
+) -> bool {
+    if old.display_id == new.display_id {
+        return true;
+    }
+    let same_name = !old.name.is_empty() && old.name.eq_ignore_ascii_case(&new.name);
+    let size_close = (old.physical_mm.width_mm - new.physical_mm.width_mm).abs() <= 8.0
+        && (old.physical_mm.height_mm - new.physical_mm.height_mm).abs() <= 8.0;
+    let pixels_close = old.logical_rect.width.abs_diff(new.logical_rect.width) <= 16
+        && old.logical_rect.height.abs_diff(new.logical_rect.height) <= 16;
+    same_name || (size_close && pixels_close)
 }
 
 pub fn default_host_name() -> String {
@@ -751,6 +931,176 @@ mod tests {
         assert!(!cfg.is_peer_trusted("peer-1", &key_a));
         assert!(!cfg.revoke_peer("peer-1"));
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    fn sample_display(
+        id: &str,
+        name: &str,
+        w: u32,
+        h: u32,
+        w_mm: f32,
+        h_mm: f32,
+    ) -> rimless_proto::DisplayDescriptor {
+        rimless_proto::DisplayDescriptor {
+            display_id: id.into(),
+            name: name.into(),
+            primary: true,
+            logical_rect: rimless_proto::LogicalRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            dpi_scale: 1.0,
+            physical_mm: rimless_proto::PhysicalSizeMm {
+                width_mm: w_mm,
+                height_mm: h_mm,
+            },
+        }
+    }
+
+    #[test]
+    fn layout_memory_migrates_legacy_ids_but_ignores_unrelated_stub_displays() {
+        let mut cfg = DaemonConfig::load_or_create(
+            &std::env::temp_dir().join(format!(
+                "rimless-layout-migrate-{}.json",
+                std::process::id()
+            )),
+            Some("TestMac"),
+        )
+        .unwrap();
+        cfg.local_display_origins_mm
+            .insert("cg-1".into(), CanvasPointMm { x: 0.0, y: 0.0 });
+        cfg.last_local_displays = vec![sample_display(
+            "cg-1",
+            "Display 1 (Main)",
+            1728,
+            1117,
+            344.0,
+            222.0,
+        )];
+        let live = vec![sample_display(
+            "mac-0610-a050-fd626d62-0",
+            "Display 1 (Main)",
+            1728,
+            1117,
+            344.2,
+            222.5,
+        )];
+        assert!(cfg.migrate_local_display_ids(&live));
+        assert!(cfg
+            .local_display_origins_mm
+            .contains_key("mac-0610-a050-fd626d62-0"));
+
+        cfg.local_display_origins_mm.clear();
+        cfg.local_display_origins_mm
+            .insert("WinDisc".into(), CanvasPointMm { x: -10.0, y: -20.0 });
+        cfg.last_local_displays = vec![sample_display(
+            "WinDisc", "WinDisc", 1024, 768, 271.0, 203.0,
+        )];
+        let real = vec![sample_display(
+            "edid-hec-965e-00000001",
+            "HISENSE",
+            3840,
+            2160,
+            698.0,
+            392.0,
+        )];
+        assert!(!cfg.migrate_local_display_ids(&real));
+        assert!(!cfg
+            .local_display_origins_mm
+            .contains_key("edid-hec-965e-00000001"));
+    }
+
+    #[test]
+    fn replug_restores_displays_without_discarding_absent_origins() {
+        let a = sample_display("a", "A", 1000, 500, 300.0, 150.0);
+        let b = sample_display("b", "B", 2000, 1000, 600.0, 300.0);
+        let both = [a.clone(), b];
+        let mut saved = HashMap::from([
+            ("a".into(), CanvasPointMm { x: 0.0, y: 0.0 }),
+            ("b".into(), CanvasPointMm { x: 300.0, y: 25.0 }),
+        ]);
+        let original = saved.clone();
+        assert!(!migrate_origin_keys(
+            &mut saved,
+            &both,
+            std::slice::from_ref(&a)
+        ));
+        assert!(!migrate_origin_keys(
+            &mut saved,
+            std::slice::from_ref(&a),
+            &both
+        ));
+        assert_eq!(saved, original);
+    }
+
+    #[test]
+    fn layout_memory_matches_swapped_multi_display_order_by_panel_identity() {
+        let mut cfg = DaemonConfig::load_or_create(
+            &std::env::temp_dir().join(format!("rimless-layout-swap-{}.json", std::process::id())),
+            Some("TestMac"),
+        )
+        .unwrap();
+        cfg.local_display_origins_mm
+            .insert("cg-1".into(), CanvasPointMm { x: 0.0, y: 0.0 });
+        cfg.local_display_origins_mm
+            .insert("cg-2".into(), CanvasPointMm { x: 344.0, y: 0.0 });
+        cfg.last_local_displays = vec![
+            sample_display("cg-1", "Built-in", 1728, 1117, 344.0, 222.0),
+            sample_display("cg-2", "HISENSE", 3840, 2160, 698.0, 392.0),
+        ];
+        let live = vec![
+            sample_display(
+                "edid-hec-965e-00000001",
+                "HISENSE",
+                3840,
+                2160,
+                698.0,
+                392.0,
+            ),
+            sample_display(
+                "mac-0610-a050-fd626d62-0",
+                "Built-in",
+                1728,
+                1117,
+                344.2,
+                222.5,
+            ),
+        ];
+        assert!(cfg.migrate_local_display_ids(&live));
+        assert_eq!(
+            cfg.local_display_origins_mm
+                .get("mac-0610-a050-fd626d62-0")
+                .copied(),
+            Some(CanvasPointMm { x: 0.0, y: 0.0 })
+        );
+        assert_eq!(
+            cfg.local_display_origins_mm
+                .get("edid-hec-965e-00000001")
+                .copied(),
+            Some(CanvasPointMm { x: 344.0, y: 0.0 })
+        );
+    }
+
+    #[test]
+    fn missing_pair_code_is_regenerated_instead_of_falling_back_to_123456() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rimless-pair-code-migrate-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let cfg = DaemonConfig::load_or_create(&tmp, Some("TestMac")).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("pair_code");
+        fs::write(&tmp, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let reloaded = DaemonConfig::load_or_create(&tmp, None).unwrap();
+        assert_eq!(reloaded.pair_code.len(), 6);
+        assert_ne!(reloaded.pair_code, "123456");
+        assert_eq!(reloaded.host_id, cfg.host_id);
         let _ = fs::remove_file(&tmp);
     }
 }

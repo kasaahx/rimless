@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-daemon"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -2813,14 +2813,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.59.0",
 ]
 
 [[package]]
 name = "rimless-desktop"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "rimless-daemon",
  "serde",
@@ -2833,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-driver"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "arboard",
  "core-foundation",
@@ -2849,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-net"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "mdns-sd",
  "rimless-proto",
@@ -2863,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-pipeline"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "rimless-proto",
  "serde",
@@ -2871,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-proto"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "bincode",
  "bitflags 2.13.2",
@@ -2881,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-topology"
-version = "0.1.1"
+version = "0.2.0-beta.1"
 dependencies = [
  "rimless-proto",
  "serde",
@@ -3671,6 +3673,19 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

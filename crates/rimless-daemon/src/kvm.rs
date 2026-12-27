@@ -14,7 +14,7 @@ use rimless_topology::{
 
 use crate::config::{GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection};
 
-/// Cooldown after a screen transition before edge crossing or local reclaim may re-trigger.
+/// Guard against accidental handoffs and local reclaim. A deliberate reversal across the same seam is allowed.
 const CROSSING_COOLDOWN_MS: u64 = 250;
 /// Pixel band near a display outer edge where crossing is evaluated.
 const EDGE_THRESHOLD_PX: i32 = 2;
@@ -90,7 +90,7 @@ pub enum KvmAction {
         target_host_id: String,
         frame: ControlFrame,
     },
-    SendUdpInput {
+    SendInput {
         target_host_id: String,
         event: InputEvent,
     },
@@ -126,6 +126,8 @@ pub struct KvmEngine {
     state: ControlState,
     next_epoch: u64,
     last_transition_ms: u64,
+    last_entry_edge: Option<Edge>,
+    local_return_edge: Option<Edge>,
     last_exit_pos: Option<(i32, i32)>,
     edge_push_px: f32,
     edge_push_accum: f32,
@@ -184,6 +186,8 @@ impl KvmEngine {
             state: ControlState::Local,
             next_epoch: 1,
             last_transition_ms: 0,
+            last_entry_edge: None,
+            local_return_edge: None,
             last_exit_pos: None,
             edge_push_px: edge_push_px.max(0.0),
             edge_push_accum: 0.0,
@@ -343,6 +347,7 @@ impl KvmEngine {
             return Vec::new();
         }
         self.paused = paused;
+        self.local_return_edge = None;
         self.last_transition_ms = now_ms;
         self.edge_push_accum = 0.0;
         self.edge_push_edge = None;
@@ -789,7 +794,7 @@ impl KvmEngine {
             let prev = prev_target.clone();
             if let Some(ctx) = self.peers.get_mut(&prev) {
                 for rel in ctx.sent_guard.release_all() {
-                    actions.push(KvmAction::SendUdpInput {
+                    actions.push(KvmAction::SendInput {
                         target_host_id: prev.clone(),
                         event: rel,
                     });
@@ -940,9 +945,6 @@ impl KvmEngine {
                     self.edge_push_edge = None;
                     return actions;
                 }
-                if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
-                    return actions;
-                }
                 let InputEvent::MouseMoveRel { dx, dy } = captured.event else {
                     return actions;
                 };
@@ -962,6 +964,11 @@ impl KvmEngine {
                     }
                     return actions;
                 };
+                if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS
+                    && self.local_return_edge != Some(crossing.exit_edge)
+                {
+                    return actions;
+                }
                 let Some(peer_ctx) = self.peers.get(&crossing.target_host_id) else {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
@@ -1123,7 +1130,7 @@ impl KvmEngine {
                             state: translated_state,
                         };
                         ctx.sent_guard.observe(&ev);
-                        actions.push(KvmAction::SendUdpInput {
+                        actions.push(KvmAction::SendInput {
                             target_host_id: target_host_id.clone(),
                             event: ev,
                         });
@@ -1140,7 +1147,7 @@ impl KvmEngine {
                     other => other,
                 };
                 ctx.sent_guard.observe(&outbound);
-                actions.push(KvmAction::SendUdpInput {
+                actions.push(KvmAction::SendInput {
                     target_host_id,
                     event: outbound,
                 });
@@ -1230,7 +1237,7 @@ impl KvmEngine {
                     }
                     if let Some(ctx) = self.peers.get_mut(&prev_target) {
                         for rel in ctx.sent_guard.release_all() {
-                            actions.push(KvmAction::SendUdpInput {
+                            actions.push(KvmAction::SendInput {
                                 target_host_id: prev_target.clone(),
                                 event: rel,
                             });
@@ -1246,6 +1253,15 @@ impl KvmEngine {
                     ctx.scroll_pipeline.reset_remainder();
                 }
                 self.inactive_cursor_hidden = false;
+                self.local_return_edge = None;
+                self.edge_push_accum = 0.0;
+                self.edge_push_edge = None;
+                // A hotkey switch lands in the center and gets no seam reversal edge.
+                self.last_entry_edge = self
+                    .graph
+                    .find_display(&self.local_host_id, x, y)
+                    .filter(|display| display.display_id == target_display_id)
+                    .and_then(|display| display.hit_edge(x, y, self.graph.entry_inset_px));
                 self.state = ControlState::Receiving {
                     source_host_id: from_host_id.to_owned(),
                     epoch,
@@ -1269,17 +1285,21 @@ impl KvmEngine {
                 } = self.state.clone()
                 {
                     if target_host_id == from_host_id && epoch >= my_epoch {
-                        let warp_to = self
-                            .graph
-                            .resolve_return_position(
-                                &self.local_host_id,
-                                from_host_id,
-                                &source_display_id,
-                                edge,
-                                offset_mm,
-                            )
-                            .or(self.last_exit_pos);
-                        self.finish_sending_to_local(now_ms, warp_to, &mut actions);
+                        let warp_to = self.graph.resolve_return_position(
+                            &self.local_host_id,
+                            from_host_id,
+                            &source_display_id,
+                            edge,
+                            offset_mm,
+                        );
+                        self.finish_sending_to_local(
+                            now_ms,
+                            warp_to.or(self.last_exit_pos),
+                            &mut actions,
+                        );
+                        if warp_to.is_some() && offset_mm >= 0.0 {
+                            self.local_return_edge = Some(edge.opposite());
+                        }
                     }
                 }
             }
@@ -1306,7 +1326,7 @@ impl KvmEngine {
                         if can_reach_next {
                             if let Some(ctx) = self.peers.get_mut(&cur_target) {
                                 for rel in ctx.sent_guard.release_all() {
-                                    actions.push(KvmAction::SendUdpInput {
+                                    actions.push(KvmAction::SendInput {
                                         target_host_id: cur_target.clone(),
                                         event: rel,
                                     });
@@ -1383,8 +1403,8 @@ impl KvmEngine {
         actions
     }
 
-    /// Processes one decrypted UDP [`InputEvent`] arriving from `from_host_id`.
-    pub fn on_remote_udp_event(&mut self, from_host_id: &str, event: InputEvent) -> Vec<KvmAction> {
+    /// Processes one decrypted [`InputEvent`] arriving from `from_host_id`.
+    pub fn on_remote_input(&mut self, from_host_id: &str, event: InputEvent) -> Vec<KvmAction> {
         let mut actions = Vec::new();
         let ControlState::Receiving {
             ref source_host_id, ..
@@ -1503,9 +1523,6 @@ impl KvmEngine {
         else {
             return actions;
         };
-        if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS {
-            return actions;
-        }
         let (cx, cy) = cursor_pos;
         let Some(crossing) =
             self.graph
@@ -1515,6 +1532,16 @@ impl KvmEngine {
             self.edge_push_edge = None;
             return actions;
         };
+        // During the guard period, only an outward push back across the
+        // entry edge can return control. Keep the configured push threshold.
+        if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS
+            && (crossing.target_host_id != source_host_id
+                || self.last_entry_edge != Some(crossing.exit_edge))
+        {
+            self.edge_push_accum = 0.0;
+            self.edge_push_edge = None;
+            return actions;
+        }
         let outward = outward_delta(crossing.exit_edge, dx, dy);
         if outward <= 0.0 {
             if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
@@ -1586,7 +1613,7 @@ impl KvmEngine {
             return Vec::new();
         }
         match &self.state {
-            ControlState::Sending { target_host_id, .. } => vec![KvmAction::SendUdpInput {
+            ControlState::Sending { target_host_id, .. } => vec![KvmAction::SendInput {
                 target_host_id: target_host_id.clone(),
                 event: InputEvent::TrackpadGesture(gesture),
             }],
@@ -1627,7 +1654,7 @@ impl KvmEngine {
         if let ControlState::Sending { target_host_id, .. } = self.state.clone() {
             if let Some(ctx) = self.peers.get_mut(&target_host_id) {
                 for rel in ctx.sent_guard.release_all() {
-                    actions.push(KvmAction::SendUdpInput {
+                    actions.push(KvmAction::SendInput {
                         target_host_id: target_host_id.clone(),
                         event: rel,
                     });
@@ -1640,6 +1667,7 @@ impl KvmEngine {
             });
         }
         self.shake_detector.reset();
+        self.local_return_edge = None;
         self.state = ControlState::Local;
         self.last_transition_ms = now_ms;
         actions.push(KvmAction::ExitRemoteSwallowing { warp_to });
@@ -1790,6 +1818,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: -2.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -1799,6 +1828,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
             },
             510,
         );
@@ -1821,6 +1851,7 @@ mod tests {
                     state: KeyState::Pressed,
                 },
                 pointer_abs: None,
+                capture_epoch: 0,
             },
             550,
         );
@@ -1836,7 +1867,7 @@ mod tests {
             700,
         );
         assert_eq!(*eng.state(), ControlState::Local);
-        assert!(leave_actions.contains(&KvmAction::SendUdpInput {
+        assert!(leave_actions.contains(&KvmAction::SendInput {
             target_host_id: "mac-b".into(),
             event: InputEvent::Key {
                 key: PhysicalKey::Code(KeyCode::ShiftLeft),
@@ -1852,6 +1883,7 @@ mod tests {
                 state,
             },
             pointer_abs: None,
+            capture_epoch: 0,
         }
     }
 
@@ -1864,6 +1896,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
+                    capture_epoch: 0,
                 },
                 now,
             );
@@ -1897,7 +1930,7 @@ mod tests {
             assert!(returned
                 .iter()
                 .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. })));
-            assert!(returned.contains(&KvmAction::SendUdpInput {
+            assert!(returned.contains(&KvmAction::SendInput {
                 target_host_id: "b".into(),
                 event: test_key(KeyCode::ShiftLeft, KeyState::Released).event,
             }));
@@ -1921,8 +1954,8 @@ mod tests {
             button: rimless_proto::MouseButton::Left,
             state,
         };
-        eng.on_remote_udp_event("b", button(KeyState::Pressed));
-        eng.on_remote_udp_event("b", test_key(KeyCode::ShiftLeft, KeyState::Pressed).event);
+        eng.on_remote_input("b", button(KeyState::Pressed));
+        eng.on_remote_input("b", test_key(KeyCode::ShiftLeft, KeyState::Pressed).event);
         eng.on_local_captured(test_key(KeyCode::ControlLeft, KeyState::Pressed), 600);
         eng.on_local_captured(test_key(KeyCode::AltLeft, KeyState::Pressed), 610);
         let actions = eng.on_local_captured(test_key(KeyCode::KeyP, KeyState::Pressed), 620);
@@ -1959,6 +1992,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: 5.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
+                    capture_epoch: 0,
                 },
                 500,
             )
@@ -1973,6 +2007,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: -5.0, dy: 0.0 },
                     pointer_abs: Some((0, 500)),
+                    capture_epoch: 0,
                 },
                 500,
             )
@@ -2072,6 +2107,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
+                    capture_epoch: 0,
                 },
                 500,
             )
@@ -2157,6 +2193,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 4.0 },
                 pointer_abs: Some((1920, 2163)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -2167,6 +2204,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 },
                 pointer_abs: Some((1921, 2159)),
+                capture_epoch: 0,
             },
             505,
         );
@@ -2177,6 +2215,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 3.0 },
                 pointer_abs: Some((1921, 2162)),
+                capture_epoch: 0,
             },
             510,
         );
@@ -2248,6 +2287,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -2267,6 +2307,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
             },
             1300,
         );
@@ -2362,6 +2403,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 5.0 },
                 pointer_abs: Some((1920, 2159)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -2432,6 +2474,7 @@ mod tests {
                 },
             },
             pointer_abs: Some((500, 500)),
+            capture_epoch: 0,
         };
 
         // Old default Ctrl+Alt+Tab should NOT switch anymore
@@ -2520,6 +2563,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
                 pointer_abs: Some((864, 0)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -2585,6 +2629,7 @@ mod tests {
             CapturedEvent {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 7.0 },
                 pointer_abs: Some((1920, 2165)),
+                capture_epoch: 0,
             },
             500,
         );
@@ -2639,6 +2684,80 @@ mod tests {
     }
 
     #[test]
+    fn sending_from_windows_parks_cursor_off_bottom_taskbar() {
+        let mut engine = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            vec![make_display("w0", 3840, 2160, 597.0, 336.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &[make_display("m0", 1728, 1117, 344.2, 222.5)],
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        let actions = engine.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 0.0, dy: 7.0 },
+                pointer_abs: Some((1920, 2159)),
+                capture_epoch: 0,
+            },
+            500,
+        );
+        let anchor = actions.iter().find_map(|a| match a {
+            KvmAction::EnterRemoteSwallowing { anchor, .. } => Some(*anchor),
+            _ => None,
+        });
+        assert_eq!(
+            anchor,
+            Some((1920, 1080)),
+            "Windows sending cursor must park at primary display center (off bottom taskbar), got {anchor:?}"
+        );
+        let epoch = actions.iter().find_map(|a| match a {
+            KvmAction::SendControl {
+                frame: ControlFrame::Enter { epoch, .. },
+                ..
+            } => Some(*epoch),
+            _ => None,
+        });
+        let returned = engine.on_remote_control(
+            "mac",
+            ControlFrame::Leave {
+                epoch: epoch.expect("enter epoch"),
+                source_display_id: "m0".into(),
+                edge: Edge::Top,
+                offset_mm: 172.1,
+            },
+            800,
+        );
+        let warp_to = returned.iter().find_map(|a| match a {
+            KvmAction::ExitRemoteSwallowing { warp_to } => *warp_to,
+            _ => None,
+        });
+        let (rx, ry) = warp_to.expect("Windows return must warp off the parked center");
+        assert!(
+            ry > 2000,
+            "Windows return must land on the bottom seam, not the parked center, got ({rx},{ry})"
+        );
+        assert_ne!(
+            (rx, ry),
+            (1920, 1080),
+            "Windows return must not reuse the hidden center park position"
+        );
+    }
+
+    #[test]
     fn switch_delay_ms_requires_dwell_before_crossing() {
         let mut engine = KvmEngine::new_hub(
             "mac".into(),
@@ -2667,6 +2786,7 @@ mod tests {
         let push = || CapturedEvent {
             event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
             pointer_abs: Some((864, 0)),
+            capture_epoch: 0,
         };
         assert!(engine.on_local_captured(push(), 500).is_empty());
         assert!(engine.on_local_captured(push(), 650).is_empty());
@@ -2708,6 +2828,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: 0.0, dy: -5.0 },
                     pointer_abs: Some((864, 0)),
+                    capture_epoch: 0,
                 },
                 500,
             )
@@ -2720,6 +2841,7 @@ mod tests {
                 CapturedEvent {
                     event: InputEvent::MouseMoveRel { dx: 0.0, dy: 12.0 },
                     pointer_abs: Some((864, 15)),
+                    capture_epoch: 0,
                 },
                 620,
             )
@@ -2727,13 +2849,80 @@ mod tests {
 
         // Second tap within 600ms crosses cleanly!
         let actions = engine.on_local_captured(
-            CapturedEvent {
-                event: InputEvent::MouseMoveRel { dx: 0.0, dy: -6.0 },
-                pointer_abs: Some((864, 0)),
-            },
+            CapturedEvent::new(
+                InputEvent::MouseMoveRel { dx: 0.0, dy: -6.0 },
+                Some((864, 0)),
+            ),
             760,
         );
         assert_eq!(engine.active_target_host_id(), Some("win"));
         assert!(!actions.is_empty());
+    }
+
+    #[test]
+    fn immediate_reversal_across_entry_seam_is_allowed_while_forward_speed_is_unthrottled() {
+        let mac_displays = vec![make_display("cg-1", 1728, 1117, 344.2, 222.5)];
+        let win_displays = vec![make_display("win-1", 3840, 2160, 597.0, 336.0)];
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            mac_displays,
+            GestureMode::Off,
+            8.0,
+            false,
+            10.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        engine.add_peer(
+            "win".into(),
+            OsKind::Windows,
+            &win_displays,
+            PeerDirection::Bidirectional,
+            Edge::Top,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        // Windows crosses downward into Mac's top edge at (864, 8).
+        let enter_actions = engine.on_remote_control(
+            "win",
+            ControlFrame::Enter {
+                epoch: 1,
+                target_display_id: "cg-1".into(),
+                x: 864,
+                y: 8,
+            },
+            1_000,
+        );
+        assert!(enter_actions.contains(&KvmAction::WarpLocalCursor(864, 8)));
+
+        // Forward motion immediately after entry must NOT be artificially slowed down.
+        let forward_actions =
+            engine.on_remote_input("win", InputEvent::MouseMoveRel { dx: 0.0, dy: 42.0 });
+        assert_eq!(
+            forward_actions,
+            vec![KvmAction::InjectLocalInput(InputEvent::MouseMoveRel {
+                dx: 0.0,
+                dy: 42.0,
+            })]
+        );
+
+        // Small micro-jitter back toward the top seam (< edge_push_px) within 250ms must NOT bounce.
+        let jitter = engine.check_receiving_return_edge(0.0, -4.0, (864, 0), 1_050);
+        assert!(jitter.is_empty());
+
+        // Deliberate reversal pushing >= edge_push_px back across the entry seam within 250ms
+        // returns control immediately instead of trapping the cursor for 250ms.
+        let reverse = engine.check_receiving_return_edge(0.0, -7.0, (864, 0), 1_070);
+        assert!(reverse.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::Leave { edge: Edge::Top, .. }
+            } if target_host_id == "win"
+        )));
     }
 }

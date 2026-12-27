@@ -5,7 +5,7 @@ use std::thread;
 
 use crossbeam_channel::{bounded, Sender};
 use rimless_proto::RIMLESS_MAGIC_TAG;
-use windows::Win32::Foundation::BOOL;
+use windows::Win32::Foundation::{BOOL, POINT};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -14,9 +14,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, SetSystemCursor, SystemParametersInfoW, OCR_APPSTARTING, OCR_CROSS, OCR_HAND,
-    OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
-    OCR_WAIT, SPI_SETCURSORS, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    CreateCursor, GetCursorPos, SetSystemCursor, ShowCursor, SystemParametersInfoW,
+    OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW,
+    OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_WAIT, SPI_SETCURSORS, SYSTEM_CURSOR_ID,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 const WIN_MAGIC_TAG: usize = (RIMLESS_MAGIC_TAG as u32) as usize;
@@ -141,6 +142,39 @@ fn cursor_worker() -> &'static Sender<()> {
     })
 }
 
+fn hide_show_cursor_until(hidden: bool) {
+    // Deskflow loops `ShowCursor` until the display counter crosses the visibility threshold.
+    for _ in 0..10 {
+        let counter = unsafe { ShowCursor(!hidden) };
+        if hidden {
+            if counter < 0 {
+                return;
+            }
+        } else if counter >= 0 {
+            return;
+        }
+    }
+}
+
+/// Hides the cursor immediately, then parks the Deskflow-style hider under the pointer.
+///
+/// The first hide covers the pointer's current position, which is still on the taskbar
+/// when leaving across the bottom edge. The later warp moves both the pointer and the
+/// hider to `anchor`. Global `SetSystemCursor` replacement stays on the worker thread.
+pub fn hide_cursor_at(anchor: Option<(i32, i32)>) {
+    let (x, y) = crate::windows::injector::cursor_position()
+        .or(anchor)
+        .unwrap_or((0, 0));
+    crate::windows::cursor_hider::show_at(x, y);
+    hide_show_cursor_until(true);
+    if CURSOR_DESIRED_HIDDEN.swap(true, Ordering::SeqCst) {
+        let (px, py) = anchor.unwrap_or((x, y));
+        crate::windows::cursor_hider::show_at(px, py);
+        return;
+    }
+    let _ = cursor_worker().try_send(());
+}
+
 /// Replaces standard Windows system cursors with a 1x1 transparent cursor on a dedicated worker
 /// thread so `EnterRemoteSwallowing` never blocks the KVM forwarding loop for 150-250ms while
 /// `SetSystemCursor` runs 12 times.
@@ -148,19 +182,18 @@ fn cursor_worker() -> &'static Sender<()> {
 /// Always paired with [`show_cursor`], invoked unconditionally on `CaptureHandle::Drop`,
 /// emergency escape, and panic hook.
 pub fn hide_cursor() {
-    if CURSOR_DESIRED_HIDDEN.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let _ = cursor_worker().try_send(());
+    hide_cursor_at(None);
 }
 
-/// Hides the stationary Windows cursor when another host owns active input focus.
-pub fn hide_inactive_cursor() {
-    hide_cursor();
+/// Hides the inactive cursor and parks the hider at `anchor`.
+pub fn hide_inactive_cursor_at(anchor: Option<(i32, i32)>) {
+    hide_cursor_at(anchor);
 }
 
 /// Unconditionally restores all standard Windows system cursors from the active OS scheme.
 pub fn show_cursor() {
+    crate::windows::cursor_hider::hide();
+    hide_show_cursor_until(false);
     let was_desired = CURSOR_DESIRED_HIDDEN.swap(false, Ordering::SeqCst);
     let was_applied = CURSOR_APPLIED_HIDDEN.swap(false, Ordering::SeqCst);
     if was_desired || was_applied {
@@ -171,4 +204,20 @@ pub fn show_cursor() {
 /// Ensures the Windows hardware cursor is visible when receiving remote input.
 pub fn ensure_cursor_visible() {
     show_cursor();
+}
+
+/// Re-parks the hidden Windows cursor if it drifted back onto a shell hover target
+/// (most commonly the bottom taskbar) while control is routed to a remote host.
+pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+    if !CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((ax, ay)) = anchor else {
+        return;
+    };
+    let mut pt = POINT::default();
+    crate::windows::cursor_hider::show_at(ax, ay);
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() && (pt.x != ax || pt.y != ay) {
+        crate::windows::injector::warp_cursor(ax, ay);
+    }
 }

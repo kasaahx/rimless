@@ -121,6 +121,16 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       canvas_origin_mm: { x: -126.5, y: -336 },
     },
   ],
+  known_peers: [
+    {
+      host_id: "czcc-276c8667",
+      host_name: "Windows PC",
+      os: "Windows",
+      presence: "connected",
+      trusted: true,
+      last_addr: "10.10.10.29:24820",
+    },
+  ],
 };
 
 export async function fetchStatus(): Promise<CommandReply> {
@@ -229,6 +239,18 @@ export async function rejectPeer(hostId: string): Promise<CommandReply> {
 
 export async function revokePeer(hostId: string): Promise<CommandReply> {
   return invoke<CommandReply>("revoke_peer", { hostId });
+}
+
+export async function setIncomingFileSharing(hostId: string, enabled: boolean): Promise<CommandReply> {
+  return invoke<CommandReply>("set_incoming_file_sharing", { hostId, enabled });
+}
+
+export async function acceptIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+  return invoke<CommandReply>("accept_incoming_file", { peerHostId, transferId });
+}
+
+export async function rejectIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+  return invoke<CommandReply>("reject_incoming_file", { peerHostId, transferId });
 }
 
 export async function sendFile(path: string, targetHostId?: string | null): Promise<CommandReply> {

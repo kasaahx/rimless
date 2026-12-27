@@ -37,6 +37,10 @@ pub struct CaptureSafety {
     /// Monotonic ms timestamp of the most recent synthetic `warp_cursor` call so the OS hook
     /// resets its fallback `last_local_pt` and suppresses any synthetic warp-jump delta.
     pub last_warp_ms: Arc<AtomicU64>,
+    /// Monotonic transition epoch incremented whenever swallowing engages or disengages so
+    /// stale pre-transition `MouseMoveRel` events buffered in the sync->async capture bridge
+    /// are dropped deterministically across both macOS and Windows.
+    pub capture_epoch: Arc<AtomicU64>,
     /// Optional bounded channel receiving serialized macOS `CGEventCreateData` frames for
     /// `NSEventTypeGesture (29)` while swallowing is active.
     pub raw_gesture_tx: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
@@ -57,6 +61,7 @@ impl CaptureSafety {
             anchor_y: Arc::new(AtomicI32::new(0)),
             anchor_enabled: Arc::new(AtomicBool::new(false)),
             last_warp_ms: Arc::new(AtomicU64::new(0)),
+            capture_epoch: Arc::new(AtomicU64::new(0)),
             raw_gesture_tx: Arc::new(Mutex::new(None)),
             multitouch_active: Arc::new(AtomicBool::new(false)),
         }
@@ -95,6 +100,30 @@ impl CaptureSafety {
     pub fn mark_warp(&self) {
         self.last_warp_ms
             .store(monotonic_now_ms(), Ordering::Release);
+    }
+
+    pub fn capture_epoch(&self) -> u64 {
+        self.capture_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the transition epoch and enables swallowing so every subsequent captured
+    /// event is tagged with the new epoch and older in-flight mouse moves can be discarded.
+    pub fn begin_swallowing(&self) -> u64 {
+        let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.swallowing.store(true, Ordering::SeqCst);
+        next
+    }
+
+    /// Disables swallowing and advances the transition epoch so stale swallowed mouse moves
+    /// buffered in the capture channel cannot leak into `Local` edge detection.
+    ///
+    /// The epoch is advanced *before* swallowing is cleared. Otherwise the hook can observe
+    /// local mode, tag a fresh `MouseMoveRel` with the old epoch, and the hub will drop those
+    /// first local moves after control returns.
+    pub fn end_swallowing(&self) -> u64 {
+        let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.swallowing.store(false, Ordering::SeqCst);
+        next
     }
 
     pub fn recently_warped(&self, now_ms: u64, window_ms: u64) -> bool {
@@ -159,6 +188,7 @@ impl CaptureSafety {
     ///
     /// Safe to call directly inside the OS input hook callback or panic/signal handler.
     pub fn emergency_disengage(&self) {
+        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
         let was_swallowing = self.swallowing.swap(false, Ordering::SeqCst);
         self.auto_release_deadline_ms.store(0, Ordering::Release);
         crate::restore_local_cursor();
@@ -402,5 +432,16 @@ mod tests {
         assert!(!swallowing.load(Ordering::Acquire));
         assert!(safety.take_emergency_triggered());
         assert!(!safety.take_emergency_triggered());
+    }
+
+    #[test]
+    fn end_swallowing_advances_epoch_before_clearing_swallow_flag() {
+        let swallowing = Arc::new(AtomicBool::new(true));
+        let safety = CaptureSafety::new(Arc::clone(&swallowing));
+        let before = safety.capture_epoch();
+        let next = safety.end_swallowing();
+        assert_eq!(next, before + 1);
+        assert_eq!(safety.capture_epoch(), next);
+        assert!(!swallowing.load(Ordering::Acquire));
     }
 }

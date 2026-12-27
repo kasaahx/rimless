@@ -28,6 +28,19 @@ export interface DisplayNode {
   dpi_scale: number;
   physical_mm: PhysicalSizeMm;
   canvas_origin_mm: CanvasPointMm;
+  online?: boolean;
+}
+
+export type PeerPresence = "connected" | "pending" | "connecting" | "available" | "offline";
+
+export interface KnownPeerSummary {
+  host_id: string;
+  host_name: string;
+  os: OsKind;
+  presence: PeerPresence | string;
+  trusted: boolean;
+  last_addr?: string | null;
+  key_changed?: boolean;
 }
 
 export interface RemotePeerSummary {
@@ -150,6 +163,9 @@ export interface DaemonStatusSnapshot {
   remote_peer?: RemotePeerSummary | null;
   peers: RemotePeerSummary[];
   pending_peers?: PendingPeerSummary[];
+  known_peers?: KnownPeerSummary[];
+  offline_displays?: DisplayNode[];
+  layout_restored?: boolean;
   active_target_host_id?: string | null;
   transport?: string | null;
   interface_name?: string | null;
@@ -158,6 +174,8 @@ export interface DaemonStatusSnapshot {
   paused?: boolean;
   auto_send_files?: boolean;
   auto_file_peers?: string[];
+  auto_accept_file_peers?: string[];
+  pending_incoming_files?: FileTransferSummary[];
   gesture_mode: GestureMode;
   direction: PeerDirection;
   edge_push_px: number;
