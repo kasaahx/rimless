@@ -206,6 +206,21 @@ pub struct ThreeFingerSwipeEngine {
     total_x: f32,
     total_y: f32,
     total_radius: f32,
+    /// Un-damped raw travel & smoothed instantaneous velocity (normalized units/sec) so fast
+    /// light flicks commit cleanly just like native macOS instead of getting clipped by EMA lag.
+    raw_prev_x: f32,
+    raw_prev_y: f32,
+    raw_prev_radius: f32,
+    raw_prev_ms: u64,
+    raw_total_x: f32,
+    raw_total_y: f32,
+    raw_total_radius: f32,
+    vel_x: f32,
+    vel_y: f32,
+    vel_radius: f32,
+    /// Early single-finger right-edge entry `(x, ts_ms)` preserved when two fingers slide in
+    /// staggered from the metal bezel so Notification Center triggers without extra travel.
+    edge1_start: Option<(f32, u64)>,
     /// Two-finger right-edge swipe state (for Notification Center).
     edge2_active: bool,
     edge2_fired: bool,
@@ -237,36 +252,42 @@ pub struct ThreeFingerSwipeEngine {
 
 impl ThreeFingerSwipeEngine {
     /// Minimum centroid travel (fraction of trackpad) to lock axis and begin a swipe.
-    const BEGIN_THRESHOLD: f32 = 0.025;
+    const BEGIN_THRESHOLD: f32 = 0.018;
     /// Cumulative travel required to trigger a discrete 3/4-finger switch mid-swipe.
-    const DISCRETE_TRIGGER: f32 = 0.11;
-    /// Minimum travel on finger lift to commit a swipe rather than cancel it.
-    const COMMIT_ON_END: f32 = 0.075;
-    /// Gain mapping trackpad travel (`~0.38`) to full DockSwipe progress (`1.0`).
-    const DOCK_PROGRESS_GAIN: f32 = 2.4;
+    const DISCRETE_TRIGGER: f32 = 0.085;
+    /// Minimum travel on slow finger lift to commit a swipe rather than cancel it.
+    const COMMIT_ON_END: f32 = 0.060;
+    /// Lighter travel + release velocity (normalized units/sec) to commit a fast native-feel flick.
+    const FLICK_MIN_TRAVEL: f32 = 0.036;
+    const FLICK_MIN_VELOCITY: f32 = 0.45;
+    /// Gain mapping trackpad travel (`~0.33`) to full DockSwipe progress (`1.0`).
+    const DOCK_PROGRESS_GAIN: f32 = 3.0;
     /// Four/five-finger pinch/spread thresholds and gain (mean radius from centroid).
-    const PINCH4_BEGIN_THRESHOLD: f32 = 0.020;
-    const PINCH4_DISCRETE_TRIGGER: f32 = 0.060;
-    const PINCH4_COMMIT_ON_END: f32 = 0.040;
-    const PINCH4_PROGRESS_GAIN: f32 = 4.2;
-    /// EMA smoothing factor (`0.55` smooths raw 120Hz contact jitter without adding noticeable lag).
-    const SMOOTH_ALPHA: f32 = 0.55;
+    const PINCH4_BEGIN_THRESHOLD: f32 = 0.015;
+    const PINCH4_DISCRETE_TRIGGER: f32 = 0.048;
+    const PINCH4_COMMIT_ON_END: f32 = 0.032;
+    const PINCH4_FLICK_MIN_TRAVEL: f32 = 0.020;
+    const PINCH4_FLICK_MIN_VELOCITY: f32 = 0.28;
+    const PINCH4_PROGRESS_GAIN: f32 = 5.0;
+    /// EMA smoothing factor (`0.68` filters 120Hz micro-jitter while keeping fast flicks crisp).
+    const SMOOTH_ALPHA: f32 = 0.68;
     /// Number of consecutive non-multi-finger frames tolerated before ending an active swipe
     /// (prevents a 1-frame pressure dip from aborting & restarting Dock animation mid-swipe).
     const LIFT_DEBOUNCE_FRAMES: u8 = 3;
-    /// Minimum milliseconds between consecutive `Changed` frames (~80Hz clean pacing).
-    const CHANGED_PACING_MS: u64 = 12;
+    /// Minimum milliseconds between consecutive `Changed` frames (~100Hz responsive pacing).
+    const CHANGED_PACING_MS: u64 = 10;
     /// Right-edge zone where a 2-finger left swipe triggers Notification Center:
-    /// at least one finger near the right rim (`>= 0.86`) and centroid in the right 20% (`>= 0.80`).
-    const RIGHT_EDGE_RIM_X: f32 = 0.86;
-    const RIGHT_EDGE_CENTROID_X: f32 = 0.80;
-    const RIGHT_EDGE_SWIPE_DX: f32 = -0.09;
+    /// at least one finger near the right rim (`>= 0.84`) and centroid in the right zone (`>= 0.78`).
+    const RIGHT_EDGE_RIM_X: f32 = 0.84;
+    const RIGHT_EDGE_CENTROID_X: f32 = 0.78;
+    const RIGHT_EDGE_SWIPE_DX: f32 = -0.052;
+    const RIGHT_EDGE_STAGGER_WINDOW_MS: u64 = 90;
     /// Two-finger pinch lock threshold (normalized finger distance delta) and native zoom gain.
-    const PINCH_LOCK_DELTA: f32 = 0.040;
-    const PINCH_ZOOM_GAIN: f32 = 2.5;
+    const PINCH_LOCK_DELTA: f32 = 0.024;
+    const PINCH_ZOOM_GAIN: f32 = 2.8;
     /// Two-finger rotation lock threshold, gain, and minimum step per emitted frame.
-    const ROTATE_LOCK_DEG: f32 = 8.0;
-    const ROTATE_STEP_DEG: f32 = 0.6;
+    const ROTATE_LOCK_DEG: f32 = 4.5;
+    const ROTATE_STEP_DEG: f32 = 0.4;
     const ROTATE_GAIN: f32 = 1.4;
     /// Unified staggered-tap timing and drift bounds.
     const TAP_MAX_DURATION_MS: u64 = 280;
@@ -296,6 +317,17 @@ impl ThreeFingerSwipeEngine {
             total_x: 0.0,
             total_y: 0.0,
             total_radius: 0.0,
+            raw_prev_x: 0.0,
+            raw_prev_y: 0.0,
+            raw_prev_radius: 0.0,
+            raw_prev_ms: 0,
+            raw_total_x: 0.0,
+            raw_total_y: 0.0,
+            raw_total_radius: 0.0,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            vel_radius: 0.0,
+            edge1_start: None,
             edge2_active: false,
             edge2_fired: false,
             edge2_start_x: 0.0,
@@ -447,6 +479,28 @@ impl ThreeFingerSwipeEngine {
     ) {
         self.update_tap_tracker(touching_points, now_ms, out);
 
+        // Preserve early single-finger entry from the right metal bezel (`1 -> 2` fingers)
+        // so Notification Center triggers without requiring extra post-landing travel.
+        if touching_points.len() == 1 && !self.active && !self.two_active {
+            let x0 = touching_points[0].0;
+            if x0 >= Self::RIGHT_EDGE_RIM_X {
+                match self.edge1_start {
+                    Some((prev_x, ts))
+                        if now_ms.saturating_sub(ts) <= Self::RIGHT_EDGE_STAGGER_WINDOW_MS =>
+                    {
+                        if x0 > prev_x {
+                            self.edge1_start = Some((x0, now_ms));
+                        }
+                    }
+                    _ => {
+                        self.edge1_start = Some((x0, now_ms));
+                    }
+                }
+            }
+        } else if touching_points.len() != 2 {
+            self.edge1_start = None;
+        }
+
         // Two-finger gestures: right-edge Notification Center, smooth pinch zoom, and rotation.
         if !self.active && touching_points.len() == 2 {
             let p0 = touching_points[0];
@@ -458,10 +512,17 @@ impl ThreeFingerSwipeEngine {
 
             // 1. Right-edge Notification Center swipe
             if !self.edge2_active && !self.pinch_locked && !self.rotate_locked {
+                let early_x = self
+                    .edge1_start
+                    .take()
+                    .filter(|(_, ts)| {
+                        now_ms.saturating_sub(*ts) <= Self::RIGHT_EDGE_STAGGER_WINDOW_MS
+                    })
+                    .map(|(x, _)| x);
                 if p0.0.max(p1.0) >= Self::RIGHT_EDGE_RIM_X && cx >= Self::RIGHT_EDGE_CENTROID_X {
                     self.edge2_active = true;
                     self.edge2_fired = false;
-                    self.edge2_start_x = cx;
+                    self.edge2_start_x = early_x.map_or(cx, |ex| cx.max(ex));
                     self.edge2_start_y = cy;
                 }
             } else if self.edge2_active && !self.edge2_fired {
@@ -630,8 +691,41 @@ impl ThreeFingerSwipeEngine {
             self.total_x = 0.0;
             self.total_y = 0.0;
             self.total_radius = 0.0;
+            self.raw_prev_x = raw_cx;
+            self.raw_prev_y = raw_cy;
+            self.raw_prev_radius = raw_radius;
+            self.raw_prev_ms = now_ms;
+            self.raw_total_x = 0.0;
+            self.raw_total_y = 0.0;
+            self.raw_total_radius = 0.0;
+            self.vel_x = 0.0;
+            self.vel_y = 0.0;
+            self.vel_radius = 0.0;
             return;
         }
+
+        // Track un-damped raw travel & instantaneous velocity (units/sec) for fast-flick commits.
+        let dt_ms = now_ms.saturating_sub(self.raw_prev_ms);
+        if (1..=80).contains(&dt_ms) {
+            let inv_dt = 1000.0 / dt_ms as f32;
+            let inst_vx = (raw_cx - self.raw_prev_x) * inv_dt;
+            let inst_vy = (raw_cy - self.raw_prev_y) * inv_dt;
+            let inst_vr = (raw_radius - self.raw_prev_radius) * inv_dt;
+            self.vel_x = 0.6 * inst_vx + 0.4 * self.vel_x;
+            self.vel_y = 0.6 * inst_vy + 0.4 * self.vel_y;
+            self.vel_radius = 0.6 * inst_vr + 0.4 * self.vel_radius;
+        } else if dt_ms > 80 {
+            self.vel_x = 0.0;
+            self.vel_y = 0.0;
+            self.vel_radius = 0.0;
+        }
+        self.raw_prev_x = raw_cx;
+        self.raw_prev_y = raw_cy;
+        self.raw_prev_radius = raw_radius;
+        self.raw_prev_ms = now_ms;
+        self.raw_total_x = raw_cx - self.start_x;
+        self.raw_total_y = raw_cy - self.start_y;
+        self.raw_total_radius = raw_radius - self.start_radius;
 
         // Smooth raw centroid & radius to eliminate contact-ellipse micro-jitter.
         self.smooth_x = Self::SMOOTH_ALPHA * raw_cx + (1.0 - Self::SMOOTH_ALPHA) * self.smooth_x;
@@ -736,14 +830,37 @@ impl ThreeFingerSwipeEngine {
 
     fn finish_swipe(&mut self, out: &mut Vec<TrackpadGesture>) {
         if let Some(axis) = self.axis {
-            let (travel, commit_min) = match axis {
-                SwipeAxis::Horizontal => (self.total_x, Self::COMMIT_ON_END),
-                SwipeAxis::Vertical => (self.total_y, Self::COMMIT_ON_END),
-                SwipeAxis::Pinch => (self.total_radius, Self::PINCH4_COMMIT_ON_END),
+            // Use un-damped raw travel + release velocity along the travel direction so quick
+            // native-feel flicks commit reliably instead of getting clipped by EMA lag.
+            let (travel, vel, commit_min, flick_min_travel, flick_min_vel) = match axis {
+                SwipeAxis::Horizontal => (
+                    self.raw_total_x,
+                    self.vel_x,
+                    Self::COMMIT_ON_END,
+                    Self::FLICK_MIN_TRAVEL,
+                    Self::FLICK_MIN_VELOCITY,
+                ),
+                SwipeAxis::Vertical => (
+                    self.raw_total_y,
+                    self.vel_y,
+                    Self::COMMIT_ON_END,
+                    Self::FLICK_MIN_TRAVEL,
+                    Self::FLICK_MIN_VELOCITY,
+                ),
+                SwipeAxis::Pinch => (
+                    self.raw_total_radius,
+                    self.vel_radius,
+                    Self::PINCH4_COMMIT_ON_END,
+                    Self::PINCH4_FLICK_MIN_TRAVEL,
+                    Self::PINCH4_FLICK_MIN_VELOCITY,
+                ),
             };
+            let vel_same_dir = if travel >= 0.0 { vel } else { -vel };
+            let should_commit = travel.abs() >= commit_min
+                || (travel.abs() >= flick_min_travel && vel_same_dir >= flick_min_vel);
             match self.mode {
                 MultitouchOutputMode::ContinuousDockSwipe if self.emitted_began => {
-                    let phase = if travel.abs() >= commit_min {
+                    let phase = if should_commit {
                         GesturePhase::Ended
                     } else {
                         GesturePhase::Cancelled
@@ -759,9 +876,7 @@ impl ThreeFingerSwipeEngine {
                         progress: p,
                     });
                 }
-                MultitouchOutputMode::DiscreteShortcut
-                    if !self.fired_discrete && travel.abs() >= commit_min =>
-                {
+                MultitouchOutputMode::DiscreteShortcut if !self.fired_discrete && should_commit => {
                     if axis == SwipeAxis::Pinch {
                         out.push(if travel >= 0.0 {
                             TrackpadGesture::ShowDesktop
@@ -1115,11 +1230,11 @@ mod tests {
         let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::ContinuousDockSwipe);
         let mut out = Vec::new();
 
-        // 2 fingers start near right edge (x >= 0.82) and swipe left
+        // 2 fingers start near right edge and swipe left
         eng.feed_frame(&[(0.90, 0.45), (0.94, 0.55)], 10, &mut out);
-        eng.feed_frame(&[(0.84, 0.45), (0.88, 0.55)], 25, &mut out);
+        eng.feed_frame(&[(0.87, 0.45), (0.91, 0.55)], 25, &mut out);
         assert!(out.is_empty());
-        eng.feed_frame(&[(0.78, 0.45), (0.82, 0.55)], 40, &mut out);
+        eng.feed_frame(&[(0.84, 0.45), (0.88, 0.55)], 40, &mut out);
         assert_eq!(out, vec![TrackpadGesture::NotificationCenter]);
 
         // Further movement in same swipe must not double-fire

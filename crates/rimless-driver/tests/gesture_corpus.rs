@@ -469,11 +469,14 @@ mod macos_120hz_corpus {
 
     #[test]
     fn realistic_120hz_right_edge_notification_center_and_aborted_swipe_cancellation() {
-        // Right-edge swipe where index finger starts at 0.78 and middle finger at 0.92 (cx=0.85)
+        // Right-edge staggered bezel entry (`1 -> 2` fingers) triggers Notification Center cleanly
+        // with compact native-feel travel (~0.055 total).
         let mut edge = Vec::new();
         let mut t = 7000u64;
-        for step in 0..12usize {
-            let dx = -(step as f32) * 0.015;
+        edge.push((t, vec![(2, 0.94, 0.52)]));
+        t += FRAME_MS;
+        for step in 0..8usize {
+            let dx = -(step as f32) * 0.010;
             edge.push((t, vec![(1, 0.78 + dx, 0.48), (2, 0.92 + dx, 0.52)]));
             t += FRAME_MS;
         }
@@ -483,12 +486,12 @@ mod macos_120hz_corpus {
             vec![TrackpadGesture::NotificationCenter]
         );
 
-        // Short aborted 3-finger horizontal nudge must emit Began + Cancelled (never Ended)
-        let mut short = Vec::new();
-        t = 8000;
+        // Fast light 3-finger flick (~0.044 travel in 40ms, vel ~1.1/s) MUST commit (Ended)!
+        let mut flick = Vec::new();
+        t = 7500;
         for step in 0..6usize {
-            let dx = (step as f32) * 0.008; // total ~0.04 < COMMIT_ON_END (0.075)
-            short.push((
+            let dx = (step as f32) * 0.0088;
+            flick.push((
                 t,
                 vec![
                     (1, 0.40 + dx, 0.50),
@@ -498,7 +501,41 @@ mod macos_120hz_corpus {
             ));
             t += FRAME_MS;
         }
-        short.push((t, vec![]));
+        flick.push((t, vec![]));
+        let flick_out = replay(MultitouchOutputMode::ContinuousDockSwipe, false, &flick);
+        assert!(
+            matches!(
+                flick_out.last(),
+                Some(TrackpadGesture::DockSwipeProgress {
+                    axis: SwipeAxis::Horizontal,
+                    phase: GesturePhase::Ended,
+                    ..
+                })
+            ),
+            "fast light flick should commit Ended, got {flick_out:?}"
+        );
+
+        // Slow hesitating short 3-finger nudge (~0.032 travel, paused before lift) must emit Cancelled
+        let mut short = Vec::new();
+        t = 8000;
+        for step in 0..6usize {
+            let dx = (step as f32) * 0.0064;
+            short.push((
+                t,
+                vec![
+                    (1, 0.40 + dx, 0.50),
+                    (2, 0.50 + dx, 0.50),
+                    (3, 0.60 + dx, 0.50),
+                ],
+            ));
+            t += 25; // slow drag (~0.25/s)
+        }
+        // Brief pause before lifting -> zero release velocity
+        short.push((
+            t + 40,
+            vec![(1, 0.432, 0.50), (2, 0.532, 0.50), (3, 0.632, 0.50)],
+        ));
+        short.push((t + 55, vec![]));
         let out = replay(MultitouchOutputMode::ContinuousDockSwipe, false, &short);
         assert!(matches!(
             out.first(),

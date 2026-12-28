@@ -76,27 +76,34 @@ impl ClickTracker {
     }
 }
 
-/// Semantic action emitted when a phased horizontal two-finger trackpad swipe commits.
+/// Semantic action emitted during or at the end of a phased horizontal two-finger trackpad swipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TwoFingerSwipeAction {
     None,
-    /// Deliberate rightward two-finger swipe (dismisses an open Notification Center; falls back
-    /// to browser Back navigation when `qualifies_for_nav` is `true` and Notification Center is closed).
+    /// Mid-swipe rightward travel crossed `MIN_DISMISS_NC_PX` (~24px) — check once whether
+    /// Notification Center is open and dismiss it immediately without waiting for finger lift.
+    CheckDismissNcMidSwipe,
+    /// Deliberate rightward two-finger swipe completed (`Ended`): dismisses an open Notification
+    /// Center if not yet checked, or posts browser Back when `qualifies_for_nav` is `true`.
     SwipeRight {
         qualifies_for_nav: bool,
     },
-    /// Deliberate leftward two-finger swipe (browser Forward navigation).
+    /// Deliberate leftward two-finger swipe completed (`Ended`) -> browser Forward navigation.
     SwipeLeftNav,
 }
 
 /// Detects deliberate horizontal two-finger trackpad swipes (`MayBegin/Began -> Changed -> Ended`)
-/// to drive native macOS `NSEventTypeSwipe` Back/Forward navigation and Notification Center
-/// swipe-right dismissal without requiring unforgeable hardware `NSTouch` objects.
+/// to drive native macOS `NSEventTypeSwipe` Back/Forward navigation and immediate mid-swipe
+/// Notification Center dismissal without requiring unforgeable hardware `NSTouch` objects.
 #[derive(Debug, Default)]
 struct TwoFingerSwipeTracker {
     active: bool,
     accum_mac_dx: f32,
     accum_dy: f32,
+    /// Whether we already probed `is_notification_center_open()` during this gesture.
+    nc_checked: bool,
+    /// Whether Notification Center was dismissed mid-swipe (suppresses Ended browser Back).
+    nc_dismissed: bool,
 }
 
 impl TwoFingerSwipeTracker {
@@ -104,9 +111,18 @@ impl TwoFingerSwipeTracker {
     const MIN_SWIPE_PX: f32 = 60.0;
     /// Horizontal travel must dominate vertical travel by at least this ratio for navigation.
     const AXIS_RATIO: f32 = 2.5;
-    /// Slightly lighter rightward threshold (px) to dismiss an already-open Notification Center.
-    const MIN_DISMISS_NC_PX: f32 = 35.0;
-    const DISMISS_NC_AXIS_RATIO: f32 = 2.0;
+    /// Responsive rightward threshold (px) to dismiss an already-open Notification Center mid-swipe.
+    const MIN_DISMISS_NC_PX: f32 = 24.0;
+    const DISMISS_NC_AXIS_RATIO: f32 = 1.8;
+
+    fn mark_nc_dismissed(&mut self) {
+        self.nc_checked = true;
+        self.nc_dismissed = true;
+    }
+
+    fn mark_nc_checked_closed(&mut self) {
+        self.nc_checked = true;
+    }
 
     /// Feeds one phased continuous scroll step (`mac_dx > 0` = swiping fingers right).
     fn feed(&mut self, scroll_phase: u32, mac_dx: f32, dy: f32) -> TwoFingerSwipeAction {
@@ -116,6 +132,8 @@ impl TwoFingerSwipeTracker {
                 self.active = true;
                 self.accum_mac_dx = mac_dx;
                 self.accum_dy = dy;
+                self.nc_checked = false;
+                self.nc_dismissed = false;
                 TwoFingerSwipeAction::None
             }
             2 => {
@@ -124,16 +142,28 @@ impl TwoFingerSwipeTracker {
                     self.active = true;
                     self.accum_mac_dx = 0.0;
                     self.accum_dy = 0.0;
+                    self.nc_checked = false;
+                    self.nc_dismissed = false;
                 }
                 self.accum_mac_dx += mac_dx;
                 self.accum_dy += dy;
+                if !self.nc_checked
+                    && self.accum_mac_dx >= Self::MIN_DISMISS_NC_PX
+                    && self.accum_mac_dx >= self.accum_dy.abs() * Self::DISMISS_NC_AXIS_RATIO
+                {
+                    self.nc_checked = true;
+                    return TwoFingerSwipeAction::CheckDismissNcMidSwipe;
+                }
                 TwoFingerSwipeAction::None
             }
             4 => {
                 // Ended (4)
                 let dx = self.accum_mac_dx;
                 let abs_dy = self.accum_dy.abs();
-                let result = if self.active
+                let dismissed = self.nc_dismissed;
+                let result = if dismissed {
+                    TwoFingerSwipeAction::None
+                } else if self.active
                     && dx >= Self::MIN_DISMISS_NC_PX
                     && dx >= abs_dy * Self::DISMISS_NC_AXIS_RATIO
                 {
@@ -164,6 +194,8 @@ impl TwoFingerSwipeTracker {
         self.active = false;
         self.accum_mac_dx = 0.0;
         self.accum_dy = 0.0;
+        self.nc_checked = false;
+        self.nc_dismissed = false;
     }
 }
 
@@ -648,6 +680,14 @@ impl MacInjector {
                 .two_finger_swipe
                 .feed(scroll_phase, mac_dx as f32, dy as f32)
             {
+                TwoFingerSwipeAction::CheckDismissNcMidSwipe => {
+                    if is_notification_center_open() {
+                        self.two_finger_swipe.mark_nc_dismissed();
+                        toggle_notification_center();
+                    } else {
+                        self.two_finger_swipe.mark_nc_checked_closed();
+                    }
+                }
                 TwoFingerSwipeAction::SwipeRight { qualifies_for_nav } => {
                     if is_notification_center_open() {
                         toggle_notification_center();
@@ -881,10 +921,14 @@ mod tests {
     #[test]
     fn two_finger_swipe_tracker_fires_back_and_forward_only_on_deliberate_horizontal_swipes() {
         let mut sw = TwoFingerSwipeTracker::default();
-        // Deliberate swipe right (mac_dx >= 60) -> SwipeRight qualifying for Back nav & NC dismiss.
+        // Deliberate swipe right (mac_dx >= 60): mid-swipe probes NC once, then Ended qualifies for Back.
         assert_eq!(sw.feed(128, 0.0, 0.0), TwoFingerSwipeAction::None);
         assert_eq!(sw.feed(1, 20.0, 2.0), TwoFingerSwipeAction::None);
-        assert_eq!(sw.feed(2, 80.0, -5.0), TwoFingerSwipeAction::None);
+        assert_eq!(
+            sw.feed(2, 80.0, -5.0),
+            TwoFingerSwipeAction::CheckDismissNcMidSwipe
+        );
+        sw.mark_nc_checked_closed();
         assert_eq!(
             sw.feed(4, 0.0, 0.0),
             TwoFingerSwipeAction::SwipeRight {
@@ -892,15 +936,15 @@ mod tests {
             }
         );
 
-        // Medium swipe right (35..60px) -> qualifies to dismiss open Notification Center only.
-        assert_eq!(sw.feed(1, 20.0, 0.0), TwoFingerSwipeAction::None);
-        assert_eq!(sw.feed(2, 22.0, 3.0), TwoFingerSwipeAction::None);
+        // When NC is open and dismissed mid-swipe at >= 24px, Ended must suppress browser Back!
+        assert_eq!(sw.feed(1, 14.0, 0.0), TwoFingerSwipeAction::None);
         assert_eq!(
-            sw.feed(4, 0.0, 0.0),
-            TwoFingerSwipeAction::SwipeRight {
-                qualifies_for_nav: false
-            }
+            sw.feed(2, 16.0, 2.0),
+            TwoFingerSwipeAction::CheckDismissNcMidSwipe
         );
+        sw.mark_nc_dismissed();
+        assert_eq!(sw.feed(2, 50.0, 0.0), TwoFingerSwipeAction::None);
+        assert_eq!(sw.feed(4, 0.0, 0.0), TwoFingerSwipeAction::None);
 
         // Deliberate swipe left (mac_dx <= -60) -> Forward.
         assert_eq!(sw.feed(1, -30.0, 0.0), TwoFingerSwipeAction::None);
@@ -912,8 +956,8 @@ mod tests {
         assert_eq!(sw.feed(2, 50.0, 45.0), TwoFingerSwipeAction::None);
         assert_eq!(sw.feed(4, 0.0, 0.0), TwoFingerSwipeAction::None);
 
-        assert_eq!(sw.feed(1, 10.0, 0.0), TwoFingerSwipeAction::None);
-        assert_eq!(sw.feed(2, 12.0, 0.0), TwoFingerSwipeAction::None);
+        assert_eq!(sw.feed(1, 8.0, 0.0), TwoFingerSwipeAction::None);
+        assert_eq!(sw.feed(2, 10.0, 0.0), TwoFingerSwipeAction::None);
         assert_eq!(sw.feed(4, 0.0, 0.0), TwoFingerSwipeAction::None);
     }
 }
