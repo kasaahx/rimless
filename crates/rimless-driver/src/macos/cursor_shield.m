@@ -255,3 +255,60 @@ void rimless_cursor_shield_disengage(void) {
         }
     });
 }
+
+/*
+ * Native macOS foreground-app & active-Space change observer using NSWorkspace's
+ * notification center (replaces 300ms polling with zero-idle-CPU event delivery).
+ */
+typedef void (*rimless_fg_callback_t)(void *ctx);
+
+static id g_fg_app_observer = nil;
+static id g_fg_space_observer = nil;
+static NSOperationQueue *g_fg_queue = nil;
+
+void rimless_start_foreground_observer(rimless_fg_callback_t cb, void *ctx) {
+    if (cb == NULL) {
+        return;
+    }
+    NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    if (g_fg_app_observer != nil) {
+        [nc removeObserver:g_fg_app_observer];
+        g_fg_app_observer = nil;
+    }
+    if (g_fg_space_observer != nil) {
+        [nc removeObserver:g_fg_space_observer];
+        g_fg_space_observer = nil;
+    }
+    if (g_fg_queue == nil) {
+        g_fg_queue = [[NSOperationQueue alloc] init];
+        g_fg_queue.maxConcurrentOperationCount = 1;
+        g_fg_queue.name = @"io.rimless.foreground-observer";
+    }
+    g_fg_app_observer = [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                                        object:nil
+                                         queue:g_fg_queue
+                                    usingBlock:^(__unused NSNotification *note) {
+                                        cb(ctx);
+                                    }];
+    g_fg_space_observer = [nc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                                          object:nil
+                                           queue:g_fg_queue
+                                      usingBlock:^(__unused NSNotification *note) {
+                                          cb(ctx);
+                                      }];
+}
+
+void rimless_stop_foreground_observer(void) {
+    NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    if (g_fg_app_observer != nil) {
+        [nc removeObserver:g_fg_app_observer];
+        g_fg_app_observer = nil;
+    }
+    if (g_fg_space_observer != nil) {
+        [nc removeObserver:g_fg_space_observer];
+        g_fg_space_observer = nil;
+    }
+    if (g_fg_queue != nil) {
+        [g_fg_queue waitUntilAllOperationsAreFinished];
+    }
+}

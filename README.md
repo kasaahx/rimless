@@ -74,10 +74,7 @@ Use the desktop pairing screen or `start --pair-code` with your own six-digit co
 
 For a public bug report, use **System & Help → Copy Redacted Diagnostics** or `rimless diagnostics` with the updated daemon. Keep raw logs, status and configuration private. If you posted a report from an earlier version, [review the security guidance](SECURITY.md).
 
-## Roadmap
-
-- Replace foreground application polling with native change notifications.
-- Share the IPC schema between the desktop and daemon.
+## Platform Scope
 
 Linux and Wayland support are outside the current v0.x scope.
 

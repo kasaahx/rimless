@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rimless_pipeline::{GestureRuleConfig, KeyRuleConfig, ScrollProfile};
+pub use rimless_pipeline::{GestureRuleConfig, KeyRuleConfig, ScrollProfile};
 use rimless_proto::OsKind;
-use rimless_topology::{CanvasPointMm, DisplayNode};
+pub use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 

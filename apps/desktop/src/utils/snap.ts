@@ -148,6 +148,7 @@ export function findCrossHostSeams(displays: DisplayNode[], toleranceMm = 12): S
       const a = displays[i];
       const b = displays[j];
       if (a.host_id === b.host_id) continue;
+      if (a.online === false || b.online === false) continue;
 
       const ax0 = a.canvas_origin_mm.x;
       const ay0 = a.canvas_origin_mm.y;

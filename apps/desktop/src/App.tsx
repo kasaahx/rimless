@@ -1338,6 +1338,9 @@ export const App: React.FC = () => {
               activeHostId={activeHostId}
               cursorLocked={snapshot.cursor_locked}
               peers={snapshot.peers}
+              pausedHostIds={(snapshot.known_peers ?? [])
+                .filter((p) => p.disabled || p.presence === "paused")
+                .map((p) => p.host_id)}
               displays={[...snapshot.displays, ...(snapshot.offline_displays ?? [])]}
               layoutRestored={Boolean(snapshot.layout_restored)}
               hostMeta={hostMeta}

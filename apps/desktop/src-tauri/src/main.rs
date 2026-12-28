@@ -1,7 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ipc;
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -59,8 +57,12 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use crate::ipc::{
-    default_ipc_path, send_ipc_request, CanvasPointMm, DisplayOriginUpdate, IpcRequest, IpcResponse,
+use rimless_daemon::config::{
+    ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride,
+};
+use rimless_daemon::ipc::{
+    default_socket_path as default_ipc_path, send_ipc_request, CanvasPointMm, DisplayOriginUpdate,
+    GestureRuleConfig, IpcRequest, IpcResponse, KeyRuleConfig, ScrollProfile,
 };
 
 async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
@@ -140,24 +142,24 @@ async fn set_edge_push_px(px: f32) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn set_gesture_mode(mode: String) -> Result<serde_json::Value, String> {
+async fn set_gesture_mode(mode: GestureMode) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetGestureMode { mode }).await
 }
 
 #[tauri::command]
-async fn set_gesture_rules(gesture_rules: serde_json::Value) -> Result<serde_json::Value, String> {
+async fn set_gesture_rules(gesture_rules: GestureRuleConfig) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetGestureRules { gesture_rules }).await
 }
 
 #[tauri::command]
-async fn set_key_rules(key_rules: serde_json::Value) -> Result<serde_json::Value, String> {
+async fn set_key_rules(key_rules: KeyRuleConfig) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetKeyRules { key_rules }).await
 }
 
 #[tauri::command]
 async fn set_peer_direction(
     host_id: String,
-    direction: String,
+    direction: PeerDirection,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetPeerDirection { host_id, direction }).await
 }
@@ -165,7 +167,7 @@ async fn set_peer_direction(
 #[tauri::command]
 async fn set_peer_input_override(
     host_id: String,
-    input_override: Option<serde_json::Value>,
+    input_override: Option<PeerInputOverride>,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetPeerInputOverride {
         host_id,
@@ -193,8 +195,8 @@ async fn set_peer_disabled(host_id: String, disabled: bool) -> Result<serde_json
 
 #[tauri::command]
 async fn set_scroll_profiles(
-    mouse_wheel: serde_json::Value,
-    trackpad: serde_json::Value,
+    mouse_wheel: ScrollProfile,
+    trackpad: ScrollProfile,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetScrollProfiles {
         mouse_wheel,
@@ -210,12 +212,12 @@ async fn set_safety(
     dead_corner_mm: Option<f32>,
     switch_delay_ms: Option<u64>,
     double_tap_to_switch: Option<bool>,
-    crossing_modifier: Option<String>,
+    crossing_modifier: Option<CrossingModifier>,
     shake_to_recall: Option<bool>,
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
     clipboard_enabled: Option<bool>,
-    clipboard_mode: Option<String>,
+    clipboard_mode: Option<ClipboardMode>,
     clipboard_max_mb: Option<u32>,
     sync_lock_keys: Option<bool>,
     sync_screen_lock: Option<bool>,
@@ -243,7 +245,7 @@ async fn set_safety(
 }
 
 #[tauri::command]
-async fn set_hotkeys(hotkeys: serde_json::Value) -> Result<serde_json::Value, String> {
+async fn set_hotkeys(hotkeys: HotkeysConfig) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetHotkeys { hotkeys }).await
 }
 

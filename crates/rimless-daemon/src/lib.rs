@@ -1,6 +1,6 @@
-mod config;
+pub mod config;
 mod diagnostics;
-mod ipc;
+pub mod ipc;
 mod kvm;
 mod logbuf;
 mod mesh;

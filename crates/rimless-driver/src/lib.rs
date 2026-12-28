@@ -470,6 +470,37 @@ pub fn foreground_app() -> Option<String> {
     }
 }
 
+/// Active native OS foreground-app / active-Space notification handle. Dropping stops observation.
+pub struct ForegroundWatchHandle {
+    #[cfg(target_os = "macos")]
+    _inner: macos::display::MacForegroundWatchHandle,
+    #[cfg(target_os = "windows")]
+    _inner: windows::display::WinForegroundWatchHandle,
+}
+
+/// Starts native OS foreground-app change notifications (macOS `NSWorkspace`, Windows
+/// `SetWinEventHook`) instead of timer polling. Returns `None` on unsupported platforms.
+pub fn start_foreground_watcher<F: Fn() + Send + Sync + 'static>(
+    on_change: F,
+) -> Option<ForegroundWatchHandle> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(ForegroundWatchHandle {
+            _inner: macos::display::start_foreground_watcher(on_change),
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::display::start_foreground_watcher(on_change)
+            .map(|_inner| ForegroundWatchHandle { _inner })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = on_change;
+        None
+    }
+}
+
 /// Returns `true` when the currently focused foreground window occupies a full display
 /// (e.g. fullscreen game, fullscreen video, or macOS native fullscreen Space), excluding desktop shells.
 pub fn is_foreground_fullscreen() -> bool {

@@ -1649,15 +1649,37 @@ pub async fn run_peer_hub(
         None
     };
 
-    // Foreground app & fullscreen Game Mode monitor task (300ms interval, off the hook thread).
+    // Event-driven foreground app & fullscreen Game Mode monitor using native OS notifications
+    // (macOS NSWorkspace / Windows SetWinEventHook) with a low-frequency fallback only when needed.
     let (fg_broadcast_tx, mut fg_broadcast_rx) = mpsc::channel::<(Option<String>, bool)>(32);
     let fg_task = if opts.enable_kvm {
+        let fg_peers_online = Arc::clone(&has_connected_peers);
         Some(tokio::spawn(async move {
+            let notify = Arc::new(Notify::new());
+            let notify_cb = Arc::clone(&notify);
+            let watcher = rimless_driver::start_foreground_watcher(move || {
+                notify_cb.notify_one();
+            });
+            let fallback_interval = if watcher.is_some() {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(500)
+            };
+            // Trigger one initial probe on startup.
+            notify.notify_one();
+
             let mut last_app: Option<String> = None;
             let mut last_fs = false;
-            let mut ticker = tokio::time::interval(Duration::from_millis(300));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(fallback_interval) => {
+                        // When native OS watcher is active and no peers are connected, skip idle probes.
+                        if watcher.is_some() && !fg_peers_online.load(Ordering::Acquire) {
+                            continue;
+                        }
+                    }
+                }
                 let res = tokio::task::spawn_blocking(|| {
                     (
                         rimless_driver::foreground_app(),
@@ -1681,6 +1703,7 @@ pub async fn run_peer_hub(
                     }
                 }
             }
+            drop(watcher);
         }))
     } else {
         drop(fg_broadcast_tx);
@@ -1723,6 +1746,9 @@ pub async fn run_peer_hub(
 
     let outcome = loop {
         has_connected_peers.store(!peers.is_empty(), Ordering::Release);
+        if local_info.host_name != cfg.host_name {
+            local_info.host_name = cfg.host_name.clone();
+        }
         // Both IPC and the physical hotkey transition the engine. Apply policy before
         // processing the next event, keeping peer heartbeats and the resume hotkey alive.
         if engine.paused() != cfg.safety.paused {

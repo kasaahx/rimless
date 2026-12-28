@@ -432,3 +432,112 @@ pub fn lock_screen() -> Result<()> {
         LockWorkStation().map_err(|e| DriverError::Platform(format!("LockWorkStation failed: {e}")))
     }
 }
+
+/// Active Windows `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` notification observer.
+pub struct WinForegroundWatchHandle {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WinForegroundWatchHandle {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        if self.thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Starts a native `SetWinEventHook` listener firing `on_change` immediately whenever
+/// the Windows foreground window changes (zero polling overhead when idle).
+pub fn start_foreground_watcher<F: Fn() + Send + Sync + 'static>(
+    on_change: F,
+) -> Option<WinForegroundWatchHandle> {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    };
+
+    thread_local! {
+        static FG_CALLBACK: RefCell<Option<Box<dyn Fn() + Send + Sync>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        FG_CALLBACK.with(|cell| {
+            if let Some(cb) = cell.borrow().as_ref() {
+                cb();
+            }
+        });
+    }
+
+    let (tid_tx, tid_rx) = mpsc::channel::<Option<u32>>();
+    let join = std::thread::Builder::new()
+        .name("rimless-win-fg-watch".into())
+        .spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            FG_CALLBACK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(on_change));
+            });
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook.is_invalid() {
+                FG_CALLBACK.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                let _ = tid_tx.send(None);
+                return;
+            }
+            let _ = tid_tx.send(Some(tid));
+            let mut msg = MSG::default();
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWinEvent(hook);
+            }
+            FG_CALLBACK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        })
+        .ok()?;
+
+    match tid_rx.recv().ok().flatten() {
+        Some(thread_id) => Some(WinForegroundWatchHandle {
+            thread_id,
+            join: Some(join),
+        }),
+        None => {
+            let _ = join.join();
+            None
+        }
+    }
+}

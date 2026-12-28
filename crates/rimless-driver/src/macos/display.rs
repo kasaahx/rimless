@@ -75,6 +75,52 @@ pub fn foreground_app() -> Option<String> {
     frontmost_app_pid_and_bundle().and_then(|(_, bundle)| bundle)
 }
 
+extern "C" {
+    fn rimless_start_foreground_observer(cb: extern "C" fn(*mut c_void), ctx: *mut c_void);
+    fn rimless_stop_foreground_observer();
+}
+
+extern "C" fn foreground_observer_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let cb = unsafe { &*(ctx as *const Box<dyn Fn() + Send + Sync>) };
+    cb();
+}
+
+/// Active macOS `NSWorkspace` foreground-app & active-Space notification observer.
+pub struct MacForegroundWatchHandle {
+    ctx_ptr: *mut Box<dyn Fn() + Send + Sync>,
+}
+
+unsafe impl Send for MacForegroundWatchHandle {}
+unsafe impl Sync for MacForegroundWatchHandle {}
+
+impl Drop for MacForegroundWatchHandle {
+    fn drop(&mut self) {
+        unsafe {
+            rimless_stop_foreground_observer();
+            if !self.ctx_ptr.is_null() {
+                drop(Box::from_raw(self.ctx_ptr));
+                self.ctx_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Starts a native `NSWorkspace` observer firing `on_change` immediately whenever the
+/// foreground app or active Space changes (zero polling overhead when idle).
+pub fn start_foreground_watcher<F: Fn() + Send + Sync + 'static>(
+    on_change: F,
+) -> MacForegroundWatchHandle {
+    let boxed: Box<Box<dyn Fn() + Send + Sync>> = Box::new(Box::new(on_change));
+    let ctx_ptr = Box::into_raw(boxed);
+    unsafe {
+        rimless_start_foreground_observer(foreground_observer_trampoline, ctx_ptr.cast());
+    }
+    MacForegroundWatchHandle { ctx_ptr }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct CGPointFfi {

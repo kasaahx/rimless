@@ -27,6 +27,7 @@ interface DisplayCanvasProps {
   activeHostId: string;
   cursorLocked: boolean;
   peers: RemotePeerSummary[];
+  pausedHostIds?: string[];
   displays: DisplayNode[];
   layoutRestored?: boolean;
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
@@ -114,6 +115,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   activeHostId,
   cursorLocked,
   peers,
+  pausedHostIds = [],
   displays,
   hostMeta,
   onCommitBatchOrigins,
@@ -563,7 +565,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                   fontWeight="600"
                 >
                   {node.online === false
-                    ? zh
+                    ? pausedHostIds.includes(node.host_id)
+                      ? zh
+                        ? "已暂停"
+                        : "Paused"
+                      : zh
                       ? "离线"
                       : "Offline"
                     : `${node.logical_rect.width} × ${node.logical_rect.height}`}
