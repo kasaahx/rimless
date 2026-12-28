@@ -874,6 +874,30 @@ mod tests {
     }
 
     #[test]
+    fn v1_profile_preserves_trust_but_requires_incoming_file_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let mut cfg = DaemonConfig::load_or_create(&path, Some("Laptop")).unwrap();
+        cfg.remember_peer("pc", "PC", &[17; 32], Edge::Top, SeamAlign::Center);
+        cfg.trusted_peers.get_mut("pc").unwrap().allow_auto_files = true;
+        let mut old = serde_json::to_value(&cfg).unwrap();
+        old.as_object_mut().unwrap().remove("last_local_displays");
+        for field in ["allow_incoming_files", "last_os", "last_displays"] {
+            old["trusted_peers"]["pc"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let upgraded = DaemonConfig::load_or_create(&path, None).unwrap();
+        assert_eq!(cfg.host_id, upgraded.host_id);
+        assert!(cfg.pair_code == upgraded.pair_code);
+        assert!(upgraded.is_peer_trusted("pc", &[17; 32]));
+        assert!(upgraded.trusted_peers["pc"].allow_auto_files);
+        assert!(!upgraded.accepts_incoming_files_without_prompt("pc"));
+    }
+
+    #[test]
     fn parses_transport_preference_aliases() {
         assert_eq!(
             TransportPreference::parse_str("awdl"),

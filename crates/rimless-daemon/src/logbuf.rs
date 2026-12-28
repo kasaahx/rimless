@@ -35,7 +35,7 @@ fn epoch_ms() -> u64 {
 }
 
 /// Appends a structured log record into the global in-memory ring buffer exposed to the UI
-/// and `rimless logs` / `ExportDiagnostics`.
+/// and `rimless logs`. Free-form log messages are excluded from public reports.
 pub fn push_log(level: &str, target: &str, message: impl Into<String>) {
     let mut guard = match ring().lock() {
         Ok(g) => g,

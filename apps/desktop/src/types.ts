@@ -31,12 +31,13 @@ export interface DisplayNode {
   online?: boolean;
 }
 
-export type PeerPresence = "connected" | "pending" | "connecting" | "available" | "offline";
+export type PeerPresence = "incompatible" | "connected" | "pending" | "connecting" | "available" | "offline";
 
 export interface KnownPeerSummary {
   host_id: string;
   host_name: string;
   os: OsKind;
+  protocol_version?: number | null;
   presence: PeerPresence | string;
   trusted: boolean;
   last_addr?: string | null;
@@ -150,6 +151,8 @@ export interface ScrollProfile {
 
 export interface DaemonStatusSnapshot {
   version: string;
+  protocol_version?: number | null;
+  manual_dial_issue?: { address: string; remote_version: number | null } | null;
   host_id: string;
   host_name: string;
   os: OsKind;

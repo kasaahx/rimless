@@ -286,7 +286,14 @@ async fn get_logs(
 
 #[tauri::command]
 async fn export_diagnostics() -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ExportDiagnostics).await
+    let reply = call_daemon(IpcRequest::ExportDiagnostics).await?;
+    if !reply["diagnostics"]
+        .as_str()
+        .is_some_and(rimless_daemon::is_public_report)
+    {
+        return Err("Restart the updated daemon before exporting diagnostics.".into());
+    }
+    Ok(reply)
 }
 
 #[tauri::command]
@@ -335,10 +342,9 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
         .map_err(|_| "Timed out stopping Rimless".to_string())?
 }
 
-/// Spawns the embedded `rimless start` mesh daemon in the background using either the explicitly
-/// provided pair code or the pair code already persisted in `config.json`.
+/// Read the saved pairing code in the child. Never expose it via the process list.
 #[tauri::command]
-async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
+async fn start_daemon() -> Result<String, String> {
     let _guard = DAEMON_ACTION.lock().await;
     if get_status().await.is_ok() {
         return Ok("Rimless is already running".into());
@@ -346,13 +352,6 @@ async fn start_daemon(pair_code: Option<String>) -> Result<String, String> {
     let bin = resolve_daemon_binary();
     let mut cmd = daemon_command();
     cmd.arg("start");
-    if let Some(code) = pair_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        cmd.args(["--pair-code", code]);
-    }
     cmd.spawn()
         .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
 
@@ -387,6 +386,28 @@ async fn request_accessibility() -> Result<String, String> {
     } else {
         text
     })
+}
+
+/// User-triggered only. Never pass a URL supplied by a discovered peer to the OS.
+#[tauri::command]
+fn open_releases() -> Result<(), String> {
+    const RELEASES: &str = "https://github.com/kasaahx/rimless/releases";
+    #[cfg(windows)]
+    let mut browser = {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("url.dll,FileProtocolHandler");
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut browser = Command::new("/usr/bin/open");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut browser = Command::new("xdg-open");
+    browser
+        .arg(RELEASES)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Opens macOS Privacy & Security -> Input Monitoring directly (no-op on Windows).
@@ -494,7 +515,7 @@ fn ensure_daemon_running(login: bool) {
                 tokio::time::sleep(Duration::from_millis(125)).await;
             }
         }
-        if let Err(err) = start_daemon(None).await {
+        if let Err(err) = start_daemon().await {
             eprintln!("{err}");
         }
     });
@@ -865,6 +886,7 @@ fn main() {
             pick_and_send_file,
             get_logs,
             export_diagnostics,
+            open_releases,
             reset_layout,
             start_daemon,
             stop_daemon,

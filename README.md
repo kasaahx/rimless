@@ -2,6 +2,8 @@
 
 Rimless is an open-source software KVM for macOS and Windows. Use one keyboard and mouse across computers, move control in either direction, and share clipboard contents and files. Each computer keeps its own screen. Rimless does not stream video or require a cloud account.
 
+**0.2.0-beta.1 uses protocol 3.** Upgrade both computers together. Check **System & Help → Version and updates** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used 0.1.1.
+
 ## Connect two computers
 
 1. Install **Rimless** on each computer and open it. On macOS, drag the app from the DMG to Applications first. On Windows, choose either the MSI or the setup EXE. For a source build, see [Building and checking releases](docs/RELEASING.md).
@@ -53,6 +55,8 @@ rimless stop
 ```
 
 Use the desktop pairing screen or `start --pair-code` with your own six-digit code on each machine. A code passed on the command line may remain in shell history. Avoid posting raw status output, which includes the pairing code.
+
+For a public bug report, use **System & Help → Copy Redacted Diagnostics** or `rimless diagnostics` with the updated daemon. Keep raw logs, status and configuration private. If you posted a report from an earlier version, [review the security guidance](SECURITY.md).
 
 ## Roadmap
 

@@ -57,16 +57,39 @@ def wait_for(home, expected, timeout=15):
     raise TimeoutError(f"{home.name} did not reach connected={expected}")
 
 
-def running_in_windows_service_session():
-    # A switch can warp the cursor even with input capture disabled.
-    # Exercise real handoffs only on an isolated, noninteractive Windows desktop.
-    if not WINDOWS:
-        return False
-    import ctypes
-    session = ctypes.c_uint()
-    return bool(ctypes.windll.kernel32.ProcessIdToSessionId(
-        os.getpid(), ctypes.byref(session)
-    )) and session.value == 0
+def verify_reports(binary, home, code):
+    base = [binary, "--socket", endpoint(home), "--config", home / "rimless/config.json"]
+    for args in (["diagnose", "--json"], ["diagnostics"]):
+        raw = subprocess.check_output([*base, *args], timeout=10, stderr=subprocess.DEVNULL)
+        report = json.loads(raw)
+        status = report["daemon_status" if args[0] == "diagnose" else "snapshot"]
+        assert status["connected"] and status["peer_count"] == 1
+        assert status["protocol_version"] == 3 and status["pending_file_count"] == 1
+        forbidden = {"pair_code", "host_id", "host_name", "peer_host_id", "fingerprint",
+                     "key_fingerprint", "sas_code", "config_path", "socket_path", "logs",
+                     "file_name", "saved_path", "manual_peers", "display_id", "interface_name"}
+        def check(value):
+            if isinstance(value, dict):
+                assert not forbidden.intersection(value), "private field in report"
+                for item in value.values():
+                    check(item)
+            elif isinstance(value, list):
+                for item in value:
+                    check(item)
+            elif isinstance(value, str):
+                assert all(token not in value for token in [code, "private-probe", "127.0.0.1", str(home)])
+        check(report)
+    print("PASS: diagnostic exports exclude private fields and live file metadata")
+
+
+def wait_for_offer(home):
+    for _ in range(100):
+        offers = rpc(home)["pending_incoming_files"]
+        if offers:
+            assert len(offers) == 1
+            return dict(peer_host_id=offers[0]["peer_host_id"], transfer_id=offers[0]["transfer_id"])
+        time.sleep(.05)
+    raise TimeoutError("no file offer")
 
 
 def expect_control(home, expected):
@@ -111,14 +134,29 @@ def exercise(binary, root):
         peer = first["peers"][0]["host_id"]
         assert not first["auto_send_files"] and not first["auto_file_peers"]
         # Manual transfers must still work without either clipboard switch.
-        payload = a / "probe.bin"
+        payload = a / "private-probe.bin"
         payload.write_bytes(secrets.token_bytes(260000))
         received = b / "Downloads/Rimless" / payload.name
         rpc(a, "send_file", target_host_id=peer, path=str(payload))
-        for _ in range(50):
-            if received.exists():
+        declined = wait_for_offer(b)
+        assert not received.exists()
+        verify_reports(binary, b, code)
+        rpc(b, "reject_incoming_file", **declined)
+        assert not received.exists() and not rpc(b)["pending_incoming_files"]
+        rpc(b, "accept_incoming_file", **declined, expect_error=True)
+        rpc(a, "send_file", target_host_id=peer, path=str(payload))
+        offer = wait_for_offer(b)
+        assert offer != declined and not received.exists()
+        rpc(b, "accept_incoming_file", **offer)
+        for _ in range(100):
+            if received.exists() and any(
+                f["transfer_id"] == offer["transfer_id"] and f["status"] == "completed"
+                for f in rpc(a)["recent_transfers"]
+            ):
                 break
-            time.sleep(.1)
+            time.sleep(.05)
+        else:
+            raise TimeoutError("sender did not receive save confirmation")
         assert received.read_bytes() == payload.read_bytes()
         rpc(a, "set_gesture_mode", mode="multitouch")
         assert rpc(a, "set_gesture_mode", mode="off")["gesture_mode"] == "off"
@@ -141,32 +179,34 @@ def exercise(binary, root):
         assert not saved["clipboard_enabled"]
         assert settings == json.loads((a / "rimless/config.json").read_text())
         assert not rpc(a, "set_paused", paused=False)["paused"]
-        if running_in_windows_service_session():
-            for i in range(100):
-                rpc(a, "switch_host", target_host_id=peer)
-                expect_control(a, "sending")
-                expect_control(b, "receiving")
-                if i % 10 < 2:
-                    side = a if i % 10 == 0 else b
-                    rpc(side, "set_paused", paused=True)
-                    expect_control(a, "local")
-                    expect_control(b, "local")
-                    rpc(side, "set_paused", paused=False)
-                else:
-                    rpc(a, "switch_host", target_host_id=first["host_id"])
-                    expect_control(a, "local")
-                    expect_control(b, "local")
-            print("PASS: 100 interprocess handoffs with 20 pause returns")
+        # Refuse to drive old daemons that can warp the real cursor even with --no-kvm.
+        assert saved.get("kvm_enabled") is False and rpc(b).get("kvm_enabled") is False
+        assert not saved["capture_active"] and not rpc(b)["capture_active"]
+        for i in range(500):
             rpc(a, "switch_host", target_host_id=peer)
+            expect_control(a, "sending")
             expect_control(b, "receiving")
-            sender.kill()
-            sender.wait(timeout=5)
-            wait_for(b, False)
-            expect_control(b, "local")
-            sender = dial()
-            wait_for(a, True)
-            rpc(a, "switch_host", target_host_id=peer)
-            expect_control(b, "receiving")
+            if i % 10 < 2:
+                side = a if i % 10 == 0 else b
+                rpc(side, "set_paused", paused=True)
+                expect_control(a, "local")
+                expect_control(b, "local")
+                rpc(side, "set_paused", paused=False)
+            else:
+                rpc(a, "switch_host", target_host_id=first["host_id"])
+                expect_control(a, "local")
+                expect_control(b, "local")
+        print("PASS: 500 interprocess handoffs with 100 pause returns")
+        rpc(a, "switch_host", target_host_id=peer)
+        expect_control(b, "receiving")
+        sender.kill()
+        sender.wait(timeout=5)
+        wait_for(b, False)
+        expect_control(b, "local")
+        sender = dial()
+        wait_for(a, True)
+        rpc(a, "switch_host", target_host_id=peer)
+        expect_control(b, "receiving")
         for _ in range(3):
             receiver.kill()
             receiver.wait(timeout=5)

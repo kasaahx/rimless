@@ -270,10 +270,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               </p>
               <div className="flex items-center gap-2 pt-0.5">
                 <span className="font-mono text-[15px] font-semibold tracking-widest px-2.5 py-0.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
-                  {formatPairCode(pairCode)}
+                  {formatPairCode(pairCode) || "—"}
                 </span>
                 <button
                   type="button"
+                  disabled={!pairCode}
                   onClick={handleCopyCode}
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
                 >

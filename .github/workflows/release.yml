@@ -31,6 +31,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release version
+        run: python scripts/check-version.py
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -60,11 +66,11 @@ jobs:
           set -euo pipefail
           test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
       - name: Build standalone headless CLI binary
-        run: cargo build --release --target ${{ matrix.target }} -p rimless-daemon
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rimless-daemon
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
@@ -78,8 +84,8 @@ jobs:
           pnpm build
           cd src-tauri
           cargo fmt --all -- --check
-          cargo clippy --all-targets --features custom-protocol -- -D warnings
-          cargo test --features custom-protocol
+          cargo clippy --locked --all-targets --features custom-protocol -- -D warnings
+          cargo test --locked --features custom-protocol
 
       - name: Package macOS desktop
         if: runner.os == 'macOS'
@@ -95,6 +101,7 @@ jobs:
           set -euo pipefail
           mkdir release-assets
           cli="rimless-${{ matrix.target }}${{ matrix.ext }}"
+          python scripts/test-reconnect.py "target/${{ matrix.target }}/release/rimless${{ matrix.ext }}"
           cp "target/${{ matrix.target }}/release/rimless${{ matrix.ext }}" "release-assets/$cli"
           bundle=apps/desktop/src-tauri/target/release/bundle
           version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
@@ -141,4 +148,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: artifacts/*

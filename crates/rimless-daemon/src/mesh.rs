@@ -160,12 +160,42 @@ pub fn should_replace_existing_peer(
 /// and dynamic pair-code updates from inside [`run_peer_hub`].
 #[derive(Clone)]
 pub struct ManualDialContext {
+    pub dial_issue: tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
     pub keypair: StaticKeypair,
     pub auth: Arc<std::sync::RwLock<PairingAuth>>,
     pub session_tx: mpsc::Sender<IncomingSession>,
 }
 
-/// Normalizes a user-entered peer endpoint (`"10.10.10.29"`, `"[::1]:24820"`, `"my-pc:24820"`)
+// Older listeners close the socket on a version mismatch. In that case the
+// actual remote version is unknown and the UI must not claim a confirmed mismatch.
+fn record_dial_result(
+    issue: &tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
+    address: &str,
+    error: Option<&rimless_net::NetError>,
+) {
+    issue.send_if_modified(|slot| {
+        if let Some(err) = error {
+            let remote_version = match err {
+                rimless_net::NetError::Proto(rimless_proto::ProtoError::UnsupportedVersion(v)) => {
+                    Some(*v)
+                }
+                _ => None,
+            };
+            *slot = Some(crate::ipc::ManualDialIssue {
+                address: address.to_owned(),
+                remote_version,
+            });
+            true
+        } else if slot.as_ref().is_some_and(|s| s.address == address) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Normalizes a user-entered peer endpoint (`"192.0.2.29"`, `"[::1]:24820"`, `"my-pc:24820"`)
 /// into a dialable `host:port` string, defaulting to Rimless's standard port `24820`.
 pub fn normalize_peer_addr(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -336,6 +366,7 @@ pub async fn spawn_symmetric_mesh_workers(
     enable_awdl: bool,
     enable_lan: bool,
     direct_addrs: Vec<String>,
+    dial_issue: tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
     connected_ids: Arc<Mutex<HashSet<String>>>,
     session_tx: mpsc::Sender<IncomingSession>,
     discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
@@ -905,9 +936,9 @@ pub async fn spawn_symmetric_mesh_workers(
                             continue;
                         }
                     }
-                    if let Ok(sess) =
-                        connect_peer(addr, &kp, &auth_c, &dial_cfg, info.clone()).await
-                    {
+                    let result = connect_peer(addr, &kp, &auth_c, &dial_cfg, info.clone()).await;
+                    record_dial_result(&dial_issue, addr, result.as_ref().err());
+                    if let Ok(sess) = result {
                         let remote_id = sess.remote_info.host_id.clone();
                         addr_to_host.insert(addr.clone(), remote_id.clone());
                         if !conn_ids.lock().await.contains(&remote_id) {
@@ -1106,7 +1137,9 @@ pub async fn run_peer_hub(
     discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
     in_flight_dials: Arc<Mutex<HashSet<String>>>,
 ) -> HubOutcome {
-    install_cursor_panic_hook();
+    if opts.enable_kvm {
+        install_cursor_panic_hook();
+    }
 
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
@@ -1222,7 +1255,7 @@ pub async fn run_peer_hub(
     let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
     let hb_notify = Arc::new(Notify::new());
-    let mut was_screen_locked = rimless_driver::is_screen_locked();
+    let mut was_screen_locked = opts.enable_kvm && rimless_driver::is_screen_locked();
 
     let clip_generation = Arc::new(AtomicU64::new(0));
     let files_enabled = Arc::new(AtomicBool::new(
@@ -1753,6 +1786,8 @@ pub async fn run_peer_hub(
                         let total_auth: u64 = peer_list.iter().map(|p| p.udp_auth_failures).sum();
 
                         DaemonStatusSnapshot {
+                            kvm_enabled: Some(opts.enable_kvm),
+                            manual_dial_issue: dial_ctx.as_ref().and_then(|ctx| ctx.dial_issue.borrow().clone()),
                             protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             host_id: local_info.host_id.clone(),
@@ -1821,7 +1856,7 @@ pub async fn run_peer_hub(
                         IpcRequest::SetPaused { paused } => {
                             let paused = paused.unwrap_or(!engine.paused());
                             let actions = engine.set_paused(paused, now);
-                            execute_hub_actions(actions, &peers, &safety, &hb_notify, opts.auto_release_secs,
+                            execute_hub_actions(actions, &peers, &safety, &hb_notify, &opts,
                                 &mut injector, &mut cap_async_rx).await;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("paused={paused}"))));
@@ -1926,7 +1961,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -1941,7 +1976,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -2120,8 +2155,13 @@ pub async fn run_peer_hub(
                                     message: "pair code cannot be empty".into(),
                                 });
                             } else {
-                                cfg.pair_code = trimmed.to_owned();
-                                let _ = cfg.save(&opts.config_path);
+                                let mut next = cfg.clone();
+                                next.pair_code = trimmed.to_owned();
+                                if let Err(err) = next.save(&opts.config_path) {
+                                    let _ = cmd.reply.send(IpcResponse::Error { message: err.to_string() });
+                                    continue;
+                                }
+                                cfg = next;
                                 if let Some(ref ctx) = dial_ctx {
                                     if let Ok(mut guard) = ctx.auth.write() {
                                         *guard = PairingAuth::from_code(trimmed);
@@ -2154,9 +2194,9 @@ pub async fn run_peer_hub(
                                         handshake_timeout: Duration::from_secs(4),
                                         ..Default::default()
                                     };
-                                    match connect_peer(&target, &ctx.keypair, &auth, &dial_cfg, info)
-                                        .await
-                                    {
+                                    let result = connect_peer(&target, &ctx.keypair, &auth, &dial_cfg, info).await;
+                                    record_dial_result(&ctx.dial_issue, &target, result.as_ref().err());
+                                    match result {
                                         Ok(sess) => {
                                             let rid = sess.remote_info.host_id.clone();
                                             if !conn_ids.lock().await.contains(&rid) {
@@ -2270,7 +2310,7 @@ pub async fn run_peer_hub(
                                     &peers,
                                     &safety,
                                     &hb_notify,
-                                    opts.auto_release_secs,
+                                    &opts,
                                     &mut injector,
                                     &mut cap_async_rx,
                                 )
@@ -2393,7 +2433,7 @@ pub async fn run_peer_hub(
                         &peers,
                         &safety,
                         &hb_notify,
-                        opts.auto_release_secs,
+                        &opts,
                         &mut injector,
                         &mut cap_async_rx,
                     )
@@ -2402,7 +2442,7 @@ pub async fn run_peer_hub(
 
                 // Every ~200ms while swallowing, refresh cursor disassociation off the HID tap
                 // thread so foreground apps or third-party mouse drivers cannot steal the cursor.
-                if safety_ticks % 4 == 0 && engine.is_sending() {
+                if opts.enable_kvm && safety_ticks % 4 == 0 && engine.is_sending() {
                     rimless_driver::maintain_hidden_cursor(safety.cursor_anchor());
                 }
 
@@ -2428,7 +2468,7 @@ pub async fn run_peer_hub(
                     rejected_cooldowns.retain(|_, ts| ts.elapsed() < REJECT_COOLDOWN);
 
                     // Optional screen-lock synchronization: when local desktop locks, notify peers.
-                    let now_locked = rimless_driver::is_screen_locked();
+                    let now_locked = opts.enable_kvm && rimless_driver::is_screen_locked();
                     if !engine.paused() && cfg.safety.sync_screen_lock && now_locked && !was_screen_locked {
                         logbuf::push_log(
                             "INFO",
@@ -2470,7 +2510,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -2572,7 +2612,7 @@ pub async fn run_peer_hub(
                         &peers,
                         &safety,
                         &hb_notify,
-                        opts.auto_release_secs,
+                        &opts,
                         &mut injector,
                         &mut cap_async_rx,
                     )
@@ -2597,7 +2637,7 @@ pub async fn run_peer_hub(
                         &peers,
                         &safety,
                         &hb_notify,
-                        opts.auto_release_secs,
+                        &opts,
                         &mut injector,
                         &mut cap_async_rx,
                     )
@@ -2610,7 +2650,7 @@ pub async fn run_peer_hub(
                     &peers,
                     &safety,
                     &hb_notify,
-                    opts.auto_release_secs,
+                    &opts,
                     &mut injector,
                     &mut cap_async_rx,
                 )
@@ -2721,7 +2761,7 @@ pub async fn run_peer_hub(
                             num_lock,
                             scroll_lock,
                         } => {
-                            if cfg.safety.sync_lock_keys {
+                            if opts.enable_kvm && cfg.safety.sync_lock_keys {
                                 let target = rimless_driver::LockKeyStates {
                                     caps_lock,
                                     num_lock,
@@ -2733,7 +2773,7 @@ pub async fn run_peer_hub(
                             }
                         }
                         ControlFrame::ScreenLock { locked } => {
-                            if locked && cfg.safety.sync_screen_lock {
+                            if opts.enable_kvm && locked && cfg.safety.sync_screen_lock {
                                 logbuf::push_log(
                                     "INFO",
                                     "rimless::mesh",
@@ -2915,7 +2955,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -2929,7 +2969,7 @@ pub async fn run_peer_hub(
                             continue;
                         };
                         peer.last_rx_ms = now;
-                        if engine.paused() {
+                        if !opts.enable_kvm || engine.paused() {
                             continue;
                         }
                         // Wake a display that went to sleep while already in `Receiving` state
@@ -2965,7 +3005,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -2979,7 +3019,7 @@ pub async fn run_peer_hub(
                                     &peers,
                                     &safety,
                                     &hb_notify,
-                                    opts.auto_release_secs,
+                                    &opts,
                                     &mut injector,
                                     &mut cap_async_rx,
                                 )
@@ -3009,7 +3049,7 @@ pub async fn run_peer_hub(
                                 &peers,
                                 &safety,
                                 &hb_notify,
-                                opts.auto_release_secs,
+                                &opts,
                                 &mut injector,
                                 &mut cap_async_rx,
                             )
@@ -3032,14 +3072,16 @@ pub async fn run_peer_hub(
         &peers,
         &safety,
         &hb_notify,
-        0,
+        &opts,
         &mut injector,
         &mut cap_async_rx,
     )
     .await;
     safety.swallowing.store(false, Ordering::SeqCst);
     safety.close_gesture_channel();
-    restore_local_cursor();
+    if opts.enable_kvm {
+        restore_local_cursor();
+    }
     drop(_capture_handle);
     #[cfg(target_os = "macos")]
     drop(_multitouch_handle);
@@ -3463,11 +3505,16 @@ async fn execute_hub_actions(
     peers: &HashMap<String, ActivePeer>,
     safety: &CaptureSafety,
     hb_notify: &Notify,
-    auto_release_secs: u64,
+    opts: &HubOptions,
     injector: &mut Option<InputInjector>,
     cap_async_rx: &mut mpsc::Receiver<CapturedEvent>,
 ) {
     for action in actions {
+        // Headless links still exchange control frames for state/reconnect testing.
+        // They must never warp, hide, wake, lock or inject on the real desktop.
+        if !opts.enable_kvm && !matches!(action, KvmAction::SendControl { .. }) {
+            continue;
+        }
         match action {
             KvmAction::EnterRemoteSwallowing {
                 target_host_id,
@@ -3481,7 +3528,7 @@ async fn execute_hub_actions(
                     .unwrap_or(1_500);
                 safety.set_cursor_anchor(anchor.0, anchor.1);
                 safety.set_watchdog_timeout_ms(watchdog_ms);
-                safety.arm_auto_release(auto_release_secs);
+                safety.arm_auto_release(opts.auto_release_secs);
                 // Deskflow order: hide first so the park warp is invisible, then move off the
                 // seam/taskbar BEFORE enabling `swallowing`. Windows `warp_cursor` issues both
                 // `SetCursorPos` and a tagged absolute `SendInput` move so Explorer receives a
@@ -3679,54 +3726,54 @@ mod tests {
     #[test]
     fn awdl_host_id_strips_rimless_service_prefix_for_tie_breaking() {
         assert_eq!(
-            extract_awdl_host_id(None, "rimless-cheng-6c5d8b0e"),
-            "cheng-6c5d8b0e"
+            extract_awdl_host_id(None, "rimless-desk-0000000a"),
+            "desk-0000000a"
         );
         assert_eq!(
-            extract_awdl_host_id(Some("cheng-710e7c37"), "rimless-cheng-710e7c37"),
-            "cheng-710e7c37"
+            extract_awdl_host_id(Some("desk-0000000b"), "rimless-desk-0000000b"),
+            "desk-0000000b"
         );
-        // With prefix stripped, only cheng-6c5d8b0e < cheng-710e7c37 dials!
+        // With prefix stripped, only desk-0000000a < desk-0000000b dials!
         assert!(should_initiate_dial(
-            "cheng-6c5d8b0e",
-            &extract_awdl_host_id(None, "rimless-cheng-710e7c37")
+            "desk-0000000a",
+            &extract_awdl_host_id(None, "rimless-desk-0000000b")
         ));
         assert!(!should_initiate_dial(
-            "cheng-710e7c37",
-            &extract_awdl_host_id(None, "rimless-cheng-6c5d8b0e")
+            "desk-0000000b",
+            &extract_awdl_host_id(None, "rimless-desk-0000000a")
         ));
     }
 
     #[test]
     fn simultaneous_open_keeps_exact_same_canonical_session_on_both_hosts() {
-        // Suppose A ("cheng-6c5d8b0e") < B ("cheng-710e7c37") dial each other at the exact same time:
+        // Suppose A ("desk-0000000a") < B ("desk-0000000b") dial each other at the exact same time:
         // Session X = initiated by A (canonical winner); Session Y = initiated by B (duplicate).
         // On A: if A already holds Session X (local=true) and receives Session Y (local=false) -> KEEP X (false)!
         assert!(!should_replace_existing_peer(
-            "cheng-6c5d8b0e",
-            "cheng-710e7c37",
+            "desk-0000000a",
+            "desk-0000000b",
             true,
             false
         ));
         // On A: if A received Session Y first (local=false) and then Session X completes (local=true) -> REPLACE with X (true)!
         assert!(should_replace_existing_peer(
-            "cheng-6c5d8b0e",
-            "cheng-710e7c37",
+            "desk-0000000a",
+            "desk-0000000b",
             false,
             true
         ));
 
         // On B: if B already holds Session Y (local=true) and receives Session X (local=false) -> REPLACE with X (true)!
         assert!(should_replace_existing_peer(
-            "cheng-710e7c37",
-            "cheng-6c5d8b0e",
+            "desk-0000000b",
+            "desk-0000000a",
             true,
             false
         ));
         // On B: if B received Session X first (local=false) and then Session Y completes (local=true) -> KEEP X (false)!
         assert!(!should_replace_existing_peer(
-            "cheng-710e7c37",
-            "cheng-6c5d8b0e",
+            "desk-0000000b",
+            "desk-0000000a",
             false,
             true
         ));
@@ -3842,6 +3889,39 @@ mod tests {
         assert_eq!(accept_failure_backoff(6), Duration::from_secs(1));
         assert_eq!(accept_failure_backoff(7), Duration::from_secs(3));
         assert_eq!(accept_failure_backoff(50), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn old_advertisement_is_incompatible_even_while_connecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig::load_or_create(&tmp.path().join("config.json"), None).unwrap();
+        let mut discovered = HashMap::from([(
+            "pc".to_owned(),
+            DiscoveredPeerRecord {
+                protocol_version: Some(1),
+                host_id: "pc".into(),
+                host_name: "PC".into(),
+                os: rimless_proto::OsKind::Windows,
+                addresses: vec![],
+                tcp_port: 24820,
+                fullname: String::new(),
+            },
+        )]);
+        for (version, expected) in [
+            (1, "incompatible"),
+            (rimless_proto::PROTOCOL_VERSION, "connecting"),
+        ] {
+            discovered.get_mut("pc").unwrap().protocol_version = Some(version);
+            let known = build_known_peers(
+                &cfg,
+                &HashMap::new(),
+                &HashMap::new(),
+                &discovered,
+                &HashSet::from(["pc".into()]),
+            );
+            assert_eq!(known[0].presence, expected);
+            assert_eq!(known[0].protocol_version, Some(version));
+        }
     }
 
     #[tokio::test]

@@ -69,12 +69,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const recentTransfers: FileTransferSummary[] = snapshot.recent_transfers ?? [];
   const pendingIncoming: FileTransferSummary[] = snapshot.pending_incoming_files ?? [];
   const connectedIds = new Set(snapshot.peers.map((peer) => peer.host_id));
+  const dialIssue = snapshot.manual_dial_issue;
+  const mismatchHint = (version: number | null | undefined) => {
+    const local = snapshot.protocol_version;
+    if (version == null || local == null) return locale === "zh"
+      ? "连接未完成，请核对两端的 Rimless 版本、配对码和网络。"
+      : "Connection failed. Check both Rimless versions, pairing codes and network access.";
+    return locale === "zh"
+      ? `对方协议 v${version}，本机 v${local}。请更新${version < local ? "对方" : "本机"}的 Rimless 后重试。`
+      : `Remote protocol v${version}, local v${local}. Update Rimless on ${version < local ? "the other" : "this"} computer and retry.`;
+  };
   const groupedKnown = {
+    incompatible: knownPeers.filter((peer) => peer.presence === "incompatible" && !connectedIds.has(peer.host_id)),
     connecting: knownPeers.filter((peer) => peer.presence === "connecting" && !connectedIds.has(peer.host_id)),
     available: knownPeers.filter((peer) => peer.presence === "available" && !connectedIds.has(peer.host_id)),
     offline: knownPeers.filter((peer) => peer.presence === "offline" && !connectedIds.has(peer.host_id)),
   };
-  const currentCode = snapshot.pair_code ?? "123456";
+  const currentCode = snapshot.pair_code ?? "";
   const [copied, setCopied] = useState(false);
   const [editingCode, setEditingCode] = useState(false);
   const [draftCode, setDraftCode] = useState(currentCode);
@@ -202,11 +213,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             {!editingCode ? (
               <div className="flex items-center gap-2.5">
                 <div className="rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] px-4 py-2 font-mono text-[24px] font-semibold tracking-[0.14em] text-[var(--text-primary)]">
-                  {formatPairCode(currentCode)}
+                  {formatPairCode(currentCode) || "—"}
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <button
                     type="button"
+                    disabled={!currentCode}
                     onClick={handleCopy}
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
                   >
@@ -326,6 +338,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       )}
 
+      {groupedKnown.incompatible.length > 0 && (
+        <SettingsGroup title={locale === "zh" ? "协议不兼容" : "Incompatible protocol"}>
+          {groupedKnown.incompatible.map((peer) => (
+            <SettingsRow key={peer.host_id} title={peer.host_name}
+              description={mismatchHint(peer.protocol_version)} />
+          ))}
+        </SettingsGroup>
+      )}
+
       {groupedKnown.connecting.length > 0 && (
         <SettingsGroup title={t.devices.connectingDevices}>
           {groupedKnown.connecting.map((peer) => (
@@ -398,7 +419,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       {/* 3. Connected Computers */}
       <div id="setting-connected-devices" className={hl("setting-connected-devices")}>
         <SettingsGroup title={t.devices.connectedDevices}>
-          {snapshot.peers.length === 0 && groupedKnown.offline.length === 0 && groupedKnown.available.length === 0 ? (
+          {snapshot.peers.length === 0 && groupedKnown.offline.length === 0 && groupedKnown.available.length === 0 && groupedKnown.incompatible.length === 0 ? (
             <div className="p-6 flex flex-col items-center text-center space-y-3">
               <div className="w-11 h-11 rounded-full bg-[var(--accent-soft)] flex items-center justify-center text-[var(--accent)]">
                 <Radio className="w-5 h-5 animate-pulse" />
@@ -585,6 +606,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 {t.devices.connectBtn}
               </button>
             </form>
+
+            {dialIssue && (
+              <p role="alert" className="text-[13px] text-[var(--amber)]">
+                {dialIssue.address} · {mismatchHint(dialIssue.remote_version)}
+              </p>
+            )}
 
             {snapshot.manual_peers && snapshot.manual_peers.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-1">

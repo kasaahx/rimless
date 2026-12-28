@@ -279,6 +279,13 @@ async fn accept_stream(
         }
         let version = u16::from_be_bytes([preamble[4], preamble[5]]);
         if version != PROTOCOL_VERSION {
+            // A zero length (invalid for handshake messages) marks a terminal
+            // version notice. Never negotiate or retry with a different version.
+            let mut notice = [0u8; 8];
+            notice[2..6].copy_from_slice(&PROTOCOL_MAGIC);
+            notice[6..].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+            let _ = writer.write_all(&notice).await;
+            let _ = writer.flush().await;
             return Err(NetError::Proto(ProtoError::UnsupportedVersion(version)));
         }
 
@@ -331,7 +338,19 @@ async fn read_handshake_msg(stream: &mut ControlStreamRead) -> Result<Vec<u8>> {
         .await
         .map_err(|err| map_eof(err, "noise handshake length"))?;
     let len = u16::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_NOISE_MESSAGE_LEN {
+    if len == 0 {
+        let mut notice = [0u8; 6];
+        stream.read_exact(&mut notice).await?;
+        if notice[..4] != PROTOCOL_MAGIC {
+            return Err(ProtoError::InvalidMagic.into());
+        }
+        let version = u16::from_be_bytes([notice[4], notice[5]]);
+        if version == PROTOCOL_VERSION {
+            return Err(NetError::UnexpectedFrame("invalid protocol version notice"));
+        }
+        return Err(ProtoError::UnsupportedVersion(version).into());
+    }
+    if len > MAX_NOISE_MESSAGE_LEN {
         return Err(NetError::FrameTooLarge {
             size: len,
             max: MAX_NOISE_MESSAGE_LEN,
@@ -544,6 +563,59 @@ mod tests {
     use rimless_proto::{Edge, OsKind};
 
     use super::*;
+
+    #[tokio::test]
+    async fn incompatible_preamble_reports_both_versions_and_closes() {
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            StaticKeypair::generate().unwrap(),
+            PairingAuth::from_code("123456"),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            assert!(matches!(
+                listener.accept().await,
+                Err(NetError::Proto(ProtoError::UnsupportedVersion(1)))
+            ));
+        });
+        client.write_all(b"RMLS\x00\x01").await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(&reply[..6], b"\x00\x00RMLS");
+        assert_eq!(&reply[6..], &PROTOCOL_VERSION.to_be_bytes());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dialer_recognizes_terminal_version_notice() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut preamble = [0; 6];
+            conn.read_exact(&mut preamble).await.unwrap();
+            let len = conn.read_u16().await.unwrap();
+            conn.read_exact(&mut vec![0; len as usize]).await.unwrap();
+            conn.write_all(b"\x00\x00RMLS\x00\x01").await.unwrap();
+        });
+        let result = connect_control(
+            addr,
+            &StaticKeypair::generate().unwrap(),
+            &PairingAuth::from_code("123456"),
+            &TcpControlConfig::default(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(NetError::Proto(ProtoError::UnsupportedVersion(1)))
+        ));
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn tcp_control_handshake_and_multi_chunk_clipboard_roundtrip() {

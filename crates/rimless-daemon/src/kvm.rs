@@ -2860,6 +2860,122 @@ mod tests {
     }
 
     #[test]
+    fn fast_mixed_dpi_crossings_return_across_all_four_seams() {
+        let mut win = make_display("pc-panel", 3840, 2160, 597.0, 336.0);
+        win.dpi_scale = 1.5;
+        let mac = make_display("mac-panel", 1728, 1117, 344.0, 222.0);
+        for (edge, pos, delta, entry, reverse) in [
+            (
+                Edge::Left,
+                (0, 1080),
+                (-125.0, 0.0),
+                (1719, 558),
+                (1727, 558),
+            ),
+            (Edge::Right, (3839, 1080), (125.0, 0.0), (8, 558), (0, 558)),
+            (
+                Edge::Top,
+                (1920, 0),
+                (0.0, -125.0),
+                (864, 1108),
+                (864, 1116),
+            ),
+            (Edge::Bottom, (1920, 2159), (0.0, 125.0), (864, 8), (864, 0)),
+        ] {
+            let mut a = KvmEngine::new_hub(
+                "pc".into(),
+                OsKind::Windows,
+                vec![win.clone()],
+                GestureMode::Off,
+                8.0,
+                false,
+                6.0,
+                true,
+                KeyRuleConfig::default(),
+                ScrollProfile::default(),
+                ScrollProfile::default(),
+            );
+            let mut b = KvmEngine::new_hub(
+                "mac".into(),
+                OsKind::MacOS,
+                vec![mac.clone()],
+                GestureMode::Off,
+                8.0,
+                false,
+                6.0,
+                true,
+                KeyRuleConfig::default(),
+                ScrollProfile::default(),
+                ScrollProfile::default(),
+            );
+            a.add_peer(
+                "mac".into(),
+                OsKind::MacOS,
+                std::slice::from_ref(&mac),
+                PeerDirection::Bidirectional,
+                edge,
+                SeamAlign::Center,
+                &HashMap::new(),
+            );
+            b.add_peer(
+                "pc".into(),
+                OsKind::Windows,
+                std::slice::from_ref(&win),
+                PeerDirection::Bidirectional,
+                edge.opposite(),
+                SeamAlign::Center,
+                &HashMap::new(),
+            );
+
+            for round in 1..=125 {
+                let t = round * 500;
+                let outgoing = a.on_local_captured(
+                    CapturedEvent {
+                        event: InputEvent::MouseMoveRel {
+                            dx: delta.0,
+                            dy: delta.1,
+                        },
+                        pointer_abs: Some(pos),
+                        capture_epoch: 0,
+                    },
+                    t,
+                );
+                let enter = outgoing
+                    .into_iter()
+                    .find_map(|action| match action {
+                        KvmAction::SendControl {
+                            frame: f @ ControlFrame::Enter { .. },
+                            ..
+                        } => Some(f),
+                        _ => None,
+                    })
+                    .expect("pointer crossed the shared edge");
+                let arriving = b.on_remote_control("pc", enter, t + 1);
+                assert!(arriving.iter().any(|action| matches!(action,
+                    KvmAction::WarpLocalCursor(x,y) if (*x-entry.0).abs()<=1 && (*y-entry.1).abs()<=1
+                )), "incorrect entry on {edge:?}: {arriving:?}");
+                assert!(b
+                    .check_receiving_return_edge(-delta.0 / 100.0, -delta.1 / 100.0, reverse, t + 2)
+                    .is_empty());
+                let returning = b.check_receiving_return_edge(-delta.0, -delta.1, reverse, t + 12);
+                let leave = returning
+                    .into_iter()
+                    .find_map(|action| match action {
+                        KvmAction::SendControl {
+                            frame: f @ ControlFrame::Leave { .. },
+                            ..
+                        } => Some(f),
+                        _ => None,
+                    })
+                    .expect("immediate reversal");
+                a.on_remote_control("mac", leave, t + 13);
+                assert_eq!(*a.state(), ControlState::Local);
+                assert_eq!(*b.state(), ControlState::Local);
+            }
+        }
+    }
+
+    #[test]
     fn immediate_reversal_across_entry_seam_is_allowed_while_forward_speed_is_unthrottled() {
         let mac_displays = vec![make_display("cg-1", 1728, 1117, 344.2, 222.5)];
         let win_displays = vec![make_display("win-1", 3840, 2160, 597.0, 336.0)];

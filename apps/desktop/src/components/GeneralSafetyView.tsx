@@ -13,8 +13,9 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { version as appVersion } from "../../package.json";
 import { COPY, type Locale } from "../i18n";
-import type { SafetyPatch } from "../api";
+import { openReleases, type SafetyPatch } from "../api";
 import type { DaemonStatusSnapshot, LogEntrySummary } from "../types";
 import { AppleSegmented, AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
 
@@ -61,6 +62,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   const isMac = snapshot.os === "MacOS";
   const inputMonOk = snapshot.input_monitoring_trusted ?? true;
   const captureOk = snapshot.capture_active ?? true;
+  const [releaseError, setReleaseError] = useState(false);
   const [logsOpen, setLogsOpen] = useState(highlightId === "setting-logs");
   const [logs, setLogs] = useState<LogEntrySummary[]>([]);
   const [logLevelFilter, setLogLevelFilter] = useState<"ALL" | "INFO" | "WARN" | "ERROR">("ALL");
@@ -124,6 +126,23 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
         </h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">{t.general.subtitle}</p>
       </div>
+
+      <SettingsGroup title={locale === "zh" ? "版本与更新" : "Version and updates"}>
+        <SettingsRow
+          title={`Rimless ${appVersion} · ${locale === "zh" ? "协议" : "Protocol"} ${snapshot.protocol_version ?? "—"}`}
+          description={releaseError ? "https://github.com/kasaahx/rimless/releases" :
+            daemonOnline && snapshot.version !== appVersion ?
+              (locale === "zh" ? `后台服务仍是 v${snapshot.version}，请完全退出并重启 Rimless。` :
+               `The daemon is still on v${snapshot.version}. Quit and restart Rimless.`) :
+            locale === "zh" ? "在浏览器中查看 GitHub 发布页。两端需使用相同的协议版本。" :
+            "Open GitHub Releases in your browser. Both computers need the same protocol version."}
+          right={<button type="button"
+            className="rounded-lg bg-[var(--bg-input)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 cursor-pointer"
+            onClick={() => { setReleaseError(false); void openReleases().catch(() => setReleaseError(true)); }}>
+            {locale === "zh" ? "检查更新" : "Check for updates"}
+          </button>}
+        />
+      </SettingsGroup>
 
       {/* 1. Permissions & Engine Health */}
       <div id="setting-permissions" className={hl("setting-permissions")}>

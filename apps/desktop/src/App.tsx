@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { version as appVersion } from "../package.json";
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -210,7 +211,10 @@ function detectInitialTheme(): ThemePref {
 
 export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
-  const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(DEMO_SNAPSHOT);
+  const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(() => inTauri
+    ? { ...DEMO_SNAPSHOT, host_id: "", host_name: "", fingerprint: "", pair_code: "",
+        connected: false, capture_active: false, peers: [], known_peers: [], displays: [] }
+    : DEMO_SNAPSHOT);
   const [daemonOnline, setDaemonOnline] = useState<boolean>(!inTauri);
   const [section, setSection] = useState<NavSection>("displays");
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
@@ -542,21 +546,20 @@ export const App: React.FC = () => {
   };
 
   const handleSavePairCode = async (code: string) => {
-    setSnapshot((prev) => ({ ...prev, pair_code: code }));
     if (!inTauri) {
-      showToast(locale === "zh" ? `已更新配对码：${code}` : `Updated pairing code: ${code}`);
+      setSnapshot((prev) => ({ ...prev, pair_code: code }));
+      showToast(locale === "zh" ? "已更新配对码" : "Pairing code updated");
       return;
     }
     try {
-      if (daemonOnline) {
-        await setPairCode(code).catch(() => {});
-        await stopMeshDaemon().catch(() => {});
-      }
-      await startMeshDaemon(code);
+      if (!daemonOnline) await startMeshDaemon();
+      await setPairCode(code);
+      await stopMeshDaemon();
+      await startMeshDaemon();
       showToast(
         locale === "zh"
-          ? `已保存配对码 ${code} 并重启服务`
-          : `Saved pairing code ${code} & restarted service`
+          ? "已保存配对码并重启服务"
+          : "Saved pairing code and restarted service"
       );
       window.setTimeout(refresh, 1000);
     } catch (err) {
@@ -592,7 +595,7 @@ export const App: React.FC = () => {
       if (daemonOnline) {
         await stopMeshDaemon().catch(() => {});
       }
-      await startMeshDaemon(snapshot.pair_code);
+      await startMeshDaemon();
       showToast(locale === "zh" ? "后台服务已启动" : "Service started");
       window.setTimeout(refresh, 1000);
     } catch (err) {
@@ -980,7 +983,7 @@ export const App: React.FC = () => {
           </div>
           <div className="px-1 flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
             <span>{snapshot.host_name}</span>
-            <span>v{snapshot.version}</span>
+            <span>v{appVersion}</span>
           </div>
         </div>
       </aside>
@@ -1133,7 +1136,7 @@ export const App: React.FC = () => {
               localHostId={snapshot.host_id}
               localHostName={snapshot.host_name}
               localOs={snapshot.os}
-              pairCode={snapshot.pair_code ?? "123456"}
+              pairCode={daemonOnline ? snapshot.pair_code ?? "" : ""}
               daemonOnline={daemonOnline}
               permissionsOk={permissionsOk}
               activeHostId={activeHostId}

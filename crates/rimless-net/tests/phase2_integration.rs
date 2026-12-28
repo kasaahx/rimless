@@ -388,14 +388,15 @@ async fn awdl_loopback_bench_produces_complete_metrics() {
 }
 
 /// Optional dual-machine live probe (`--ignored`) that connects to a real remote `rimless`
-/// daemon (`RIMLESS_LIVE_PEER=ip:port`, `RIMLESS_LIVE_PAIR=849201`), sends real encrypted
+/// daemon (`RIMLESS_LIVE_PEER=ip:port`, `RIMLESS_LIVE_PAIR=<temporary-code>`), sends real encrypted
 /// `ControlFrame::DisplaysChanged` plug & unplug frames, and verifies `ControlEnter` entry
 /// coordinates adapt to the hot-plugged resolution.
 #[tokio::test]
 #[ignore = "requires a live remote rimless daemon specified via RIMLESS_LIVE_PEER"]
 async fn live_peer_displays_changed_hotplug() {
     let addr = std::env::var("RIMLESS_LIVE_PEER").expect("set RIMLESS_LIVE_PEER=<ip:port>");
-    let pair = std::env::var("RIMLESS_LIVE_PAIR").unwrap_or_else(|_| "849201".into());
+    let pair =
+        std::env::var("RIMLESS_LIVE_PAIR").expect("set RIMLESS_LIVE_PAIR on an isolated test pair");
     let kp = StaticKeypair::generate().unwrap();
     let initial = DisplayDescriptor {
         display_id: "hotplug-1".into(),

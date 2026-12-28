@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn cf_hdrop_roundtrips_unicode_paths() {
         let paths = vec![
-            std::path::PathBuf::from(r"C:\Users\Cheng\Downloads\Rimless\测试报告.pdf"),
+            std::path::PathBuf::from(r"C:\Users\Example\Downloads\Rimless\测试报告.pdf"),
             std::path::PathBuf::from(r"D:\Code\rimless\README.md"),
         ];
         let encoded = encode_cf_hdrop(&paths);

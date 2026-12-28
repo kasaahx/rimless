@@ -4,7 +4,11 @@
 
 Please **do not** open a public GitHub issue for security vulnerabilities (authentication bypass, memory corruption in C FFI/unsafe code, privilege escalation, or local IPC hijacking).
 
-Instead, report vulnerabilities privately via GitHub Security Advisories on this repository (`Security -> Advisories -> Report a vulnerability`). We aim to acknowledge reports within 72 hours.
+Instead, report vulnerabilities privately via GitHub Security Advisories on this repository (`Security -> Advisories -> Report a vulnerability`). If the private reporting button is unavailable, open an issue asking only for a private security contact. Leave out all vulnerability details and attachments until a private channel is available. We aim to acknowledge reports within 72 hours.
+
+## Sharing diagnostics
+
+Use **Copy Redacted Diagnostics** or `rimless diagnostics` from 0.2.0-beta.1 or later with the matching daemon. Review the report before posting. Earlier `diagnose --json` reports may include your pairing code. If you shared one, remove the attachment, change the code on all devices and review approved devices. Keep raw logs, status output and configuration files private.
 
 ## Threat Model & Security Boundaries
 

@@ -109,12 +109,23 @@ pub struct FileTransferSummary {
     pub saved_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManualDialIssue {
+    pub address: String,
+    pub remote_version: Option<u16>,
+}
+
 /// Live snapshot of the running `rimless-daemon` returned by `IpcRequest::Status`.
 ///
 /// Designed as the stable contract consumed by CLI commands (`rimless status`),
 /// Raycast/automation scripts, and the Phase 3 Tauri v2 tray & N-host 2D millimeter canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
+    /// Absent on older daemons where --no-kvm could still warp a real cursor.
+    #[serde(default)]
+    pub kvm_enabled: Option<bool>,
+    #[serde(default)]
+    pub manual_dial_issue: Option<ManualDialIssue>,
     #[serde(default)]
     pub protocol_version: Option<u16>,
     pub version: String,
@@ -791,14 +802,14 @@ mod discovery_match_tests {
     #[test]
     fn mdns_removal_matches_fullname_not_unrelated_substring() {
         assert!(discovery_removal_matches(
-            "rimless-czcc-276c8667._rimless._tcp.local.",
-            "czcc-276c8667",
-            "rimless-czcc-276c8667._rimless._tcp.local."
+            "rimless-desktop-00000002._rimless._tcp.local.",
+            "desktop-00000002",
+            "rimless-desktop-00000002._rimless._tcp.local."
         ));
         assert!(discovery_removal_matches(
             "",
-            "czcc-276c8667",
-            "rimless-czcc-276c8667._rimless._tcp.local."
+            "desktop-00000002",
+            "rimless-desktop-00000002._rimless._tcp.local."
         ));
         // A shorter host_id must not match a longer instance name via substring.
         assert!(!discovery_removal_matches(

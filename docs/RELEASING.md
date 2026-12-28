@@ -7,6 +7,7 @@ The desktop package contains one Rimless executable with UI, daemon and CLI entr
 Use stable Rust with rustfmt and Clippy, Node.js 22 and pnpm 10. Install the Xcode command-line tools on macOS or MSVC C++ build tools and the Windows SDK on Windows. Run from the repository root.
 
 ```sh
+python3 scripts/check-version.py
 cd apps/desktop
 pnpm install --frozen-lockfile
 pnpm build
@@ -41,12 +42,26 @@ The macOS script uses the native machine architecture and `hdiutil`. On Windows,
 
 ## Check reconnects and settings
 
-Run `python3 scripts/test-reconnect.py` on macOS or `py -3 scripts/test-reconnect.py` on Windows after building the release CLI. Pass the path to a packaged desktop executable as the first argument to test its embedded daemon instead. This starts two loopback peers with temporary profiles and separate IPC endpoints. Capture, injection and OS clipboard polling stay disabled. The test compares manual file contents, checks pause and device permissions, kills and restarts both sides, and compares the full saved configuration. On macOS it also suspends the peer until the idle timeout, then checks recovery. In a noninteractive Windows session (session 0) it performs 100 control handoffs, including 20 returns via pause, then kills each peer during active control. Interactive desktops skip these cursor operations.
+Run `python3 scripts/test-reconnect.py` on macOS or `py -3 scripts/test-reconnect.py` on Windows after building the release CLI. An optional first argument selects the packaged desktop executable. Two loopback peers use temporary profiles and separate IPC endpoints. The script checks both diagnostic commands while a file is pending, rejects an offer, approves a second offer, compares bytes and waits for the sender’s save confirmation. It verifies 500 control handoffs, 100 pause returns, process crashes on both sides, trust and settings persistence, and recovery after process suspension on macOS. It verifies that both peers disabled KVM before switching control. No real keyboard or mouse is needed.
+
+### Two-computer acceptance
+
+Use the same build on an isolated Mac and Windows PC. Record OS versions, scaling, display arrangement, network, build and failures without posting machine identifiers or raw logs.
+
+- Pair from clean profiles, check both prompts, then repeat with a profile from the previous version. Confirm that the newer client explains an incompatible nearby peer.
+- Cross each shared edge slowly, quickly and with an immediate reversal. Check the entry point, small jitter, diagonal motion, changed DPI, and the first click. Repeat with an external monitor unplugged and reconnected. Automated geometry coverage runs in `fast_mixed_dpi_crossings_return_across_all_four_seams`.
+- Type in a scratch document with English and Chinese IMEs. Check repeated keys and held modifiers, and interrupt a drag with pause and triple Esc. Check that typing returns to the correct computer and all modifiers release.
+- Interrupt the link while controlling the other host, reconnect Wi-Fi, sleep and resume each host, and terminate the remote process during control. Check local recovery and automatic reconnection. Run 24–72 hours of normal use and record resource use and any missed input or manual restarts.
+- Keep physical acceptance separate from loopback and simulated display changes. For a live display protocol test, run the ignored `live_peer_displays_changed_hotplug` probe against an isolated `serve --no-kvm --no-clipboard` receiver. Supply a temporary endpoint and code via `RIMLESS_LIVE_PEER` and `RIMLESS_LIVE_PAIR`. Trigger a switch on the receiver after the second display appears.
 
 For input load, run `rimless bench --transport ip --rate-hz 8000 --events 40000 --json` and repeat at 1000 and 2000 Hz with five seconds of events per run. Compare requested and achieved rates, datagram loss, authentication failures and replay drops. The benchmark measures RTT with separate probes before the high-rate stream. These figures do not measure physical input-to-display latency.
 
 ## Release workflow
 
-Keep the app, workspace and package versions aligned before tagging. The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads verified artifacts for Apple Silicon, Intel macOS and Windows x64. The build fails if the native architecture, a required installer or a checksum is wrong. Manual runs never publish a release. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.
+Run `python3 scripts/check-version.py` before tagging. The script checks both Cargo locks, package versions, WiX version and any GitHub tag. For `0.2.0-beta.1`, WiX uses numeric `0.2.0.1`. Update this value for subsequent betas and remove the override for a stable release. Tags with a prerelease suffix produce GitHub prereleases.
+
+Before making the repository public, scan reachable history with `gitleaks git --log-opts="--all --full-history" --redact`. Review personal paths and contact details in old fixtures separately. Once public, enable private vulnerability reporting and check the report button from a non-maintainer account. Confirm that GitHub Actions can actually start jobs before tagging.
+
+The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads verified artifacts for Apple Silicon, Intel macOS and Windows x64. The build fails if the native architecture, a required installer or a checksum is wrong. Manual runs never publish a release. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.
 
 The local scripts do not provision signing certificates or notarization credentials. Verify the published app’s signature, notarization or Authenticode status separately before describing it as signed.

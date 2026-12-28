@@ -1624,7 +1624,9 @@ async fn run_start(
     let connected_ids = Arc::new(Mutex::new(HashSet::new()));
     let discovered_peers = Arc::new(Mutex::new(HashMap::new()));
     let in_flight_dials = Arc::new(Mutex::new(HashSet::new()));
+    let dial_issue = tokio::sync::watch::Sender::new(None);
     let dial_ctx = ManualDialContext {
+        dial_issue: dial_issue.clone(),
         keypair: keypair.clone(),
         auth: shared_auth,
         session_tx: session_tx.clone(),
@@ -1638,6 +1640,7 @@ async fn run_start(
         enable_awdl,
         enable_lan,
         direct_peers,
+        dial_issue,
         Arc::clone(&connected_ids),
         session_tx,
         Arc::clone(&discovered_peers),
@@ -1709,6 +1712,8 @@ fn handle_idle_ipc(
                 &std::collections::HashMap::new(),
             );
             let snap = DaemonStatusSnapshot {
+                kvm_enabled: Some(false),
+                manual_dial_issue: None,
                 protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 host_id: local_info.host_id.clone(),
@@ -1873,12 +1878,22 @@ async fn run_ipc_logs(socket_path: &Path, limit: usize, json: bool) {
     }
 }
 
+/// Legacy daemons returned full snapshots and raw logs. Never forward those reports.
+pub fn is_public_report(report: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(report)
+        .is_ok_and(|v| v["schema"] == 1 && v["snapshot"].is_object() && v.get("logs").is_none())
+}
+
 async fn run_ipc_diagnostics(socket_path: &Path) {
     match send_ipc_request(socket_path, &IpcRequest::ExportDiagnostics).await {
         Ok(IpcResponse::Ok {
             diagnostics: Some(bundle),
             ..
         }) => {
+            if !is_public_report(&bundle) {
+                eprintln!("Restart the updated daemon before exporting diagnostics.");
+                std::process::exit(1);
+            }
             println!("{bundle}");
         }
         Ok(IpcResponse::Error { message }) => {
@@ -1951,6 +1966,24 @@ async fn run_ipc_status(socket_path: &Path, json: bool) {
                     "Rimless v{} | host='{}' [{}] ({:?}) | uptime={}s",
                     snap.version, snap.host_name, snap.host_id, snap.os, snap.uptime_secs
                 );
+                for peer in snap
+                    .known_peers
+                    .iter()
+                    .filter(|p| p.presence == "incompatible")
+                {
+                    println!(
+                        "{} uses protocol v{}. Local protocol v{}. Update the older installation.",
+                        peer.host_name,
+                        peer.protocol_version.unwrap_or_default(),
+                        rimless_proto::PROTOCOL_VERSION
+                    );
+                }
+                if let Some(issue) = &snap.manual_dial_issue {
+                    println!(
+                        "Could not connect to {}. Check versions, pairing code and network.",
+                        issue.address
+                    );
+                }
                 println!(
                     "Accessibility: {} | Input Monitoring: {} | Capture: {} | state={} | cursor_locked={} | gestures={:?} | edge_push={:.0}px{}",
                     if snap.accessibility_trusted { "granted" } else { "MISSING" },

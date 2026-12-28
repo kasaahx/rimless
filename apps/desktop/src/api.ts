@@ -1,3 +1,4 @@
+import { version } from "../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CommandReply,
@@ -44,17 +45,23 @@ export function setTrayLocale(locale: "zh" | "en"): Promise<void> {
   return invoke("set_tray_locale", { locale });
 }
 
+export async function openReleases(): Promise<void> {
+  if (isTauriRuntime()) return invoke("open_releases");
+  window.open("https://github.com/kasaahx/rimless/releases", "_blank", "noopener,noreferrer");
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 /** Realistic Mac + Windows desk preview used only when viewing the UI outside Tauri (`pnpm dev`). */
 export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
-  version: "0.1.0",
-  host_id: "macbook-pro-60b0db0c",
+  version,
+  protocol_version: 3,
+  host_id: "laptop-00000001",
   host_name: "MacBook Pro",
   os: "MacOS",
-  fingerprint: "60b0db0c44b19c03",
+  fingerprint: "0123456789abcdef",
   accessibility_trusted: true,
   input_monitoring_trusted: true,
   capture_active: true,
@@ -85,7 +92,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   manual_peers: [],
   peers: [
     {
-      host_id: "czcc-276c8667",
+      host_id: "desktop-00000002",
       host_name: "Windows PC",
       os: "Windows",
       sas_code: "739-204",
@@ -101,7 +108,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   ],
   displays: [
     {
-      host_id: "macbook-pro-60b0db0c",
+      host_id: "laptop-00000001",
       display_id: "cg-1",
       name: "内置视网膜显示器",
       primary: true,
@@ -111,7 +118,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
       canvas_origin_mm: { x: 0, y: 0 },
     },
     {
-      host_id: "czcc-276c8667",
+      host_id: "desktop-00000002",
       display_id: "win-0",
       name: "4K 主显示器",
       primary: true,
@@ -123,12 +130,12 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   ],
   known_peers: [
     {
-      host_id: "czcc-276c8667",
+      host_id: "desktop-00000002",
       host_name: "Windows PC",
       os: "Windows",
       presence: "connected",
       trusted: true,
-      last_addr: "10.10.10.29:24820",
+      last_addr: "192.0.2.29:24820",
     },
   ],
 };
@@ -274,8 +281,8 @@ export async function exportDiagnostics(): Promise<CommandReply> {
   return invoke<CommandReply>("export_diagnostics");
 }
 
-export async function startMeshDaemon(pairCode?: string): Promise<string> {
-  return invoke<string>("start_daemon", { pairCode: pairCode ?? null });
+export async function startMeshDaemon(): Promise<string> {
+  return invoke<string>("start_daemon");
 }
 
 export async function stopMeshDaemon(): Promise<CommandReply> {

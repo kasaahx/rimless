@@ -369,13 +369,13 @@ mod tests {
             mode: TransportMode::Auto,
             priority: vec![TransportPreference::Direct, TransportPreference::Lan],
             preferred_interface: None,
-            direct_addrs: vec!["10.0.0.5:24800".into()],
+            direct_addrs: vec!["192.0.2.5:24800".into()],
         };
         let mgr = TransportManager::new(policy);
         let plan = mgr.resolve_connect_plan(None, None).unwrap();
         assert!(matches!(
             &plan[0],
-            ResolvedBackend::IpDirect { addr } if addr == "10.0.0.5:24800"
+            ResolvedBackend::IpDirect { addr } if addr == "192.0.2.5:24800"
         ));
         assert!(matches!(&plan[1], ResolvedBackend::IpLan { .. }));
     }

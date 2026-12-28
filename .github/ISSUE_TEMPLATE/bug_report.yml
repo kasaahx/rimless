@@ -21,8 +21,8 @@ body:
   - type: textarea
     id: diagnose
     attributes:
-      label: Output of `rimless diagnose --json`
-      description: Run `rimless diagnose --json` on the affected machine(s) and paste the sanitized output below.
+      label: Optional redacted diagnostics (Rimless 0.2.0-beta.1 or later)
+      description: Use **System & Help → Copy Redacted Diagnostics** or `rimless diagnostics` with the updated daemon. Review before posting. Never paste older reports, raw logs, status, config, pairing codes or device identifiers.
       render: json
     validations:
       required: false

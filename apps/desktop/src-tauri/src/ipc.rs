@@ -258,11 +258,11 @@ mod tests {
         assert!(safety.get("normalize_pointer_speed").is_none());
 
         let cp = serde_json::to_value(IpcRequest::ConnectPeer {
-            addr: "10.10.10.29".into(),
+            addr: "192.0.2.29".into(),
         })
         .unwrap();
         assert_eq!(cp["method"], "connect_peer");
-        assert_eq!(cp["addr"], "10.10.10.29");
+        assert_eq!(cp["addr"], "192.0.2.29");
 
         let reset = serde_json::to_value(IpcRequest::ResetLayout).unwrap();
         assert_eq!(reset["method"], "reset_layout");
