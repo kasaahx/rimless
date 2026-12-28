@@ -156,11 +156,19 @@ def suite_tap_matrix(probe_bin: Path, selftest_bin: Path):
     companions = find(lambda e: e["cg_type"] == 29 and e.get("f110") == 0)
     assert len(companions) >= 10, f"expected companion e29 markers, got {len(companions)}"
 
-    # 4. Native Notification Center (flavor=1, motion=1, 3 phases)
-    nc = find(lambda e: e["cg_type"] == 30 and (e.get("hid") or {}).get("flavor") == 1)
-    assert [e["hid"]["phase"] for e in nc] == [1, 2, 4], f"notification center phases mismatch: {nc}"
-    assert nc[-1]["hid"].get("vel_x", 0.0) >= 2.5, f"notification center exit velocity missing: {nc}"
-    print(f"  PASS: Native Notification Center IOHIDEvent (flavor=1, phases [1,2,4])")
+    # 4. Notification Center must NEVER emit DockSwipe type-30 horizontal events (prevents switching Spaces!)
+    nc_dock_swipes = find(lambda e: e["cg_type"] == 30 and (e.get("hid") or {}).get("flavor") == 1)
+    assert len(nc_dock_swipes) == 0, f"Notification Center wrongly emitted DockSwipe type-30 events: {nc_dock_swipes}"
+    assert len(horiz) == 3, f"Expected exactly 3 horizontal DockSwipe frames (no extra Space switch from NC), got {len(horiz)}"
+    res_nc = subprocess.run(
+        [str(selftest_bin), "test-notification-center-ax"],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if res_nc.returncode != 0:
+        raise RuntimeError(f"test-notification-center-ax failed: {res_nc.stderr.strip()}")
+    print(f"  {res_nc.stdout.strip()} (0 horizontal DockSwipe leaks)")
 
     # 5. BeginGesture (ns_type=19) & EndGesture (ns_type=20)
     begins = find(lambda e: e.get("ns_type") == 19)

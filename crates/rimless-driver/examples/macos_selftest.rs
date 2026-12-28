@@ -34,8 +34,9 @@ mod macos_impl {
         CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, EventField,
     };
     use rimless_driver::{
-        cursor_position, start_capture_with_safety, warp_cursor, CaptureSafety, InputInjector,
-        MultitouchOutputMode, ThreeFingerSwipeEngine, CG_EVENT_TYPE_DOCK_CONTROL,
+        cursor_position, is_notification_center_open, probe_notification_center_clock_ax,
+        start_capture_with_safety, toggle_notification_center_ax, warp_cursor, CaptureSafety,
+        InputInjector, MultitouchOutputMode, ThreeFingerSwipeEngine, CG_EVENT_TYPE_DOCK_CONTROL,
         CG_EVENT_TYPE_GESTURE,
     };
     use rimless_proto::{
@@ -82,7 +83,7 @@ mod macos_impl {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let Some(cmd) = args.first().map(String::as_str) else {
             return Err(
-                "usage: macos_selftest <inject-matrix|inject-appkit|test-hook-swallow|inject-system>"
+                "usage: macos_selftest <inject-matrix|inject-appkit|test-hook-swallow|test-notification-center-ax|inject-system>"
                     .into(),
             );
         };
@@ -90,6 +91,7 @@ mod macos_impl {
             "inject-matrix" => run_inject_matrix(&args[1..]),
             "inject-appkit" => run_inject_appkit(&args[1..]),
             "test-hook-swallow" => run_test_hook_swallow(),
+            "test-notification-center-ax" => run_test_notification_center_ax(),
             "inject-system" => run_inject_system(&args[1..]),
             other => Err(format!("unknown subcommand: {other}")),
         }
@@ -197,12 +199,16 @@ mod macos_impl {
             thread::sleep(pause);
         }
 
-        // 4. Native Notification Center swipe (spawns async 3-frame thread: wait 120ms)
-        inj.inject(InputEvent::TrackpadGesture(
-            TrackpadGesture::NotificationCenter,
-        ))
-        .map_err(|e| format!("inject notification center: {e}"))?;
-        thread::sleep(Duration::from_millis(120));
+        // 4. Notification Center (pure AXPress on ControlCenter clock; call twice so an unlocked
+        //    desktop returns to its original state, and tap-monitor verifies ZERO DockSwipe type-30
+        //    events are emitted so remote Spaces can never accidentally switch!)
+        for _ in 0..2 {
+            inj.inject(InputEvent::TrackpadGesture(
+                TrackpadGesture::NotificationCenter,
+            ))
+            .map_err(|e| format!("inject notification center: {e}"))?;
+            thread::sleep(Duration::from_millis(120));
+        }
 
         // 5. Native smooth MagnifyPhased (BeginGesture + Began/Changed/Ended + EndGesture)
         for (phase, delta) in [
@@ -399,7 +405,11 @@ mod macos_impl {
         }
         let counts = &*(user_info as *const DownstreamCounts);
         let tag = CGEventGetIntegerValueField(raw_event, EventField::EVENT_SOURCE_USER_DATA);
-        if ev_type == CG_EVENT_TYPE_GESTURE || ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
+        if ev_type == CG_EVENT_TYPE_GESTURE
+            || ev_type == CG_EVENT_TYPE_DOCK_CONTROL
+            || ev_type == 31
+            || ev_type == 32
+        {
             if tag == TEST_PROBE_TAG {
                 counts.untagged_gestures.fetch_add(1, Ordering::SeqCst);
                 // Swallow our synthetic probe before it reaches Dock/NotificationCenter!
@@ -435,7 +445,10 @@ mod macos_impl {
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<usize, String>>(1);
 
         let obs_thread = thread::spawn(move || {
-            let mask = (1u64 << CG_EVENT_TYPE_GESTURE) | (1u64 << CG_EVENT_TYPE_DOCK_CONTROL);
+            let mask = (1u64 << CG_EVENT_TYPE_GESTURE)
+                | (1u64 << CG_EVENT_TYPE_DOCK_CONTROL)
+                | (1u64 << 31)
+                | (1u64 << 32);
             let ctx_ptr = Arc::as_ptr(&counts_for_thread) as *mut c_void;
             let port_ref = unsafe {
                 CGEventTapCreate(
@@ -501,11 +514,13 @@ mod macos_impl {
                 );
             }
 
-            // Case B: swallowing = true -> untagged type-29 and type-30 MUST be swallowed,
-            // AND DockSwipeDetector must emit TrackpadGesture::DockSwipe(Right)!
+            // Case B: swallowing = true -> untagged type-29, 30, 31 (Swipe), and 32 (SmartMagnify)
+            // MUST all be swallowed, AND DockSwipeDetector must emit TrackpadGesture::DockSwipe(Right)!
             safety.begin_swallowing();
             while rx.try_recv().is_ok() {}
             post_gesture(CG_EVENT_TYPE_GESTURE, TEST_PROBE_TAG, 1, 1, 0.05);
+            post_gesture(31, TEST_PROBE_TAG, 1, 1, 0.05);
+            post_gesture(32, TEST_PROBE_TAG, 1, 1, 0.05);
             post_gesture(CG_EVENT_TYPE_DOCK_CONTROL, TEST_PROBE_TAG, 1, 1, 0.05);
             post_gesture(CG_EVENT_TYPE_DOCK_CONTROL, TEST_PROBE_TAG, 2, 1, 0.20);
             post_gesture(CG_EVENT_TYPE_DOCK_CONTROL, TEST_PROBE_TAG, 4, 1, 0.0);
@@ -588,6 +603,34 @@ mod macos_impl {
         }
         let _ = obs_thread.join();
         result
+    }
+
+    /// Verifies native Accessibility (`AXUIElement`) resolution & `AXPress` on `ControlCenter`'s
+    /// `com.apple.menuextra.clock` (used for Notification Center without `osascript` Automation
+    /// prompts or horizontal Spaces `DockSwipe` side effects).
+    fn run_test_notification_center_ax() -> Result<(), String> {
+        if !probe_notification_center_clock_ax() {
+            return Err(
+                "failed to resolve ControlCenter com.apple.menuextra.clock via AXUIElement".into(),
+            );
+        }
+        let open_before = is_notification_center_open();
+        // Press twice so an unlocked desktop returns to its original state.
+        if !toggle_notification_center_ax() {
+            return Err(
+                "AXUIElementPerformAction(AXPress) on ControlCenter clock failed (1st)".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(150));
+        if !toggle_notification_center_ax() {
+            return Err(
+                "AXUIElementPerformAction(AXPress) on ControlCenter clock failed (2nd)".into(),
+            );
+        }
+        println!(
+            "PASS: Notification Center AXUIElement clock resolved & AXPress succeeded (open_before={open_before})"
+        );
+        Ok(())
     }
 
     /// Injects a single real system gesture for unlocked live-desktop Dock / NotificationCenter testing.

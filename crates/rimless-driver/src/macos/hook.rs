@@ -55,6 +55,28 @@ const EV_OTHER_MOUSE_DRAGGED: u32 = CGEventType::OtherMouseDragged as u32;
 const EV_TAP_DISABLED_BY_TIMEOUT: u32 = CGEventType::TapDisabledByTimeout as u32;
 const EV_TAP_DISABLED_BY_USER_INPUT: u32 = CGEventType::TapDisabledByUserInput as u32;
 
+/// All macOS CoreGraphics gesture, swipe, smart-magnify, dock-control, and fluid-touch event
+/// types (`18..=20` Rotate/BeginGesture/EndGesture, `29..=39` Gesture/DockControl/Swipe/
+/// SmartMagnify/DirectTouch/FluidTouchGesture) that must be swallowed while sending remotely.
+fn is_macos_gesture_event(ev_type: u32) -> bool {
+    matches!(ev_type, 18..=20 | 29..=39)
+}
+
+const MACOS_GESTURE_EVENT_MASK: u64 = (1u64 << 18)
+    | (1u64 << 19)
+    | (1u64 << 20)
+    | (1u64 << 29)
+    | (1u64 << 30)
+    | (1u64 << 31)
+    | (1u64 << 32)
+    | (1u64 << 33)
+    | (1u64 << 34)
+    | (1u64 << 35)
+    | (1u64 << 36)
+    | (1u64 << 37)
+    | (1u64 << 38)
+    | (1u64 << 39);
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventTapCreate(
@@ -313,17 +335,19 @@ unsafe extern "C" fn raw_event_tap_callback(
 
     let swallowing_now = ctx.safety.swallowing.load(Ordering::Acquire);
 
-    // Multi-touch trackpad gesture events (`NSEventTypeGesture = 29` and `DockControl = 30`):
+    // Multi-touch trackpad gesture events (`18..=20`, `29..=39` including Gesture, DockControl,
+    // Swipe, SmartMagnify, and fluid-touch Notification Center events):
     // - While local or receiving, pass straight through untouched so local gestures and
-    //   remotely injected DockSwipes reach macOS Dock cleanly (remember `EVENT_SOURCE_USER_DATA`
-    //   does not always survive `CGEventPost` on type 29/30 events!).
-    // - While swallowing (Sending), swallow locally so Mission Control / Spaces never trigger
-    //   on the sending Mac!
-    if ev_type == CG_EVENT_TYPE_GESTURE || ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
+    //   remotely injected DockSwipes reach macOS Dock cleanly.
+    // - While swallowing (Sending), swallow locally so Mission Control / Spaces / Notification
+    //   Center never trigger on the sending Mac!
+    if is_macos_gesture_event(ev_type) {
         if !swallowing_now {
             return raw_event;
         }
-        if ctx.safety.has_gesture_channel() {
+        if (ev_type == CG_EVENT_TYPE_GESTURE || ev_type == CG_EVENT_TYPE_DOCK_CONTROL)
+            && ctx.safety.has_gesture_channel()
+        {
             if let Some(bytes) = serialize_cg_event(raw_event) {
                 ctx.safety.try_send_raw_gesture(bytes);
             }
@@ -410,7 +434,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
     thread::Builder::new()
         .name("rimless-macos-tap".into())
         .spawn(move || {
-            let interests: [u32; 16] = [
+            let interests: [u32; 14] = [
                 EV_LEFT_MOUSE_DOWN,
                 EV_LEFT_MOUSE_UP,
                 EV_RIGHT_MOUSE_DOWN,
@@ -425,12 +449,11 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 EV_OTHER_MOUSE_DOWN,
                 EV_OTHER_MOUSE_UP,
                 EV_OTHER_MOUSE_DRAGGED,
-                CG_EVENT_TYPE_GESTURE,
-                CG_EVENT_TYPE_DOCK_CONTROL,
             ];
-            let event_mask: u64 = interests.iter().fold(0u64, |mask, &et| mask | (1u64 << et));
-            let session_gesture_mask: u64 =
-                (1u64 << CG_EVENT_TYPE_GESTURE) | (1u64 << CG_EVENT_TYPE_DOCK_CONTROL);
+            let event_mask: u64 = interests
+                .iter()
+                .fold(MACOS_GESTURE_EVENT_MASK, |mask, &et| mask | (1u64 << et));
+            let session_gesture_mask: u64 = MACOS_GESTURE_EVENT_MASK;
 
             let tap_port_ptr = Arc::new(AtomicUsize::new(0));
             let ctx = Box::new(TapContext {

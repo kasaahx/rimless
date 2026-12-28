@@ -48,7 +48,6 @@ const IOHID_EVENT_TYPE_ZOOM_TOGGLE: i64 = 22;
 const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: i64 = 16;
 const IOHID_GESTURE_SUBTYPE_BEGIN: i64 = 61;
 const IOHID_GESTURE_SUBTYPE_END: i64 = 62;
-const IOHID_GESTURE_FLAVOR_NOTIFICATION_CENTER: isize = 1;
 const IOHID_GESTURE_FLAVOR_DOCK_PRIMARY: isize = 3;
 const IOHID_FIELD_DOCK_SWIPE_MOTION: u32 = (23 << 16) | 1;
 const IOHID_FIELD_DOCK_SWIPE_PROGRESS: u32 = (23 << 16) | 2;
@@ -335,6 +334,8 @@ pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFDataGetLength(the_data: *const c_void) -> isize;
     fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
@@ -343,12 +344,293 @@ extern "C" {
         s: *const std::ffi::c_char,
         encoding: u32,
     ) -> *const c_void;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> bool;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CoreDockSendNotification(notification: *const c_void, unknown: *const c_void);
+    fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+extern "C" {
+    fn proc_listallpids(buffer: *mut i32, buffersize: c_int) -> c_int;
+    fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+}
+
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+fn find_process_pid_by_suffix(path_suffix: &str) -> Option<i32> {
+    unsafe {
+        let approx = proc_listallpids(std::ptr::null_mut(), 0);
+        if approx <= 0 {
+            return None;
+        }
+        let mut pids = vec![0i32; (approx as usize) + 64];
+        let count = proc_listallpids(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<i32>()) as c_int,
+        );
+        if count <= 0 {
+            return None;
+        }
+        let mut path_buf = [0u8; 4096];
+        for &pid in &pids[..(count as usize).min(pids.len())] {
+            if pid <= 0 {
+                continue;
+            }
+            let len = proc_pidpath(
+                pid,
+                path_buf.as_mut_ptr() as *mut c_void,
+                path_buf.len() as u32,
+            );
+            if len > 0 {
+                if let Ok(path) = std::str::from_utf8(&path_buf[..len as usize]) {
+                    if path.ends_with(path_suffix) {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+unsafe fn cf_string_to_rust(cf: *const c_void) -> Option<String> {
+    if cf.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    if CFStringGetCString(
+        cf,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as isize,
+        CF_STRING_ENCODING_UTF8,
+    ) {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    } else {
+        None
+    }
+}
+
+/// Locates the `ControlCenter` menu bar Clock item (`com.apple.menuextra.clock`, falling back
+/// to the rightmost visible extra item) as a retained `AXUIElementRef` using only Accessibility
+/// permission (no `osascript` / Automation permission required).
+unsafe fn copy_control_center_clock_ax() -> Option<*const c_void> {
+    let pid = find_process_pid_by_suffix("/ControlCenter.app/Contents/MacOS/ControlCenter")?;
+    let ax_app = AXUIElementCreateApplication(pid);
+    if ax_app.is_null() {
+        return None;
+    }
+
+    let k_extras = CFStringCreateWithCString(
+        std::ptr::null(),
+        c"AXExtrasMenuBar".as_ptr(),
+        CF_STRING_ENCODING_UTF8,
+    );
+    let k_children = CFStringCreateWithCString(
+        std::ptr::null(),
+        c"AXChildren".as_ptr(),
+        CF_STRING_ENCODING_UTF8,
+    );
+    let k_ident = CFStringCreateWithCString(
+        std::ptr::null(),
+        c"AXIdentifier".as_ptr(),
+        CF_STRING_ENCODING_UTF8,
+    );
+    let k_pos = CFStringCreateWithCString(
+        std::ptr::null(),
+        c"AXPosition".as_ptr(),
+        CF_STRING_ENCODING_UTF8,
+    );
+
+    let mut result: Option<*const c_void> = None;
+    let mut extras_bar: *const c_void = std::ptr::null();
+    if AXUIElementCopyAttributeValue(ax_app, k_extras, &mut extras_bar) == 0
+        && !extras_bar.is_null()
+    {
+        let mut children: *const c_void = std::ptr::null();
+        if AXUIElementCopyAttributeValue(extras_bar, k_children, &mut children) == 0
+            && !children.is_null()
+        {
+            let count = CFArrayGetCount(children);
+            let mut rightmost: Option<(*const c_void, f64)> = None;
+            for idx in 0..count {
+                let item = CFArrayGetValueAtIndex(children, idx);
+                if item.is_null() {
+                    continue;
+                }
+                let mut ident_val: *const c_void = std::ptr::null();
+                if AXUIElementCopyAttributeValue(item, k_ident, &mut ident_val) == 0
+                    && !ident_val.is_null()
+                {
+                    let is_clock = cf_string_to_rust(ident_val)
+                        .as_deref()
+                        .is_some_and(|s| s == "com.apple.menuextra.clock");
+                    CFRelease(ident_val);
+                    if is_clock {
+                        CFRetain(item);
+                        result = Some(item);
+                        break;
+                    }
+                }
+                let mut pos_val: *const c_void = std::ptr::null();
+                if AXUIElementCopyAttributeValue(item, k_pos, &mut pos_val) == 0
+                    && !pos_val.is_null()
+                {
+                    let mut pt = CGPointGestureFfi { x: 0.0, y: 0.0 };
+                    if AXValueGetValue(
+                        pos_val,
+                        AX_VALUE_CGPOINT_TYPE,
+                        &mut pt as *mut CGPointGestureFfi as *mut c_void,
+                    ) && pt.x > 0.0
+                        && rightmost.is_none_or(|(_, best_x)| pt.x > best_x)
+                    {
+                        rightmost = Some((item, pt.x));
+                    }
+                    CFRelease(pos_val);
+                }
+            }
+            if result.is_none() {
+                if let Some((item, _)) = rightmost {
+                    CFRetain(item);
+                    result = Some(item);
+                }
+            }
+            CFRelease(children);
+        }
+        CFRelease(extras_bar);
+    }
+
+    CFRelease(k_pos);
+    CFRelease(k_ident);
+    CFRelease(k_children);
+    CFRelease(k_extras);
+    CFRelease(ax_app);
+    result
+}
+
+/// Diagnostic probe returning `true` when `ControlCenter`'s `com.apple.menuextra.clock`
+/// Accessibility element is resolvable on this host (used by automated self-tests).
+pub fn probe_notification_center_clock_ax() -> bool {
+    unsafe {
+        if let Some(clock) = copy_control_center_clock_ax() {
+            CFRelease(clock);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns `true` when macOS `NotificationCenter.app` currently has an open sidebar/panel window
+/// (filtering out small transient toast banners by requiring window height `>= 300` pt).
+pub fn is_notification_center_open() -> bool {
+    let Some(pid) =
+        find_process_pid_by_suffix("/NotificationCenter.app/Contents/MacOS/NotificationCenter")
+    else {
+        return false;
+    };
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid);
+        if ax_app.is_null() {
+            return false;
+        }
+        let k_windows = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXWindows".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        );
+        let k_size = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXSize".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        );
+        let mut wins: *const c_void = std::ptr::null();
+        let mut open = false;
+        if AXUIElementCopyAttributeValue(ax_app, k_windows, &mut wins) == 0 && !wins.is_null() {
+            let count = CFArrayGetCount(wins);
+            for idx in 0..count {
+                let win = CFArrayGetValueAtIndex(wins, idx);
+                if win.is_null() {
+                    continue;
+                }
+                let mut size_val: *const c_void = std::ptr::null();
+                if AXUIElementCopyAttributeValue(win, k_size, &mut size_val) == 0
+                    && !size_val.is_null()
+                {
+                    let mut sz = CGPointGestureFfi { x: 0.0, y: 0.0 };
+                    let ok = AXValueGetValue(
+                        size_val,
+                        AX_VALUE_CGSIZE_TYPE,
+                        &mut sz as *mut CGPointGestureFfi as *mut c_void,
+                    );
+                    CFRelease(size_val);
+                    if ok && sz.y >= 300.0 {
+                        open = true;
+                        break;
+                    }
+                }
+            }
+            CFRelease(wins);
+        }
+        CFRelease(k_size);
+        CFRelease(k_windows);
+        CFRelease(ax_app);
+        open
+    }
+}
+
+/// Toggles macOS Notification Center via `AXUIElementPerformAction(AXPress)` on
+/// `ControlCenter`'s `com.apple.menuextra.clock` item (Accessibility-only, no `osascript`
+/// Automation prompt, and never emits horizontal `DockSwipe` events that switch Spaces).
+pub fn toggle_notification_center_ax() -> bool {
+    unsafe {
+        let Some(clock) = copy_control_center_clock_ax() else {
+            return false;
+        };
+        let k_press = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"AXPress".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        );
+        let err = AXUIElementPerformAction(clock, k_press);
+        CFRelease(k_press);
+        CFRelease(clock);
+        err == 0
+    }
+}
+
+/// Guard called on the **sending** Mac right after forwarding a right-edge Notification Center
+/// gesture to a remote peer: if macOS WindowServer's internal `Dock` fluid gesture controller
+/// bypassed `CGEventTap` and opened local Notification Center, immediately dismisses it.
+pub fn dismiss_local_notification_center_if_opened() {
+    std::thread::spawn(|| {
+        for delay_ms in [180u64, 240u64] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if is_notification_center_open() {
+                let _ = toggle_notification_center_ax();
+                break;
+            }
+        }
+    });
 }
 
 /// Sends a native macOS Dock notification via `CoreDockSendNotification` (used by `yabai`).
@@ -515,57 +797,12 @@ pub fn post_smart_magnify(x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
-/// Toggles macOS Notification Center natively via an `IOHIDEvent` NotificationCenter swipe
-/// (`flavor = kIOHIDGestureFlavorNotificationCenterPrimary`), avoiding `osascript` Automation
-/// permission prompts. Falls back to `osascript` only if `SkyLight`/`IOKit` symbols are absent.
+/// Toggles macOS Notification Center via `ControlCenter`'s `com.apple.menuextra.clock`
+/// Accessibility element (`AXPress`), requiring only Accessibility permission (no `osascript`
+/// Automation prompt and zero risk of triggering horizontal Spaces `DockSwipe`).
 pub fn toggle_notification_center() {
-    if let Some(api) = load_hid_dock_api() {
-        std::thread::spawn(move || {
-            let steps = [
-                (GesturePhase::Began, 0.15_f32, None),
-                (GesturePhase::Changed, 0.55_f32, None),
-                (GesturePhase::Ended, 1.0_f32, Some(3.0_f64)),
-            ];
-            for (phase, progress, vel) in steps {
-                unsafe {
-                    let _ = post_iohid_dock_swipe(
-                        api,
-                        GESTURE_MOTION_HORIZONTAL,
-                        IOHID_GESTURE_FLAVOR_NOTIFICATION_CENTER,
-                        phase,
-                        progress,
-                        vel,
-                        false,
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(12));
-            }
-        });
-        return;
-    }
-
     std::thread::spawn(|| {
-        const SCRIPT: &str = r#"
-tell application "System Events" to tell process "ControlCenter"
-    set bestItem to missing value
-    set maxX to -1
-    repeat with mi in menu bar items of menu bar 1
-        try
-            set p to position of mi
-            if (item 1 of p) > maxX then
-                set maxX to (item 1 of p)
-                set bestItem to mi
-            end if
-        end try
-    end repeat
-    if bestItem is not missing value then click bestItem
-end tell
-"#;
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", SCRIPT])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = toggle_notification_center_ax();
     });
 }
 

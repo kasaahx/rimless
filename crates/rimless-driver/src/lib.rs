@@ -20,7 +20,10 @@ mod windows;
 
 pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
 #[cfg(target_os = "macos")]
-pub use macos::gesture::{CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE};
+pub use macos::gesture::{
+    is_notification_center_open, probe_notification_center_clock_ax, toggle_notification_center_ax,
+    CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
+};
 #[cfg(target_os = "macos")]
 pub use macos::multitouch::{
     start_multitouch_gestures, start_multitouch_gestures_with_raw_tap, MultitouchHandle,
@@ -672,4 +675,11 @@ pub fn is_secure_input_enabled() -> bool {
     {
         false
     }
+}
+
+/// On macOS, dismisses local Notification Center if WindowServer's internal right-edge fluid
+/// gesture controller opened it while Rimless was forwarding the swipe to a remote peer.
+pub fn dismiss_local_notification_center_if_opened() {
+    #[cfg(target_os = "macos")]
+    macos::gesture::dismiss_local_notification_center_if_opened();
 }

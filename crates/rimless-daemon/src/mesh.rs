@@ -2785,6 +2785,9 @@ pub async fn run_peer_hub(
             maybe_mt = mt_async_rx.recv(), if opts.enable_kvm => {
                 if let Some(gesture) = maybe_mt {
                     let actions = engine.on_multitouch_gesture(gesture);
+                    if gesture == TrackpadGesture::NotificationCenter && !actions.is_empty() {
+                        rimless_driver::dismiss_local_notification_center_if_opened();
+                    }
                     execute_hub_actions(
                         actions,
                         &peers,
