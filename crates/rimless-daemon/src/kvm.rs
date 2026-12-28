@@ -13,7 +13,9 @@ use rimless_topology::{
     CanvasPointMm, DisplayGraph, SeamAlign, ShakeConfig, ShakeDetector, StuckKeyGuard,
 };
 
-use crate::config::{GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection, PeerInputOverride};
+use crate::config::{
+    CrossingModifier, GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection, PeerInputOverride,
+};
 use crate::logbuf;
 
 /// Guard against accidental handoffs and local reclaim. A deliberate reversal across the same seam is allowed.
@@ -228,6 +230,7 @@ pub struct KvmEngine {
     double_tap_armed_ms: Option<u64>,
     double_tap_edge: Option<Edge>,
     double_tap_seen_gap: bool,
+    crossing_modifier: CrossingModifier,
     normalize_pointer_speed: bool,
     prevent_fullscreen_crossing: bool,
     fullscreen_active: bool,
@@ -289,6 +292,7 @@ impl KvmEngine {
             double_tap_armed_ms: None,
             double_tap_edge: None,
             double_tap_seen_gap: false,
+            crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed,
             prevent_fullscreen_crossing: false,
             fullscreen_active: false,
@@ -658,6 +662,24 @@ impl KvmEngine {
         self.double_tap_armed_ms = None;
         self.double_tap_edge = None;
         self.double_tap_seen_gap = false;
+    }
+
+    pub fn crossing_modifier(&self) -> CrossingModifier {
+        self.crossing_modifier
+    }
+
+    pub fn set_crossing_modifier(&mut self, modifier: CrossingModifier) {
+        self.crossing_modifier = modifier;
+    }
+
+    fn crossing_modifier_satisfied(&self) -> bool {
+        match self.crossing_modifier {
+            CrossingModifier::None => true,
+            CrossingModifier::Alt => (self.local_held_mods & HOTKEY_MOD_ALT) != 0,
+            CrossingModifier::Ctrl => (self.local_held_mods & HOTKEY_MOD_CTRL) != 0,
+            CrossingModifier::Shift => (self.local_held_mods & HOTKEY_MOD_SHIFT) != 0,
+            CrossingModifier::Super => (self.local_held_mods & HOTKEY_MOD_SUPER) != 0,
+        }
     }
 
     pub fn shake_to_recall(&self) -> bool {
@@ -1199,7 +1221,7 @@ impl KvmEngine {
                     self.edge_dwell_edge = None;
                     return actions;
                 };
-                if !peer_ctx.direction.allows_outgoing() {
+                if !peer_ctx.direction.allows_outgoing() || !self.crossing_modifier_satisfied() {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
                     self.edge_dwell_start_ms = None;
@@ -3518,5 +3540,48 @@ mod tests {
             direction: SwipeDirection::Left,
         });
         assert_eq!(gesture_actions.len(), 4);
+    }
+
+    #[test]
+    fn crossing_modifier_blocks_edge_until_held_then_crosses() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        eng.set_crossing_modifier(CrossingModifier::Alt);
+
+        // Without holding Alt, pushing hard past the right edge must NOT cross.
+        let blocked = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 40.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
+            },
+            1_000,
+        );
+        assert!(!eng.is_sending());
+        assert!(blocked.is_empty());
+
+        // Hold AltLeft -> next push crosses immediately.
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::AltLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_010,
+        );
+        let crossed = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 40.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
+            },
+            1_020,
+        );
+        assert!(eng.is_sending());
+        assert!(crossed
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
     }
 }

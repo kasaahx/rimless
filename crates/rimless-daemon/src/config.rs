@@ -129,6 +129,18 @@ fn default_clipboard_max_mb() -> u32 {
     16
 }
 
+/// Optional modifier key that must be held while pushing a screen edge to cross.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrossingModifier {
+    #[default]
+    None,
+    Alt,
+    Ctrl,
+    Shift,
+    Super,
+}
+
 /// Direction policy for cross-machine clipboard synchronization (text, HTML, PNG/DIB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -183,6 +195,9 @@ pub struct SafetyConfig {
     /// Require double-tapping a screen edge (within 600ms) to cross onto a peer host.
     #[serde(default)]
     pub double_tap_to_switch: bool,
+    /// Optional modifier key required to be held when pushing across a screen edge.
+    #[serde(default)]
+    pub crossing_modifier: CrossingModifier,
     /// Automatically scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`
     /// so equal physical hand motion travels equal physical millimeters on mixed-size monitors.
     #[serde(default = "default_true")]
@@ -233,6 +248,7 @@ impl Default for SafetyConfig {
             edge_push_px: default_edge_push_px(),
             switch_delay_ms: 0,
             double_tap_to_switch: false,
+            crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,
             paused: false,

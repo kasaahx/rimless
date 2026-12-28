@@ -59,7 +59,9 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use crate::ipc::{default_ipc_path, send_ipc_request, CanvasPointMm, IpcRequest, IpcResponse};
+use crate::ipc::{
+    default_ipc_path, send_ipc_request, CanvasPointMm, DisplayOriginUpdate, IpcRequest, IpcResponse,
+};
 
 async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
     let path = default_ipc_path();
@@ -123,6 +125,13 @@ async fn set_display_origin(
         origin_mm: CanvasPointMm { x, y },
     })
     .await
+}
+
+#[tauri::command]
+async fn set_display_origins(
+    origins: Vec<DisplayOriginUpdate>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetDisplayOrigins { origins }).await
 }
 
 #[tauri::command]
@@ -196,6 +205,7 @@ async fn set_safety(
     dead_corner_mm: Option<f32>,
     switch_delay_ms: Option<u64>,
     double_tap_to_switch: Option<bool>,
+    crossing_modifier: Option<String>,
     shake_to_recall: Option<bool>,
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
@@ -212,6 +222,7 @@ async fn set_safety(
         dead_corner_mm,
         switch_delay_ms,
         double_tap_to_switch,
+        crossing_modifier,
         shake_to_recall,
         prevent_fullscreen_crossing,
         normalize_pointer_speed,
@@ -336,6 +347,7 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
         dead_corner_mm: None,
         switch_delay_ms: None,
         double_tap_to_switch: None,
+        crossing_modifier: None,
         shake_to_recall: None,
         prevent_fullscreen_crossing: None,
         normalize_pointer_speed: None,
@@ -885,7 +897,127 @@ impl SharingStatus {
             Self::Stopped => include_bytes!("../icons/tray-stopped.png"),
             Self::NeedsAttention => include_bytes!("../icons/tray-attention.png"),
         };
-        Image::from_bytes(bytes)
+        let img = Image::from_bytes(bytes)?;
+        #[cfg(windows)]
+        if windows_uses_light_taskbar() {
+            let (w, h) = (img.width(), img.height());
+            let mut pixels = img.rgba().to_vec();
+            for chunk in pixels.chunks_exact_mut(4) {
+                if chunk[3] > 0 {
+                    // Tint white template silhouette to deep charcoal on light Windows taskbar
+                    chunk[0] = 24;
+                    chunk[1] = 24;
+                    chunk[2] = 27;
+                }
+            }
+            return Ok(Image::new_owned(pixels, w, h));
+        }
+        Ok(img)
+    }
+}
+
+#[cfg(windows)]
+fn windows_uses_light_taskbar() -> bool {
+    let mut cmd = Command::new("reg.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW).args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "/v",
+        "SystemUsesLightTheme",
+    ]);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.contains("0x1")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct TraySnapshot {
+    status: SharingStatus,
+    local_host_id: String,
+    local_host_name: String,
+    peers: Vec<(String, String)>,
+    active_target: Option<String>,
+    cursor_locked: bool,
+    pair_code: String,
+    light_taskbar: bool,
+}
+
+impl TraySnapshot {
+    fn from_reply(reply: &serde_json::Value) -> Self {
+        let status = SharingStatus::from_reply(reply);
+        #[cfg(windows)]
+        let light_taskbar = windows_uses_light_taskbar();
+        #[cfg(not(windows))]
+        let light_taskbar = false;
+
+        let Some(s) = reply.get("snapshot").filter(|s| s.is_object()) else {
+            return Self {
+                status,
+                light_taskbar,
+                ..Default::default()
+            };
+        };
+        let peers = s["peers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let id = p["host_id"].as_str()?.to_owned();
+                        let name = p["host_name"].as_str().unwrap_or(&id).to_owned();
+                        Some((id, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            status,
+            local_host_id: s["host_id"].as_str().unwrap_or("").to_owned(),
+            local_host_name: s["host_name"].as_str().unwrap_or("Rimless").to_owned(),
+            peers,
+            active_target: s["active_target_host_id"].as_str().map(str::to_owned),
+            cursor_locked: s["cursor_locked"].as_bool().unwrap_or(false),
+            pair_code: s["pair_code"].as_str().unwrap_or("").to_owned(),
+            light_taskbar,
+        }
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    #[cfg(target_os = "macos")]
+    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("clip.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn format_pair_code_display(code: &str) -> String {
+    let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.len() == 6 {
+        format!("{} {}", &digits[..3], &digits[3..])
+    } else {
+        code.to_owned()
     }
 }
 
@@ -893,8 +1025,9 @@ fn tray_menu(
     app: &AppHandle,
     english: bool,
     failed: bool,
-    state: SharingStatus,
+    snap: &TraySnapshot,
 ) -> tauri::Result<Menu<tauri::Wry>> {
+    let state = snap.status;
     let item = |id: &str, zh: &str, en: &str| {
         MenuItem::with_id(app, id, if english { en } else { zh }, true, None::<&str>)
     };
@@ -911,35 +1044,99 @@ fn tray_menu(
             "Quit Rimless and stop sharing",
         )?
     };
-    Menu::with_items(
+
+    let menu = Menu::new(app)?;
+    menu.append(&MenuItem::with_id(
         app,
-        &[
-            &MenuItem::with_id(app, "state", state.label(english), false, None::<&str>)?,
-            &item("open", "打开设置", "Open settings")?,
-            &if state == SharingStatus::Paused {
-                item("pause", "恢复共享", "Resume sharing")?
+        "state",
+        state.label(english),
+        false,
+        None::<&str>,
+    )?)?;
+    menu.append(&item("open", "打开设置", "Open settings")?)?;
+
+    if !snap.pair_code.is_empty() && state != SharingStatus::Stopped {
+        let code_disp = format_pair_code_display(&snap.pair_code);
+        let label = if english {
+            format!("Copy pairing code ({code_disp})")
+        } else {
+            format!("复制配对码 ({code_disp})")
+        };
+        menu.append(&MenuItem::with_id(
+            app,
+            "copy_pair_code",
+            label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+
+    if !snap.peers.is_empty() && state != SharingStatus::Stopped {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        let local_active = snap.active_target.is_none();
+        let local_label = format!(
+            "{}{} ({})",
+            if local_active { "✓ " } else { "   " },
+            snap.local_host_name,
+            if english { "This device" } else { "本机" }
+        );
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("focus:{}", snap.local_host_id),
+            local_label,
+            state != SharingStatus::Paused,
+            None::<&str>,
+        )?)?;
+        for (peer_id, peer_name) in &snap.peers {
+            let active = snap.active_target.as_deref() == Some(peer_id.as_str());
+            let label = format!("{}{}", if active { "✓ " } else { "   " }, peer_name);
+            menu.append(&MenuItem::with_id(
+                app,
+                format!("focus:{peer_id}"),
+                label,
+                state != SharingStatus::Paused,
+                None::<&str>,
+            )?)?;
+        }
+    }
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&if state == SharingStatus::Paused {
+        item("pause", "恢复共享", "Resume sharing")?
+    } else {
+        MenuItem::with_id(
+            app,
+            "pause",
+            if english {
+                "Pause sharing"
             } else {
-                MenuItem::with_id(
-                    app,
-                    "pause",
-                    if english {
-                        "Pause sharing"
-                    } else {
-                        "暂停共享"
-                    },
-                    state != SharingStatus::Stopped,
-                    None::<&str>,
-                )?
+                "暂停共享"
             },
-            &item("switch", "切换控制的电脑", "Switch computer")?,
-            &item("lock", "锁定或解锁鼠标跨屏", "Toggle cursor lock")?,
-            &PredefinedMenuItem::separator(app)?,
-            &item("start_daemon", "启动跨屏服务", "Start sharing")?,
-            &item("stop_daemon", "停止跨屏服务", "Stop sharing")?,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )
+            state != SharingStatus::Stopped,
+            None::<&str>,
+        )?
+    })?;
+
+    let lock_label = match (snap.cursor_locked, english) {
+        (true, true) => "✓ Cursor locked locally",
+        (true, false) => "✓ 已锁定指针在本机",
+        (false, true) => "Lock cursor locally",
+        (false, false) => "锁定指针在本机",
+    };
+    menu.append(&MenuItem::with_id(
+        app,
+        "lock",
+        lock_label,
+        state != SharingStatus::Stopped,
+        None::<&str>,
+    )?)?;
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&item("start_daemon", "启动跨屏服务", "Start sharing")?)?;
+    menu.append(&item("stop_daemon", "停止跨屏服务", "Stop sharing")?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&quit)?;
+    Ok(menu)
 }
 
 struct TrayEnglish(std::sync::atomic::AtomicBool);
@@ -947,11 +1144,11 @@ struct TrayEnglish(std::sync::atomic::AtomicBool);
 fn watch_tray_status(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let status = SharingStatus::from_reply(&get_status().await.unwrap_or_default());
+            let snap = TraySnapshot::from_reply(&get_status().await.unwrap_or_default());
             let changed = {
-                let state = app.state::<std::sync::Mutex<SharingStatus>>();
+                let state = app.state::<std::sync::Mutex<TraySnapshot>>();
                 let mut previous = state.lock().unwrap();
-                std::mem::replace(&mut *previous, status) != status
+                std::mem::replace(&mut *previous, snap.clone()) != snap
             };
             if changed {
                 let _ = update_tray(&app, false);
@@ -967,16 +1164,17 @@ fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
         .0
         .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(tray) = app.tray_by_id("rimless-tray") {
-        let status = *app
-            .state::<std::sync::Mutex<SharingStatus>>()
+        let snap = app
+            .state::<std::sync::Mutex<TraySnapshot>>()
             .lock()
-            .unwrap();
-        tray.set_menu(Some(tray_menu(app, english, failed, status)?))?;
-        tray.set_tooltip(Some(format!("Rimless · {}", status.label(english))))?;
+            .unwrap()
+            .clone();
+        tray.set_menu(Some(tray_menu(app, english, failed, &snap)?))?;
+        tray.set_tooltip(Some(format!("Rimless · {}", snap.status.label(english))))?;
         #[cfg(target_os = "macos")]
-        tray.set_icon_templated(Some(status.icon()?))?;
+        tray.set_icon_templated(Some(snap.status.icon()?))?;
         #[cfg(not(target_os = "macos"))]
-        tray.set_icon(Some(status.icon()?))?;
+        tray.set_icon(Some(snap.status.icon()?))?;
     }
     Ok(())
 }
@@ -1009,6 +1207,7 @@ fn main() {
             switch_host,
             set_cursor_lock,
             set_display_origin,
+            set_display_origins,
             set_edge_push_px,
             set_gesture_mode,
             set_gesture_rules,
@@ -1047,13 +1246,13 @@ fn main() {
         .setup(|app| {
             let english = sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en"));
             app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
-            let initial = SharingStatus::Stopped;
-            app.manage(std::sync::Mutex::new(initial));
-            let menu = tray_menu(app.handle(), english, false, initial)?;
-            let icon = initial.icon()?;
+            let initial = TraySnapshot::default();
+            app.manage(std::sync::Mutex::new(initial.clone()));
+            let menu = tray_menu(app.handle(), english, false, &initial)?;
+            let icon = initial.status.icon()?;
 
             let tray_builder = TrayIconBuilder::with_id("rimless-tray")
-                .tooltip(format!("Rimless · {}", initial.label(english)))
+                .tooltip(format!("Rimless · {}", initial.status.label(english)))
                 .menu(&menu)
                 .show_menu_on_left_click(false);
             #[cfg(target_os = "macos")]
@@ -1071,42 +1270,59 @@ fn main() {
                         open_or_focus_settings(tray.app_handle());
                     }
                 })
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => open_or_focus_settings(app),
-                    "switch" => {
-                        tauri::async_runtime::spawn(async {
+                .on_menu_event(|app, event| {
+                    let id = event.id.as_ref();
+                    if let Some(target) = id.strip_prefix("focus:") {
+                        let target = target.to_owned();
+                        tauri::async_runtime::spawn(async move {
                             let _ = call_daemon(IpcRequest::SwitchHost {
-                                target_host_id: None,
+                                target_host_id: Some(target),
                             })
                             .await;
                         });
+                        return;
                     }
-                    "lock" => {
-                        tauri::async_runtime::spawn(async {
-                            let _ = call_daemon(IpcRequest::SetCursorLock { locked: None }).await;
-                        });
-                    }
-                    "pause" => {
-                        tauri::async_runtime::spawn(async {
-                            let _ = set_paused(None).await;
-                        });
-                    }
-                    "start_daemon" => ensure_daemon_running(false),
-                    "stop_daemon" | "quit" => {
-                        let app = app.clone();
-                        let quit = event.id.as_ref() == "quit";
-                        tauri::async_runtime::spawn(async move {
-                            match stop_daemon().await {
-                                Ok(_) if quit => app.exit(0),
-                                Ok(_) => {}
-                                Err(err) => {
-                                    eprintln!("Failed to stop Rimless: {err}");
-                                    let _ = update_tray(&app, true);
-                                }
+                    match id {
+                        "open" => open_or_focus_settings(app),
+                        "copy_pair_code" => {
+                            let code = app
+                                .state::<std::sync::Mutex<TraySnapshot>>()
+                                .lock()
+                                .unwrap()
+                                .pair_code
+                                .clone();
+                            if !code.is_empty() {
+                                copy_text_to_clipboard(&code);
                             }
-                        });
+                        }
+                        "lock" => {
+                            tauri::async_runtime::spawn(async {
+                                let _ =
+                                    call_daemon(IpcRequest::SetCursorLock { locked: None }).await;
+                            });
+                        }
+                        "pause" => {
+                            tauri::async_runtime::spawn(async {
+                                let _ = set_paused(None).await;
+                            });
+                        }
+                        "start_daemon" => ensure_daemon_running(false),
+                        "stop_daemon" | "quit" => {
+                            let app = app.clone();
+                            let quit = id == "quit";
+                            tauri::async_runtime::spawn(async move {
+                                match stop_daemon().await {
+                                    Ok(_) if quit => app.exit(0),
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        eprintln!("Failed to stop Rimless: {err}");
+                                        let _ = update_tray(&app, true);
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 })
                 .build(app)?;
 

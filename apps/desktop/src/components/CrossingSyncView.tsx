@@ -2,6 +2,7 @@ import React from "react";
 import {
   Check,
   ClipboardCopy,
+  Command,
   Gamepad2,
   Lock,
   MousePointerClick,
@@ -11,8 +12,14 @@ import {
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
 import type { SafetyPatch } from "../api";
-import type { ClipboardMode, DaemonStatusSnapshot } from "../types";
-import { AppleSegmented, AppleSwitch, PageHeader, SettingsGroup, SettingsRow } from "./AppleControls";
+import type { ClipboardMode, CrossingModifier, DaemonStatusSnapshot } from "../types";
+import {
+  AppleSegmented,
+  AppleSwitch,
+  PageHeader,
+  SettingsGroup,
+  SettingsRow,
+} from "./AppleControls";
 
 interface CrossingSyncViewProps {
   locale: Locale;
@@ -24,7 +31,7 @@ interface CrossingSyncViewProps {
   onGoToDevices?: () => void;
 }
 
-type CrossingTriggerMode = "push" | "delay" | "double-tap";
+type CrossingTriggerMode = "push" | "delay" | "double-tap" | "modifier";
 
 export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   locale,
@@ -32,27 +39,46 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   highlightId,
   onUpdateSafety,
   onToggleLock,
-  onSetFileSharing,
   onGoToDevices,
 }) => {
   const t = COPY[locale];
+  const zh = locale === "zh";
 
-  const triggerMode: CrossingTriggerMode = snapshot.double_tap_to_switch
-    ? "double-tap"
-    : (snapshot.switch_delay_ms ?? 0) > 0
-    ? "delay"
-    : "push";
+  const crossingMod: CrossingModifier = snapshot.crossing_modifier ?? "none";
+  const triggerMode: CrossingTriggerMode =
+    crossingMod !== "none"
+      ? "modifier"
+      : snapshot.double_tap_to_switch
+      ? "double-tap"
+      : (snapshot.switch_delay_ms ?? 0) > 0
+      ? "delay"
+      : "push";
 
   const selectTriggerMode = (mode: CrossingTriggerMode) => {
     if (mode === "push") {
-      onUpdateSafety({ doubleTapToSwitch: false, switchDelayMs: 0 });
+      onUpdateSafety({
+        doubleTapToSwitch: false,
+        switchDelayMs: 0,
+        crossingModifier: "none",
+      });
     } else if (mode === "delay") {
       onUpdateSafety({
         doubleTapToSwitch: false,
         switchDelayMs: (snapshot.switch_delay_ms ?? 0) > 0 ? snapshot.switch_delay_ms : 200,
+        crossingModifier: "none",
+      });
+    } else if (mode === "double-tap") {
+      onUpdateSafety({
+        doubleTapToSwitch: true,
+        switchDelayMs: 0,
+        crossingModifier: "none",
       });
     } else {
-      onUpdateSafety({ doubleTapToSwitch: true, switchDelayMs: 0 });
+      onUpdateSafety({
+        doubleTapToSwitch: false,
+        switchDelayMs: 0,
+        crossingModifier: crossingMod !== "none" ? crossingMod : "alt",
+      });
     }
   };
 
@@ -63,19 +89,21 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const clipboardMode: ClipboardMode =
     snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
 
+  const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
+
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
   return (
-    <div className="max-w-[740px] mx-auto space-y-5 pb-8">
+    <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.crossing.title} subtitle={t.crossing.subtitle} />
 
-      {/* 1. Crossing Trigger */}
+      {/* 1. 4-Way Crossing Trigger (Push / Dwell / Double-Tap / Hold Modifier) */}
       <section id="setting-trigger" className={`space-y-2 ${hl("setting-trigger")}`}>
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.crossing.triggerTitle}
         </h3>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {(
             [
               {
@@ -99,6 +127,15 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 badge: null,
                 desc: t.crossing.modeDoubleTapDesc,
               },
+              {
+                id: "modifier" as const,
+                icon: <Command className="w-3.5 h-3.5" />,
+                title: zh ? "按住修饰键" : "Hold Modifier",
+                badge: null,
+                desc: zh
+                  ? "按住指定修饰键推边才穿越，平时零误触。"
+                  : "Hold a chosen modifier key to cross edges.",
+              },
             ] as const
           ).map((card) => {
             const active = triggerMode === card.id;
@@ -113,14 +150,16 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                     : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[var(--text-primary)]">
-                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"}>
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 text-[var(--text-primary)] min-w-0">
+                    <span
+                      className={active ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"}
+                    >
                       {card.icon}
                     </span>
-                    <span className="text-[13px] font-semibold">{card.title}</span>
+                    <span className="text-[12.5px] font-semibold truncate">{card.title}</span>
                     {card.badge && (
-                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                      <span className="text-[10px] font-medium px-1.5 py-0.2 rounded bg-[var(--bg-input)] text-[var(--text-secondary)] shrink-0">
                         {card.badge}
                       </span>
                     )}
@@ -195,6 +234,32 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                     { value: "200", label: "200 ms" },
                     { value: "300", label: "300 ms" },
                     { value: "500", label: "500 ms" },
+                  ]}
+                />
+              }
+            />
+          </SettingsGroup>
+        )}
+
+        {triggerMode === "modifier" && (
+          <SettingsGroup>
+            <SettingsRow
+              title={zh ? "穿越时需按住的修饰键" : "Required Modifier Key"}
+              description={
+                zh
+                  ? "按住该键并将光标滑过边缘立即切换，松开时锁定在当前屏幕"
+                  : "Hold this key while sliding across a shared edge to cross"
+              }
+              right={
+                <AppleSegmented<Exclude<CrossingModifier, "none">>
+                  size="sm"
+                  value={crossingMod === "none" ? "alt" : crossingMod}
+                  onChange={(m) => onUpdateSafety({ crossingModifier: m })}
+                  options={[
+                    { value: "alt", label: "⌥ Option / Alt" },
+                    { value: "ctrl", label: "⌃ Ctrl" },
+                    { value: "shift", label: "⇧ Shift" },
+                    { value: "super", label: "⌘ Cmd / Win" },
                   ]}
                 />
               }
@@ -310,30 +375,30 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
           />
 
           <SettingsRow
-            title={t.crossing.autoSendFilesLabel}
+            title={zh ? "复制文件自动发送" : "Auto-send Copied Files"}
             description={
-              <span className="inline-flex items-center gap-1.5 flex-wrap">
-                <span>{t.crossing.autoSendFilesDesc}</span>
-                {onGoToDevices && (
-                  <button
-                    type="button"
-                    onClick={onGoToDevices}
-                    className="text-[var(--accent)] hover:underline cursor-pointer font-medium"
-                  >
-                    {locale === "zh" ? "去设备页配置" : "Configure per device"}
-                  </button>
-                )}
-              </span>
+              autoFilePeerCount > 0
+                ? zh
+                  ? `已为 ${autoFilePeerCount} 台设备开启；可在「设备与连接」中按设备单独管理。`
+                  : `Enabled for ${autoFilePeerCount} device(s). Manage per peer in Devices & Links.`
+                : zh
+                ? "在「设备与连接」中选中任意设备并开启开关即可自动发送复制的文件。"
+                : "Enable per device under Devices & Links to auto-send copied files."
             }
             right={
-              <AppleSwitch
-                checked={!!snapshot.auto_send_files}
-                onChange={(v) => onSetFileSharing(null, v)}
-              />
+              onGoToDevices && (
+                <button
+                  type="button"
+                  onClick={onGoToDevices}
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                >
+                  {zh ? "按设备管理" : "Manage Peers"}
+                </button>
+              )
             }
           />
 
-          {(clipboardMode !== "off" || snapshot.auto_send_files) && (
+          {(clipboardMode !== "off" || autoFilePeerCount > 0) && (
             <div className="px-4 py-3 space-y-1.5 bg-[var(--bg-card-subtle)]">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-[12.5px] font-medium text-[var(--text-primary)]">

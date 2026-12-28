@@ -223,6 +223,10 @@ pub enum ControlFrame {
     FileTransferSaved {
         transfer_id: u64,
     },
+    /// Broadcasts an updated display name when the user renames their local computer.
+    HostNameChanged {
+        host_name: String,
+    },
 }
 
 impl ControlFrame {

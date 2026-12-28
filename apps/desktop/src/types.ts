@@ -214,6 +214,7 @@ export interface ScrollProfile {
 }
 
 export type ClipboardMode = "off" | "bidirectional" | "send-only" | "receive-only";
+export type CrossingModifier = "none" | "alt" | "ctrl" | "shift" | "super";
 
 export interface DaemonStatusSnapshot {
   version: string;
@@ -276,6 +277,7 @@ export interface DaemonStatusSnapshot {
   dead_corner_mm?: number;
   switch_delay_ms?: number;
   double_tap_to_switch?: boolean;
+  crossing_modifier?: CrossingModifier;
   clipboard_enabled?: boolean;
   clipboard_mode?: ClipboardMode;
   clipboard_max_mb?: number;

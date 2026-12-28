@@ -12,6 +12,13 @@ pub struct CanvasPointMm {
     pub y: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayOriginUpdate {
+    pub host_id: String,
+    pub display_id: String,
+    pub origin_mm: CanvasPointMm,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -46,6 +53,9 @@ pub enum IpcRequest {
         host_id: String,
         display_id: String,
         origin_mm: CanvasPointMm,
+    },
+    SetDisplayOrigins {
+        origins: Vec<DisplayOriginUpdate>,
     },
     SetEdgePushPx {
         px: f32,
@@ -86,6 +96,8 @@ pub enum IpcRequest {
         switch_delay_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         double_tap_to_switch: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        crossing_modifier: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         shake_to_recall: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +291,7 @@ mod tests {
             dead_corner_mm: Some(10.0),
             switch_delay_ms: Some(150),
             double_tap_to_switch: Some(false),
+            crossing_modifier: None,
             shake_to_recall: Some(true),
             prevent_fullscreen_crossing: Some(true),
             normalize_pointer_speed: None,

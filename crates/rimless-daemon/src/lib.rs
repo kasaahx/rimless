@@ -1816,6 +1816,7 @@ fn handle_idle_ipc(
                 dead_corner_mm: cfg.safety.dead_corner_mm,
                 switch_delay_ms: cfg.safety.switch_delay_ms,
                 double_tap_to_switch: cfg.safety.double_tap_to_switch,
+                crossing_modifier: cfg.safety.crossing_modifier,
                 clipboard_enabled: cfg.safety.effective_clipboard_mode().is_enabled(),
                 clipboard_mode: cfg.safety.effective_clipboard_mode(),
                 clipboard_max_mb: cfg.safety.clipboard_max_mb,

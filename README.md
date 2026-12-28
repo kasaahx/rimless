@@ -2,30 +2,31 @@
 
 Rimless is an open-source software KVM for macOS and Windows. Use one keyboard and mouse across computers, move control in either direction, and share clipboard contents and files. Each computer keeps its own screen. Rimless does not stream video or require a cloud account.
 
-**0.2.0-beta.1 uses protocol 3.** Upgrade both computers together. Check **System & Help → Version and updates** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used 0.1.1.
+**0.2.0-beta.1 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
 
 ## Connect two computers
 
 1. Install **Rimless** on each computer and open it. On macOS, drag the app from the DMG to Applications first. On Windows, choose either the MSI or the setup EXE. For a source build, see [Building and checking releases](docs/RELEASING.md).
-2. Connect both computers to the same local network. Check **System & Help** for permissions. On macOS, allow Accessibility, Input Monitoring and local network access when prompted. On Windows, allow Rimless through the firewall on your trusted network.
-3. In **Devices & Files**, set the same six-digit pairing code on both computers. Check the device names and security codes on both screens, then approve the expected requests. A changed device key requires approval again.
-4. Open **Desk Layout** and drag the screens into their real positions. Line up the two edges you want to cross, then push the pointer through their shared edge. Press Esc three times to recall control.
+2. Connect both computers to the same local network. Check **System** for permissions. On macOS, allow Accessibility, Input Monitoring and local network access when prompted. On Windows, allow Rimless through the firewall on your trusted network.
+3. In **Devices & Links**, either match the 6-digit pairing code for automatic LAN discovery or connect by IP (entering the remote device's pairing code once if they differ). Verify the device names and security codes, then approve the request. Once paired, trusted peers reconnect automatically via their pinned X25519 static keys even if you later change or randomize your pairing code.
+4. Open **Desk Layout** and drag each computer's display group into its real physical position, preview the orange crossing seams, and click **Save & Sync**. Press Esc three times to recall control.
 
 Press **Ctrl+Alt+P** (Control+Option+P on Mac) or use the sidebar or tray menu to pause and resume sharing on this computer. Pausing returns control locally, cancels transfers and stops clipboard sync while keeping connections open. The pause setting survives restarts. Change the shortcut under **Keyboard & Input**.
 
-Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to stop sharing while keeping the tray, or choose **Quit Rimless and stop sharing** to close both processes.
+Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to switch directly to a connected device, copy your pairing code, lock the cursor, stop sharing, or choose **Quit Rimless and stop sharing** to close both processes.
 
 ## Find a setting
 
 | Page | What you can change |
 | --- | --- |
-| Desk Layout | Arrange individual displays on a millimeter canvas. Rimless refreshes the layout after display changes and groups macOS mirrors into one tile. |
-| Devices & Files | Pair, approve or forget computers, connect by address, send a file and review transfers. |
-| Crossing & Sync | Adjust edge resistance, dwell or double-tap switching, dead corners, fullscreen protection, pointer speed, clipboard limits and lock settings. |
-| Keyboard & Input | Configure shortcut keys, directional modifier mappings, input method shortcuts, gestures and separate wheel and trackpad scroll profiles. Ctrl maps to Ctrl by default. |
-| System & Help | Check permissions, configure login startup and tray behavior, view logs or export diagnostics. Review reports before sharing them. |
+| Desk Layout | Arrange color-coded display groups on a millimeter canvas (multiple monitors of the same computer move together), preview crossing seams, and save & sync atomically. |
+| Devices & Links | View device connection topology, randomize or edit your one-time pairing code, connect by IP, rename devices, set per-peer control direction, file sharing permissions, custom download folder, and per-device keymap/scroll/gesture overrides. |
+| Crossing & Sync | Choose edge push, dwell delay, double-tap, or hold-modifier crossing, dead corners, fullscreen protection, pointer speed, clipboard sync, and lock settings. |
+| Keyboard & Input | Switch between Key Type, Key Position, and remembered Custom modifier presets, configure cross-OS chords, discrete trackpad gestures, scroll profiles, and press-to-record global hotkeys. |
+| Activity & Logs | Inspect structured filterable logs with expandable Key-Value details, view raw text/JSON logs, or open the live pointer & keystroke translation visualizer. |
+| System | Check permissions, configure login startup and tray behavior, manage the daemon, or copy redacted diagnostics. |
 
-**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer and verifies its SHA-256 digest. Incoming files wait for local approval before they are saved under `Downloads/Rimless`. Automatic sending is off by default. In **Crossing & Sync**, turn on **Automatically send copied files** and allow each destination individually. You can also allow a trusted computer to deliver files without a prompt. Replacing a device key clears those authorizations. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
+**File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer and verifies its SHA-256 digest. Incoming files wait for local approval before being saved to your configured download folder (`Downloads/Rimless` by default). To automatically send copied files or accept incoming files without a prompt, enable the per-device switches in **Devices & Links**. Replacing a device key clears those authorizations. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
 
 ## How it runs
 
@@ -75,7 +76,6 @@ For a public bug report, use **System & Help → Copy Redacted Diagnostics** or 
 
 ## Roadmap
 
-- Require a held modifier key to cross a screen edge.
 - Replace foreground application polling with native change notifications.
 - Share the IPC schema between the desktop and daemon.
 

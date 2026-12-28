@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ClipboardMode,
   CommandReply,
+  CrossingModifier,
   DaemonStatusSnapshot,
   GestureMode,
   GestureRuleConfig,
@@ -68,7 +69,7 @@ export function isTauriRuntime(): boolean {
 /** Realistic Mac + Windows desk preview used only when viewing the UI outside Tauri (`pnpm dev`). */
 export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   version,
-  protocol_version: 3,
+  protocol_version: 4,
   host_id: "laptop-00000001",
   host_name: "MacBook Pro",
   os: "MacOS",
@@ -223,6 +224,12 @@ export async function setDisplayOrigin(
   });
 }
 
+export async function setDisplayOrigins(
+  origins: Array<{ host_id: string; display_id: string; origin_mm: { x: number; y: number } }>
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_display_origins", { origins });
+}
+
 export async function resetLayout(): Promise<CommandReply> {
   return invoke<CommandReply>("reset_layout");
 }
@@ -236,6 +243,7 @@ export interface SafetyPatch {
   deadCornerMm?: number | null;
   switchDelayMs?: number | null;
   doubleTapToSwitch?: boolean | null;
+  crossingModifier?: CrossingModifier | null;
   shakeToRecall?: boolean | null;
   preventFullscreenCrossing?: boolean | null;
   normalizePointerSpeed?: boolean | null;
@@ -254,6 +262,7 @@ export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
     deadCornerMm: opts.deadCornerMm ?? null,
     switchDelayMs: opts.switchDelayMs ?? null,
     doubleTapToSwitch: opts.doubleTapToSwitch ?? null,
+    crossingModifier: opts.crossingModifier ?? null,
     shakeToRecall: opts.shakeToRecall ?? null,
     preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
     normalizePointerSpeed: opts.normalizePointerSpeed ?? null,

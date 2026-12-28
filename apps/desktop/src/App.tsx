@@ -46,7 +46,7 @@ import {
   setAwdl,
   setCursorLock,
   setDeviceName,
-  setDisplayOrigin,
+  setDisplayOrigins,
   setFileSharing,
   setGestureMode,
   setGestureRules,
@@ -342,12 +342,14 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      let latest = null;
-      for (const u of updates) {
-        const res = await setDisplayOrigin(u.hostId, u.displayId, u.xMm, u.yMm);
-        if (res.snapshot) latest = res.snapshot;
-      }
-      if (latest) setSnapshot(latest);
+      const res = await setDisplayOrigins(
+        updates.map((u) => ({
+          host_id: u.hostId,
+          display_id: u.displayId,
+          origin_mm: { x: u.xMm, y: u.yMm },
+        }))
+      );
+      if (res.snapshot) setSnapshot(res.snapshot);
       showToast(t.displays.savedToast);
     } catch (err) {
       showToast(String(err));
@@ -534,6 +536,7 @@ export const App: React.FC = () => {
       dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
       switch_delay_ms: opts.switchDelayMs ?? prev.switch_delay_ms,
       double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
+      crossing_modifier: opts.crossingModifier ?? prev.crossing_modifier,
       shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
       prevent_fullscreen_crossing:
         opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
@@ -1328,6 +1331,7 @@ export const App: React.FC = () => {
               onPickFileSaveDir={handlePickFileSaveDir}
               onResetFileSaveDir={handleResetFileSaveDir}
               onSetDeviceName={handleSetDeviceName}
+              onRefresh={refresh}
             />
           )}
 

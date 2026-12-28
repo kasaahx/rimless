@@ -10,7 +10,9 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(not(windows))]
 use crate::config::DaemonConfig;
-use crate::config::{ClipboardMode, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride};
+use crate::config::{
+    ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride,
+};
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +276,8 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub double_tap_to_switch: bool,
     #[serde(default)]
+    pub crossing_modifier: CrossingModifier,
+    #[serde(default)]
     pub clipboard_enabled: bool,
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -294,6 +298,14 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub recent_transfers: Vec<FileTransferSummary>,
     pub uptime_secs: u64,
+}
+
+/// Single display coordinate entry inside [`IpcRequest::SetDisplayOrigins`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayOriginUpdate {
+    pub host_id: String,
+    pub display_id: String,
+    pub origin_mm: CanvasPointMm,
 }
 
 /// JSON-RPC request sent by a local UI or CLI client over the daemon's local IPC socket.
@@ -338,6 +350,10 @@ pub enum IpcRequest {
         host_id: String,
         display_id: String,
         origin_mm: CanvasPointMm,
+    },
+    /// Atomically batch-update multiple display millimeter origins, save once, and broadcast once.
+    SetDisplayOrigins {
+        origins: Vec<DisplayOriginUpdate>,
     },
     /// Hot-update edge push-through distance in logical pixels and persist to config.
     SetEdgePushPx {
@@ -389,6 +405,8 @@ pub enum IpcRequest {
         switch_delay_ms: Option<u64>,
         #[serde(default)]
         double_tap_to_switch: Option<bool>,
+        #[serde(default)]
+        crossing_modifier: Option<CrossingModifier>,
         #[serde(default)]
         shake_to_recall: Option<bool>,
         #[serde(default)]

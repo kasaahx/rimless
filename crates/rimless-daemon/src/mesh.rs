@@ -1292,6 +1292,7 @@ pub async fn run_peer_hub(
         cfg.trackpad_scroll,
     );
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
+    engine.set_crossing_modifier(opts.safety.crossing_modifier);
     engine.set_gesture_rules(cfg.gesture_rules.clone());
     engine.set_switch_delay_ms(opts.safety.switch_delay_ms);
     engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
@@ -1987,6 +1988,7 @@ pub async fn run_peer_hub(
                             dead_corner_mm: eng.dead_corner_mm(),
                             switch_delay_ms: eng.switch_delay_ms(),
                             double_tap_to_switch: eng.double_tap_to_switch(),
+                            crossing_modifier: eng.crossing_modifier(),
                             clipboard_enabled: cfg_ref.safety.effective_clipboard_mode().is_enabled(),
                             clipboard_mode: cfg_ref.safety.effective_clipboard_mode(),
                             clipboard_max_mb: cfg_ref.safety.clipboard_max_mb,
@@ -2098,6 +2100,9 @@ pub async fn run_peer_hub(
                                     continue;
                                 };
                                 trusted.allow_auto_files = enabled;
+                                // Keep master switch in sync so toggling a single device works immediately.
+                                next.safety.auto_send_files =
+                                    next.trusted_peers.values().any(|p| p.allow_auto_files);
                             } else {
                                 next.safety.auto_send_files = enabled;
                             }
@@ -2173,6 +2178,48 @@ pub async fn run_peer_hub(
                                     message: format!("display {host_id}/{display_id} not found"),
                                 });
                             }
+                        }
+                        IpcRequest::SetDisplayOrigins { origins } => {
+                            let mut updated = 0usize;
+                            for entry in origins {
+                                if engine.update_display_origin(
+                                    &entry.host_id,
+                                    &entry.display_id,
+                                    entry.origin_mm,
+                                ) {
+                                    if entry.host_id == local_info.host_id {
+                                        cfg.local_display_origins_mm
+                                            .insert(entry.display_id, entry.origin_mm);
+                                    } else if let Some(peer_cfg) =
+                                        cfg.trusted_peers.get_mut(&entry.host_id)
+                                    {
+                                        peer_cfg
+                                            .display_origins_mm
+                                            .insert(entry.display_id, entry.origin_mm);
+                                    }
+                                    updated += 1;
+                                }
+                            }
+                            if updated > 0 {
+                                let _ = cfg.save(&opts.config_path);
+                                let sync_frame = ControlFrame::TopologySync {
+                                    origins: engine.exported_display_origins(),
+                                };
+                                for peer in peers.values() {
+                                    let _ = peer.tcp_tx.try_send(sync_frame.clone());
+                                }
+                            }
+                            let snap = make_snapshot(
+                                &engine,
+                                &peers,
+                                &pending_peers,
+                                &file_transfers,
+                                &cfg,
+                            );
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("updated {updated} display origin(s)")),
+                            ));
                         }
                         IpcRequest::ResetLayout => {
                             engine.reset_layout();
@@ -2347,6 +2394,12 @@ pub async fn run_peer_hub(
                                         continue;
                                     }
                                     cfg = next;
+                                    let frame = ControlFrame::HostNameChanged {
+                                        host_name: resolved,
+                                    };
+                                    for peer in peers.values() {
+                                        let _ = peer.tcp_tx.try_send(frame.clone());
+                                    }
                                 }
                                 Some(id) => {
                                     let Some(trusted) = next.trusted_peers.get_mut(&id) else {
@@ -2394,6 +2447,7 @@ pub async fn run_peer_hub(
                             dead_corner_mm,
                             switch_delay_ms,
                             double_tap_to_switch,
+                            crossing_modifier,
                             shake_to_recall,
                             prevent_fullscreen_crossing,
                             normalize_pointer_speed,
@@ -2420,6 +2474,10 @@ pub async fn run_peer_hub(
                             if let Some(dt) = double_tap_to_switch {
                                 engine.set_double_tap_to_switch(dt);
                                 cfg.safety.double_tap_to_switch = dt;
+                            }
+                            if let Some(cm) = crossing_modifier {
+                                engine.set_crossing_modifier(cm);
+                                cfg.safety.crossing_modifier = cm;
                             }
                             if let Some(shake) = shake_to_recall {
                                 engine.set_shake_to_recall(shake);
@@ -3147,6 +3205,16 @@ pub async fn run_peer_hub(
                         ControlFrame::FileTransferChunk { .. } | ControlFrame::FileTransferComplete { .. }
                         | ControlFrame::ScreenLock { .. } | ControlFrame::LockKeyState { .. }
                         | ControlFrame::ReleaseAllKeys if engine.paused() => {}
+                        ControlFrame::HostNameChanged { host_name } => {
+                            let trimmed = host_name.trim();
+                            if !trimmed.is_empty() {
+                                peer.remote_info.host_name = trimmed.to_owned();
+                                if let Some(trusted) = cfg.trusted_peers.get_mut(&host_id) {
+                                    trusted.host_name = trimmed.to_owned();
+                                    let _ = cfg.save(&opts.config_path);
+                                }
+                            }
+                        }
                         ControlFrame::PairingCodeRequired => {
                             if let Some(ref ctx) = dial_ctx {
                                 if let Some(addr) = peer.remote_addr.clone() {

@@ -70,6 +70,7 @@ interface DevicesViewProps {
   onPickFileSaveDir: () => void;
   onResetFileSaveDir: () => void;
   onSetDeviceName: (hostId: string | null, displayName: string) => void;
+  onRefresh?: () => void;
 }
 
 type UnifiedDeviceState =
@@ -127,6 +128,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onPickFileSaveDir,
   onResetFileSaveDir,
   onSetDeviceName,
+  onRefresh,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -557,6 +559,17 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 {t.devices.connectBtn}
               </button>
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  title={zh ? "刷新局域网发现状态" : "Refresh LAN discovery"}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[12px] font-medium px-2.5 py-1.5 transition cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {zh ? "刷新发现" : "Scan"}
+                </button>
+              )}
             </form>
             {dialIssue && !dialIssue.needs_pair_code && (
               <p role="alert" className="text-[11.5px] text-[var(--amber)]">
@@ -863,16 +876,30 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                               </>
                             )}
                             {dev.state === "available" && dev.known?.last_addr && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onConnectPeer(dev.known?.last_addr ?? "");
-                                }}
-                                className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
-                              >
-                                {t.devices.connectKnownBtn}
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRemoteCodeInput("");
+                                    setRemoteCodeModalAddr(dev.known?.last_addr ?? "");
+                                  }}
+                                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                                >
+                                  {zh ? "输码连接" : "Pair Code"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDismissedDialAddr(null);
+                                    onConnectPeer(dev.known?.last_addr ?? "");
+                                  }}
+                                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
+                                >
+                                  {t.devices.connectKnownBtn}
+                                </button>
+                              </>
                             )}
                             {dev.selectable && (
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
@@ -1064,11 +1091,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <SettingsRow
             title={zh ? "复制文件时自动发给它" : "Auto-send copied files to this device"}
             description={
-              snapshot.auto_send_files
-                ? undefined
-                : zh
-                ? "需同时在「跨屏与同步」开启自动发送总开关"
-                : "Also enable the master switch under Crossing & Sync"
+              zh
+                ? "开启后在本机复制文件时自动加密发送给这台电脑"
+                : "Automatically send files copied on this computer to this device"
             }
             right={
               <AppleSwitch
@@ -1260,9 +1285,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 </div>
               )}
 
-              {/* Per-peer Keymap & Chords */}
+              {/* Per-peer Keymap & Chords (unified 3-mode selector + custom matrix) */}
               <KeymapPanel
                 locale={locale}
+                showPresetSelector
                 keyRules={selectedOverride.key_rules ?? snapshot.key_rules ?? DEFAULT_KEY_RULES}
                 onUpdate={(next: KeyRuleConfig) => updateSelectedOverride({ key_rules: next })}
               />
