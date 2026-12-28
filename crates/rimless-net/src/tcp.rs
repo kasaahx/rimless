@@ -121,6 +121,10 @@ impl TcpControlListener {
         Ok(self.listener.local_addr()?)
     }
 
+    pub fn auth(&self) -> &PairingAuth {
+        &self.auth
+    }
+
     /// Accepts one incoming TCP client and completes the versioned `Noise_XX` handshake.
     pub async fn accept(&self) -> Result<TcpControlConnection> {
         let (stream, peer_addr) = self.listener.accept().await?;
@@ -657,6 +661,7 @@ mod tests {
             host_name: "MacBook".into(),
             os: OsKind::MacOS,
             displays: vec![],
+            pair_proof: None,
         };
         let clip = ControlFrame::ClipboardText(big_clipboard.clone());
         let leave = ControlFrame::Leave {

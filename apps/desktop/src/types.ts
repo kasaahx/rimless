@@ -178,10 +178,15 @@ export interface ChordRule {
   app_filter: string[];
 }
 
+export type KeymapPresetMode = "by-name" | "by-position" | "custom";
+
 export interface KeyRuleConfig {
+  preset_mode?: KeymapPresetMode | null;
   physical_remaps: Record<string, string>;
   mac_to_windows_remaps: Record<string, string>;
   windows_to_mac_remaps: Record<string, string>;
+  custom_mac_to_windows_remaps?: Record<string, string>;
+  custom_windows_to_mac_remaps?: Record<string, string>;
   swap_super_control_cross_os: boolean;
   preserve_native_ctrl_apps: string[];
   chord_rules: ChordRule[];
@@ -213,7 +218,11 @@ export type ClipboardMode = "off" | "bidirectional" | "send-only" | "receive-onl
 export interface DaemonStatusSnapshot {
   version: string;
   protocol_version?: number | null;
-  manual_dial_issue?: { address: string; remote_version: number | null } | null;
+  manual_dial_issue?: {
+    address: string;
+    remote_version: number | null;
+    needs_pair_code?: boolean;
+  } | null;
   host_id: string;
   host_name: string;
   os: OsKind;

@@ -166,6 +166,8 @@ pub struct FileTransferSummary {
 pub struct ManualDialIssue {
     pub address: String,
     pub remote_version: Option<u16>,
+    #[serde(default)]
+    pub needs_pair_code: bool,
 }
 
 /// Live snapshot of the running `rimless-daemon` returned by `IpcRequest::Status`.
@@ -364,6 +366,13 @@ pub enum IpcRequest {
         #[serde(default)]
         input_override: Option<PeerInputOverride>,
     },
+    /// Set a custom display name for the local device (`host_id: None`) or a trusted peer.
+    /// Passing an empty `display_name` restores the default OS hostname.
+    SetDeviceName {
+        #[serde(default)]
+        host_id: Option<String>,
+        display_name: String,
+    },
     /// Hot-update mouse wheel and trackpad scroll direction/speed profiles and persist to config.
     SetScrollProfiles {
         mouse_wheel: ScrollProfile,
@@ -414,9 +423,12 @@ pub enum IpcRequest {
     SetAwdl {
         enabled: bool,
     },
-    /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).
+    /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`),
+    /// optionally presenting a one-time remote `pair_code` when the peer uses a different code.
     ConnectPeer {
         addr: String,
+        #[serde(default)]
+        pair_code: Option<String>,
     },
     /// Approve one pending pairing request. A missing `host_id` is rejected so a single
     /// click cannot admit every waiting device.

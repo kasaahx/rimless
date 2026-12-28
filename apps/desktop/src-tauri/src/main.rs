@@ -166,6 +166,18 @@ async fn set_peer_input_override(
 }
 
 #[tauri::command]
+async fn set_device_name(
+    host_id: Option<String>,
+    display_name: String,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetDeviceName {
+        host_id,
+        display_name,
+    })
+    .await
+}
+
+#[tauri::command]
 async fn set_scroll_profiles(
     mouse_wheel: serde_json::Value,
     trackpad: serde_json::Value,
@@ -230,8 +242,11 @@ async fn set_awdl(enabled: bool) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn connect_peer(addr: String) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ConnectPeer { addr }).await
+async fn connect_peer(
+    addr: String,
+    pair_code: Option<String>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ConnectPeer { addr, pair_code }).await
 }
 
 #[tauri::command]
@@ -1000,6 +1015,7 @@ fn main() {
             set_key_rules,
             set_peer_direction,
             set_peer_input_override,
+            set_device_name,
             set_scroll_profiles,
             set_safety,
             set_hotkeys,

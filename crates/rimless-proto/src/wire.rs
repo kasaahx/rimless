@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::event::InputEvent;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -105,7 +105,14 @@ pub enum ControlFrame {
         host_name: String,
         os: OsKind,
         displays: Vec<DisplayDescriptor>,
+        /// Optional one-time pairing-code proof bound to the Noise_XX handshake hash.
+        /// Trusted peers are authenticated directly via their pinned X25519 static key.
+        #[serde(default)]
+        pair_proof: Option<[u8; 32]>,
     },
+    /// Sent by a responder before closing when an untrusted peer's `pair_proof` does not
+    /// match the responder's current pairing code, prompting the initiator UI to ask for it.
+    PairingCodeRequired,
     /// Negotiates the UDP input channel endpoint after authenticated TCP `Hello`.
     UdpEndpoint {
         port: u16,

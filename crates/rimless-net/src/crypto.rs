@@ -77,12 +77,16 @@ impl StaticKeypair {
 /// Authentication mode for the `Noise_XX` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingAuth {
-    /// User-entered pairing code (typically 6 digits, whitespace and `-` ignored).
+    /// User-entered pairing code (typically 6 digits, whitespace and `-` ignored) mixed into Noise_XXpsk3.
     PairingCode(String),
     /// Direct 32-byte pre-shared key.
     RawPsk([u8; 32]),
     /// Pure `Noise_XX_25519_ChaChaPoly_SHA256` without a PSK (verify via SAS / static key pinning).
     Unauthenticated,
+    /// Decoupled mesh mode: runs pure `Noise_XX` (trusted peers authenticate solely via their
+    /// pinned X25519 static key) while attaching an encrypted `pair_proof` bound to the handshake
+    /// hash inside `Hello` for one-time pairing of new devices.
+    MeshPairCode(String),
 }
 
 impl PairingAuth {
@@ -90,13 +94,46 @@ impl PairingAuth {
         Self::PairingCode(code.into())
     }
 
+    pub fn mesh_code(code: impl Into<String>) -> Self {
+        Self::MeshPairCode(code.into())
+    }
+
+    pub fn mesh_pair_code(&self) -> Option<&str> {
+        match self {
+            Self::MeshPairCode(code) => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
     fn resolve_psk(&self) -> Result<Option<[u8; 32]>> {
         match self {
             Self::PairingCode(code) => Ok(Some(derive_pairing_psk(code)?)),
             Self::RawPsk(psk) => Ok(Some(*psk)),
-            Self::Unauthenticated => Ok(None),
+            Self::Unauthenticated | Self::MeshPairCode(_) => Ok(None),
         }
     }
+}
+
+/// Computes an unreplayable pairing-code proof bound to a specific Noise_XX `handshake_hash`.
+pub fn compute_pair_proof(handshake_hash: &[u8; 32], code: &str) -> Result<[u8; 32]> {
+    let psk = derive_pairing_psk(code)?;
+    let mut h = Sha256::new();
+    h.update(b"rimless:pair-proof:v1:");
+    h.update(handshake_hash);
+    h.update(psk);
+    Ok(h.finalize().into())
+}
+
+/// Constant-time check verifying that `proof` matches `code` for the given `handshake_hash`.
+pub fn verify_pair_proof(handshake_hash: &[u8; 32], code: &str, proof: &[u8; 32]) -> bool {
+    let Ok(expected) = compute_pair_proof(handshake_hash, code) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(proof.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// Normalizes a user pairing code (trimming whitespace and hyphens) and stretches it

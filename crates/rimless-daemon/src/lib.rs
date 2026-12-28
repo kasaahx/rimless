@@ -1598,7 +1598,7 @@ async fn run_start(
 
     let keypair = cfg.keypair()?;
     let fingerprint = keypair.fingerprint_hex();
-    let auth = PairingAuth::from_code(&effective_pair_code);
+    let auth = PairingAuth::mesh_code(&effective_pair_code);
     let shared_auth = Arc::new(std::sync::RwLock::new(auth.clone()));
     let local_info = build_local_peer_info(&cfg);
     let daemon_started_at = Instant::now();
@@ -1737,7 +1737,7 @@ fn handle_idle_ipc(
                     .map(|(host_id, peer)| crate::ipc::KnownPeerSummary {
                         protocol_version: None,
                         host_id: host_id.clone(),
-                        host_name: peer.host_name.clone(),
+                        host_name: cfg.effective_peer_name(host_id, &peer.host_name).to_owned(),
                         os: peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS),
                         presence: "offline".into(),
                         trusted: true,

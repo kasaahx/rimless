@@ -13,7 +13,7 @@ use crate::awdl::{
     AwdlBrowser, AwdlDiscoveryEvent, AwdlTcpConnection, AwdlTcpListener, AwdlUdpConnection,
     AwdlUdpListener, RawSockAddr,
 };
-use crate::crypto::{NoiseSession, PairingAuth, StaticKeypair};
+use crate::crypto::{compute_pair_proof, NoiseSession, PairingAuth, StaticKeypair};
 #[cfg(target_os = "macos")]
 use crate::discovery::{build_txt_properties, PeerAdvertisement};
 use crate::error::{NetError, Result};
@@ -75,6 +75,8 @@ impl PeerInfo {
 pub struct PeerSession {
     pub local_info: PeerInfo,
     pub remote_info: PeerInfo,
+    /// Optional one-time pairing-code proof presented by the remote peer inside `Hello`.
+    pub remote_pair_proof: Option<[u8; 32]>,
     pub transport: TransportKind,
     /// Active OS network interface name when known (e.g. `"awdl0"`, `"en0"`, `"lo0"`).
     pub interface_name: Option<String>,
@@ -117,7 +119,7 @@ pub async fn accept_peer(
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
     let conn = listener.accept().await?;
-    negotiate_session(conn, local_info).await
+    negotiate_session(conn, local_info, listener.auth().mesh_pair_code()).await
 }
 
 /// Connects to a remote peer, completes `Noise_XX` authentication, and negotiates
@@ -130,12 +132,13 @@ pub async fn connect_peer<A: ToSocketAddrs>(
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
     let conn = connect_control(addr, local_keypair, auth, config).await?;
-    negotiate_session(conn, local_info).await
+    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
 }
 
 async fn negotiate_session(
     conn: TcpControlConnection,
     local_info: PeerInfo,
+    pair_code_for_proof: Option<&str>,
 ) -> Result<PeerSession> {
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
@@ -146,12 +149,16 @@ async fn negotiate_session(
     let udp_channel = UdpInputChannel::bind(udp_bind_addr, noise.clone()).await?;
     let local_udp_addr = udp_channel.local_addr()?;
 
+    let pair_proof =
+        pair_code_for_proof.and_then(|code| compute_pair_proof(noise.handshake_hash(), code).ok());
+
     let local_hello = ControlFrame::Hello {
         version: PROTOCOL_VERSION,
         host_id: local_info.host_id.clone(),
         host_name: local_info.host_name.clone(),
         os: local_info.os,
         displays: local_info.displays.clone(),
+        pair_proof,
     };
     let local_udp = ControlFrame::UdpEndpoint {
         port: local_udp_addr.port(),
@@ -162,7 +169,7 @@ async fn negotiate_session(
     tcp_writer.send(&local_hello).await?;
     tcp_writer.send(&local_udp).await?;
 
-    let remote_info = recv_remote_hello(&mut tcp_reader).await?;
+    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
     let remote_udp_port = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
 
     let peer_udp_addr = SocketAddr::new(peer_tcp_addr.ip(), remote_udp_port);
@@ -203,6 +210,7 @@ async fn negotiate_session(
     Ok(PeerSession {
         local_info,
         remote_info,
+        remote_pair_proof,
         transport: TransportKind::Ip,
         interface_name: None,
         peer_tcp_addr,
@@ -220,7 +228,9 @@ async fn negotiate_session(
     })
 }
 
-async fn recv_remote_hello(tcp_reader: &mut TcpControlReader) -> Result<PeerInfo> {
+async fn recv_remote_hello(
+    tcp_reader: &mut TcpControlReader,
+) -> Result<(PeerInfo, Option<[u8; 32]>)> {
     let remote_hello = tcp_reader
         .recv()
         .await?
@@ -232,18 +242,22 @@ async fn recv_remote_hello(tcp_reader: &mut TcpControlReader) -> Result<PeerInfo
             host_name,
             os,
             displays,
+            pair_proof,
         } => {
             if version != PROTOCOL_VERSION {
                 return Err(NetError::Proto(
                     rimless_proto::ProtoError::UnsupportedVersion(version),
                 ));
             }
-            Ok(PeerInfo {
-                host_id,
-                host_name,
-                os,
-                displays,
-            })
+            Ok((
+                PeerInfo {
+                    host_id,
+                    host_name,
+                    os,
+                    displays,
+                },
+                pair_proof,
+            ))
         }
         _ => Err(NetError::UnexpectedFrame("expected Hello")),
     }
@@ -357,12 +371,18 @@ pub async fn accept_peer_awdl(
     let fwd_listener = AwdlUdpListener::bind(0).await?;
     let local_udp_port = fwd_listener.local_port();
 
+    let pair_proof = listener
+        .auth
+        .mesh_pair_code()
+        .and_then(|code| compute_pair_proof(noise.handshake_hash(), code).ok());
+
     let local_hello = ControlFrame::Hello {
         version: PROTOCOL_VERSION,
         host_id: local_info.host_id.clone(),
         host_name: local_info.host_name.clone(),
         os: local_info.os,
         displays: local_info.displays.clone(),
+        pair_proof,
     };
     let local_udp = ControlFrame::UdpEndpoint {
         port: local_udp_port,
@@ -372,7 +392,7 @@ pub async fn accept_peer_awdl(
     tcp_writer.send(&local_hello).await?;
     tcp_writer.send(&local_udp).await?;
 
-    let remote_info = recv_remote_hello(&mut tcp_reader).await?;
+    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
     let _remote_udp_hint = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
 
     // Phase 1: Wait for an authenticated UDP punch datagram from the initiator on `fwd_listener`.
@@ -397,6 +417,7 @@ pub async fn accept_peer_awdl(
         return Ok(PeerSession {
             local_info,
             remote_info,
+            remote_pair_proof,
             transport: TransportKind::Awdl,
             interface_name: fwd.interface_name.or(interface_name),
             peer_tcp_addr,
@@ -504,6 +525,7 @@ pub async fn accept_peer_awdl(
     Ok(PeerSession {
         local_info,
         remote_info,
+        remote_pair_proof,
         transport: TransportKind::Awdl,
         interface_name: active_iface.or(interface_name),
         peer_tcp_addr,
@@ -683,16 +705,21 @@ async fn connect_awdl_established(
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
 
+    let pair_proof = auth
+        .mesh_pair_code()
+        .and_then(|code| compute_pair_proof(noise.handshake_hash(), code).ok());
+
     let local_hello = ControlFrame::Hello {
         version: PROTOCOL_VERSION,
         host_id: local_info.host_id.clone(),
         host_name: local_info.host_name.clone(),
         os: local_info.os,
         displays: local_info.displays.clone(),
+        pair_proof,
     };
     tcp_writer.send(&local_hello).await?;
 
-    let remote_info = recv_remote_hello(&mut tcp_reader).await?;
+    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
     let remote_udp_port = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
     tracing::debug!(remote_udp_port, "client negotiated AWDL UDP port");
 
@@ -758,6 +785,7 @@ async fn connect_awdl_established(
         return Ok(PeerSession {
             local_info,
             remote_info,
+            remote_pair_proof,
             transport: TransportKind::Awdl,
             interface_name: udp_path.interface_name.or(interface_name),
             peer_tcp_addr,
@@ -852,6 +880,7 @@ async fn connect_awdl_established(
     Ok(PeerSession {
         local_info,
         remote_info,
+        remote_pair_proof,
         transport: TransportKind::Awdl,
         interface_name: active_iface.or(interface_name),
         peer_tcp_addr,
@@ -978,6 +1007,7 @@ mod tests {
                 host_name: "Firewalled Mac".into(),
                 os: OsKind::MacOS,
                 displays: vec![],
+                pair_proof: None,
             })
             .await
             .unwrap();

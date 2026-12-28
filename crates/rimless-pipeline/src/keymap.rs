@@ -126,9 +126,26 @@ pub struct ChordRule {
     pub app_filter: Vec<String>,
 }
 
+/// High-level cross-OS modifier mapping preset selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeymapPresetMode {
+    /// Match by key name: `Ctrl -> Ctrl`, `Option <-> Alt`, `Cmd <-> Win`.
+    #[default]
+    ByName,
+    /// Match by thumb position beside Space: `Ctrl -> Ctrl`, `Cmd <-> Alt`, `Option <-> Win`.
+    ByPosition,
+    /// User-defined modifier remaps preserved independently of built-in presets.
+    Custom,
+}
+
 /// Configurable 4-stage keyboard & IME mapping rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRuleConfig {
+    /// Active cross-OS modifier preset (`by-name`, `by-position`, or `custom`).
+    /// When `None` (older configs), falls back to legacy `mac_to_windows_remaps` / `windows_to_mac_remaps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_mode: Option<KeymapPresetMode>,
     /// Stage 1: unconditional physical remaps applied to all peers (e.g. `CapsLock -> ControlLeft`).
     #[serde(default)]
     pub physical_remaps: HashMap<KeyCode, KeyCode>,
@@ -140,6 +157,13 @@ pub struct KeyRuleConfig {
     /// `swap_super_control_cross_os`, e.g. `AltLeft -> SuperLeft`, `SuperLeft -> AltLeft`).
     #[serde(default)]
     pub windows_to_mac_remaps: HashMap<KeyCode, KeyCode>,
+    /// Remembered user custom remaps for macOS -> Windows so switching to a built-in preset
+    /// and back to `Custom` restores previous custom entries intact.
+    #[serde(default)]
+    pub custom_mac_to_windows_remaps: HashMap<KeyCode, KeyCode>,
+    /// Remembered user custom remaps for Windows -> macOS.
+    #[serde(default)]
+    pub custom_windows_to_mac_remaps: HashMap<KeyCode, KeyCode>,
     /// Stage 3: optional legacy cross-OS swap of `Super` and `Control` for any key not explicitly
     /// overridden in Stage 2. Disabled by default so `Ctrl` always stays `Ctrl` across OSes.
     #[serde(default)]
@@ -170,9 +194,12 @@ fn default_preserve_native_ctrl_apps() -> Vec<String> {
 impl Default for KeyRuleConfig {
     fn default() -> Self {
         Self {
+            preset_mode: None,
             physical_remaps: HashMap::new(),
             mac_to_windows_remaps: HashMap::new(),
             windows_to_mac_remaps: HashMap::new(),
+            custom_mac_to_windows_remaps: HashMap::new(),
+            custom_windows_to_mac_remaps: HashMap::new(),
             swap_super_control_cross_os: false,
             preserve_native_ctrl_apps: default_preserve_native_ctrl_apps(),
             chord_rules: Vec::new(),
@@ -197,9 +224,12 @@ impl KeyRuleConfig {
         win_to_mac.insert(KeyCode::SuperRight, KeyCode::AltRight);
 
         Self {
+            preset_mode: Some(KeymapPresetMode::ByPosition),
             physical_remaps: HashMap::new(),
             mac_to_windows_remaps: mac_to_win,
             windows_to_mac_remaps: win_to_mac,
+            custom_mac_to_windows_remaps: HashMap::new(),
+            custom_windows_to_mac_remaps: HashMap::new(),
             swap_super_control_cross_os: false,
             preserve_native_ctrl_apps: default_preserve_native_ctrl_apps(),
             chord_rules: Vec::new(),
@@ -296,14 +326,42 @@ impl KeyRuleEngine {
     }
 
     fn directional_remap(&self, code: KeyCode) -> Option<KeyCode> {
-        match (self.source_os, self.target_os) {
-            (OsKind::MacOS, OsKind::Windows) => {
-                self.config.mac_to_windows_remaps.get(&code).copied()
-            }
-            (OsKind::Windows, OsKind::MacOS) => {
-                self.config.windows_to_mac_remaps.get(&code).copied()
-            }
-            _ => None,
+        match self.config.preset_mode {
+            Some(KeymapPresetMode::ByName) => None,
+            Some(KeymapPresetMode::ByPosition) => match (self.source_os, self.target_os) {
+                (OsKind::MacOS, OsKind::Windows) | (OsKind::Windows, OsKind::MacOS) => match code {
+                    KeyCode::SuperLeft => Some(KeyCode::AltLeft),
+                    KeyCode::SuperRight => Some(KeyCode::AltRight),
+                    KeyCode::AltLeft => Some(KeyCode::SuperLeft),
+                    KeyCode::AltRight => Some(KeyCode::SuperRight),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Some(KeymapPresetMode::Custom) => match (self.source_os, self.target_os) {
+                (OsKind::MacOS, OsKind::Windows) => self
+                    .config
+                    .custom_mac_to_windows_remaps
+                    .get(&code)
+                    .or_else(|| self.config.mac_to_windows_remaps.get(&code))
+                    .copied(),
+                (OsKind::Windows, OsKind::MacOS) => self
+                    .config
+                    .custom_windows_to_mac_remaps
+                    .get(&code)
+                    .or_else(|| self.config.windows_to_mac_remaps.get(&code))
+                    .copied(),
+                _ => None,
+            },
+            None => match (self.source_os, self.target_os) {
+                (OsKind::MacOS, OsKind::Windows) => {
+                    self.config.mac_to_windows_remaps.get(&code).copied()
+                }
+                (OsKind::Windows, OsKind::MacOS) => {
+                    self.config.windows_to_mac_remaps.get(&code).copied()
+                }
+                _ => None,
+            },
         }
     }
 
@@ -824,5 +882,48 @@ mod tests {
             assert!(engine.raw_held.is_empty());
             assert!(engine.remote_held.is_empty());
         }
+    }
+
+    #[test]
+    fn preset_mode_switches_active_mapping_while_preserving_custom_remaps() {
+        let mut cfg = KeyRuleConfig::default();
+        cfg.custom_mac_to_windows_remaps
+            .insert(KeyCode::CapsLock, KeyCode::Escape);
+        cfg.custom_mac_to_windows_remaps
+            .insert(KeyCode::SuperLeft, KeyCode::ControlLeft);
+
+        // ByName: CapsLock stays CapsLock, Super stays Super, custom map preserved
+        cfg.preset_mode = Some(KeymapPresetMode::ByName);
+        let mut eng = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg.clone());
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::SuperLeft)
+        );
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::CapsLock)
+        );
+
+        // ByPosition: Super -> Alt, CapsLock untouched
+        cfg.preset_mode = Some(KeymapPresetMode::ByPosition);
+        eng.set_config(cfg.clone());
+        eng.clear_in_flight();
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::AltLeft)
+        );
+
+        // Back to Custom: previous custom remaps immediately active again!
+        cfg.preset_mode = Some(KeymapPresetMode::Custom);
+        eng.set_config(cfg);
+        eng.clear_in_flight();
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::Escape)
+        );
     }
 }

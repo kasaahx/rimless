@@ -24,8 +24,8 @@ pub use bench::{
 pub use clipboard::{ClipboardSync, DEFAULT_MAX_CLIPBOARD_BYTES};
 pub use coalesce::{CoalesceConfig, CoalesceStats, InputCoalescer};
 pub use crypto::{
-    derive_pairing_psk, NoiseSession, PairingAuth, StaticKeypair, DOMAIN_UDP_BIT, NOISE_PATTERN_XX,
-    NOISE_PATTERN_XX_PSK3,
+    compute_pair_proof, derive_pairing_psk, verify_pair_proof, NoiseSession, PairingAuth,
+    StaticKeypair, DOMAIN_UDP_BIT, NOISE_PATTERN_XX, NOISE_PATTERN_XX_PSK3,
 };
 pub use discovery::{
     discover_peers, DiscoveredPeer, DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PeerAdvertisement,

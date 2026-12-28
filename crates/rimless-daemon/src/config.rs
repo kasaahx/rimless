@@ -335,6 +335,9 @@ impl PeerInputOverride {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeerConfig {
     pub host_name: String,
+    /// Optional user-defined display alias overriding the peer's reported hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub public_key_hex: String,
     #[serde(default)]
     pub allow_auto_files: bool,
@@ -621,6 +624,15 @@ impl DaemonConfig {
         entry.public_key_hex != encode_hex(remote_static_key)
     }
 
+    pub fn effective_peer_name<'a>(&'a self, peer_host_id: &str, fallback: &'a str) -> &'a str {
+        self.trusted_peers
+            .get(peer_host_id)
+            .and_then(|p| p.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+    }
+
     /// Removes `peer_host_id` from `trusted_peers`, requiring fresh local approval on future links.
     pub fn revoke_peer(&mut self, peer_host_id: &str) -> bool {
         self.trusted_peers.remove(peer_host_id).is_some()
@@ -641,6 +653,7 @@ impl DaemonConfig {
             .entry(peer_host_id.to_owned())
             .or_insert_with(|| TrustedPeerConfig {
                 host_name: peer_host_name.to_owned(),
+                display_name: None,
                 public_key_hex: new_pub_hex.clone(),
                 allow_auto_files: false,
                 allow_incoming_files: false,

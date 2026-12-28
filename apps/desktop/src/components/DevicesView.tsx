@@ -15,6 +15,7 @@ import {
   Monitor,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Sliders,
@@ -55,7 +56,7 @@ interface DevicesViewProps {
   onSwitchHost: (targetHostId: string) => void;
   onSavePairCode: (code: string) => void;
   onToggleAwdl: (enabled: boolean) => void;
-  onConnectPeer: (addr: string) => void;
+  onConnectPeer: (addr: string, pairCode?: string | null) => void;
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
@@ -68,6 +69,7 @@ interface DevicesViewProps {
   onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
   onPickFileSaveDir: () => void;
   onResetFileSaveDir: () => void;
+  onSetDeviceName: (hostId: string | null, displayName: string) => void;
 }
 
 type UnifiedDeviceState =
@@ -124,6 +126,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSetPeerInputOverride,
   onPickFileSaveDir,
   onResetFileSaveDir,
+  onSetDeviceName,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -236,6 +239,46 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [editingCode, setEditingCode] = useState(false);
   const [draftCode, setDraftCode] = useState(currentCode);
   const [manualIp, setManualIp] = useState("");
+  const [remoteCodeModalAddr, setRemoteCodeModalAddr] = useState<string | null>(null);
+  const [remoteCodeInput, setRemoteCodeInput] = useState("");
+  const [dismissedDialAddr, setDismissedDialAddr] = useState<string | null>(null);
+  const [renamingTarget, setRenamingTarget] = useState<string | null>(null); // "local" or peer host_id
+  const [renameDraft, setRenameDraft] = useState("");
+
+  const activePairPromptAddr =
+    remoteCodeModalAddr ??
+    (dialIssue?.needs_pair_code && dialIssue.address !== dismissedDialAddr
+      ? dialIssue.address
+      : null);
+
+  const handleRandomizeCode = () => {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    const next = String(arr[0] % 1_000_000).padStart(6, "0");
+    onSavePairCode(next);
+  };
+
+  const handleSubmitRemotePairCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePairPromptAddr || !remoteCodeInput.trim()) return;
+    const addr = activePairPromptAddr;
+    const code = remoteCodeInput.trim();
+    setRemoteCodeModalAddr(null);
+    setDismissedDialAddr(addr);
+    setRemoteCodeInput("");
+    onConnectPeer(addr, code);
+  };
+
+  const startRename = (target: "local" | string, currentName: string) => {
+    setRenamingTarget(target);
+    setRenameDraft(currentName);
+  };
+
+  const commitRename = () => {
+    if (!renamingTarget) return;
+    onSetDeviceName(renamingTarget === "local" ? null : renamingTarget, renameDraft.trim());
+    setRenamingTarget(null);
+  };
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -260,6 +303,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     e.preventDefault();
     const trimmed = manualIp.trim();
     if (!trimmed) return;
+    setDismissedDialAddr(null);
     onConnectPeer(trimmed);
     setManualIp("");
   };
@@ -396,121 +440,157 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     <div className="max-w-[920px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.devices.title} subtitle={t.devices.subtitle} />
 
-      {/* 1. Unified Top Connection Setup Bar: Pair Code + Manual IP + AWDL */}
+      {/* 1. Unified Top Connection Setup Card: Row 1 Pair Code, Row 2 Manual IP, Row 3 AWDL */}
       <div id="setting-pair-code" className={hl("setting-pair-code")}>
         <SettingsGroup title={zh ? "配对与直连" : "Pairing & Direct Link"}>
-          <div className="p-3.5 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
-            {/* Pairing Code */}
-            <div className="lg:col-span-5 flex flex-wrap items-center gap-2">
-              <span className="text-[12px] font-medium text-[var(--text-secondary)] shrink-0">
+          {/* Row 1: One-time / Auto-discovery Pairing Code */}
+          <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
                 {t.devices.pairCodeTitle}
-              </span>
-              {!editingCode ? (
-                <>
-                  <span className="rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)] px-2.5 py-1 font-mono text-[15px] font-semibold tracking-[0.14em] text-[var(--text-primary)]">
-                    {formatPairCode(currentCode) || "—"}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={!currentCode}
-                    onClick={handleCopy}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2 py-1 transition cursor-pointer"
-                  >
-                    {copied ? (
-                      <Check className="w-3 h-3 text-[var(--green)]" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                    {copied ? t.devices.copied : t.devices.copy}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraftCode(currentCode);
-                      setEditingCode(true);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium px-2 py-1 transition cursor-pointer"
-                  >
-                    <Edit3 className="w-3 h-3" />
-                    {t.devices.edit}
-                  </button>
-                </>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={draftCode}
-                    onChange={(e) => setDraftCode(e.target.value)}
-                    maxLength={16}
-                    autoFocus
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") handleSaveCode();
-                      if (e.key === "Escape") setEditingCode(false);
-                    }}
-                    className="w-28 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2 py-1 font-mono text-[13px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleSaveCode}
-                    className="rounded-md bg-[var(--accent)] text-white text-[11.5px] font-medium px-2 py-1 cursor-pointer"
-                  >
-                    {t.devices.saveApply}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingCode(false)}
-                    className="rounded-md bg-[var(--bg-input)] text-[var(--text-secondary)] text-[11.5px] font-medium px-2 py-1 cursor-pointer"
-                  >
-                    {t.devices.cancel}
-                  </button>
-                </div>
-              )}
+              </div>
+              <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                {zh
+                  ? "仅用于首次配对或同码自动发现；已信任设备由密钥自动重连，改码不掉线"
+                  : "Used for first-time pairing or same-code discovery; trusted peers reconnect by X25519 key"}
+              </div>
             </div>
 
-            {/* Manual IP Connect */}
-            <div id="setting-manual-ip" className={`lg:col-span-7 ${hl("setting-manual-ip")}`}>
-              <form onSubmit={handleConnectSubmit} className="flex items-center gap-1.5">
-                <div className="relative flex-1">
-                  <Globe className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={manualIp}
-                    onChange={(e) => setManualIp(e.target.value)}
-                    placeholder={t.devices.manualPlaceholder}
-                    className="w-full rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-                  />
-                </div>
+            {!editingCode ? (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <span className="rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)] px-3 py-1 font-mono text-[16px] font-semibold tracking-[0.16em] text-[var(--text-primary)]">
+                  {formatPairCode(currentCode) || "—"}
+                </span>
                 <button
-                  type="submit"
-                  disabled={!manualIp.trim()}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-3 py-1.5 transition cursor-pointer shrink-0"
+                  type="button"
+                  disabled={!currentCode}
+                  onClick={handleCopy}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1.5 transition cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  {t.devices.connectBtn}
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5 text-[var(--green)]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copied ? t.devices.copied : t.devices.copy}
                 </button>
-              </form>
-              {dialIssue && (
-                <p role="alert" className="text-[11px] text-[var(--amber)] mt-1">
-                  {dialIssue.address} ·{" "}
-                  {zh ? "连接失败，请核对版本、配对码或网络。" : "Connection failed. Check version & code."}
-                </p>
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={handleRandomizeCode}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1.5 transition cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  {zh ? "随机生成" : "Randomize"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftCode(currentCode);
+                    setEditingCode(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1.5 transition cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  {t.devices.edit}
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <input
+                  type="text"
+                  value={draftCode}
+                  onChange={(e) => setDraftCode(e.target.value)}
+                  maxLength={16}
+                  autoFocus
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleSaveCode();
+                    if (e.key === "Escape") setEditingCode(false);
+                  }}
+                  className="w-28 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2.5 py-1 font-mono text-[14px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveCode}
+                  className="rounded-md bg-[var(--accent)] text-white text-[11.5px] font-medium px-2.5 py-1.5 cursor-pointer"
+                >
+                  {t.devices.saveApply}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingCode(false)}
+                  className="rounded-md bg-[var(--bg-input)] text-[var(--text-secondary)] text-[11.5px] font-medium px-2.5 py-1.5 cursor-pointer"
+                >
+                  {t.devices.cancel}
+                </button>
+              </div>
+            )}
           </div>
 
-          {snapshot.manual_peers && snapshot.manual_peers.length > 0 && (
-            <div className="px-3.5 py-2 flex flex-wrap items-center gap-1.5 bg-[var(--bg-card-subtle)] text-[11px]">
-              <span className="text-[var(--text-tertiary)]">{t.devices.savedManual}:</span>
-              {snapshot.manual_peers.map((addr) => (
-                <span
-                  key={addr}
-                  className="font-mono px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
-                >
-                  {addr}
-                </span>
-              ))}
+          {/* Row 2: Manual IP Connect (separate clean row!) */}
+          <div id="setting-manual-ip" className={`px-4 py-3 space-y-2 ${hl("setting-manual-ip")}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                {t.devices.manualTitle}
+              </span>
+              <span className="text-[11px] text-[var(--text-tertiary)]">
+                {zh
+                  ? "若对方配对码不同，会自动弹窗提示输入对方配对码完成一次性建联"
+                  : "If pairing codes differ, you will be prompted for the remote device's code"}
+              </span>
             </div>
-          )}
+            <form onSubmit={handleConnectSubmit} className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Globe className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={manualIp}
+                  onChange={(e) => setManualIp(e.target.value)}
+                  placeholder={t.devices.manualPlaceholder}
+                  className="w-full rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!manualIp.trim()}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t.devices.connectBtn}
+              </button>
+            </form>
+            {dialIssue && !dialIssue.needs_pair_code && (
+              <p role="alert" className="text-[11.5px] text-[var(--amber)]">
+                {dialIssue.address} ·{" "}
+                {dialIssue.remote_version != null &&
+                snapshot.protocol_version != null &&
+                dialIssue.remote_version !== snapshot.protocol_version
+                  ? zh
+                    ? `协议版本不一致（对方 v${dialIssue.remote_version}，本机 v${snapshot.protocol_version}），请两边更新到同一版本。`
+                    : `Protocol mismatch (remote v${dialIssue.remote_version}, local v${snapshot.protocol_version}). Update both computers.`
+                  : zh
+                  ? "连接失败，请核对对方 IP、防火墙和 Rimless 运行状态。"
+                  : "Connection failed. Check IP, firewall, and Rimless status."}
+              </p>
+            )}
+            {snapshot.manual_peers && snapshot.manual_peers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--text-tertiary)]">{t.devices.savedManual}:</span>
+                {snapshot.manual_peers.map((addr) => (
+                  <button
+                    key={addr}
+                    type="button"
+                    onClick={() => {
+                      setDismissedDialAddr(null);
+                      onConnectPeer(addr);
+                    }}
+                    className="font-mono px-1.5 py-0.5 rounded bg-[var(--bg-input)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] border border-[var(--border-hairline)] text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    {addr}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           {snapshot.os === "MacOS" && (
             <div id="setting-awdl" className={hl("setting-awdl")}>
@@ -562,13 +642,41 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       {snapshot.os === "MacOS" ? "macOS" : snapshot.os}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
-                    {snapshot.os === "MacOS" ? (
-                      <Laptop className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                    ) : (
-                      <Monitor className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+                  <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {snapshot.os === "MacOS" ? (
+                        <Laptop className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+                      ) : (
+                        <Monitor className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+                      )}
+                      {renamingTarget === "local" ? (
+                        <input
+                          type="text"
+                          value={renameDraft}
+                          autoFocus
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onBlur={commitRename}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") commitRename();
+                            if (e.key === "Escape") setRenamingTarget(null);
+                          }}
+                          placeholder={zh ? "留空恢复主机名" : "Empty = hostname"}
+                          className="w-full rounded border border-[var(--accent)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[12px] font-medium focus:outline-none"
+                        />
+                      ) : (
+                        <span className="truncate">{snapshot.host_name || "Rimless"}</span>
+                      )}
+                    </div>
+                    {renamingTarget !== "local" && (
+                      <button
+                        type="button"
+                        title={zh ? "自定义本机名称" : "Rename this device"}
+                        onClick={() => startRename("local", snapshot.host_name || "")}
+                        className="p-1 rounded text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer shrink-0"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                      </button>
                     )}
-                    <span className="truncate">{snapshot.host_name || "Rimless"}</span>
                   </div>
                   <div className="text-[11px] text-[var(--text-secondary)]">
                     {snapshot.control_state === "sending"
@@ -844,9 +952,52 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       {/* 3. Unified Single Configuration Card for Selected Device (Control + Files + Input Overrides) */}
       {selectedPeer && (
         <SettingsGroup
-          title={`${selectedPeer.host_name} · ${zh ? "设备配置" : "Device Configuration"}`}
+          title={
+            renamingTarget === selectedPeer.host_id
+              ? undefined
+              : `${selectedPeer.host_name} · ${zh ? "设备配置" : "Device Configuration"}`
+          }
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {renamingTarget === selectedPeer.host_id ? (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={renameDraft}
+                    autoFocus
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitRename();
+                      if (e.key === "Escape") setRenamingTarget(null);
+                    }}
+                    placeholder={zh ? "留空恢复原主机名" : "Empty = original hostname"}
+                    className="w-44 rounded-md border border-[var(--accent)] bg-[var(--bg-card)] px-2 py-1 text-[12px] text-[var(--text-primary)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={commitRename}
+                    className="rounded-md bg-[var(--accent)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                  >
+                    {zh ? "保存" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingTarget(null)}
+                    className="rounded-md bg-[var(--bg-input)] text-[var(--text-secondary)] px-2 py-1 text-[11.5px] cursor-pointer"
+                  >
+                    {t.devices.cancel}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => startRename(selectedPeer.host_id, selectedPeer.host_name)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+                >
+                  <Edit3 className="w-3 h-3" />
+                  {zh ? "重命名" : "Rename"}
+                </button>
+              )}
               {(selectedPeer.state === "active" || selectedPeer.state === "connected") && (
                 <>
                   <button
@@ -1184,6 +1335,67 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             );
           })}
         </SettingsGroup>
+      )}
+
+      {/* Remote Pair-Code Prompt Modal when IP connect hits mismatched pairing code */}
+      {activePairPromptAddr && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-[380px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {zh ? "需要输入对方的配对码" : "Remote Pairing Code Required"}
+                </h3>
+                <p className="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed">
+                  {zh
+                    ? `目标设备 ${activePairPromptAddr} 与本机配对码不一致。请输入对方电脑上显示的 6 位配对码完成一次性信任，之后将通过密钥自动重连。`
+                    : `${activePairPromptAddr} uses a different pairing code. Enter the 6-digit code shown on that computer once to establish trusted key pairing.`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRemoteCodeModalAddr(null);
+                  setDismissedDialAddr(activePairPromptAddr);
+                }}
+                className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitRemotePairCode} className="space-y-3">
+              <input
+                type="text"
+                autoFocus
+                maxLength={12}
+                value={remoteCodeInput}
+                onChange={(e) => setRemoteCodeInput(e.target.value)}
+                placeholder={zh ? "输入 6 位数字配对码" : "Enter 6-digit pairing code"}
+                className="w-full rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] px-3 py-2 font-mono text-[18px] tracking-[0.2em] text-center text-[var(--text-primary)] focus:outline-none"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemoteCodeModalAddr(null);
+                    setDismissedDialAddr(activePairPromptAddr);
+                  }}
+                  className="rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] text-[12px] font-medium px-3.5 py-1.5 cursor-pointer"
+                >
+                  {t.devices.cancel}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!remoteCodeInput.trim()}
+                  className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-4 py-1.5 cursor-pointer"
+                >
+                  {zh ? "使用此配对码连接" : "Connect with Code"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

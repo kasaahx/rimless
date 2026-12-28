@@ -45,6 +45,7 @@ import {
   type SafetyPatch,
   setAwdl,
   setCursorLock,
+  setDeviceName,
   setDisplayOrigin,
   setFileSharing,
   setGestureMode,
@@ -326,27 +327,27 @@ export const App: React.FC = () => {
 
   const activeHostId = snapshot.active_target_host_id ?? snapshot.host_id;
 
-  const handleCommitOrigin = async (
-    hostId: string,
-    displayId: string,
-    xMm: number,
-    yMm: number
+  const handleCommitBatchOrigins = async (
+    updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
   ) => {
     setSnapshot((prev) => ({
       ...prev,
-      displays: prev.displays.map((d) =>
-        d.host_id === hostId && d.display_id === displayId
-          ? { ...d, canvas_origin_mm: { x: xMm, y: yMm } }
-          : d
-      ),
+      displays: prev.displays.map((d) => {
+        const hit = updates.find((u) => u.hostId === d.host_id && u.displayId === d.display_id);
+        return hit ? { ...d, canvas_origin_mm: { x: hit.xMm, y: hit.yMm } } : d;
+      }),
     }));
     if (!inTauri) {
       showToast(t.displays.savedToast);
       return;
     }
     try {
-      const res = await setDisplayOrigin(hostId, displayId, xMm, yMm);
-      if (res.snapshot) setSnapshot(res.snapshot);
+      let latest = null;
+      for (const u of updates) {
+        const res = await setDisplayOrigin(u.hostId, u.displayId, u.xMm, u.yMm);
+        if (res.snapshot) latest = res.snapshot;
+      }
+      if (latest) setSnapshot(latest);
       showToast(t.displays.savedToast);
     } catch (err) {
       showToast(String(err));
@@ -651,22 +652,51 @@ export const App: React.FC = () => {
   const handleSavePairCode = async (code: string) => {
     if (!inTauri) {
       setSnapshot((prev) => ({ ...prev, pair_code: code }));
-      showToast(locale === "zh" ? "已更新配对码" : "Pairing code updated");
+      showToast(locale === "zh" ? "配对码已热更新（不影响已连接设备）" : "Pairing code updated");
       return;
     }
     try {
       if (!daemonOnline) await startMeshDaemon();
-      await setPairCode(code);
-      await stopMeshDaemon();
-      await startMeshDaemon();
-      showToast(locale === "zh" ? "配对码已更新" : "Pairing code updated");
-      window.setTimeout(refresh, 1000);
+      const res = await setPairCode(code);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(
+        locale === "zh"
+          ? "配对码已热更新（已信任设备不受影响）"
+          : "Pairing code updated (trusted links stay connected)"
+      );
     } catch (err) {
       showToast(String(err));
     }
   };
 
-  const handleConnectPeer = async (addr: string) => {
+  const handleSetDeviceName = async (hostId: string | null, displayName: string) => {
+    if (!inTauri) {
+      setSnapshot((prev) =>
+        hostId === null
+          ? { ...prev, host_name: displayName || prev.host_name }
+          : {
+              ...prev,
+              peers: prev.peers.map((p) =>
+                p.host_id === hostId ? { ...p, host_name: displayName || p.host_name } : p
+              ),
+              known_peers: (prev.known_peers ?? []).map((p) =>
+                p.host_id === hostId ? { ...p, host_name: displayName || p.host_name } : p
+              ),
+            }
+      );
+      showToast(locale === "zh" ? "已更新设备名称" : "Updated device name");
+      return;
+    }
+    try {
+      const res = await setDeviceName(hostId, displayName);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(locale === "zh" ? "已更新设备名称" : "Updated device name");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleConnectPeer = async (addr: string, pairCode?: string | null) => {
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -676,10 +706,10 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await connectPeer(addr);
+      const res = await connectPeer(addr, pairCode);
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(locale === "zh" ? `正在连接 ${addr}` : `Dialing ${addr}`);
-      window.setTimeout(refresh, 1500);
+      window.setTimeout(refresh, 1200);
     } catch (err) {
       showToast(String(err));
     }
@@ -1114,9 +1144,10 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setLocale((l) => (l === "zh" ? "en" : "zh"))}
+              title={locale === "zh" ? "切换为 English" : "Switch to 中文"}
               className="flex-1 inline-flex items-center justify-center rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
-              {locale === "zh" ? "中 / EN" : "EN / 中"}
+              {locale === "zh" ? "中文" : "English"}
             </button>
           </div>
           <div className="px-1 flex items-center justify-between text-[10.5px] text-[var(--text-tertiary)]">
@@ -1267,7 +1298,7 @@ export const App: React.FC = () => {
               displays={[...snapshot.displays, ...(snapshot.offline_displays ?? [])]}
               layoutRestored={Boolean(snapshot.layout_restored)}
               hostMeta={hostMeta}
-              onCommitOrigin={handleCommitOrigin}
+              onCommitBatchOrigins={handleCommitBatchOrigins}
               onResetLayout={handleResetLayout}
               onSwitchHost={handleSwitchHost}
               onToggleLock={handleToggleLock}
@@ -1296,6 +1327,7 @@ export const App: React.FC = () => {
               onSetPeerInputOverride={handleSetPeerInputOverride}
               onPickFileSaveDir={handlePickFileSaveDir}
               onResetFileSaveDir={handleResetFileSaveDir}
+              onSetDeviceName={handleSetDeviceName}
             />
           )}
 

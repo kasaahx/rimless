@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Download,
@@ -49,7 +51,7 @@ interface StructuredRow {
   key: string;
   timestamp_ms: number;
   last_timestamp_ms?: number | null;
-  level: "INFO" | "WARN" | "ERROR" | string;
+  level: string;
   type: LogTypeKind;
   channel: ChannelKind;
   sourceId: string;
@@ -57,7 +59,9 @@ interface StructuredRow {
   targetId: string;
   targetName: string;
   count: number;
-  detail: string;
+  summary: string;
+  hasHiddenDetail: boolean;
+  kvFields: Array<[string, string]>;
   rawLine: string;
   rawJson: string;
 }
@@ -113,80 +117,174 @@ function formatEdgeI18n(edge: string, zh: boolean): string {
   }
 }
 
-/** Localizes common structured daemon log lines into natural zh/en while keeping raw messages intact for Raw view. */
-function localizeDaemonLog(
-  message: string,
+/**
+ * Extracts `key=value` pairs emitted by `tracing` (e.g. `foo=bar (a=1 b=2)`), returning
+ * clean localized main summary + structured KV fields (raw details stay tucked in expandable drawer!).
+ */
+function parseDaemonLogStructured(
+  entry: LogEntrySummary,
+  channel: ChannelKind,
   zh: boolean,
   hostNameOf: (id?: string | null) => string
-): string {
+): { summary: string; hasHiddenDetail: boolean; kvFields: Array<[string, string]> } {
+  const message = entry.message;
+  const kv: Array<[string, string]> = [
+    ["seq", String(entry.seq)],
+    ["target", entry.target],
+    ["level", entry.level.toUpperCase()],
+  ];
+  if (entry.peer_id) kv.push(["peer_id", entry.peer_id]);
+  if ((entry.repeat_count ?? 1) > 1) kv.push(["repeat_count", String(entry.repeat_count)]);
+
+  // Parse trailing tracing `(k=v k2=v2)` fields if present
+  const parenMatch = message.match(/^(.*?)\s*\(([^()]+)\)$/);
+  if (parenMatch) {
+    const fieldTokens = parenMatch[2].match(/([a-zA-Z0-9_.-]+)=("[^"]*"|\S+)/g) ?? [];
+    for (const tok of fieldTokens) {
+      const idx = tok.indexOf("=");
+      if (idx > 0) kv.push([tok.slice(0, idx), tok.slice(idx + 1)]);
+    }
+  }
+  kv.push(["raw_message", message]);
+
   let m: RegExpMatchArray | null;
 
-  m = message.match(/^Peer '([^']+)' connected via ([^(]+?)(?:\s*\(([^)]+)\))?\s*\(direction=([^)]+)\)$/);
+  m = message.match(
+    /^Peer '([^']+)' connected via ([^(]+?)(?:\s*\(([^)]+)\))?\s*\(direction=([^)]+)\)$/
+  );
   if (m) {
     const [, name, transport, iface, dir] = m;
     const link = iface ? `${transport.trim()} (${iface})` : transport.trim();
-    return zh
-      ? `设备「${name}」已通过 ${link} 连接（${formatDirectionI18n(dir, true)}）`
-      : `Peer '${name}' connected via ${link} (${formatDirectionI18n(dir, false)})`;
+    return {
+      summary: zh
+        ? `设备「${name}」已连接 · ${link} · ${formatDirectionI18n(dir, true)}`
+        : `Connected '${name}' via ${link} (${formatDirectionI18n(dir, false)})`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
   m = message.match(/^Crossed (\w+) edge -> ([^\s]+)\s*\(([^)]+)\)$/);
   if (m) {
     const [, edge, targetId, displayId] = m;
-    const target = hostNameOf(targetId);
-    return zh
-      ? `指针从${formatEdgeI18n(edge, true)}边缘穿越至「${target}」(${displayId})`
-      : `Crossed ${edge} edge to ${target} (${displayId})`;
+    return {
+      summary: zh
+        ? `从${formatEdgeI18n(edge, true)}边缘穿越至「${hostNameOf(targetId)}」`
+        : `Crossed ${edge} edge to ${hostNameOf(targetId)} (${displayId})`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
   m = message.match(/^Updated control direction for ([^\s]+) -> (\w+)$/);
   if (m) {
-    const [, hostId, dir] = m;
-    const name = hostNameOf(hostId);
-    return zh
-      ? `已将「${name}」的控制方向更新为：${formatDirectionI18n(dir, true)}`
-      : `Updated control direction for ${name} to ${formatDirectionI18n(dir, false)}`;
+    return {
+      summary: zh
+        ? `更新「${hostNameOf(m[1])}」控制方向为「${formatDirectionI18n(m[2], true)}」`
+        : `Control direction for ${hostNameOf(m[1])} set to ${formatDirectionI18n(m[2], false)}`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
   m = message.match(/^Saved custom input profile for ([^\s]+)$/);
   if (m) {
-    const name = hostNameOf(m[1]);
-    return zh
-      ? `已保存「${name}」的专属键鼠/手势配置`
-      : `Saved custom input profile for ${name}`;
+    return {
+      summary: zh
+        ? `已保存「${hostNameOf(m[1])}」的专属键鼠配置`
+        : `Saved custom input profile for ${hostNameOf(m[1])}`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
   m = message.match(/^Reset ([^\s]+) to inherit global input defaults$/);
   if (m) {
-    const name = hostNameOf(m[1]);
-    return zh
-      ? `已将「${name}」恢复为跟随全局默认配置`
-      : `Reset ${name} to inherit global input defaults`;
+    return {
+      summary: zh
+        ? `已将「${hostNameOf(m[1])}」恢复为全局默认配置`
+        : `Reset ${hostNameOf(m[1])} to global defaults`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
   m = message.match(/^Offering '([^']+)' \((\d+) B\) to ([^\s]+)$/);
   if (m) {
-    const [, fileName, bytesStr, peerId] = m;
-    const bytes = Number(bytesStr);
+    const bytes = Number(m[2]);
     const sizeText =
       bytes >= 1024 * 1024
         ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
         : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return zh
-      ? `正在向「${hostNameOf(peerId)}」发送文件「${fileName}」(${sizeText})`
-      : `Sending file '${fileName}' (${sizeText}) to ${hostNameOf(peerId)}`;
+    return {
+      summary: zh
+        ? `向「${hostNameOf(m[3])}」发送文件「${m[1]}」(${sizeText})`
+        : `Sending '${m[1]}' (${sizeText}) to ${hostNameOf(m[3])}`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
-  m = message.match(/^Synchronized text clipboard \((\d+) B\)$/);
-  if (m) {
-    return zh ? `已同步文本剪贴板 (${m[1]} B)` : message;
+  if (message.includes("local clipboard change detected")) {
+    return {
+      summary: zh ? "检测到本机剪贴板变化" : "Local clipboard change detected",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
-
+  if (message.includes("sending local clipboard text")) {
+    return {
+      summary: zh ? "发送本机文本剪贴板" : "Sending local clipboard text",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
+  if (message.includes("applied clipboard text")) {
+    return {
+      summary: zh ? "已同步远端文本剪贴板" : "Applied remote clipboard text",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
+  if (message.includes("applied clipboard HTML")) {
+    return {
+      summary: zh ? "已同步远端富文本剪贴板" : "Applied remote HTML clipboard",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
+  if (message.includes("Synchronized text clipboard")) {
+    return {
+      summary: zh ? "已同步文本剪贴板" : "Synchronized text clipboard",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
   if (message.startsWith("Rimless daemon started")) {
-    return zh ? message.replace("Rimless daemon started", "Rimless 后台服务已启动") : message;
+    return {
+      summary: zh ? "Rimless 后台服务已启动" : "Rimless daemon started",
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
   }
 
-  return message;
+  // Fallback for any custom/low-level tracing record: clean localized category summary in main list,
+  // full raw English trace + KV fields hidden inside expandable detail drawer (zero mixed language!)
+  const fallbackMap: Record<ChannelKind, { zh: string; en: string }> = {
+    clipboard: { zh: "剪贴板同步日志（点击展开详情）", en: "Clipboard event (click for details)" },
+    file: { zh: "文件传输日志（点击展开详情）", en: "File transfer event (click for details)" },
+    crossing: { zh: "跨屏路由日志（点击展开详情）", en: "Crossing event (click for details)" },
+    network: { zh: "网络连接日志（点击展开详情）", en: "Network link event (click for details)" },
+    keyboard: { zh: "键盘引擎日志（点击展开详情）", en: "Keyboard engine event (click for details)" },
+    mouse: { zh: "鼠标驱动日志（点击展开详情）", en: "Mouse driver event (click for details)" },
+    trackpad: { zh: "触控板驱动日志（点击展开详情）", en: "Trackpad driver event (click for details)" },
+    system: { zh: "系统运行日志（点击展开详情）", en: "System daemon log (click for details)" },
+  };
+  return {
+    summary: zh ? fallbackMap[channel].zh : message,
+    hasHiddenDetail: true,
+    kvFields: kv,
+  };
 }
 
 function inferChannelFromLog(entry: LogEntrySummary): ChannelKind {
@@ -226,8 +324,8 @@ function describeActivityI18n(
     const dx = Math.round(item.dx);
     const dy = Math.round(item.dy);
     return zh
-      ? `移动 Δ(${dx >= 0 ? `+${dx}` : dx}, ${dy >= 0 ? `+${dy}` : dy})`
-      : `Move Δ(${dx >= 0 ? `+${dx}` : dx}, ${dy >= 0 ? `+${dy}` : dy})`;
+      ? `指针移动 (${dx >= 0 ? `+${dx}` : dx}, ${dy >= 0 ? `+${dy}` : dy})`
+      : `Move (${dx >= 0 ? `+${dx}` : dx}, ${dy >= 0 ? `+${dy}` : dy})`;
   }
   if (item.kind === "scroll") {
     const dx = Math.round(item.dx);
@@ -240,7 +338,7 @@ function describeActivityI18n(
         : zh
         ? "滚轮"
         : "Wheel";
-    return zh ? `${src}滚动 Δ(${dx}, ${dy})` : `${src} scroll Δ(${dx}, ${dy})`;
+    return zh ? `${src}滚动 (${dx}, ${dy})` : `${src} scroll (${dx}, ${dy})`;
   }
   if (item.kind === "mouse_button") {
     const btnMap: Record<string, string> = zh
@@ -268,6 +366,29 @@ function describeActivityI18n(
   return item.detail ?? (zh ? "边缘穿越" : "Edge crossing");
 }
 
+function buildActivityKv(item: InputActivitySummary): Array<[string, string]> {
+  const kv: Array<[string, string]> = [
+    ["seq", String(item.seq)],
+    ["kind", item.kind],
+    ["direction", item.direction],
+    ["count", String(item.count)],
+  ];
+  if (item.peer_host_id) kv.push(["peer_host_id", item.peer_host_id]);
+  if (item.source) kv.push(["source", item.source]);
+  if (item.dx !== 0 || item.dy !== 0) {
+    kv.push(["dx", item.dx.toFixed(1)], ["dy", item.dy.toFixed(1)]);
+  }
+  if (item.raw_key) kv.push(["raw_key", item.raw_key]);
+  if (item.mapped_keys && item.mapped_keys.length > 0) {
+    kv.push(["mapped_keys", item.mapped_keys.join(", ")]);
+  }
+  if (item.state) kv.push(["state", item.state]);
+  if (item.rule_name) kv.push(["rule", item.rule_name]);
+  if (item.foreground_app) kv.push(["foreground_app", item.foreground_app]);
+  if (item.detail) kv.push(["detail", item.detail]);
+  return kv;
+}
+
 export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   locale,
   snapshot,
@@ -287,9 +408,10 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const [includeInputInLogs, setIncludeInputInLogs] = useState(true);
   const [privacyMask, setPrivacyMask] = useState(false);
   const [showKeyUp, setShowKeyUp] = useState(false);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
-  // Column-header filters
-  const [sortAsc, setSortAsc] = useState(true); // Default: top-to-bottom chronological!
+  // Clean filter bar states
+  const [sortAsc, setSortAsc] = useState(true);
   const [timeWindowMs, setTimeWindowMs] = useState<number>(0);
   const [levelFilter, setLevelFilter] = useState<string>("ALL");
   const [typeFilter, setTypeFilter] = useState<string>("all");
@@ -304,7 +426,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollLockedRef = useRef<boolean>(true);
 
-  // Accurate incremental live visualizer state (no double-counting, idle reset instead of center-pull)
+  // Accurate incremental live visualizer state (idle reset after 900ms, zero center-pull!)
   const appliedBySeqRef = useRef<Map<number, { dx: number; dy: number; count: number }>>(new Map());
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lastMoveTsRef = useRef<number>(0);
@@ -342,7 +464,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     return hostNames[id] ?? id;
   };
 
-  // Poll system logs when Logs tab is active
   useEffect(() => {
     if (paused || tab !== "logs") return;
     let cancelled = false;
@@ -396,7 +517,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     };
   }, [inTauri, onFetchLogs, paused, tab]);
 
-  // Poll opt-in coalesced input telemetry cleanly with incremental delta tracking
   const shouldStreamActivity = !paused && (tab === "visualizer" || includeInputInLogs);
 
   useEffect(() => {
@@ -436,7 +556,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           if (item.state === "down") {
             setPressedButtons((p) => ({ ...p, [btn]: now + 220 }));
           } else {
-            // Keep at least a brief 180ms flash so rapid clicks are visibly perceived
             setPressedButtons((p) => ({
               ...p,
               [btn]: Math.max(p[btn] ?? 0, now + 140),
@@ -474,7 +593,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       }
 
       if (replayToRadar && stepMoves > 0) {
-        // Pure smooth trajectory with zero center pull while moving
         const nx = Math.max(-96, Math.min(96, cursorPosRef.current.x + stepDxSum * 0.35));
         const ny = Math.max(-58, Math.min(58, cursorPosRef.current.y + stepDySum * 0.35));
         cursorPosRef.current = { x: nx, y: ny };
@@ -521,29 +639,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
             rule_name: "Quit App: Mac Cmd+Q → Win Alt+F4",
             foreground_app: "chrome.exe",
           },
-          {
-            seq: 103,
-            timestamp_ms: now - 1600,
-            last_timestamp_ms: now - 1420,
-            kind: "mouse_move",
-            direction: "incoming",
-            peer_host_id: "desktop-00000002",
-            count: 34,
-            dx: -110,
-            dy: 42,
-          },
-          {
-            seq: 104,
-            timestamp_ms: now - 700,
-            kind: "gesture",
-            direction: "outgoing",
-            peer_host_id: "desktop-00000002",
-            count: 1,
-            dx: 0,
-            dy: 0,
-            source: "trackpad",
-            detail: "Swipe Left",
-          },
         ],
         false
       );
@@ -553,7 +648,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     const poll = async () => {
       const batch = await onFetchInputActivity(activitySeqRef.current, true);
       if (cancelled) return;
-      // On the very first fetch when entering Visualizer, seed `appliedBySeqRef` without replaying stale history onto the radar
       const replay = tab === "visualizer" && initialSyncDone;
       initialSyncDone = true;
       mergeBatch(batch, replay);
@@ -567,7 +661,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     };
   }, [inTauri, onFetchInputActivity, privacyMask, shouldStreamActivity, tab]);
 
-  // Clean idle-timeout reset to origin (900ms after motion stops — zero zigzag pull while moving!)
+  // Clean idle-timeout reset to origin (900ms after motion stops — zero zigzag pull!)
   useEffect(() => {
     if (tab !== "visualizer") return;
     const id = window.setInterval(() => {
@@ -578,7 +672,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         setTrail([{ x: 0, y: 0 }]);
         setVelocity({ dx: 0, dy: 0, events: 0 });
       }
-
       setPressedButtons((prev) => {
         let changed = false;
         const next: Record<string, number> = {};
@@ -588,7 +681,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         }
         return changed ? next : prev;
       });
-
       setHeldKeys((prev) => {
         let changed = false;
         const next: Record<string, number> = {};
@@ -598,13 +690,11 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         }
         return changed ? next : prev;
       });
-
       setScrollImpulse((prev) => (prev && now - prev.ts > 1600 ? null : prev));
     }, 90);
     return () => window.clearInterval(id);
   }, [tab]);
 
-  // Build unified structured rows for both Table View and Raw View
   const allRows = useMemo<StructuredRow[]>(() => {
     const rows: StructuredRow[] = [];
 
@@ -613,6 +703,8 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       const peerName = peerId ? hostNameOf(peerId) : localLabel;
       const isNetworkOrPeer = Boolean(peerId);
       const count = e.repeat_count ?? 1;
+      const channel = inferChannelFromLog(e);
+      const parsed = parseDaemonLogStructured(e, channel, zh, hostNameOf);
       const rawLine = `${formatTime(e.last_timestamp_ms ?? e.timestamp_ms)} ${e.level
         .toUpperCase()
         .padEnd(5)} [${e.target}]${peerId ? ` peer=${peerId}` : ""} ${e.message}${
@@ -624,13 +716,15 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         last_timestamp_ms: e.last_timestamp_ms,
         level: e.level.toUpperCase(),
         type: "system",
-        channel: inferChannelFromLog(e),
+        channel,
         sourceId: localId,
         sourceName: localLabel,
         targetId: isNetworkOrPeer ? peerId : localId,
         targetName: isNetworkOrPeer ? peerName : localLabel,
         count,
-        detail: localizeDaemonLog(e.message, zh, hostNameOf),
+        summary: parsed.summary,
+        hasHiddenDetail: parsed.hasHiddenDetail,
+        kvFields: parsed.kvFields,
         rawLine,
         rawJson: JSON.stringify(e),
       });
@@ -646,7 +740,9 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         const rawLine = `${formatTime(a.last_timestamp_ms ?? a.timestamp_ms)} INFO  [${type}::${
           a.kind
         }] ${sourceName} -> ${targetName} ${
-          a.raw_key ? `key=${a.raw_key}(${a.state ?? ""})` : `dx=${a.dx.toFixed(1)} dy=${a.dy.toFixed(1)}`
+          a.raw_key
+            ? `key=${a.raw_key}(${a.state ?? ""})`
+            : `dx=${a.dx.toFixed(1)} dy=${a.dy.toFixed(1)}`
         }${a.rule_name ? ` rule="${a.rule_name}"` : ""}${a.count > 1 ? ` (×${a.count})` : ""}`;
         rows.push({
           key: `act-${a.seq}`,
@@ -660,7 +756,9 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           targetId,
           targetName,
           count: a.count,
-          detail: describeActivityI18n(a, zh, privacyMask),
+          summary: describeActivityI18n(a, zh, privacyMask),
+          hasHiddenDetail: true,
+          kvFields: buildActivityKv(a),
           rawLine,
           rawJson: JSON.stringify(a),
         });
@@ -686,7 +784,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       if (targetFilter !== "all" && row.targetId !== targetFilter) return false;
       if (cutoff > 0 && (row.last_timestamp_ms ?? row.timestamp_ms) < cutoff) return false;
       if (q) {
-        const hay = `${row.detail} ${row.rawLine} ${row.sourceName} ${row.targetName}`.toLowerCase();
+        const hay = `${row.summary} ${row.rawLine} ${row.sourceName} ${row.targetName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -702,7 +800,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     search,
   ]);
 
-  // Auto-scroll to bottom when sorted chronologically (top -> bottom)
   useEffect(() => {
     if (tab !== "logs" || !sortAsc || !autoScrollLockedRef.current) return;
     const el = scrollContainerRef.current;
@@ -712,8 +809,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const handleScrollContainer = () => {
     const el = scrollContainerRef.current;
     if (!el || !sortAsc) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-    autoScrollLockedRef.current = nearBottom;
+    autoScrollLockedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
   };
 
   const uniqueHosts = useMemo(() => {
@@ -744,6 +840,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const handleClear = async () => {
     setLogs([]);
     setActivity([]);
+    setExpandedKey(null);
     setTrail([{ x: 0, y: 0 }]);
     setVelocity({ dx: 0, dy: 0, events: 0 });
     setHeldKeys({});
@@ -763,7 +860,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
               (r) =>
                 `[${formatTime(r.last_timestamp_ms ?? r.timestamp_ms)}] [${r.level}] [${r.type}/${
                   r.channel
-                }] ${r.sourceName} → ${r.targetName} | ${r.detail}${
+                }] ${r.sourceName} → ${r.targetName} | ${r.summary}${
                   r.count > 1 ? ` (×${r.count})` : ""
                 }`
             )
@@ -776,8 +873,15 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   };
 
   const typeLabel = (k: LogTypeKind) => {
-    if (!zh) return k;
+    if (!zh) return k === "system" ? "System" : k === "input" ? "Input" : "Inject";
     return k === "system" ? "系统" : k === "input" ? "输入" : "注入";
+  };
+
+  const levelLabel = (lvl: string) => {
+    if (!zh) return lvl;
+    if (lvl === "ERROR") return "错误";
+    if (lvl === "WARN") return "警告";
+    return "信息";
   };
 
   const channelLabels: Record<ChannelKind, string> = zh
@@ -821,13 +925,13 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         text: zh ? `本地操作：${localLabel}` : `Local focus: ${localLabel}`,
       };
 
-  const headerSelectClass =
-    "bg-transparent text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus:outline-none cursor-pointer max-w-full truncate";
+  const filterSelectClass =
+    "rounded-md border border-[var(--border-hairline)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer";
 
   const activeHeldList = Object.keys(heldKeys);
 
   return (
-    <div className="max-w-[1040px] mx-auto flex flex-col h-full gap-3.5">
+    <div className="max-w-[1040px] mx-auto flex flex-col h-full gap-3">
       <PageHeader
         title={t.activity.title}
         subtitle={t.activity.subtitle}
@@ -856,92 +960,184 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
 
       {tab === "logs" && (
         <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-          {/* Compact Top Toolbar: Structured / Raw Mode Switch + Search + Actions */}
-          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 flex flex-wrap items-center gap-2">
-            <AppleSegmented<"structured" | "raw">
-              size="sm"
-              value={logViewMode}
-              onChange={setLogViewMode}
-              options={[
-                { value: "structured", label: zh ? "结构化表格" : "Structured" },
-                { value: "raw", label: zh ? "原始日志" : "Raw Logs" },
-              ]}
-            />
-
-            {logViewMode === "raw" && (
-              <AppleSegmented<"text" | "json">
+          {/* Clean 2-Line Toolbar + Dedicated Filter Pills (no cramped truncated column headers!) */}
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <AppleSegmented<"structured" | "raw">
                 size="sm"
-                value={rawFormat}
-                onChange={setRawFormat}
+                value={logViewMode}
+                onChange={setLogViewMode}
                 options={[
-                  { value: "text", label: "TEXT" },
-                  { value: "json", label: "JSON" },
+                  { value: "structured", label: zh ? "结构化视图" : "Structured" },
+                  { value: "raw", label: zh ? "原始日志" : "Raw Logs" },
                 ]}
               />
-            )}
 
-            <button
-              type="button"
-              onClick={() => setIncludeInputInLogs((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
-                includeInputInLogs
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)]"
-              }`}
-            >
-              <Activity className="w-3 h-3" />
-              {t.activity.includeInput}
-            </button>
+              {logViewMode === "raw" && (
+                <AppleSegmented<"text" | "json">
+                  size="sm"
+                  value={rawFormat}
+                  onChange={setRawFormat}
+                  options={[
+                    { value: "text", label: "TEXT" },
+                    { value: "json", label: "JSON" },
+                  ]}
+                />
+              )}
 
-            <button
-              type="button"
-              onClick={() => setPrivacyMask((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] cursor-pointer"
-            >
-              {privacyMask ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-              {privacyMask ? (zh ? "遮蔽字符" : "Masked") : zh ? "明文按键" : "Plain"}
-            </button>
+              <button
+                type="button"
+                onClick={() => setIncludeInputInLogs((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
+                  includeInputInLogs
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Activity className="w-3 h-3" />
+                {t.activity.includeInput}
+              </button>
 
-            <div className="relative flex-1 min-w-[160px]">
-              <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={t.activity.searchPlaceholder}
-                className="w-full rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-2.5 py-1 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
-              />
+              <button
+                type="button"
+                onClick={() => setPrivacyMask((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] cursor-pointer"
+              >
+                {privacyMask ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                {privacyMask ? (zh ? "已遮蔽字符" : "Masked") : zh ? "显示按键名" : "Plain Keys"}
+              </button>
+
+              <div className="relative flex-1 min-w-[160px]">
+                <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t.activity.searchPlaceholder}
+                  className="w-full rounded-md bg-[var(--bg-input)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-2.5 py-1 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleClear}
+                  title={t.activity.clear}
+                  className="p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopy}
+                  title={t.activity.copy}
+                  className="p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportDiagnostics}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-input)] hover:opacity-85 text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  {t.activity.exportDiag}
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-1">
+            {/* Clean Adaptive Filter Row */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
+              <select
+                aria-label="Level"
+                value={levelFilter}
+                onChange={(e) => setLevelFilter(e.target.value)}
+                className={filterSelectClass}
+              >
+                <option value="ALL">{zh ? "全部级别" : "All Levels"}</option>
+                <option value="INFO">{zh ? "信息" : "Info"}</option>
+                <option value="WARN">{zh ? "警告" : "Warn"}</option>
+                <option value="ERROR">{zh ? "错误" : "Error"}</option>
+              </select>
+
+              <select
+                aria-label="Type"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                className={filterSelectClass}
+              >
+                <option value="all">{zh ? "全部类型" : "All Types"}</option>
+                <option value="system">{zh ? "系统" : "System"}</option>
+                <option value="input">{zh ? "输入" : "Input"}</option>
+                <option value="inject">{zh ? "注入" : "Inject"}</option>
+              </select>
+
+              <select
+                aria-label="Channel"
+                value={channelFilter}
+                onChange={(e) => setChannelFilter(e.target.value)}
+                className={filterSelectClass}
+              >
+                <option value="all">{zh ? "全部通道" : "All Channels"}</option>
+                {(Object.keys(channelLabels) as ChannelKind[]).map((ch) => (
+                  <option key={ch} value={ch}>
+                    {channelLabels[ch]}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Source"
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value)}
+                className={filterSelectClass}
+              >
+                <option value="all">{zh ? "全部来源" : "Any Source"}</option>
+                {uniqueHosts.map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {zh ? `来源: ${name}` : `From: ${name}`}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Target"
+                value={targetFilter}
+                onChange={(e) => setTargetFilter(e.target.value)}
+                className={filterSelectClass}
+              >
+                <option value="all">{zh ? "全部目标" : "Any Target"}</option>
+                {uniqueHosts.map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {zh ? `目标: ${name}` : `To: ${name}`}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Time Window"
+                value={timeWindowMs}
+                onChange={(e) => setTimeWindowMs(Number(e.target.value))}
+                className={filterSelectClass}
+              >
+                <option value={0}>{zh ? "全部时间" : "All Time"}</option>
+                <option value={60_000}>{zh ? "近 1 分钟" : "Last 1m"}</option>
+                <option value={300_000}>{zh ? "近 5 分钟" : "Last 5m"}</option>
+                <option value={1_800_000}>{zh ? "近 30 分钟" : "Last 30m"}</option>
+              </select>
+
               <button
                 type="button"
-                onClick={handleClear}
-                title={t.activity.clear}
-                className="p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] cursor-pointer"
+                onClick={() => setSortAsc((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer ml-auto"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleCopy}
-                title={t.activity.copy}
-                className="p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onExportDiagnostics}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-input)] hover:opacity-85 text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
-              >
-                <Download className="w-3 h-3" />
-                {t.activity.exportDiag}
+                {sortAsc ? <ArrowDown className="w-3 h-3" /> : <ArrowUp className="w-3 h-3" />}
+                {sortAsc ? (zh ? "时间正序" : "Oldest First") : zh ? "最新在上" : "Newest First"}
               </button>
             </div>
           </div>
 
-          {/* Log Viewport: Structured 7-Column Filterable Table OR Raw Console */}
+          {/* Adaptive Structured Table with Expandable KV Details OR Raw Console */}
           <div className="flex-1 min-h-[300px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] overflow-hidden flex flex-col">
             {logViewMode === "structured" ? (
               <div
@@ -949,119 +1145,14 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                 onScroll={handleScrollContainer}
                 className="flex-1 overflow-auto"
               >
-                <table className="w-full table-fixed text-left border-collapse text-[11.5px]">
-                  <thead className="sticky top-0 z-10 bg-[var(--bg-card-subtle)] border-b border-[var(--border-hairline)]">
+                <table className="w-full text-left border-collapse text-[11.5px]">
+                  <thead className="sticky top-0 z-10 bg-[var(--bg-card-subtle)] border-b border-[var(--border-hairline)] text-[11px] font-semibold text-[var(--text-secondary)]">
                     <tr>
-                      <th className="px-2 py-2 whitespace-nowrap w-[96px]">
-                        <div className="flex items-center gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setSortAsc((v) => !v)}
-                            title={
-                              sortAsc
-                                ? zh
-                                  ? "时间从早到晚"
-                                  : "Oldest first"
-                                : zh
-                                ? "最新在上"
-                                : "Newest first"
-                            }
-                            className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            {zh ? "时间" : "Time"}
-                            {sortAsc ? (
-                              <ArrowDown className="w-3 h-3" />
-                            ) : (
-                              <ArrowUp className="w-3 h-3" />
-                            )}
-                          </button>
-                          <select
-                            aria-label="Time range"
-                            value={timeWindowMs}
-                            onChange={(e) => setTimeWindowMs(Number(e.target.value))}
-                            className={headerSelectClass}
-                          >
-                            <option value={0}>{zh ? "全" : "All"}</option>
-                            <option value={60_000}>1m</option>
-                            <option value={300_000}>5m</option>
-                            <option value={1_800_000}>30m</option>
-                          </select>
-                        </div>
-                      </th>
-                      <th className="px-1.5 py-2 whitespace-nowrap w-[56px]">
-                        <select
-                          aria-label="Level"
-                          value={levelFilter}
-                          onChange={(e) => setLevelFilter(e.target.value)}
-                          className={headerSelectClass}
-                        >
-                          <option value="ALL">{zh ? "等级" : "Lvl"}</option>
-                          <option value="INFO">INFO</option>
-                          <option value="WARN">WARN</option>
-                          <option value="ERROR">ERROR</option>
-                        </select>
-                      </th>
-                      <th className="px-1.5 py-2 whitespace-nowrap w-[58px]">
-                        <select
-                          aria-label="Type"
-                          value={typeFilter}
-                          onChange={(e) => setTypeFilter(e.target.value)}
-                          className={headerSelectClass}
-                        >
-                          <option value="all">{zh ? "类型" : "Type"}</option>
-                          <option value="system">{zh ? "系统" : "system"}</option>
-                          <option value="input">{zh ? "输入" : "input"}</option>
-                          <option value="inject">{zh ? "注入" : "inject"}</option>
-                        </select>
-                      </th>
-                      <th className="px-1.5 py-2 whitespace-nowrap w-[66px]">
-                        <select
-                          aria-label="Channel"
-                          value={channelFilter}
-                          onChange={(e) => setChannelFilter(e.target.value)}
-                          className={headerSelectClass}
-                        >
-                          <option value="all">{zh ? "通道" : "Kind"}</option>
-                          {(Object.keys(channelLabels) as ChannelKind[]).map((ch) => (
-                            <option key={ch} value={ch}>
-                              {channelLabels[ch]}
-                            </option>
-                          ))}
-                        </select>
-                      </th>
-                      <th className="px-1.5 py-2 whitespace-nowrap w-[104px]">
-                        <select
-                          aria-label="Source"
-                          value={sourceFilter}
-                          onChange={(e) => setSourceFilter(e.target.value)}
-                          className={headerSelectClass}
-                        >
-                          <option value="all">{zh ? "来源" : "Source"}</option>
-                          {uniqueHosts.map(([id, name]) => (
-                            <option key={id} value={id}>
-                              {name}
-                            </option>
-                          ))}
-                        </select>
-                      </th>
-                      <th className="px-1.5 py-2 whitespace-nowrap w-[104px]">
-                        <select
-                          aria-label="Target"
-                          value={targetFilter}
-                          onChange={(e) => setTargetFilter(e.target.value)}
-                          className={headerSelectClass}
-                        >
-                          <option value="all">{zh ? "目标" : "Target"}</option>
-                          {uniqueHosts.map(([id, name]) => (
-                            <option key={id} value={id}>
-                              {name}
-                            </option>
-                          ))}
-                        </select>
-                      </th>
-                      <th className="px-2 py-2 text-[11px] font-semibold text-[var(--text-secondary)]">
-                        {zh ? "详细信息（自动聚合）" : "Details (Coalesced)"}
-                      </th>
+                      <th className="px-3 py-2 whitespace-nowrap">{zh ? "时间" : "Time"}</th>
+                      <th className="px-2 py-2 whitespace-nowrap">{zh ? "级别" : "Level"}</th>
+                      <th className="px-2 py-2 whitespace-nowrap">{zh ? "类型 / 通道" : "Category"}</th>
+                      <th className="px-2 py-2 whitespace-nowrap">{zh ? "来源 → 目标" : "Route"}</th>
+                      <th className="px-3 py-2 w-full">{zh ? "事件摘要（点击展开 KV 详情）" : "Summary (click for KV details)"}</th>
                     </tr>
                   </thead>
 
@@ -1069,7 +1160,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                     {filteredRows.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={7}
+                          colSpan={5}
                           className="py-12 text-center text-[var(--text-tertiary)] text-[12.5px]"
                         >
                           {t.activity.emptyLogs}
@@ -1077,6 +1168,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                       </tr>
                     ) : (
                       filteredRows.map((row) => {
+                        const expanded = expandedKey === row.key;
                         const lvlClass =
                           row.level === "ERROR"
                             ? "text-[var(--red)] bg-[var(--red-soft)]"
@@ -1090,53 +1182,102 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                             ? "text-blue-700 dark:text-blue-300 bg-blue-500/12"
                             : "text-[var(--text-secondary)] bg-[var(--bg-input)]";
                         return (
-                          <tr
-                            key={row.key}
-                            className="hover:bg-[var(--bg-card-subtle)] transition"
-                          >
-                            <td className="px-2 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
-                              {formatTime(row.last_timestamp_ms ?? row.timestamp_ms)}
-                            </td>
-                            <td className="px-1.5 py-1.5 whitespace-nowrap">
-                              <span
-                                className={`font-mono text-[10px] font-semibold px-1 py-0.5 rounded ${lvlClass}`}
-                              >
-                                {row.level}
-                              </span>
-                            </td>
-                            <td className="px-1.5 py-1.5 whitespace-nowrap">
-                              <span
-                                className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${typeClass}`}
-                              >
-                                {typeLabel(row.type)}
-                              </span>
-                            </td>
-                            <td className="px-1.5 py-1.5 text-[var(--text-secondary)] whitespace-nowrap truncate">
-                              {channelLabels[row.channel]}
-                            </td>
-                            <td
-                              className="px-1.5 py-1.5 text-[var(--text-primary)] truncate"
-                              title={row.sourceName}
+                          <React.Fragment key={row.key}>
+                            <tr
+                              onClick={() =>
+                                setExpandedKey((cur) => (cur === row.key ? null : row.key))
+                              }
+                              className="hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
                             >
-                              {row.sourceName}
-                            </td>
-                            <td
-                              className="px-1.5 py-1.5 text-[var(--text-primary)] truncate"
-                              title={row.targetName}
-                            >
-                              {row.targetName}
-                            </td>
-                            <td className="px-2 py-1.5 text-[var(--text-primary)] font-mono text-[11px]">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="break-all">{row.detail}</span>
-                                {row.count > 1 && (
-                                  <span className="text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                                    ×{row.count}
+                              <td className="px-3 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
+                                {formatTime(row.last_timestamp_ms ?? row.timestamp_ms)}
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap">
+                                <span
+                                  className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${lvlClass}`}
+                                >
+                                  {levelLabel(row.level)}
+                                </span>
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <span
+                                    className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${typeClass}`}
+                                  >
+                                    {typeLabel(row.type)}
+                                  </span>
+                                  <span className="text-[11px] text-[var(--text-secondary)]">
+                                    {channelLabels[row.channel]}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap text-[var(--text-primary)]">
+                                {row.sourceId === row.targetId ? (
+                                  <span>{row.sourceName}</span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1">
+                                    <span>{row.sourceName}</span>
+                                    <span className="text-[var(--text-tertiary)]">→</span>
+                                    <span>{row.targetName}</span>
                                   </span>
                                 )}
-                              </div>
-                            </td>
-                          </tr>
+                              </td>
+                              <td className="px-3 py-1.5 text-[var(--text-primary)]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                                    {expanded ? (
+                                      <ChevronDown className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                                    )}
+                                    <span className="truncate">{row.summary}</span>
+                                  </span>
+                                  {row.count > 1 && (
+                                    <span className="font-mono text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                                      ×{row.count}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+
+                            {expanded && (
+                              <tr className="bg-[var(--bg-card-subtle)]">
+                                <td colSpan={5} className="px-4 py-2.5">
+                                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 space-y-2">
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="font-semibold text-[var(--text-secondary)]">
+                                        {zh ? "结构化字段 (Key-Value)" : "Structured Fields (Key-Value)"}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void navigator.clipboard.writeText(row.rawJson).catch(() => {});
+                                        }}
+                                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                      >
+                                        <Copy className="w-3 h-3" />
+                                        {zh ? "复制原始 JSON" : "Copy Raw JSON"}
+                                      </button>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
+                                      {row.kvFields.map(([k, v], i) => (
+                                        <div key={`${k}-${i}`} className="flex gap-2 min-w-0">
+                                          <span className="text-[var(--text-tertiary)] shrink-0">
+                                            {k}=
+                                          </span>
+                                          <span className="text-[var(--text-primary)] break-all">
+                                            {v}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
                         );
                       })
                     )}
@@ -1184,7 +1325,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                     : "Order: Top → Bottom"
                   : zh
                   ? "顺序：最新在上"
-                  : "Order: Newest first"}
+                  : "Order: Newest First"}
               </span>
             </div>
           </div>
@@ -1193,7 +1334,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
 
       {tab === "visualizer" && (
         <div className="flex-1 min-h-0 flex flex-col gap-3">
-          {/* Active Route & Controls */}
           <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
             <div className="flex flex-wrap items-center gap-2">
               <span
@@ -1237,7 +1377,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           </div>
 
           <div className="flex-1 min-h-[320px] grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Left: Smooth Pointer & Trackpad Radar */}
+            {/* Left: Smooth Pointer & Trackpad Radar (zero center pull while moving, clean 900ms idle reset) */}
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
@@ -1304,7 +1444,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                       strokeWidth="2.2"
                       strokeLinecap="round"
                       strokeLinejoin="round"
-                      opacity="0.75"
+                      opacity="0.78"
                       points={trail.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ")}
                     />
                   )}
@@ -1345,7 +1485,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                 )}
               </div>
 
-              {/* Live Held Keys + Recent Gestures */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div className="space-y-1">
                   <div className="text-[11px] font-medium text-[var(--text-tertiary)]">

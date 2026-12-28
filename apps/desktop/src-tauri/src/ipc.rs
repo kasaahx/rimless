@@ -68,6 +68,11 @@ pub enum IpcRequest {
         #[serde(default)]
         input_override: Option<serde_json::Value>,
     },
+    SetDeviceName {
+        #[serde(default)]
+        host_id: Option<String>,
+        display_name: String,
+    },
     SetScrollProfiles {
         mouse_wheel: serde_json::Value,
         trackpad: serde_json::Value,
@@ -113,6 +118,8 @@ pub enum IpcRequest {
     },
     ConnectPeer {
         addr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair_code: Option<String>,
     },
     ApprovePeer {
         #[serde(default)]
@@ -296,6 +303,7 @@ mod tests {
 
         let cp = serde_json::to_value(IpcRequest::ConnectPeer {
             addr: "192.0.2.29".into(),
+            pair_code: None,
         })
         .unwrap();
         assert_eq!(cp["method"], "connect_peer");

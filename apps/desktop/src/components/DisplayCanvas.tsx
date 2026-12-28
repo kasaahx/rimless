@@ -7,11 +7,13 @@ import {
   Maximize2,
   Monitor,
   RotateCcw,
+  Save,
+  Undo2,
   Unlock,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
 import type { DisplayNode, OsKind, RemotePeerSummary } from "../types";
-import { findCrossHostSeams, snapDisplayPosition, type SnapGuide } from "../utils/snap";
+import { findCrossHostSeams, snapDisplayGroup, type SnapGuide } from "../utils/snap";
 import { PageHeader } from "./AppleControls";
 
 interface DisplayCanvasProps {
@@ -28,18 +30,73 @@ interface DisplayCanvasProps {
   displays: DisplayNode[];
   layoutRestored?: boolean;
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
-  onCommitOrigin: (hostId: string, displayId: string, xMm: number, yMm: number) => void;
+  onCommitBatchOrigins: (
+    updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
+  ) => Promise<void>;
   onResetLayout: () => void;
   onSwitchHost: (targetHostId?: string | null) => void;
   onToggleLock: () => void;
   onGoToDevices: () => void;
 }
 
-const HOST_PALETTE = [
-  { dot: "#0071e3", tint: "rgba(0, 113, 227, 0.08)" },
-  { dot: "#10b981", tint: "rgba(16, 185, 129, 0.09)" },
-  { dot: "#8b5cf6", tint: "rgba(139, 92, 246, 0.09)" },
-  { dot: "#f59e0b", tint: "rgba(245, 158, 11, 0.10)" },
+// Distinct, rich, theme-balanced per-host color palettes so every computer's screens are instantly recognizable
+const HOST_THEMES = [
+  {
+    id: "host-0",
+    accent: "#2563eb",
+    lightTop: "#eff6ff",
+    lightBottom: "#dbeafe",
+    lightBorder: "#60a5fa",
+    lightText: "#1e3a8a",
+    lightSub: "#3b65b0",
+    darkTop: "#1e2f4d",
+    darkBottom: "#17253e",
+    darkBorder: "#3b82f6",
+    darkText: "#eff6ff",
+    darkSub: "#93c5fd",
+  },
+  {
+    id: "host-1",
+    accent: "#059669",
+    lightTop: "#ecfdf5",
+    lightBottom: "#d1fae5",
+    lightBorder: "#34d399",
+    lightText: "#064e3b",
+    lightSub: "#0f766e",
+    darkTop: "#133529",
+    darkBottom: "#0e281f",
+    darkBorder: "#10b981",
+    darkText: "#ecfdf5",
+    darkSub: "#6ee7b7",
+  },
+  {
+    id: "host-2",
+    accent: "#7c3aed",
+    lightTop: "#f5f3ff",
+    lightBottom: "#ede9fe",
+    lightBorder: "#a78bfa",
+    lightText: "#4c1d95",
+    lightSub: "#6d28d9",
+    darkTop: "#281e45",
+    darkBottom: "#1f1736",
+    darkBorder: "#8b5cf6",
+    darkText: "#f5f3ff",
+    darkSub: "#c4b5fd",
+  },
+  {
+    id: "host-3",
+    accent: "#d97706",
+    lightTop: "#fffbeb",
+    lightBottom: "#fef3c7",
+    lightBorder: "#fbbf24",
+    lightText: "#78350f",
+    lightSub: "#b45309",
+    darkTop: "#362712",
+    darkBottom: "#291d0d",
+    darkBorder: "#f59e0b",
+    darkText: "#fffbeb",
+    darkSub: "#fcd34d",
+  },
 ];
 
 function formatPairCode(code: string): string {
@@ -58,22 +115,36 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   cursorLocked,
   peers,
   displays,
-  layoutRestored = false,
   hostMeta,
-  onCommitOrigin,
+  onCommitBatchOrigins,
   onResetLayout,
   onSwitchHost,
   onToggleLock,
   onGoToDevices,
 }) => {
   const t = COPY[locale];
+  const zh = locale === "zh";
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const [draggingKey, setDraggingKey] = useState<string | null>(null);
-  const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
-  const [livePositions, setLivePositions] = useState<Record<string, { x: number; y: number }>>({});
+
+  // Rigid-group drag state: dragging any display moves ALL online displays of that host together!
+  const [draggingHostId, setDraggingHostId] = useState<string | null>(null);
+  const dragStartRef = useRef<{
+    ptX: number;
+    ptY: number;
+    baseGroup: DisplayNode[];
+  } | null>(null);
+
+  // Unsaved draft overrides so users can preview positions & crossing seams BEFORE committing!
+  const [draftPositions, setDraftPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [saving, setSaving] = useState(false);
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [zoomPad, setZoomPad] = useState<number>(125);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  const isDark =
+    typeof document !== "undefined" && document.documentElement.classList.contains("dark");
+
+  const hasDraft = Object.keys(draftPositions).length > 0;
 
   const handleCopyCode = async () => {
     try {
@@ -88,11 +159,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   const effectiveDisplays = useMemo(() => {
     return displays.map((d) => {
       const key = `${d.host_id}:${d.display_id}`;
-      const live = livePositions[key];
-      if (!live) return d;
-      return { ...d, canvas_origin_mm: live };
+      const draft = draftPositions[key];
+      if (!draft) return d;
+      return { ...d, canvas_origin_mm: draft };
     });
-  }, [displays, livePositions]);
+  }, [displays, draftPositions]);
 
   const viewBox = useMemo(() => {
     if (effectiveDisplays.length === 0) {
@@ -135,63 +206,126 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     if (node.online === false) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = clientToMm(e.clientX, e.clientY);
-    const key = `${node.host_id}:${node.display_id}`;
-    setDraggingKey(key);
-    setDragOffset({
-      dx: pt.x - node.canvas_origin_mm.x,
-      dy: pt.y - node.canvas_origin_mm.y,
-    });
+    const group = effectiveDisplays.filter(
+      (d) => d.host_id === node.host_id && d.online !== false
+    );
+    setDraggingHostId(node.host_id);
+    dragStartRef.current = {
+      ptX: pt.x,
+      ptY: pt.y,
+      baseGroup: group,
+    };
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
-    if (!draggingKey) return;
-    const node = effectiveDisplays.find((d) => `${d.host_id}:${d.display_id}` === draggingKey);
-    if (!node) return;
+    if (!draggingHostId || !dragStartRef.current) return;
     const pt = clientToMm(e.clientX, e.clientY);
-    const proposedX = pt.x - dragOffset.dx;
-    const proposedY = pt.y - dragOffset.dy;
-    const others = effectiveDisplays.filter((d) => `${d.host_id}:${d.display_id}` !== draggingKey);
-    const snapped = snapDisplayPosition(node, proposedX, proposedY, others);
-    setLivePositions((prev) => ({
-      ...prev,
-      [draggingKey]: { x: snapped.x, y: snapped.y },
-    }));
+    const rawDx = pt.x - dragStartRef.current.ptX;
+    const rawDy = pt.y - dragStartRef.current.ptY;
+    const otherHosts = effectiveDisplays.filter((d) => d.host_id !== draggingHostId);
+    const snapped = snapDisplayGroup(dragStartRef.current.baseGroup, rawDx, rawDy, otherHosts);
+
+    setDraftPositions((prev) => {
+      const next = { ...prev };
+      for (const n of dragStartRef.current!.baseGroup) {
+        const key = `${n.host_id}:${n.display_id}`;
+        next[key] = {
+          x: Math.round((n.canvas_origin_mm.x + snapped.dx) * 10) / 10,
+          y: Math.round((n.canvas_origin_mm.y + snapped.dy) * 10) / 10,
+        };
+      }
+      return next;
+    });
     setGuides(snapped.guides);
   };
 
   const handlePointerUp = () => {
-    if (!draggingKey) return;
-    const pos = livePositions[draggingKey];
-    const sepIdx = draggingKey.indexOf(":");
-    const hostId = draggingKey.slice(0, sepIdx);
-    const displayId = draggingKey.slice(sepIdx + 1);
-    setDraggingKey(null);
+    if (!draggingHostId) return;
+    setDraggingHostId(null);
+    dragStartRef.current = null;
     setGuides([]);
-    if (pos) {
-      onCommitOrigin(hostId, displayId, pos.x, pos.y);
-      setLivePositions((prev) => {
-        const next = { ...prev };
-        delete next[draggingKey];
-        return next;
+  };
+
+  const handleSaveDraft = async () => {
+    const entries = Object.entries(draftPositions);
+    if (entries.length === 0) return;
+    setSaving(true);
+    try {
+      const updates = entries.map(([key, pos]) => {
+        const sepIdx = key.indexOf(":");
+        return {
+          hostId: key.slice(0, sepIdx),
+          displayId: key.slice(sepIdx + 1),
+          xMm: pos.x,
+          yMm: pos.y,
+        };
       });
+      await onCommitBatchOrigins(updates);
+      setDraftPositions({});
+    } finally {
+      setSaving(false);
     }
   };
+
+  const handleDiscardDraft = () => {
+    setDraftPositions({});
+    setGuides([]);
+  };
+
+  // Unique host legend chips
+  const hostLegend = useMemo(() => {
+    const seen = new Map<string, { name: string; color: string; count: number }>();
+    for (const d of effectiveDisplays) {
+      const meta = hostMeta[d.host_id] ?? { name: d.host_id, os: "MacOS" as OsKind, colorIndex: 0 };
+      const theme = HOST_THEMES[meta.colorIndex % HOST_THEMES.length];
+      const existing = seen.get(d.host_id);
+      if (existing) existing.count += 1;
+      else seen.set(d.host_id, { name: meta.name, color: theme.accent, count: 1 });
+    }
+    return [...seen.entries()];
+  }, [effectiveDisplays, hostMeta]);
 
   return (
     <div className="flex flex-col h-full gap-3.5">
       <PageHeader
         title={t.displays.title}
-        subtitle={t.displays.subtitle}
+        subtitle={
+          zh
+            ? "同一设备的多个显示器会保持系统相对位置整体移动；拖好后点击保存即可同步到所有设备。"
+            : "Multiple displays of the same computer move together as a rigid group. Preview crossing seams, then save to sync."
+        }
         right={
-          <>
-            <button
-              type="button"
-              onClick={onResetLayout}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
-              {t.displays.resetBtn}
-            </button>
+          <div className="flex items-center gap-2">
+            {hasDraft ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleDiscardDraft}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  {zh ? "重置为上次保存" : "Revert"}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSaveDraft}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 px-3 py-1.5 text-[12px] font-medium text-white transition cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saving ? (zh ? "保存中…" : "Saving…") : zh ? "保存并同步" : "Save & Sync"}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={onResetLayout}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                {zh ? "恢复默认排列" : "Default Layout"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setZoomPad((p) => (p === 125 ? 220 : 125))}
@@ -200,7 +334,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               <Maximize2 className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
               {zoomPad === 125 ? t.displays.zoomOutBtn : t.displays.fitBtn}
             </button>
-          </>
+          </div>
         }
       />
 
@@ -238,8 +372,35 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         </div>
       )}
 
-      {/* Adaptive Light/Dark Frosted Display Stage */}
+      {/* Color-Coded Multi-Host Display Stage */}
       <div className="relative flex-1 min-h-[340px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden flex flex-col">
+        {/* Subtle Host Color Legend Overlay */}
+        {hostLegend.length > 0 && (
+          <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-card)]/90 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+            <div className="flex flex-wrap items-center gap-3">
+              {hostLegend.map(([id, info]) => (
+                <span
+                  key={id}
+                  className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]"
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-sm shrink-0"
+                    style={{ backgroundColor: info.color }}
+                  />
+                  <span>{info.name}</span>
+                  <span className="text-[var(--text-tertiary)]">
+                    ({info.count} {zh ? "屏" : info.count === 1 ? "display" : "displays"})
+                  </span>
+                </span>
+              ))}
+            </div>
+            <div className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+              <span className="inline-block w-4 h-1 rounded-full bg-[#f97316]" />
+              <span>{zh ? "高亮橙线 = 可穿越边缘" : "Orange edge = crossing corridor"}</span>
+            </div>
+          </div>
+        )}
+
         <svg
           ref={svgRef}
           viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
@@ -253,15 +414,17 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             <pattern id="mm-dot-grid" width="44" height="44" patternUnits="userSpaceOnUse">
               <circle cx="1.5" cy="1.5" r="1.2" fill="var(--grid-dot)" />
             </pattern>
-            <linearGradient id="adaptive-panel" x1="0%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stopColor="var(--tile-bg-top)" />
-              <stop offset="100%" stopColor="var(--tile-bg-bottom)" />
-            </linearGradient>
+            {HOST_THEMES.map((th) => (
+              <linearGradient key={th.id} id={th.id} x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stopColor={isDark ? th.darkTop : th.lightTop} />
+                <stop offset="100%" stopColor={isDark ? th.darkBottom : th.lightBottom} />
+              </linearGradient>
+            ))}
             <filter id="tile-elev" x="-12%" y="-12%" width="124%" height="130%">
-              <feDropShadow dx="0" dy="6" stdDeviation="8" floodColor="#0f172a" floodOpacity="0.12" />
+              <feDropShadow dx="0" dy="6" stdDeviation="7" floodColor="#0f172a" floodOpacity="0.14" />
             </filter>
-            <filter id="seam-glow" x="-40%" y="-40%" width="180%" height="180%">
-              <feGaussianBlur stdDeviation="3.5" result="blur" />
+            <filter id="seam-glow" x="-60%" y="-60%" width="220%" height="220%">
+              <feGaussianBlur stdDeviation="5" result="blur" />
               <feMerge>
                 <feMergeNode in="blur" />
                 <feMergeNode in="SourceGraphic" />
@@ -286,9 +449,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 x2={g.posMm}
                 y2={g.endMm}
                 stroke="var(--accent)"
-                strokeWidth="1.8"
-                strokeDasharray="5 5"
-                opacity="0.75"
+                strokeWidth="2"
+                strokeDasharray="6 6"
+                opacity="0.8"
               />
             ) : (
               <line
@@ -298,9 +461,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 x2={g.endMm}
                 y2={g.posMm}
                 stroke="var(--accent)"
-                strokeWidth="1.8"
-                strokeDasharray="5 5"
-                opacity="0.75"
+                strokeWidth="2"
+                strokeDasharray="6 6"
+                opacity="0.8"
               />
             )
           )}
@@ -312,14 +475,16 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               os: "MacOS" as OsKind,
               colorIndex: 0,
             };
-            const palette = HOST_PALETTE[meta.colorIndex % HOST_PALETTE.length];
-            const isDragging = draggingKey === key;
+            const theme = HOST_THEMES[meta.colorIndex % HOST_THEMES.length];
+            const isDragging = draggingHostId === node.host_id;
             const isActiveHost = node.host_id === activeHostId;
             const isLocal = node.host_id === localHostId;
             const { x, y } = node.canvas_origin_mm;
             const { width_mm: w, height_mm: h } = node.physical_mm;
             const localTag = localOs === "Windows" ? t.status.thisPc : t.status.thisMac;
-            const isMac = meta.os === "MacOS";
+            const borderCol = isDark ? theme.darkBorder : theme.lightBorder;
+            const textCol = isDark ? theme.darkText : theme.lightText;
+            const subCol = isDark ? theme.darkSub : theme.lightSub;
 
             return (
               <g
@@ -334,7 +499,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                     : "cursor-grab"
                 }
                 filter="url(#tile-elev)"
-                opacity={node.online === false ? 0.48 : 1}
+                opacity={node.online === false ? 0.45 : 1}
               >
                 {isActiveHost && (
                   <rect
@@ -344,82 +509,61 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                     height={h + 10}
                     rx={17}
                     fill="none"
-                    stroke={palette.dot}
-                    strokeWidth={3}
-                    opacity={0.85}
+                    stroke={theme.accent}
+                    strokeWidth={3.5}
+                    opacity={0.9}
                   />
                 )}
 
-                {/* Main adaptive frosted panel */}
                 <rect
                   x={0}
                   y={0}
                   width={w}
                   height={h}
                   rx={12}
-                  fill="url(#adaptive-panel)"
-                  stroke={isDragging ? palette.dot : "var(--tile-border)"}
-                  strokeWidth={isDragging ? 2.5 : 1.5}
+                  fill={`url(#${theme.id})`}
+                  stroke={isDragging ? theme.accent : borderCol}
+                  strokeWidth={isDragging ? 3 : 2}
                 />
 
-                {/* Soft host identity tint wash */}
+                {/* Top color identity ribbon */}
                 <rect
-                  x={1}
-                  y={1}
-                  width={w - 2}
-                  height={h - 2}
-                  rx={11}
-                  fill={palette.tint}
+                  x={0}
+                  y={0}
+                  width={w}
+                  height={10}
+                  rx={6}
+                  fill={theme.accent}
+                  opacity={0.85}
                 />
-
-                {/* Top accent bar (macOS menu bar / Windows taskbar cue) */}
-                {isMac ? (
-                  <rect
-                    x={2}
-                    y={2}
-                    width={w - 4}
-                    height={14}
-                    rx={9}
-                    fill="var(--tile-bar)"
-                  />
-                ) : (
-                  <rect
-                    x={2}
-                    y={h - 16}
-                    width={w - 4}
-                    height={14}
-                    rx={8}
-                    fill="var(--tile-bar)"
-                  />
-                )}
 
                 {/* Host badge */}
-                <circle cx={22} cy={35} r={4.5} fill={palette.dot} />
-                <text x={34} y={40} fill="var(--tile-text)" fontSize="13.5" fontWeight="600">
+                <circle cx={20} cy={32} r={4.5} fill={theme.accent} />
+                <text x={31} y={37} fill={textCol} fontSize="13.5" fontWeight="700">
                   {meta.name}
                   {isLocal ? ` · ${localTag}` : ""}
                 </text>
 
                 <text
                   x={w / 2}
-                  y={h / 2 + 4}
+                  y={h / 2 + 6}
                   textAnchor="middle"
-                  fill="var(--tile-text)"
+                  fill={textCol}
                   fontSize={w < 360 ? "17" : "22"}
-                  fontWeight="600"
+                  fontWeight="700"
                 >
                   {node.name}
                 </text>
                 <text
                   x={w / 2}
-                  y={h / 2 + 28}
+                  y={h / 2 + 30}
                   textAnchor="middle"
-                  fill="var(--tile-subtext)"
+                  fill={subCol}
                   fontSize="12.5"
-                  fontWeight="500"
+                  fontWeight="600"
                 >
                   {node.online === false
-                    ? locale === "zh"
+                    ? zh
                       ? "离线"
                       : "Offline"
                     : `${node.logical_rect.width} × ${node.logical_rect.height}`}
@@ -428,28 +572,70 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             );
           })}
 
-          {seams.map((s) => (
-            <line
-              key={s.id}
-              x1={s.x1}
-              y1={s.y1}
-              x2={s.x2}
-              y2={s.y2}
-              stroke="#0ea5e9"
-              strokeWidth="5"
-              strokeLinecap="round"
-              filter="url(#seam-glow)"
-              opacity="0.95"
-            />
-          ))}
+          {/* High-contrast unmistakable crossing seam corridors */}
+          {seams.map((s) => {
+            const mx = (s.x1 + s.x2) / 2;
+            const my = (s.y1 + s.y2) / 2;
+            return (
+              <g key={s.id}>
+                <line
+                  x1={s.x1}
+                  y1={s.y1}
+                  x2={s.x2}
+                  y2={s.y2}
+                  stroke="#fb923c"
+                  strokeWidth="11"
+                  strokeLinecap="round"
+                  opacity="0.32"
+                  filter="url(#seam-glow)"
+                />
+                <line
+                  x1={s.x1}
+                  y1={s.y1}
+                  x2={s.x2}
+                  y2={s.y2}
+                  stroke="#f97316"
+                  strokeWidth="6"
+                  strokeLinecap="round"
+                />
+                <circle cx={mx} cy={my} r="11" fill="#f97316" stroke="#ffffff" strokeWidth="2.5" />
+                <text
+                  x={mx}
+                  y={my + 4.5}
+                  textAnchor="middle"
+                  fill="#ffffff"
+                  fontSize="13"
+                  fontWeight="700"
+                >
+                  {s.orientation === "vertical" ? "⇄" : "⇅"}
+                </text>
+              </g>
+            );
+          })}
         </svg>
 
-        <div className="px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+        <div className="px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
           <div className="flex items-center gap-2">
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#0ea5e9]" />
-            <span>{layoutRestored ? t.displays.layoutRestoredHint : t.displays.dragHint}</span>
+            <span
+              className={`inline-block w-2 h-2 rounded-full ${
+                hasDraft ? "bg-[#f97316]" : "bg-[var(--green)]"
+              }`}
+            />
+            <span
+              className={
+                hasDraft ? "text-[var(--amber)] font-medium" : "text-[var(--text-secondary)]"
+              }
+            >
+              {hasDraft
+                ? zh
+                  ? "预览模式（未保存）· 确认穿越边无误后点击右上角「保存并同步」"
+                  : "Previewing unsaved changes · Click “Save & Sync” above to apply"
+                : zh
+                ? "已同步布局"
+                : "Layout synced"}
+            </span>
           </div>
-          <span className="font-medium text-[var(--text-primary)]">
+          <span className="font-semibold text-[var(--text-primary)]">
             {t.displays.seamsCount(seams.length)}
           </span>
         </div>

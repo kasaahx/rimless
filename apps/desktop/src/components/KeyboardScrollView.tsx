@@ -17,6 +17,7 @@ import type {
   HotkeyBinding,
   HotkeysConfig,
   KeyRuleConfig,
+  KeymapPresetMode,
   OsKind,
   ScrollProfile,
 } from "../types";
@@ -160,6 +161,20 @@ const SLOT_KEYCODES: Record<ModifierSlotId, { left: string; right?: string }> = 
   caps: { left: "CapsLock" },
 };
 
+const POSITION_M2W: Record<string, string> = {
+  SuperLeft: "AltLeft",
+  SuperRight: "AltRight",
+  AltLeft: "SuperLeft",
+  AltRight: "SuperRight",
+};
+
+const POSITION_W2M: Record<string, string> = {
+  AltLeft: "SuperLeft",
+  AltRight: "SuperRight",
+  SuperLeft: "AltLeft",
+  SuperRight: "AltRight",
+};
+
 function targetCodeForSide(target: ModifierTargetId, isRight: boolean): string {
   switch (target) {
     case "ctrl":
@@ -195,6 +210,24 @@ function keyCodeToTargetId(code: string | undefined, fallback: ModifierSlotId): 
   }
 }
 
+function inferActivePreset(keyRules: KeyRuleConfig): KeymapPresetMode {
+  if (keyRules.preset_mode) return keyRules.preset_mode;
+  const m2wKeys = Object.keys(keyRules.mac_to_windows_remaps);
+  const w2mKeys = Object.keys(keyRules.windows_to_mac_remaps);
+  if (!keyRules.swap_super_control_cross_os && m2wKeys.length === 0 && w2mKeys.length === 0) {
+    return "by-name";
+  }
+  const isPos =
+    !keyRules.swap_super_control_cross_os &&
+    m2wKeys.length === 4 &&
+    w2mKeys.length === 4 &&
+    keyRules.mac_to_windows_remaps.SuperLeft === "AltLeft" &&
+    keyRules.mac_to_windows_remaps.AltLeft === "SuperLeft" &&
+    keyRules.windows_to_mac_remaps.AltLeft === "SuperLeft" &&
+    keyRules.windows_to_mac_remaps.SuperLeft === "AltLeft";
+  return isPos ? "by-position" : "custom";
+}
+
 export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   locale,
   localOs,
@@ -212,13 +245,11 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   onUpdateHotkeys,
 }) => {
   const t = COPY[locale];
+  const zh = locale === "zh";
   const isMac = localOs === "MacOS";
-  const [fineTuneOpen, setFineTuneOpen] = useState(false);
   const [gestureMapOpen, setGestureMapOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [mapDir, setMapDir] = useState<"mac_to_windows_remaps" | "windows_to_mac_remaps">(
-    "mac_to_windows_remaps"
-  );
+  const [mapDir, setMapDir] = useState<"m2w" | "w2m">("m2w");
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
 
   useEffect(() => {
@@ -261,77 +292,95 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
-  const m2wKeys = Object.keys(keyRules.mac_to_windows_remaps);
-  const w2mKeys = Object.keys(keyRules.windows_to_mac_remaps);
+  const activePreset = inferActivePreset(keyRules);
+  const savedCustomM2W = keyRules.custom_mac_to_windows_remaps ?? {};
+  const savedCustomW2M = keyRules.custom_windows_to_mac_remaps ?? {};
 
-  const isNative =
-    !keyRules.swap_super_control_cross_os && m2wKeys.length === 0 && w2mKeys.length === 0;
-  const isPhysical =
-    !keyRules.swap_super_control_cross_os &&
-    m2wKeys.length === 4 &&
-    w2mKeys.length === 4 &&
-    keyRules.mac_to_windows_remaps.SuperLeft === "AltLeft" &&
-    keyRules.mac_to_windows_remaps.AltLeft === "SuperLeft" &&
-    keyRules.windows_to_mac_remaps.AltLeft === "SuperLeft" &&
-    keyRules.windows_to_mac_remaps.SuperLeft === "AltLeft";
-  const isCustom = !isNative && !isPhysical;
+  // Select one of the 3 top-level options while NEVER erasing remembered custom maps!
+  const selectPreset = (mode: KeymapPresetMode) => {
+    // If migrating from legacy custom state where custom_* wasn't populated yet, preserve it
+    const nextCustomM2W =
+      Object.keys(savedCustomM2W).length > 0
+        ? savedCustomM2W
+        : activePreset === "custom"
+        ? keyRules.mac_to_windows_remaps
+        : {};
+    const nextCustomW2M =
+      Object.keys(savedCustomW2M).length > 0
+        ? savedCustomW2M
+        : activePreset === "custom"
+        ? keyRules.windows_to_mac_remaps
+        : {};
 
-  const applyNative = () => {
-    onUpdateKeyRules(
-      {
-        ...keyRules,
-        mac_to_windows_remaps: {},
-        windows_to_mac_remaps: {},
-        swap_super_control_cross_os: false,
-      },
-      locale === "zh" ? "已恢复按按键名称映射" : "Applied By Key Name preset"
-    );
-  };
-
-  const applyPhysical = () => {
-    onUpdateKeyRules(
-      {
-        ...keyRules,
-        mac_to_windows_remaps: {
-          SuperLeft: "AltLeft",
-          SuperRight: "AltRight",
-          AltLeft: "SuperLeft",
-          AltRight: "SuperRight",
+    if (mode === "by-name") {
+      onUpdateKeyRules(
+        {
+          ...keyRules,
+          preset_mode: "by-name",
+          mac_to_windows_remaps: {},
+          windows_to_mac_remaps: {},
+          custom_mac_to_windows_remaps: nextCustomM2W,
+          custom_windows_to_mac_remaps: nextCustomW2M,
+          swap_super_control_cross_os: false,
         },
-        windows_to_mac_remaps: {
-          AltLeft: "SuperLeft",
-          AltRight: "SuperRight",
-          SuperLeft: "AltLeft",
-          SuperRight: "AltRight",
+        zh ? "已切换为「按键类型」映射" : "Switched to Key Type preset"
+      );
+    } else if (mode === "by-position") {
+      onUpdateKeyRules(
+        {
+          ...keyRules,
+          preset_mode: "by-position",
+          mac_to_windows_remaps: { ...POSITION_M2W },
+          windows_to_mac_remaps: { ...POSITION_W2M },
+          custom_mac_to_windows_remaps: nextCustomM2W,
+          custom_windows_to_mac_remaps: nextCustomW2M,
+          swap_super_control_cross_os: false,
         },
-        swap_super_control_cross_os: false,
-      },
-      locale === "zh" ? "已切换为按拇指位置映射" : "Applied By Thumb Position preset"
-    );
-  };
-
-  const resolveEffectiveTarget = (
-    bucket: "mac_to_windows_remaps" | "windows_to_mac_remaps",
-    slot: ModifierSlotId
-  ): ModifierTargetId => {
-    const leftCode = SLOT_KEYCODES[slot].left;
-    const explicit = keyRules[bucket][leftCode];
-    if (explicit) return keyCodeToTargetId(explicit, slot);
-    if (keyRules.swap_super_control_cross_os) {
-      if (slot === "ctrl") return "super";
-      if (slot === "super") return "ctrl";
+        zh ? "已切换为「按键位置」映射" : "Switched to Key Position preset"
+      );
+    } else {
+      onUpdateKeyRules(
+        {
+          ...keyRules,
+          preset_mode: "custom",
+          mac_to_windows_remaps: { ...nextCustomM2W },
+          windows_to_mac_remaps: { ...nextCustomW2M },
+          custom_mac_to_windows_remaps: nextCustomM2W,
+          custom_windows_to_mac_remaps: nextCustomW2M,
+          swap_super_control_cross_os: false,
+        },
+        zh ? "已切换为「自定义」映射（已还原上次自定义）" : "Switched to Custom preset"
+      );
     }
-    return slot;
   };
 
-  const setCustomModifier = (
-    bucket: "mac_to_windows_remaps" | "windows_to_mac_remaps",
-    slot: ModifierSlotId,
-    target: ModifierTargetId
-  ) => {
-    const nextM2W = { ...keyRules.mac_to_windows_remaps };
-    const nextW2M = { ...keyRules.windows_to_mac_remaps };
-    const targetMap = bucket === "mac_to_windows_remaps" ? nextM2W : nextW2M;
+  const resolveEffectiveTarget = (dir: "m2w" | "w2m", slot: ModifierSlotId): ModifierTargetId => {
+    if (activePreset === "by-name") return slot;
+    if (activePreset === "by-position") {
+      if (slot === "alt") return "super";
+      if (slot === "super") return "alt";
+      return slot;
+    }
+    const leftCode = SLOT_KEYCODES[slot].left;
+    const map =
+      dir === "m2w"
+        ? Object.keys(savedCustomM2W).length > 0
+          ? savedCustomM2W
+          : keyRules.mac_to_windows_remaps
+        : Object.keys(savedCustomW2M).length > 0
+        ? savedCustomW2M
+        : keyRules.windows_to_mac_remaps;
+    return keyCodeToTargetId(map[leftCode], slot);
+  };
+
+  const updateCustomSlot = (dir: "m2w" | "w2m", slot: ModifierSlotId, target: ModifierTargetId) => {
+    const nextCustomM2W = {
+      ...(Object.keys(savedCustomM2W).length > 0 ? savedCustomM2W : keyRules.mac_to_windows_remaps),
+    };
+    const nextCustomW2M = {
+      ...(Object.keys(savedCustomW2M).length > 0 ? savedCustomW2M : keyRules.windows_to_mac_remaps),
+    };
+    const targetMap = dir === "m2w" ? nextCustomM2W : nextCustomW2M;
     const codes = SLOT_KEYCODES[slot];
     if (target === slot) {
       delete targetMap[codes.left];
@@ -342,10 +391,28 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
     }
     onUpdateKeyRules({
       ...keyRules,
-      mac_to_windows_remaps: nextM2W,
-      windows_to_mac_remaps: nextW2M,
+      preset_mode: "custom",
+      mac_to_windows_remaps: { ...nextCustomM2W },
+      windows_to_mac_remaps: { ...nextCustomW2M },
+      custom_mac_to_windows_remaps: nextCustomM2W,
+      custom_windows_to_mac_remaps: nextCustomW2M,
       swap_super_control_cross_os: false,
     });
+  };
+
+  const resetCustomMaps = () => {
+    onUpdateKeyRules(
+      {
+        ...keyRules,
+        preset_mode: "custom",
+        mac_to_windows_remaps: {},
+        windows_to_mac_remaps: {},
+        custom_mac_to_windows_remaps: {},
+        custom_windows_to_mac_remaps: {},
+        swap_super_control_cross_os: false,
+      },
+      zh ? "已重置自定义映射" : "Reset custom mappings"
+    );
   };
 
   const toggleQuickRule = (def: QuickRuleDef, enabled: boolean) => {
@@ -385,130 +452,140 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
     { value: "escape", label: "Esc" },
   ];
 
+  const targetLabel = (dir: "m2w" | "w2m", val: ModifierTargetId) => {
+    const list = dir === "m2w" ? winTargetOptions : macTargetOptions;
+    return list.find((o) => o.value === val)?.label ?? val;
+  };
+
   const customGestureCount = Object.values(gestureRules.mappings ?? {}).filter(
     (a) => a && a.kind !== "default"
   ).length;
 
   return (
-    <div className="max-w-[740px] mx-auto space-y-5 pb-8">
+    <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.keyboard.title} subtitle={t.keyboard.subtitle} />
 
-      {/* 1. Modifier Preset + Optional Inline Fine-Tune */}
-      <section id="setting-modifiers" className={`space-y-2 ${hl("setting-modifiers")}`}>
-        <div className="flex items-center justify-between px-0.5">
-          <h3 className="text-[12px] font-semibold text-[var(--text-secondary)]">
-            {t.keyboard.presetTitle}
-          </h3>
-          <div className="flex items-center gap-2">
-            {isCustom && (
-              <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
-                {t.keyboard.customBadge}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setFineTuneOpen((v) => !v)}
-              className="text-[11.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
-            >
-              {fineTuneOpen
-                ? locale === "zh"
-                  ? "收起单键微调"
-                  : "Hide per-key"
-                : locale === "zh"
-                ? "微调单个修饰键"
-                : "Customize keys"}
-            </button>
-          </div>
+      {/* 1. Three Top-Level Modifier Mapping Modes + Always-Visible Active Detail Table */}
+      <section id="setting-modifiers" className={`space-y-2.5 ${hl("setting-modifiers")}`}>
+        <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
+          {t.keyboard.presetTitle}
+        </h3>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {(
+            [
+              {
+                id: "by-name" as const,
+                title: zh ? "按键类型" : "Key Type",
+                badge: zh ? "默认" : "Default",
+                desc: zh ? "按语义名称对应：Option↔Alt，Cmd↔Win" : "By key name: Option↔Alt, Cmd↔Win",
+              },
+              {
+                id: "by-position" as const,
+                title: zh ? "按键位置" : "Key Position",
+                badge: null,
+                desc: zh ? "按空格旁位置对应：Cmd↔Alt，Option↔Win" : "By thumb layout: Cmd↔Alt, Option↔Win",
+              },
+              {
+                id: "custom" as const,
+                title: zh ? "自定义" : "Custom",
+                badge: null,
+                desc: zh ? "自由配置各修饰键，并自动记住上次设置" : "Configure freely; remembers your custom map",
+              },
+            ] as const
+          ).map((card) => {
+            const active = activePreset === card.id;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                onClick={() => selectPreset(card.id)}
+                className={`text-left rounded-xl border p-3.5 transition cursor-pointer bg-[var(--bg-card)] space-y-1.5 ${
+                  active
+                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
+                    : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {card.title}
+                    </span>
+                    {card.badge && (
+                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                        {card.badge}
+                      </span>
+                    )}
+                  </div>
+                  {active && <Check className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />}
+                </div>
+                <p className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
+                  {card.desc}
+                </p>
+              </button>
+            );
+          })}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={applyNative}
-            className={`text-left rounded-xl border p-3.5 transition cursor-pointer bg-[var(--bg-card)] space-y-2 ${
-              isNative
-                ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/25"
-                : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  {t.keyboard.presetNativeTitle}
-                </span>
-                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
-                  {t.keyboard.presetNativeBadge}
-                </span>
-              </div>
-              {isNative && <Check className="w-3.5 h-3.5 text-[var(--accent)]" />}
-            </div>
-            <p className="text-[11.5px] text-[var(--text-secondary)]">
-              {t.keyboard.presetNativeDesc}
-            </p>
-          </button>
-
-          <button
-            type="button"
-            onClick={applyPhysical}
-            className={`text-left rounded-xl border p-3.5 transition cursor-pointer bg-[var(--bg-card)] space-y-2 ${
-              isPhysical
-                ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/25"
-                : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {t.keyboard.presetPhysicalTitle}
-              </span>
-              {isPhysical && <Check className="w-3.5 h-3.5 text-[var(--accent)]" />}
-            </div>
-            <p className="text-[11.5px] text-[var(--text-secondary)]">
-              {t.keyboard.presetPhysicalDesc}
-            </p>
-          </button>
-        </div>
-
-        {fineTuneOpen && (
-          <SettingsGroup>
-            <div className="px-4 py-2.5 flex items-center justify-between gap-2 bg-[var(--bg-card-subtle)]">
-              <AppleSegmented
+        {/* Always-visible mapping detail for the selected option (editable ONLY in Custom mode!) */}
+        <SettingsGroup>
+          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card-subtle)]">
+            <div className="flex items-center gap-2.5">
+              <AppleSegmented<"m2w" | "w2m">
                 size="sm"
                 value={mapDir}
                 onChange={setMapDir}
                 options={[
-                  { value: "mac_to_windows_remaps", label: t.keyboard.dirMacToWin },
-                  { value: "windows_to_mac_remaps", label: t.keyboard.dirWinToMac },
+                  { value: "m2w", label: t.keyboard.dirMacToWin },
+                  { value: "w2m", label: t.keyboard.dirWinToMac },
                 ]}
               />
-              {!isNative && (
-                <button
-                  type="button"
-                  onClick={applyNative}
-                  className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  {t.keyboard.resetCustom}
-                </button>
-              )}
+              <span className="text-[11px] text-[var(--text-tertiary)]">
+                {activePreset === "custom"
+                  ? zh
+                    ? "可编辑 · 修改立即生效并记住"
+                    : "Editable · saved to Custom"
+                  : zh
+                  ? "内置预设（切到「自定义」即可调整）"
+                  : "Built-in preset (switch to Custom to edit)"}
+              </span>
             </div>
-            {(mapDir === "mac_to_windows_remaps" ? macToWinRows : winToMacRows).map((row) => {
-              const current = resolveEffectiveTarget(mapDir, row.slot);
-              const options =
-                mapDir === "mac_to_windows_remaps" ? winTargetOptions : macTargetOptions;
-              return (
-                <SettingsRow
-                  key={`${mapDir}-${row.slot}`}
-                  title={row.sourceLabel}
-                  right={
-                    <div className="flex items-center gap-2">
-                      <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+
+            {activePreset === "custom" && (
+              <button
+                type="button"
+                onClick={resetCustomMaps}
+                className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                {zh ? "重置自定义" : "Reset Custom"}
+              </button>
+            )}
+          </div>
+
+          {(mapDir === "m2w" ? macToWinRows : winToMacRows).map((row) => {
+            const current = resolveEffectiveTarget(mapDir, row.slot);
+            const options = mapDir === "m2w" ? winTargetOptions : macTargetOptions;
+            const changed = current !== row.slot;
+            return (
+              <SettingsRow
+                key={`${mapDir}-${row.slot}`}
+                title={<Kbd>{row.sourceLabel}</Kbd>}
+                right={
+                  <div className="flex items-center gap-2.5">
+                    <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+                    {activePreset === "custom" ? (
                       <select
                         aria-label={`${mapDir}-${row.slot}`}
                         value={current}
                         onChange={(e) =>
-                          setCustomModifier(mapDir, row.slot, e.target.value as ModifierTargetId)
+                          updateCustomSlot(mapDir, row.slot, e.target.value as ModifierTargetId)
                         }
-                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[12px] text-[var(--text-primary)] cursor-pointer focus:outline-none focus:border-[var(--accent)]"
+                        className={`rounded-md border bg-[var(--bg-card)] px-2.5 py-1 text-[12px] font-medium cursor-pointer focus:outline-none focus:border-[var(--accent)] ${
+                          changed
+                            ? "border-[var(--accent)] text-[var(--accent)]"
+                            : "border-[var(--border-strong)] text-[var(--text-primary)]"
+                        }`}
                       >
                         {options.map((opt) => (
                           <option key={opt.value} value={opt.value}>
@@ -516,13 +593,15 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                           </option>
                         ))}
                       </select>
-                    </div>
-                  }
-                />
-              );
-            })}
-          </SettingsGroup>
-        )}
+                    ) : (
+                      <Kbd active={changed}>{targetLabel(mapDir, current)}</Kbd>
+                    )}
+                  </div>
+                }
+              />
+            );
+          })}
+        </SettingsGroup>
       </section>
 
       {/* 2. Quick Cross-OS Shortcuts */}
@@ -535,7 +614,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 key={def.rule.id}
                 title={
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span>{locale === "zh" ? def.zhTitle : def.enTitle}</span>
+                    <span>{zh ? def.zhTitle : def.enTitle}</span>
                     <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
                       {def.shortcutPreview}
                     </span>
@@ -730,10 +809,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               />
             );
           })}
-          <SettingsRow
-            title={t.keyboard.scEscape}
-            right={<Kbd>{t.keyboard.scEscapeKeys}</Kbd>}
-          />
+          <SettingsRow title={t.keyboard.scEscape} right={<Kbd>{t.keyboard.scEscapeKeys}</Kbd>} />
         </SettingsGroup>
       </div>
 

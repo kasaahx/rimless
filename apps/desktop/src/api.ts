@@ -20,9 +20,12 @@ export const DEFAULT_HOTKEYS: HotkeysConfig = {
 };
 
 export const DEFAULT_KEY_RULES: KeyRuleConfig = {
+  preset_mode: "by-name",
   physical_remaps: {},
   mac_to_windows_remaps: {},
   windows_to_mac_remaps: {},
+  custom_mac_to_windows_remaps: {},
+  custom_windows_to_mac_remaps: {},
   swap_super_control_cross_os: false,
   preserve_native_ctrl_apps: [
     "windowsterminal",
@@ -303,6 +306,16 @@ export async function setPeerInputOverride(
   });
 }
 
+export async function setDeviceName(
+  hostId: string | null,
+  displayName: string
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_device_name", {
+    hostId,
+    displayName,
+  });
+}
+
 export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
   return invoke<CommandReply>("set_hotkeys", { hotkeys });
 }
@@ -315,8 +328,8 @@ export async function setAwdl(enabled: boolean): Promise<CommandReply> {
   return invoke<CommandReply>("set_awdl", { enabled });
 }
 
-export async function connectPeer(addr: string): Promise<CommandReply> {
-  return invoke<CommandReply>("connect_peer", { addr });
+export async function connectPeer(addr: string, pairCode?: string | null): Promise<CommandReply> {
+  return invoke<CommandReply>("connect_peer", { addr, pairCode: pairCode ?? null });
 }
 
 export async function approvePeer(hostId?: string | null): Promise<CommandReply> {

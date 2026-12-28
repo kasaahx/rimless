@@ -12,9 +12,9 @@ use rimless_driver::{
 #[cfg(target_os = "macos")]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 use rimless_net::{
-    accept_peer, connect_peer, spawn_coalesced_sender, ClipboardSync, CoalesceConfig,
-    DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement, PeerInfo,
-    PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
+    accept_peer, connect_peer, spawn_coalesced_sender, verify_pair_proof, ClipboardSync,
+    CoalesceConfig, DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement,
+    PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
     UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
 };
 #[cfg(target_os = "macos")]
@@ -198,7 +198,7 @@ async fn spawn_awdl_mesh_workers(
         .auth
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| PairingAuth::from_code("000000"));
+        .unwrap_or_else(|_| PairingAuth::mesh_code("000000"));
     let svc_name = format!("rimless-{}", local_info.host_id);
     match AwdlControlListener::bind(
         0,
@@ -453,6 +453,7 @@ fn record_dial_result(
             *slot = Some(crate::ipc::ManualDialIssue {
                 address: address.to_owned(),
                 remote_version,
+                needs_pair_code: false,
             });
             true
         } else if slot.as_ref().is_some_and(|s| s.address == address) {
@@ -1031,7 +1032,7 @@ fn build_known_peers(
         let discovered_peer = discovered.get(&host_id);
         let pending_peer = pending.get(&host_id);
         let connected = peers.get(&host_id);
-        let (host_name, os) = if let Some(peer) = connected {
+        let (raw_name, os) = if let Some(peer) = connected {
             (peer.remote_info.host_name.clone(), peer.remote_info.os)
         } else if let Some(peer) = pending_peer {
             (
@@ -1048,6 +1049,7 @@ fn build_known_peers(
         } else {
             (host_id.clone(), rimless_proto::OsKind::MacOS)
         };
+        let host_name = cfg.effective_peer_name(&host_id, &raw_name).to_owned();
         let protocol_version = if connected.is_some() || pending_peer.is_some() {
             Some(rimless_proto::PROTOCOL_VERSION)
         } else {
@@ -1735,7 +1737,7 @@ pub async fn run_peer_hub(
                 break HubOutcome::UserShutdown;
             }
             maybe_session = new_session_rx.recv(), if session_channel_open => {
-                let Some(IncomingSession { session, initiated_locally }) = maybe_session else {
+                let Some(IncomingSession { mut session, initiated_locally }) = maybe_session else {
                     session_channel_open = false;
                     continue;
                 };
@@ -1753,6 +1755,51 @@ pub async fn run_peer_hub(
                 let already_trusted = opts.auto_approve
                     || cfg.is_peer_trusted(&remote_id, session.noise.remote_static_key());
                 if !already_trusted {
+                    // Decoupled v4 mesh pairing:
+                    // - Trusted peers already bypassed this branch using their pinned X25519 key.
+                    // - Untrusted inbound peers must present a valid one-time `pair_proof` matching
+                    //   our current pairing code; otherwise reply `PairingCodeRequired` so a manual
+                    //   initiator UI can immediately prompt the user for our 6-digit code.
+                    if !initiated_locally {
+                        if let Some(proof) = session.remote_pair_proof {
+                            if !verify_pair_proof(
+                                session.noise.handshake_hash(),
+                                &cfg.pair_code,
+                                &proof,
+                            ) {
+                                tracing::debug!(
+                                    peer = %remote_id,
+                                    "untrusted peer presented mismatched pair_proof; requesting pairing code"
+                                );
+                                let _ = session
+                                    .tcp_writer
+                                    .send(&ControlFrame::PairingCodeRequired)
+                                    .await;
+                                continue;
+                            }
+                        }
+                    } else if session.remote_pair_proof.is_some() {
+                        // Brief non-destructive peek: if responder rejected our code it replies
+                        // `PairingCodeRequired` within a few ms. If it accepted & placed us in
+                        // pending approval, it stays quiet until the remote user clicks Allow.
+                        if let Ok(Ok(Some(ControlFrame::PairingCodeRequired))) =
+                            tokio::time::timeout(
+                                Duration::from_millis(180),
+                                session.tcp_reader.recv(),
+                            )
+                            .await
+                        {
+                            if let Some(ref ctx) = dial_ctx {
+                                ctx.dial_issue.send_replace(Some(crate::ipc::ManualDialIssue {
+                                    address: session.peer_tcp_addr.to_string(),
+                                    remote_version: Some(rimless_proto::PROTOCOL_VERSION),
+                                    needs_pair_code: true,
+                                }));
+                            }
+                            continue;
+                        }
+                    }
+
                     let key_changed =
                         cfg.has_changed_key(&remote_id, session.noise.remote_static_key());
                     // Cap the pending queue to prevent memory abuse on hostile LANs.
@@ -1833,7 +1880,11 @@ pub async fn run_peer_hub(
                                     .get(&p.remote_info.host_id)
                                     .and_then(|t| t.input_override.as_ref())
                                     .is_some_and(|ov| !ov.is_empty());
-                                p.summary(has_ov)
+                                let mut summary = p.summary(has_ov);
+                                summary.host_name = cfg_ref
+                                    .effective_peer_name(&summary.host_id, &summary.host_name)
+                                    .to_owned();
+                                summary
                             })
                             .collect();
                         peer_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
@@ -1871,7 +1922,7 @@ pub async fn run_peer_hub(
                             protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             host_id: local_info.host_id.clone(),
-                            host_name: local_info.host_name.clone(),
+                            host_name: cfg_ref.host_name.clone(),
                             os: local_info.os,
                             fingerprint: opts.key_fingerprint.clone(),
                             accessibility_trusted: rimless_driver::is_accessibility_trusted(),
@@ -2275,6 +2326,58 @@ pub async fn run_peer_hub(
                                 Some(format!("updated input override for {host_id}")),
                             ));
                         }
+                        IpcRequest::SetDeviceName {
+                            host_id,
+                            display_name,
+                        } => {
+                            let trimmed = display_name.trim();
+                            let mut next = cfg.clone();
+                            match host_id {
+                                None => {
+                                    let resolved = if trimmed.is_empty() {
+                                        crate::config::default_host_name()
+                                    } else {
+                                        trimmed.to_owned()
+                                    };
+                                    next.host_name = resolved.clone();
+                                    if let Err(err) = next.save(&opts.config_path) {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: err.to_string(),
+                                        });
+                                        continue;
+                                    }
+                                    cfg = next;
+                                }
+                                Some(id) => {
+                                    let Some(trusted) = next.trusted_peers.get_mut(&id) else {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: format!("unknown peer '{id}'"),
+                                        });
+                                        continue;
+                                    };
+                                    trusted.display_name =
+                                        (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                                    if let Err(err) = next.save(&opts.config_path) {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: err.to_string(),
+                                        });
+                                        continue;
+                                    }
+                                    cfg = next;
+                                }
+                            }
+                            let snap = make_snapshot(
+                                &engine,
+                                &peers,
+                                &pending_peers,
+                                &file_transfers,
+                                &cfg,
+                            );
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some("updated device display name".into()),
+                            ));
+                        }
                         IpcRequest::SetScrollProfiles {
                             mouse_wheel,
                             trackpad,
@@ -2413,7 +2516,7 @@ pub async fn run_peer_hub(
                                 cfg = next;
                                 if let Some(ref ctx) = dial_ctx {
                                     if let Ok(mut guard) = ctx.auth.write() {
-                                        *guard = PairingAuth::from_code(trimmed);
+                                        *guard = PairingAuth::mesh_code(trimmed);
                                     }
                                 }
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -2478,7 +2581,7 @@ pub async fn run_peer_hub(
                                 ));
                             }
                         }
-                        IpcRequest::ConnectPeer { addr } => {
+                        IpcRequest::ConnectPeer { addr, pair_code } => {
                             let Some(normalized) = normalize_peer_addr(&addr) else {
                                 let _ = cmd.reply.send(IpcResponse::Error {
                                     message: "peer address cannot be empty".into(),
@@ -2488,15 +2591,24 @@ pub async fn run_peer_hub(
                             cfg.add_direct_addr(normalized.clone());
                             let _ = cfg.save(&opts.config_path);
                             if let Some(ctx) = dial_ctx.clone() {
+                                ctx.dial_issue.send_replace(None);
                                 let info = local_info.clone();
                                 let conn_ids = Arc::clone(&connected_ids);
                                 let target = normalized.clone();
+                                let explicit_code = pair_code
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
                                 tokio::spawn(async move {
-                                    let auth = ctx
-                                        .auth
-                                        .read()
-                                        .map(|g| g.clone())
-                                        .unwrap_or(PairingAuth::Unauthenticated);
+                                    let auth = match explicit_code {
+                                        Some(code) => PairingAuth::mesh_code(code),
+                                        None => ctx
+                                            .auth
+                                            .read()
+                                            .map(|g| g.clone())
+                                            .unwrap_or(PairingAuth::Unauthenticated),
+                                    };
                                     let dial_cfg = TcpControlConfig {
                                         handshake_timeout: Duration::from_secs(4),
                                         ..Default::default()
@@ -3035,6 +3147,17 @@ pub async fn run_peer_hub(
                         ControlFrame::FileTransferChunk { .. } | ControlFrame::FileTransferComplete { .. }
                         | ControlFrame::ScreenLock { .. } | ControlFrame::LockKeyState { .. }
                         | ControlFrame::ReleaseAllKeys if engine.paused() => {}
+                        ControlFrame::PairingCodeRequired => {
+                            if let Some(ref ctx) = dial_ctx {
+                                if let Some(addr) = peer.remote_addr.clone() {
+                                    ctx.dial_issue.send_replace(Some(crate::ipc::ManualDialIssue {
+                                        address: addr,
+                                        remote_version: Some(rimless_proto::PROTOCOL_VERSION),
+                                        needs_pair_code: true,
+                                    }));
+                                }
+                            }
+                        }
                         ControlFrame::Ping(ts) => {
                             if engine.active_target_host_id() == Some(host_id.as_str()) {
                                 safety.refresh_health();
