@@ -410,7 +410,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
     thread::Builder::new()
         .name("rimless-macos-tap".into())
         .spawn(move || {
-            let interests: [u32; 14] = [
+            let interests: [u32; 16] = [
                 EV_LEFT_MOUSE_DOWN,
                 EV_LEFT_MOUSE_UP,
                 EV_RIGHT_MOUSE_DOWN,
@@ -425,6 +425,8 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 EV_OTHER_MOUSE_DOWN,
                 EV_OTHER_MOUSE_UP,
                 EV_OTHER_MOUSE_DRAGGED,
+                CG_EVENT_TYPE_GESTURE,
+                CG_EVENT_TYPE_DOCK_CONTROL,
             ];
             let event_mask: u64 = interests.iter().fold(0u64, |mask, &et| mask | (1u64 << et));
             let session_gesture_mask: u64 =

@@ -188,6 +188,7 @@ pub struct ThreeFingerSwipeEngine {
     /// multi-finger swipes require 4 fingers and 3-finger drags pass through untouched.
     three_finger_drag_enabled: bool,
     active: bool,
+    active_fingers: usize,
     emitted_began: bool,
     fired_discrete: bool,
     axis: Option<SwipeAxis>,
@@ -222,16 +223,16 @@ pub struct ThreeFingerSwipeEngine {
     rotate_prev_angle_deg: f32,
     rotate_total_deg: f32,
     rotate_last_sent_deg: f32,
-    /// Two-finger double-tap Smart Zoom state.
-    tap2_down_ms: u64,
-    tap2_moved: bool,
+    /// Unified staggered-tap recognizer (`0 -> ... -> peak -> ... -> 0`) for 2-finger double-tap
+    /// Smart Zoom and 3-finger single-tap Look Up on real 120Hz trackpads where fingers land and
+    /// lift on different frames.
+    tap_active: bool,
+    tap_down_ms: u64,
+    tap_peak_fingers: usize,
+    tap_start_cx: f32,
+    tap_start_cy: f32,
+    tap_invalid: bool,
     last_tap2_up_ms: Option<u64>,
-    /// Three-finger tap Look Up state (independent of `active` so it never suppresses drag moves).
-    tap3_active: bool,
-    tap3_down_ms: u64,
-    tap3_start_cx: f32,
-    tap3_start_cy: f32,
-    tap3_moved: bool,
 }
 
 impl ThreeFingerSwipeEngine {
@@ -244,10 +245,10 @@ impl ThreeFingerSwipeEngine {
     /// Gain mapping trackpad travel (`~0.38`) to full DockSwipe progress (`1.0`).
     const DOCK_PROGRESS_GAIN: f32 = 2.4;
     /// Four/five-finger pinch/spread thresholds and gain (mean radius from centroid).
-    const PINCH4_BEGIN_THRESHOLD: f32 = 0.025;
-    const PINCH4_DISCRETE_TRIGGER: f32 = 0.065;
-    const PINCH4_COMMIT_ON_END: f32 = 0.045;
-    const PINCH4_PROGRESS_GAIN: f32 = 4.0;
+    const PINCH4_BEGIN_THRESHOLD: f32 = 0.020;
+    const PINCH4_DISCRETE_TRIGGER: f32 = 0.060;
+    const PINCH4_COMMIT_ON_END: f32 = 0.040;
+    const PINCH4_PROGRESS_GAIN: f32 = 4.2;
     /// EMA smoothing factor (`0.55` smooths raw 120Hz contact jitter without adding noticeable lag).
     const SMOOTH_ALPHA: f32 = 0.55;
     /// Number of consecutive non-multi-finger frames tolerated before ending an active swipe
@@ -261,22 +262,21 @@ impl ThreeFingerSwipeEngine {
     /// Two-finger pinch lock threshold (normalized finger distance delta) and native zoom gain.
     const PINCH_LOCK_DELTA: f32 = 0.040;
     const PINCH_ZOOM_GAIN: f32 = 2.5;
-    /// Two-finger rotation lock threshold in degrees and minimum step per emitted frame.
-    const ROTATE_LOCK_DEG: f32 = 12.0;
-    const ROTATE_STEP_DEG: f32 = 0.8;
-    /// Two-finger double-tap Smart Zoom timing and drift bounds.
-    const TAP2_MAX_DURATION_MS: u64 = 220;
-    const TAP2_DOUBLE_WINDOW_MS: u64 = 320;
-    const TAP2_MAX_DRIFT: f32 = 0.03;
-    /// Three-finger single-tap Look Up timing and drift bounds.
-    const TAP3_MAX_DURATION_MS: u64 = 200;
-    const TAP3_MAX_DRIFT: f32 = 0.025;
+    /// Two-finger rotation lock threshold, gain, and minimum step per emitted frame.
+    const ROTATE_LOCK_DEG: f32 = 8.0;
+    const ROTATE_STEP_DEG: f32 = 0.6;
+    const ROTATE_GAIN: f32 = 1.4;
+    /// Unified staggered-tap timing and drift bounds.
+    const TAP_MAX_DURATION_MS: u64 = 280;
+    const TAP2_DOUBLE_WINDOW_MS: u64 = 400;
+    const TAP_MAX_DRIFT: f32 = 0.04;
 
     pub fn new(mode: MultitouchOutputMode) -> Self {
         Self {
             mode,
             three_finger_drag_enabled: false,
             active: false,
+            active_fingers: 0,
             emitted_began: false,
             fired_discrete: false,
             axis: None,
@@ -309,14 +309,13 @@ impl ThreeFingerSwipeEngine {
             rotate_prev_angle_deg: 0.0,
             rotate_total_deg: 0.0,
             rotate_last_sent_deg: 0.0,
-            tap2_down_ms: 0,
-            tap2_moved: false,
+            tap_active: false,
+            tap_down_ms: 0,
+            tap_peak_fingers: 0,
+            tap_start_cx: 0.0,
+            tap_start_cy: 0.0,
+            tap_invalid: false,
             last_tap2_up_ms: None,
-            tap3_active: false,
-            tap3_down_ms: 0,
-            tap3_start_cx: 0.0,
-            tap3_start_cy: 0.0,
-            tap3_moved: false,
         }
     }
 
@@ -333,7 +332,7 @@ impl ThreeFingerSwipeEngine {
         self.active || self.pinch_locked || self.rotate_locked
     }
 
-    fn finish_two_finger(&mut self, all_lifted: bool, now_ms: u64, out: &mut Vec<TrackpadGesture>) {
+    fn finish_two_finger(&mut self, out: &mut Vec<TrackpadGesture>) {
         if self.pinch_locked {
             out.push(TrackpadGesture::MagnifyPhased {
                 phase: GesturePhase::Ended,
@@ -346,33 +345,75 @@ impl ThreeFingerSwipeEngine {
                 degrees: 0.0,
             });
         }
-        if all_lifted
-            && self.two_active
-            && !self.edge2_fired
-            && !self.pinch_locked
-            && !self.rotate_locked
-            && !self.tap2_moved
-            && now_ms.saturating_sub(self.tap2_down_ms) <= Self::TAP2_MAX_DURATION_MS
-        {
-            if let Some(prev_up) = self.last_tap2_up_ms {
-                if now_ms.saturating_sub(prev_up) <= Self::TAP2_DOUBLE_WINDOW_MS {
-                    self.last_tap2_up_ms = None;
-                    out.push(TrackpadGesture::SmartMagnify);
-                } else {
-                    self.last_tap2_up_ms = Some(now_ms);
-                }
-            } else {
-                self.last_tap2_up_ms = Some(now_ms);
-            }
-        } else if !all_lifted {
-            self.last_tap2_up_ms = None;
-        }
         self.edge2_active = false;
         self.edge2_fired = false;
         self.two_active = false;
         self.pinch_locked = false;
         self.rotate_locked = false;
-        self.tap2_moved = false;
+    }
+
+    fn update_tap_tracker(
+        &mut self,
+        touching_points: &[(f32, f32)],
+        now_ms: u64,
+        out: &mut Vec<TrackpadGesture>,
+    ) {
+        let n = touching_points.len();
+        if n > 0 {
+            let inv_n = 1.0 / n as f32;
+            let cx = touching_points.iter().map(|p| p.0).sum::<f32>() * inv_n;
+            let cy = touching_points.iter().map(|p| p.1).sum::<f32>() * inv_n;
+            if !self.tap_active {
+                self.tap_active = true;
+                self.tap_down_ms = now_ms;
+                self.tap_peak_fingers = n;
+                self.tap_start_cx = cx;
+                self.tap_start_cy = cy;
+                self.tap_invalid = false;
+            } else if n > self.tap_peak_fingers {
+                // Re-anchor centroid when additional fingers land on staggered frames (`1 -> 2 -> 3`).
+                self.tap_peak_fingers = n;
+                self.tap_start_cx = cx;
+                self.tap_start_cy = cy;
+            } else if n == self.tap_peak_fingers
+                && (cx - self.tap_start_cx).hypot(cy - self.tap_start_cy) > Self::TAP_MAX_DRIFT
+            {
+                self.tap_invalid = true;
+            }
+            if self.axis.is_some() || self.pinch_locked || self.rotate_locked || self.edge2_fired {
+                self.tap_invalid = true;
+            }
+        } else if self.tap_active {
+            let quick = now_ms.saturating_sub(self.tap_down_ms) <= Self::TAP_MAX_DURATION_MS;
+            if !self.tap_invalid && quick {
+                match self.tap_peak_fingers {
+                    3 => {
+                        self.last_tap2_up_ms = None;
+                        out.push(TrackpadGesture::LookUp);
+                    }
+                    2 => {
+                        if let Some(prev_up) = self.last_tap2_up_ms {
+                            if now_ms.saturating_sub(prev_up) <= Self::TAP2_DOUBLE_WINDOW_MS {
+                                self.last_tap2_up_ms = None;
+                                out.push(TrackpadGesture::SmartMagnify);
+                            } else {
+                                self.last_tap2_up_ms = Some(now_ms);
+                            }
+                        } else {
+                            self.last_tap2_up_ms = Some(now_ms);
+                        }
+                    }
+                    _ => {
+                        self.last_tap2_up_ms = None;
+                    }
+                }
+            } else {
+                self.last_tap2_up_ms = None;
+            }
+            self.tap_active = false;
+            self.tap_peak_fingers = 0;
+            self.tap_invalid = false;
+        }
     }
 
     /// Feeds one contact frame of currently touching normalized `(x, y)` finger positions.
@@ -382,8 +423,9 @@ impl ThreeFingerSwipeEngine {
         now_ms: u64,
         out: &mut Vec<TrackpadGesture>,
     ) {
-        // Two-finger gestures: right-edge Notification Center, smooth pinch zoom, rotation,
-        // and two-finger double-tap Smart Zoom.
+        self.update_tap_tracker(touching_points, now_ms, out);
+
+        // Two-finger gestures: right-edge Notification Center, smooth pinch zoom, and rotation.
         if !self.active && touching_points.len() == 2 {
             let p0 = touching_points[0];
             let p1 = touching_points[1];
@@ -405,6 +447,7 @@ impl ThreeFingerSwipeEngine {
                 let dy = cy - self.edge2_start_y;
                 if dx <= Self::RIGHT_EDGE_SWIPE_DX && dx.abs() > dy.abs() * 1.5 {
                     self.edge2_fired = true;
+                    self.tap_invalid = true;
                     out.push(TrackpadGesture::NotificationCenter);
                     return;
                 }
@@ -422,16 +465,11 @@ impl ThreeFingerSwipeEngine {
                 self.rotate_prev_angle_deg = angle_deg;
                 self.rotate_total_deg = 0.0;
                 self.rotate_last_sent_deg = 0.0;
-                self.tap2_down_ms = now_ms;
-                self.tap2_moved = false;
                 return;
             }
 
             let dist_change = dist - self.pinch_start_dist;
             let centroid_move = (cx - self.two_start_cx).hypot(cy - self.two_start_cy);
-            if centroid_move > Self::TAP2_MAX_DRIFT || dist_change.abs() > Self::TAP2_MAX_DRIFT {
-                self.tap2_moved = true;
-            }
 
             // Unwrap incremental two-finger angle delta across +-180 deg.
             let mut d_angle = angle_deg - self.rotate_prev_angle_deg;
@@ -452,6 +490,7 @@ impl ThreeFingerSwipeEngine {
                     && dist_change.abs() > centroid_move * 1.2
                 {
                     self.pinch_locked = true;
+                    self.tap_invalid = true;
                     self.two_last_emit_ms = now_ms;
                     out.push(TrackpadGesture::MagnifyPhased {
                         phase: GesturePhase::Began,
@@ -488,6 +527,7 @@ impl ThreeFingerSwipeEngine {
                     && dist_change.abs() < 0.06
                 {
                     self.rotate_locked = true;
+                    self.tap_invalid = true;
                     self.two_last_emit_ms = now_ms;
                     self.rotate_last_sent_deg = self.rotate_total_deg;
                     out.push(TrackpadGesture::Rotate {
@@ -496,7 +536,7 @@ impl ThreeFingerSwipeEngine {
                     });
                     out.push(TrackpadGesture::Rotate {
                         phase: GesturePhase::Changed,
-                        degrees: self.rotate_total_deg,
+                        degrees: self.rotate_total_deg * Self::ROTATE_GAIN,
                     });
                     return;
                 }
@@ -509,47 +549,17 @@ impl ThreeFingerSwipeEngine {
                         self.two_last_emit_ms = now_ms;
                         out.push(TrackpadGesture::Rotate {
                             phase: GesturePhase::Changed,
-                            degrees: step,
+                            degrees: step * Self::ROTATE_GAIN,
                         });
                     }
                 }
             }
             return;
         } else if self.two_active || self.edge2_active {
-            self.finish_two_finger(touching_points.is_empty(), now_ms, out);
+            self.finish_two_finger(out);
         }
 
         let n = touching_points.len();
-
-        // Track stationary 3-finger tap for Look Up (`Ctrl + Cmd + D`).
-        if n == 3 {
-            let cx3 = (touching_points[0].0 + touching_points[1].0 + touching_points[2].0) / 3.0;
-            let cy3 = (touching_points[0].1 + touching_points[1].1 + touching_points[2].1) / 3.0;
-            if !self.tap3_active {
-                self.tap3_active = true;
-                self.tap3_down_ms = now_ms;
-                self.tap3_start_cx = cx3;
-                self.tap3_start_cy = cy3;
-                self.tap3_moved = false;
-            } else if (cx3 - self.tap3_start_cx).hypot(cy3 - self.tap3_start_cy)
-                > Self::TAP3_MAX_DRIFT
-            {
-                self.tap3_moved = true;
-            }
-        } else if self.tap3_active {
-            if n == 0
-                && !self.tap3_moved
-                && self.axis.is_none()
-                && !self.fired_discrete
-                && !self.emitted_began
-                && now_ms.saturating_sub(self.tap3_down_ms) <= Self::TAP3_MAX_DURATION_MS
-            {
-                out.push(TrackpadGesture::LookUp);
-            }
-            self.tap3_active = false;
-            self.tap3_moved = false;
-        }
-
         let min_multi_fingers = if self.three_finger_drag_enabled { 4 } else { 3 };
         if !(min_multi_fingers..=5).contains(&n) {
             if self.active {
@@ -577,8 +587,11 @@ impl ThreeFingerSwipeEngine {
             .sum::<f32>()
             * inv_n;
 
-        if !self.active {
+        if !self.active || (self.axis.is_none() && n > self.active_fingers) {
+            // Re-anchor baseline when entering multi-finger touch or when a 4th/5th finger lands
+            // before an axis locks so staggered `3 -> 4 -> 5` Show Desktop spreads measure cleanly.
             self.active = true;
+            self.active_fingers = n;
             self.emitted_began = false;
             self.fired_discrete = false;
             self.axis = None;
@@ -611,7 +624,7 @@ impl ThreeFingerSwipeEngine {
             let centroid_travel = self.total_x.abs().max(self.total_y.abs());
             let locked = if n >= 4
                 && self.total_radius.abs() >= Self::PINCH4_BEGIN_THRESHOLD
-                && (n == 5 || self.total_radius.abs() > centroid_travel * 1.15)
+                && (n == 5 || self.total_radius.abs() > centroid_travel * 0.85)
             {
                 SwipeAxis::Pinch
             } else if n <= 4 && centroid_travel >= Self::BEGIN_THRESHOLD {
@@ -624,18 +637,23 @@ impl ThreeFingerSwipeEngine {
                 return;
             };
             self.axis = Some(locked);
-            // Reset start point slightly toward current position so `Began` starts smoothly at 0.0.
+            self.tap_invalid = true;
+            let (d0, p0) =
+                self.axis_delta_and_progress(locked, self.total_x, self.total_y, self.total_radius);
             self.last_sent_x = self.smooth_x;
             self.last_sent_y = self.smooth_y;
             self.last_sent_radius = self.smooth_radius;
             self.last_emit_ms = now_ms;
             if self.mode == MultitouchOutputMode::ContinuousDockSwipe {
                 self.emitted_began = true;
+                // Emit non-zero initial progress on `Began` so macOS Dock immediately knows
+                // whether a vertical swipe is Mission Control vs App Exposé and whether a
+                // 4/5-finger pinch is Show Desktop vs Launchpad.
                 out.push(TrackpadGesture::DockSwipeProgress {
                     axis: locked,
                     phase: GesturePhase::Began,
-                    delta: 0.0,
-                    progress: 0.0,
+                    delta: d0,
+                    progress: p0,
                 });
             }
             return;
@@ -738,6 +756,7 @@ impl ThreeFingerSwipeEngine {
             }
         }
         self.active = false;
+        self.active_fingers = 0;
         self.emitted_began = false;
         self.fired_discrete = false;
         self.miss_frames = 0;
@@ -808,13 +827,23 @@ unsafe extern "C" fn mt_contact_callback(
         return 0;
     }
     let slice = std::slice::from_raw_parts(data, n_fingers as usize);
-    let mut points = [(0.0f32, 0.0f32); 16];
+    let mut keyed = [(0i32, 0.0f32, 0.0f32); 16];
     let mut count = 0usize;
     for finger in slice {
-        if finger.state == MT_TOUCH_STATE_TOUCHING && count < points.len() {
-            points[count] = (finger.normalized.position.x, finger.normalized.position.y);
+        if finger.state == MT_TOUCH_STATE_TOUCHING && count < keyed.len() {
+            keyed[count] = (
+                finger.identifier,
+                finger.normalized.position.x,
+                finger.normalized.position.y,
+            );
             count += 1;
         }
+    }
+    // Sort by stable hardware finger identifier so two fingers never swap indices mid-rotation.
+    keyed[..count].sort_unstable_by_key(|k| k.0);
+    let mut points = [(0.0f32, 0.0f32); 16];
+    for i in 0..count {
+        points[i] = (keyed[i].1, keyed[i].2);
     }
 
     let now_ms = monotonic_now_ms();
@@ -1015,7 +1044,7 @@ mod tests {
                 phase: GesturePhase::Began,
                 progress,
                 ..
-            } if progress == 0.0
+            } if progress > 0.0
         ));
         assert!(matches!(
             out[1],
@@ -1148,12 +1177,16 @@ mod tests {
             })
         ));
 
-        // Two-finger double-tap triggers SmartMagnify
+        // Two-finger double-tap with realistic staggered 120Hz landings/lifts (`0->1->2->1->0`)
         out.clear();
-        eng.feed_frame(&[(0.45, 0.50), (0.55, 0.50)], 500, &mut out);
+        eng.feed_frame(&[(0.45, 0.50)], 500, &mut out);
+        eng.feed_frame(&[(0.45, 0.50), (0.55, 0.50)], 510, &mut out);
+        eng.feed_frame(&[(0.45, 0.50)], 550, &mut out);
         eng.feed_frame(&[], 560, &mut out);
         assert!(out.is_empty());
+        eng.feed_frame(&[(0.45, 0.50)], 630, &mut out);
         eng.feed_frame(&[(0.45, 0.50), (0.55, 0.50)], 640, &mut out);
+        eng.feed_frame(&[(0.55, 0.50)], 690, &mut out);
         eng.feed_frame(&[], 700, &mut out);
         assert_eq!(out, vec![TrackpadGesture::SmartMagnify]);
     }
@@ -1246,16 +1279,20 @@ mod tests {
 
     #[test]
     fn three_finger_tap_triggers_lookup_and_three_finger_drag_defers_to_four_fingers() {
-        // Stationary quick 3-finger tap emits LookUp
+        // Stationary quick 3-finger tap with realistic staggered landings/lifts (`1->2->3->2->1->0`)
         let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::ContinuousDockSwipe);
         let mut out = Vec::new();
-        eng.feed_frame(&[(0.40, 0.50), (0.50, 0.50), (0.60, 0.50)], 100, &mut out);
+        eng.feed_frame(&[(0.40, 0.50)], 100, &mut out);
+        eng.feed_frame(&[(0.40, 0.50), (0.50, 0.50)], 110, &mut out);
+        eng.feed_frame(&[(0.40, 0.50), (0.50, 0.50), (0.60, 0.50)], 120, &mut out);
         eng.feed_frame(
             &[(0.405, 0.50), (0.505, 0.50), (0.605, 0.50)],
-            140,
+            150,
             &mut out,
         );
-        eng.feed_frame(&[], 180, &mut out);
+        eng.feed_frame(&[(0.405, 0.50), (0.505, 0.50)], 165, &mut out);
+        eng.feed_frame(&[(0.405, 0.50)], 175, &mut out);
+        eng.feed_frame(&[], 185, &mut out);
         assert_eq!(out, vec![TrackpadGesture::LookUp]);
 
         // When macOS Three-Finger Drag is enabled, 3-finger swipes must NOT activate

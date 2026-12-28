@@ -1,4 +1,6 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use core_graphics::event::{CGEventTapLocation, EventField};
 use rimless_proto::{GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG};
@@ -40,9 +42,21 @@ const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
 const IOHID_EVENT_TYPE_ROTATION: i64 = 5;
 const IOHID_EVENT_TYPE_ZOOM: i64 = 8;
+const IOHID_EVENT_TYPE_VELOCITY: u32 = 9;
 const IOHID_EVENT_TYPE_DOCK_SWIPE: i64 = 23;
 const IOHID_EVENT_TYPE_ZOOM_TOGGLE: i64 = 22;
 const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: i64 = 16;
+const IOHID_GESTURE_SUBTYPE_BEGIN: i64 = 61;
+const IOHID_GESTURE_SUBTYPE_END: i64 = 62;
+const IOHID_GESTURE_FLAVOR_NOTIFICATION_CENTER: isize = 1;
+const IOHID_GESTURE_FLAVOR_DOCK_PRIMARY: isize = 3;
+const IOHID_FIELD_DOCK_SWIPE_MOTION: u32 = (23 << 16) | 1;
+const IOHID_FIELD_DOCK_SWIPE_PROGRESS: u32 = (23 << 16) | 2;
+const IOHID_FIELD_DOCK_SWIPE_FLAVOR: u32 = (23 << 16) | 5;
+const IOHID_FIELD_VELOCITY_X: u32 = IOHID_EVENT_TYPE_VELOCITY << 16;
+const IOHID_FIELD_VELOCITY_Y: u32 = (IOHID_EVENT_TYPE_VELOCITY << 16) | 1;
+const IOHID_FIELD_VELOCITY_Z: u32 = (IOHID_EVENT_TYPE_VELOCITY << 16) | 2;
+const IOHID_OPTION_PHASE_SHIFT: u32 = 24;
 /// `CGEvent` integer field carrying the 4-bit direction mask for `NSEventTypeSwipe`
 /// (`1 = Up`, `2 = Down`, `4 = Right / Back`, `8 = Left / Forward`).
 const GESTURE_FIELD_SWIPE_MASK: u32 = 115;
@@ -79,6 +93,134 @@ extern "C" {
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: *const c_void, field: u32) -> f64;
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
+}
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn mach_absolute_time() -> u64;
+}
+
+type IohidEventCreateFn = unsafe extern "C" fn(*const c_void, u32, u64, u32) -> *mut c_void;
+type IohidEventSetIntFn = unsafe extern "C" fn(*mut c_void, u32, isize);
+type IohidEventSetFloatFn = unsafe extern "C" fn(*mut c_void, u32, f64);
+type IohidEventAppendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
+type SlEventSetIohidFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+struct HidDockApi {
+    create: IohidEventCreateFn,
+    set_int: IohidEventSetIntFn,
+    set_float: IohidEventSetFloatFn,
+    append: IohidEventAppendFn,
+    set_hid: SlEventSetIohidFn,
+}
+
+unsafe impl Send for HidDockApi {}
+unsafe impl Sync for HidDockApi {}
+
+fn load_hid_dock_api() -> Option<&'static HidDockApi> {
+    static API: OnceLock<Option<HidDockApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        const RTLD_LAZY: c_int = 0x1;
+        let sl = dlopen(
+            c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(),
+            RTLD_LAZY,
+        );
+        let io = dlopen(
+            c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+            RTLD_LAZY,
+        );
+        if sl.is_null() || io.is_null() {
+            return None;
+        }
+        let load = |handle: *mut c_void, sym: &std::ffi::CStr| -> Option<*mut c_void> {
+            let p = dlsym(handle, sym.as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                Some(p)
+            }
+        };
+        Some(HidDockApi {
+            create: std::mem::transmute::<*mut c_void, IohidEventCreateFn>(load(
+                io,
+                c"IOHIDEventCreate",
+            )?),
+            set_int: std::mem::transmute::<*mut c_void, IohidEventSetIntFn>(load(
+                io,
+                c"IOHIDEventSetIntegerValue",
+            )?),
+            set_float: std::mem::transmute::<*mut c_void, IohidEventSetFloatFn>(load(
+                io,
+                c"IOHIDEventSetFloatValue",
+            )?),
+            append: std::mem::transmute::<*mut c_void, IohidEventAppendFn>(load(
+                io,
+                c"IOHIDEventAppendEvent",
+            )?),
+            set_hid: std::mem::transmute::<*mut c_void, SlEventSetIohidFn>(load(
+                sl,
+                c"SLEventSetIOHIDEvent",
+            )?),
+        })
+    })
+    .as_ref()
+}
+
+unsafe fn post_iohid_dock_swipe(
+    api: &HidDockApi,
+    motion: isize,
+    flavor: isize,
+    phase: GesturePhase,
+    progress: f64,
+    exit_vel: Option<f64>,
+) -> Result<()> {
+    let phase_val = gesture_phase_bits(phase) as u32;
+    let ts = mach_absolute_time();
+    let hid = (api.create)(
+        std::ptr::null(),
+        IOHID_EVENT_TYPE_DOCK_SWIPE as u32,
+        ts,
+        phase_val << IOHID_OPTION_PHASE_SHIFT,
+    );
+    if hid.is_null() {
+        return Err(DriverError::Platform(
+            "IOHIDEventCreate(DockSwipe) returned null".into(),
+        ));
+    }
+    (api.set_int)(hid, IOHID_FIELD_DOCK_SWIPE_MOTION, motion);
+    (api.set_int)(hid, IOHID_FIELD_DOCK_SWIPE_FLAVOR, flavor);
+    (api.set_float)(hid, IOHID_FIELD_DOCK_SWIPE_PROGRESS, progress);
+
+    if let Some(vel) = exit_vel {
+        let child = (api.create)(std::ptr::null(), IOHID_EVENT_TYPE_VELOCITY, ts, 0);
+        if !child.is_null() {
+            (api.set_float)(child, IOHID_FIELD_VELOCITY_X, vel);
+            (api.set_float)(child, IOHID_FIELD_VELOCITY_Y, vel);
+            (api.set_float)(child, IOHID_FIELD_VELOCITY_Z, 0.0);
+            (api.append)(hid, child, 0);
+            CFRelease(child as *const c_void);
+        }
+    }
+
+    let e30 = CGEventCreate(std::ptr::null()) as *mut c_void;
+    if e30.is_null() {
+        CFRelease(hid as *const c_void);
+        return Err(DriverError::Platform(
+            "CGEventCreate(iohid dock_swipe) failed".into(),
+        ));
+    }
+    CGEventSetIntegerValueField(e30, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_DOCK_CONTROL as i64);
+    (api.set_hid)(e30, hid);
+    CFRelease(hid as *const c_void);
+    CGEventSetIntegerValueField(
+        e30,
+        EventField::EVENT_SOURCE_USER_DATA,
+        RIMLESS_MAGIC_TAG as i64,
+    );
+    CGEventPost(CGEventTapLocation::Session, e30);
+    CFRelease(e30 as *const c_void);
+    Ok(())
 }
 
 /// Posts a native macOS `NSEventTypeSwipe` (`type = 29, field 110 = 16`, `Began(mask)` +
@@ -188,9 +330,45 @@ fn gesture_phase_bits(phase: GesturePhase) -> i64 {
     }
 }
 
+/// Posts a macOS `NSEventTypeBeginGesture` (`110 = 61`) or `NSEventTypeEndGesture` (`110 = 62`)
+/// boundary event so AppKit responders such as Preview.app activate `rotateWithEvent:` /
+/// `magnifyWithEvent:` cleanly.
+pub fn post_gesture_boundary(begin: bool, x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev.is_null() {
+            return Err(DriverError::Platform(
+                "CGEventCreate(gesture boundary) failed".into(),
+            ));
+        }
+        CGEventSetLocation(ev, CGPointGestureFfi { x, y });
+        CGEventSetIntegerValueField(ev, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as i64);
+        CGEventSetIntegerValueField(
+            ev,
+            GESTURE_FIELD_HID_TYPE,
+            if begin {
+                IOHID_GESTURE_SUBTYPE_BEGIN
+            } else {
+                IOHID_GESTURE_SUBTYPE_END
+            },
+        );
+        CGEventSetIntegerValueField(
+            ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+        CGEventPost(CGEventTapLocation::Session, ev);
+        CFRelease(ev as *const c_void);
+    }
+    Ok(())
+}
+
 /// Posts a native macOS pinch-to-zoom event (`type = 29`, `kIOHIDEventTypeZoom = 8`, `field 113`)
 /// at `(x, y)` for smooth, continuous magnification in Preview, Photos, Maps, Safari, Chrome, and Figma.
 pub fn post_magnification(delta: f32, phase: GesturePhase, x: f64, y: f64) -> Result<()> {
+    if phase == GesturePhase::Began {
+        let _ = post_gesture_boundary(true, x, y);
+    }
     unsafe {
         let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
         if ev.is_null() {
@@ -211,12 +389,18 @@ pub fn post_magnification(delta: f32, phase: GesturePhase, x: f64, y: f64) -> Re
         CGEventPost(CGEventTapLocation::Session, ev);
         CFRelease(ev as *const c_void);
     }
+    if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
+        let _ = post_gesture_boundary(false, x, y);
+    }
     Ok(())
 }
 
 /// Posts a native macOS two-finger rotation event (`type = 29`, `kIOHIDEventTypeRotation = 5`, `field 114`)
-/// at `(x, y)` in degrees for Preview, Photos, and design apps.
+/// at `(x, y)` in degrees for Preview, Photos, and design apps, bracketed by `BeginGesture` / `EndGesture`.
 pub fn post_rotation(degrees: f32, phase: GesturePhase, x: f64, y: f64) -> Result<()> {
+    if phase == GesturePhase::Began {
+        let _ = post_gesture_boundary(true, x, y);
+    }
     unsafe {
         let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
         if ev.is_null() {
@@ -236,6 +420,9 @@ pub fn post_rotation(degrees: f32, phase: GesturePhase, x: f64, y: f64) -> Resul
         );
         CGEventPost(CGEventTapLocation::Session, ev);
         CFRelease(ev as *const c_void);
+    }
+    if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
+        let _ = post_gesture_boundary(false, x, y);
     }
     Ok(())
 }
@@ -263,9 +450,34 @@ pub fn post_smart_magnify(x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
-/// Toggles macOS Notification Center asynchronously (locale-independent: clicks the rightmost
-/// ControlCenter menu bar item without moving the cursor or blocking the input loop).
+/// Toggles macOS Notification Center natively via an `IOHIDEvent` NotificationCenter swipe
+/// (`flavor = kIOHIDGestureFlavorNotificationCenterPrimary`), avoiding `osascript` Automation
+/// permission prompts. Falls back to `osascript` only if `SkyLight`/`IOKit` symbols are absent.
 pub fn toggle_notification_center() {
+    if let Some(api) = load_hid_dock_api() {
+        std::thread::spawn(move || {
+            let steps = [
+                (GesturePhase::Began, 0.15_f64, None),
+                (GesturePhase::Changed, 0.55_f64, None),
+                (GesturePhase::Ended, 1.0_f64, Some(3.0_f64)),
+            ];
+            for (phase, progress, vel) in steps {
+                unsafe {
+                    let _ = post_iohid_dock_swipe(
+                        api,
+                        GESTURE_MOTION_HORIZONTAL as isize,
+                        IOHID_GESTURE_FLAVOR_NOTIFICATION_CENTER,
+                        phase,
+                        progress,
+                        vel,
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        });
+        return;
+    }
+
     std::thread::spawn(|| {
         const SCRIPT: &str = r#"
 tell application "System Events" to tell process "ControlCenter"
@@ -373,6 +585,35 @@ pub fn post_synthesized_dock_swipe(
         SwipeAxis::Vertical => GESTURE_MOTION_VERTICAL,
         SwipeAxis::Pinch => GESTURE_MOTION_PINCH,
     };
+
+    let exit_vel = if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
+        let v = if phase == GesturePhase::Ended {
+            let sign = if progress >= 0.0 { 1.0 } else { -1.0 };
+            (delta.abs() as f64 * 40.0).max(2.5) * sign
+        } else {
+            0.0
+        };
+        Some(v)
+    } else {
+        None
+    };
+
+    // On macOS 26+, attaching a native `kIOHIDEventTypeDockSwipe` via `SLEventSetIOHIDEvent`
+    // drives smooth finger-following Spaces (Horizontal), Mission Control / App Exposé (Vertical),
+    // and Show Desktop / Launchpad (Pinch) animations directly in Dock / WindowServer.
+    if let Some(api) = load_hid_dock_api() {
+        unsafe {
+            return post_iohid_dock_swipe(
+                api,
+                motion as isize,
+                IOHID_GESTURE_FLAVOR_DOCK_PRIMARY,
+                phase,
+                progress as f64,
+                exit_vel,
+            );
+        }
+    }
+
     let motion_subnormal = encode_motion_subnormal(motion);
 
     unsafe {
