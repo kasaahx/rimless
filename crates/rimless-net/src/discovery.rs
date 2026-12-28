@@ -167,6 +167,13 @@ fn sanitize_mdns_label(raw: &str) -> String {
     }
 }
 
+fn mdns_host_label(host_id: &str) -> String {
+    // Scope the SRV target hostname to Rimless's own `host_id` namespace so the user-space
+    // `mdns-sd` responder NEVER collides with macOS `mDNSResponder` / Bonjour's `<ComputerName>.local.`
+    // record (which otherwise triggers macOS's "local hostname already in use -> renamed to -2" alert).
+    format!("rimless-{}.local.", sanitize_mdns_label(host_id))
+}
+
 /// Active mDNS advertisement handle. Automatically unregisters when dropped or shut down.
 pub struct MdnsAdvertiser {
     daemon: ServiceDaemon,
@@ -179,7 +186,7 @@ impl MdnsAdvertiser {
     pub fn register(ad: &PeerAdvertisement) -> Result<Self> {
         let daemon = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
         let instance_name = format!("rimless-{}", sanitize_mdns_label(&ad.host_id));
-        let host_label = format!("{}.local.", sanitize_mdns_label(&ad.host_name));
+        let host_label = mdns_host_label(&ad.host_id);
         let props = build_txt_properties(ad);
 
         let info = ServiceInfo::new(
@@ -376,5 +383,12 @@ mod tests {
         assert!(
             parse_peer_from_txt("x._rimless._tcp.local.".into(), 24800, vec![], &txt).is_none()
         );
+    }
+
+    #[test]
+    fn mdns_host_label_uses_rimless_host_id_namespace_to_avoid_os_hostname_collision() {
+        let label = mdns_host_label("macair-a1b2c3d4");
+        assert_eq!(label, "rimless-macair-a1b2c3d4.local.");
+        assert_ne!(label, "MacAir.local.");
     }
 }
