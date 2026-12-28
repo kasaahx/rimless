@@ -129,6 +129,35 @@ fn default_clipboard_max_mb() -> u32 {
     16
 }
 
+/// Direction policy for cross-machine clipboard synchronization (text, HTML, PNG/DIB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardMode {
+    /// Disabled: neither send local clipboard nor apply remote clipboard.
+    Off,
+    /// Sync clipboard changes in both directions (default).
+    #[default]
+    Bidirectional,
+    /// Only send local copies to connected peers; ignore remote clipboard updates.
+    SendOnly,
+    /// Only apply remote clipboard updates locally; never send local copies out.
+    ReceiveOnly,
+}
+
+impl ClipboardMode {
+    pub fn allows_send(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::SendOnly)
+    }
+
+    pub fn allows_receive(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::ReceiveOnly)
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Safety and ergonomics tuning parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
@@ -171,6 +200,10 @@ pub struct SafetyConfig {
     /// Enable cross-machine clipboard synchronization (text, HTML, PNG/DIB).
     #[serde(default = "default_true")]
     pub clipboard_enabled: bool,
+    /// Optional directional clipboard mode (`off`, `bidirectional`, `send-only`, `receive-only`).
+    /// Falls back to `clipboard_enabled` when absent in older `config.json` profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_mode: Option<ClipboardMode>,
     /// Maximum clipboard payload size in MiB (1..=64 MiB).
     #[serde(default = "default_clipboard_max_mb")]
     pub clipboard_max_mb: u32,
@@ -202,11 +235,45 @@ impl Default for SafetyConfig {
             paused: false,
             auto_send_files: false,
             clipboard_enabled: true,
+            clipboard_mode: Some(ClipboardMode::Bidirectional),
             clipboard_max_mb: default_clipboard_max_mb(),
             sync_lock_keys: true,
             sync_screen_lock: false,
             start_minimized: false,
         }
+    }
+}
+
+impl SafetyConfig {
+    pub fn effective_clipboard_mode(&self) -> ClipboardMode {
+        match self.clipboard_mode {
+            Some(mode) => mode,
+            None => {
+                if self.clipboard_enabled {
+                    ClipboardMode::Bidirectional
+                } else {
+                    ClipboardMode::Off
+                }
+            }
+        }
+    }
+
+    pub fn set_clipboard_mode(&mut self, mode: ClipboardMode) {
+        self.clipboard_mode = Some(mode);
+        self.clipboard_enabled = mode.is_enabled();
+    }
+
+    pub fn set_clipboard_enabled(&mut self, enabled: bool) {
+        self.clipboard_enabled = enabled;
+        self.clipboard_mode = Some(if enabled {
+            match self.clipboard_mode {
+                Some(ClipboardMode::SendOnly) => ClipboardMode::SendOnly,
+                Some(ClipboardMode::ReceiveOnly) => ClipboardMode::ReceiveOnly,
+                _ => ClipboardMode::Bidirectional,
+            }
+        } else {
+            ClipboardMode::Off
+        });
     }
 }
 
@@ -895,6 +962,41 @@ mod tests {
         assert!(upgraded.is_peer_trusted("pc", &[17; 32]));
         assert!(upgraded.trusted_peers["pc"].allow_auto_files);
         assert!(!upgraded.accepts_incoming_files_without_prompt("pc"));
+    }
+
+    #[test]
+    fn clipboard_mode_preserves_legacy_boolean_compatibility() {
+        let mut raw = serde_json::to_value(SafetyConfig::default()).unwrap();
+        raw.as_object_mut().unwrap().remove("clipboard_mode");
+        raw["clipboard_enabled"] = serde_json::Value::Bool(false);
+        let legacy_off: SafetyConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(legacy_off.effective_clipboard_mode(), ClipboardMode::Off);
+        assert!(!legacy_off.effective_clipboard_mode().allows_send());
+        assert!(!legacy_off.effective_clipboard_mode().allows_receive());
+
+        raw["clipboard_enabled"] = serde_json::Value::Bool(true);
+        let legacy_on: SafetyConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            legacy_on.effective_clipboard_mode(),
+            ClipboardMode::Bidirectional
+        );
+
+        let mut cfg = SafetyConfig::default();
+        cfg.set_clipboard_mode(ClipboardMode::SendOnly);
+        assert!(cfg.clipboard_enabled);
+        assert!(cfg.effective_clipboard_mode().allows_send());
+        assert!(!cfg.effective_clipboard_mode().allows_receive());
+
+        cfg.set_clipboard_mode(ClipboardMode::ReceiveOnly);
+        assert!(cfg.clipboard_enabled);
+        assert!(!cfg.effective_clipboard_mode().allows_send());
+        assert!(cfg.effective_clipboard_mode().allows_receive());
+
+        cfg.set_clipboard_mode(ClipboardMode::Off);
+        assert!(!cfg.clipboard_enabled);
+
+        cfg.set_clipboard_enabled(true);
+        assert_eq!(cfg.effective_clipboard_mode(), ClipboardMode::Bidirectional);
     }
 
     #[test]

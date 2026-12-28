@@ -1625,19 +1625,21 @@ async fn run_start(
     let discovered_peers = Arc::new(Mutex::new(HashMap::new()));
     let in_flight_dials = Arc::new(Mutex::new(HashSet::new()));
     let dial_issue = tokio::sync::watch::Sender::new(None);
+    let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
+    let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
     let dial_ctx = ManualDialContext {
         dial_issue: dial_issue.clone(),
         keypair: keypair.clone(),
         auth: shared_auth,
         session_tx: session_tx.clone(),
+        awdl_enabled: Arc::clone(&awdl_enabled),
     };
-    let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let workers = spawn_symmetric_mesh_workers(
         local_info.clone(),
         keypair,
         auth,
         bind.to_owned(),
-        enable_awdl,
+        awdl_enabled,
         enable_lan,
         direct_peers,
         dial_issue,
@@ -1796,11 +1798,13 @@ fn handle_idle_ipc(
                 dead_corner_mm: cfg.safety.dead_corner_mm,
                 switch_delay_ms: cfg.safety.switch_delay_ms,
                 double_tap_to_switch: cfg.safety.double_tap_to_switch,
-                clipboard_enabled: cfg.safety.clipboard_enabled,
+                clipboard_enabled: cfg.safety.effective_clipboard_mode().is_enabled(),
+                clipboard_mode: cfg.safety.effective_clipboard_mode(),
                 clipboard_max_mb: cfg.safety.clipboard_max_mb,
                 sync_lock_keys: cfg.safety.sync_lock_keys,
                 sync_screen_lock: cfg.safety.sync_screen_lock,
                 start_minimized: cfg.safety.start_minimized,
+                awdl_enabled: should_enable_mesh_awdl(false, false, &cfg.transport),
                 recent_transfers: Vec::new(),
                 uptime_secs: started_at.elapsed().as_secs(),
             };

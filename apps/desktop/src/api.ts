@@ -1,6 +1,7 @@
 import { version } from "../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ClipboardMode,
   CommandReply,
   DaemonStatusSnapshot,
   GestureMode,
@@ -89,6 +90,10 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   fullscreen_active: false,
   mouse_wheel_scroll: { ...DEFAULT_SCROLL_PROFILE },
   trackpad_scroll: { ...DEFAULT_SCROLL_PROFILE },
+  clipboard_enabled: true,
+  clipboard_mode: "bidirectional",
+  clipboard_max_mb: 16,
+  awdl_enabled: false,
   manual_peers: [],
   peers: [
     {
@@ -183,6 +188,7 @@ export interface SafetyPatch {
   preventFullscreenCrossing?: boolean | null;
   normalizePointerSpeed?: boolean | null;
   clipboardEnabled?: boolean | null;
+  clipboardMode?: ClipboardMode | null;
   clipboardMaxMb?: number | null;
   syncLockKeys?: boolean | null;
   syncScreenLock?: boolean | null;
@@ -199,6 +205,7 @@ export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
     preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
     normalizePointerSpeed: opts.normalizePointerSpeed ?? null,
     clipboardEnabled: opts.clipboardEnabled ?? null,
+    clipboardMode: opts.clipboardMode ?? null,
     clipboardMaxMb: opts.clipboardMaxMb ?? null,
     syncLockKeys: opts.syncLockKeys ?? null,
     syncScreenLock: opts.syncScreenLock ?? null,
@@ -230,6 +237,10 @@ export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> 
 
 export async function setPairCode(pairCode: string): Promise<CommandReply> {
   return invoke<CommandReply>("set_pair_code", { pairCode });
+}
+
+export async function setAwdl(enabled: boolean): Promise<CommandReply> {
+  return invoke<CommandReply>("set_awdl", { enabled });
 }
 
 export async function connectPeer(addr: string): Promise<CommandReply> {

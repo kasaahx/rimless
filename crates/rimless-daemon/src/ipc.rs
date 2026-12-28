@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(not(windows))]
 use crate::config::DaemonConfig;
-use crate::config::{GestureMode, HotkeysConfig, PeerDirection};
+use crate::config::{ClipboardMode, GestureMode, HotkeysConfig, PeerDirection};
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +211,8 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub clipboard_enabled: bool,
     #[serde(default)]
+    pub clipboard_mode: ClipboardMode,
+    #[serde(default)]
     pub clipboard_max_mb: u32,
     #[serde(default)]
     pub sync_lock_keys: bool,
@@ -218,6 +220,8 @@ pub struct DaemonStatusSnapshot {
     pub sync_screen_lock: bool,
     #[serde(default)]
     pub start_minimized: bool,
+    #[serde(default)]
+    pub awdl_enabled: bool,
     #[serde(default)]
     pub recent_transfers: Vec<FileTransferSummary>,
     pub uptime_secs: u64,
@@ -303,6 +307,8 @@ pub enum IpcRequest {
         #[serde(default)]
         clipboard_enabled: Option<bool>,
         #[serde(default)]
+        clipboard_mode: Option<ClipboardMode>,
+        #[serde(default)]
         clipboard_max_mb: Option<u32>,
         #[serde(default)]
         sync_lock_keys: Option<bool>,
@@ -318,6 +324,10 @@ pub enum IpcRequest {
     /// Update the 6-digit pairing code persisted in `config.json`.
     SetPairCode {
         pair_code: String,
+    },
+    /// Hot-toggle macOS Apple P2P (AWDL) discovery & listener and persist to `config.json`.
+    SetAwdl {
+        enabled: bool,
     },
     /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`).
     ConnectPeer {

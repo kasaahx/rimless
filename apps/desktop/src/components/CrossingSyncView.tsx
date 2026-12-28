@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
 import type { SafetyPatch } from "../api";
-import type { DaemonStatusSnapshot } from "../types";
+import type { ClipboardMode, DaemonStatusSnapshot } from "../types";
 import { AppleSegmented, AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
 
 interface CrossingSyncViewProps {
@@ -76,6 +76,17 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const deadCornerMm = Math.round(snapshot.dead_corner_mm ?? 8);
   const deadCornerBucket =
     deadCornerMm <= 0 ? "0" : deadCornerMm <= 4 ? "4" : deadCornerMm <= 12 ? "8" : "20";
+
+  const clipboardMode: ClipboardMode =
+    snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
+  const clipboardModeDesc =
+    clipboardMode === "off"
+      ? t.crossing.clipboardDescOff
+      : clipboardMode === "send-only"
+      ? t.crossing.clipboardDescSendOnly
+      : clipboardMode === "receive-only"
+      ? t.crossing.clipboardDescReceiveOnly
+      : t.crossing.clipboardDescBidirectional;
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -325,11 +336,22 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
           <SettingsRow
             icon={<ClipboardCopy className="w-4 h-4 text-[var(--accent)]" />}
             title={t.crossing.clipboardEnabledLabel}
-            description={t.crossing.clipboardEnabledDesc}
+            description={clipboardModeDesc}
             right={
-              <AppleSwitch
-                checked={snapshot.clipboard_enabled ?? true}
-                onChange={(v) => onUpdateSafety({ clipboardEnabled: v })}
+              <AppleSegmented<ClipboardMode>
+                value={clipboardMode}
+                onChange={(mode) =>
+                  onUpdateSafety({
+                    clipboardMode: mode,
+                    clipboardEnabled: mode !== "off",
+                  })
+                }
+                options={[
+                  { value: "off", label: t.crossing.clipboardModeOff },
+                  { value: "bidirectional", label: t.crossing.clipboardModeBidirectional },
+                  { value: "send-only", label: t.crossing.clipboardModeSendOnly },
+                  { value: "receive-only", label: t.crossing.clipboardModeReceiveOnly },
+                ]}
               />
             }
           />
@@ -369,7 +391,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
             />
           ))}
 
-          {((snapshot.clipboard_enabled ?? true) || snapshot.auto_send_files) && (
+          {(clipboardMode !== "off" || snapshot.auto_send_files) && (
             <div className="px-4 py-3.5 space-y-2 bg-[var(--bg-card-subtle)]">
               <div className="flex items-center justify-between gap-3">
                 <div>

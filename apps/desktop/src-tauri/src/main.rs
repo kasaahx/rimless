@@ -161,6 +161,7 @@ async fn set_safety(
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
     clipboard_enabled: Option<bool>,
+    clipboard_mode: Option<String>,
     clipboard_max_mb: Option<u32>,
     sync_lock_keys: Option<bool>,
     sync_screen_lock: Option<bool>,
@@ -175,6 +176,7 @@ async fn set_safety(
         prevent_fullscreen_crossing,
         normalize_pointer_speed,
         clipboard_enabled,
+        clipboard_mode,
         clipboard_max_mb,
         sync_lock_keys,
         sync_screen_lock,
@@ -191,6 +193,11 @@ async fn set_hotkeys(hotkeys: serde_json::Value) -> Result<serde_json::Value, St
 #[tauri::command]
 async fn set_pair_code(pair_code: String) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetPairCode { pair_code }).await
+}
+
+#[tauri::command]
+async fn set_awdl(enabled: bool) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetAwdl { enabled }).await
 }
 
 #[tauri::command]
@@ -894,6 +901,7 @@ fn main() {
             set_safety,
             set_hotkeys,
             set_pair_code,
+            set_awdl,
             connect_peer,
             approve_peer,
             reject_peer,

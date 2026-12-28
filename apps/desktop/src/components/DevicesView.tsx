@@ -24,7 +24,7 @@ import type {
   KnownPeerSummary,
   RemotePeerSummary,
 } from "../types";
-import { SettingsGroup, SettingsRow } from "./AppleControls";
+import { AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
 
 interface DevicesViewProps {
   locale: Locale;
@@ -32,6 +32,7 @@ interface DevicesViewProps {
   highlightId: string | null;
   onSwitchHost: (targetHostId: string) => void;
   onSavePairCode: (code: string) => void;
+  onToggleAwdl: (enabled: boolean) => void;
   onConnectPeer: (addr: string) => void;
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
@@ -55,6 +56,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   highlightId,
   onSwitchHost,
   onSavePairCode,
+  onToggleAwdl,
   onConnectPeer,
   onApprovePeer,
   onRejectPeer,
@@ -582,7 +584,26 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       )}
 
-      {/* 5. Manual IP Connection */}
+      {/* 5. macOS Apple P2P (AWDL) Direct Connection */}
+      {snapshot.os === "MacOS" && (
+        <div id="setting-awdl" className={hl("setting-awdl")}>
+          <SettingsGroup title={t.devices.awdlSectionTitle}>
+            <SettingsRow
+              icon={<Radio className="w-4 h-4 text-[var(--accent)]" />}
+              title={t.devices.awdlTitle}
+              description={t.devices.awdlDesc}
+              right={
+                <AppleSwitch
+                  checked={Boolean(snapshot.awdl_enabled)}
+                  onChange={onToggleAwdl}
+                />
+              }
+            />
+          </SettingsGroup>
+        </div>
+      )}
+
+      {/* 6. Manual IP Connection */}
       <div id="setting-manual-ip" className={hl("setting-manual-ip")}>
         <SettingsGroup title={t.devices.manualTitle} subtitle={t.devices.manualDesc}>
           <div className="p-4 space-y-3">

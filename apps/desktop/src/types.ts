@@ -149,6 +149,8 @@ export interface ScrollProfile {
   pixels_per_line: number;
 }
 
+export type ClipboardMode = "off" | "bidirectional" | "send-only" | "receive-only";
+
 export interface DaemonStatusSnapshot {
   version: string;
   protocol_version?: number | null;
@@ -202,10 +204,12 @@ export interface DaemonStatusSnapshot {
   switch_delay_ms?: number;
   double_tap_to_switch?: boolean;
   clipboard_enabled?: boolean;
+  clipboard_mode?: ClipboardMode;
   clipboard_max_mb?: number;
   sync_lock_keys?: boolean;
   sync_screen_lock?: boolean;
   start_minimized?: boolean;
+  awdl_enabled?: boolean;
   recent_transfers?: FileTransferSummary[];
   uptime_secs: number;
 }

@@ -78,6 +78,8 @@ pub enum IpcRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         clipboard_enabled: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        clipboard_mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         clipboard_max_mb: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         sync_lock_keys: Option<bool>,
@@ -91,6 +93,9 @@ pub enum IpcRequest {
     },
     SetPairCode {
         pair_code: String,
+    },
+    SetAwdl {
+        enabled: bool,
     },
     ConnectPeer {
         addr: String,
@@ -246,6 +251,7 @@ mod tests {
             prevent_fullscreen_crossing: Some(true),
             normalize_pointer_speed: None,
             clipboard_enabled: Some(true),
+            clipboard_mode: Some("send-only".into()),
             clipboard_max_mb: Some(16),
             sync_lock_keys: Some(true),
             sync_screen_lock: Some(false),
@@ -255,7 +261,12 @@ mod tests {
         assert_eq!(safety["method"], "set_safety");
         assert_eq!(safety["prevent_fullscreen_crossing"], true);
         assert_eq!(safety["switch_delay_ms"], 150);
+        assert_eq!(safety["clipboard_mode"], "send-only");
         assert!(safety.get("normalize_pointer_speed").is_none());
+
+        let awdl = serde_json::to_value(IpcRequest::SetAwdl { enabled: true }).unwrap();
+        assert_eq!(awdl["method"], "set_awdl");
+        assert_eq!(awdl["enabled"], true);
 
         let cp = serde_json::to_value(IpcRequest::ConnectPeer {
             addr: "192.0.2.29".into(),

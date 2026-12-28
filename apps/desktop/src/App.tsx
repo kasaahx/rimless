@@ -40,6 +40,7 @@ import {
   resetLayout,
   revokePeer,
   type SafetyPatch,
+  setAwdl,
   setCursorLock,
   setDisplayOrigin,
   setGestureMode,
@@ -94,6 +95,13 @@ const SEARCH_INDEX: SearchableSetting[] = [
     zhLabel: "已连接电脑 / 发送文件",
     enLabel: "Connected Computers & Send File",
     keywords: "发文件 传文件 send file 设备 列表 信任",
+  },
+  {
+    id: "setting-awdl",
+    section: "devices",
+    zhLabel: "Apple 点对点直连 (AWDL)",
+    enLabel: "Apple P2P (AWDL)",
+    keywords: "awdl p2p 蓝牙 点对点 直连 苹果 mac 无路由器",
   },
   {
     id: "setting-manual-ip",
@@ -469,7 +477,17 @@ export const App: React.FC = () => {
       prevent_fullscreen_crossing:
         opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
       normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
-      clipboard_enabled: opts.clipboardEnabled ?? prev.clipboard_enabled,
+      clipboard_enabled:
+        opts.clipboardMode != null
+          ? opts.clipboardMode !== "off"
+          : (opts.clipboardEnabled ?? prev.clipboard_enabled),
+      clipboard_mode:
+        opts.clipboardMode ??
+        (opts.clipboardEnabled != null
+          ? opts.clipboardEnabled
+            ? "bidirectional"
+            : "off"
+          : prev.clipboard_mode),
       clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
       sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
       sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
@@ -541,6 +559,39 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
       if (toastMsg) showToast(toastMsg);
     } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleToggleAwdl = async (enabled: boolean) => {
+    setSnapshot((prev) => ({ ...prev, awdl_enabled: enabled }));
+    if (!inTauri) {
+      showToast(
+        enabled
+          ? locale === "zh"
+            ? "已开启 Apple 点对点 (AWDL)"
+            : "Enabled Apple P2P (AWDL)"
+          : locale === "zh"
+          ? "已关闭 Apple 点对点 (AWDL)"
+          : "Disabled Apple P2P (AWDL)"
+      );
+      return;
+    }
+    try {
+      if (!daemonOnline) await startMeshDaemon();
+      const res = await setAwdl(enabled);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(
+        enabled
+          ? locale === "zh"
+            ? "已开启 Apple 点对点 (AWDL)"
+            : "Enabled Apple P2P (AWDL)"
+          : locale === "zh"
+          ? "已关闭 Apple 点对点 (AWDL)"
+          : "Disabled Apple P2P (AWDL)"
+      );
+    } catch (err) {
+      setSnapshot((prev) => ({ ...prev, awdl_enabled: !enabled }));
       showToast(String(err));
     }
   };
@@ -1160,6 +1211,7 @@ export const App: React.FC = () => {
               highlightId={highlightId}
               onSwitchHost={handleSwitchHost}
               onSavePairCode={handleSavePairCode}
+              onToggleAwdl={handleToggleAwdl}
               onConnectPeer={handleConnectPeer}
               onApprovePeer={handleApprovePeer}
               onRejectPeer={handleRejectPeer}
