@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
+use rimless_pipeline::{GestureRuleConfig, KeyRuleConfig, ScrollProfile};
 use rimless_proto::OsKind;
 use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[cfg(not(windows))]
 use crate::config::DaemonConfig;
-use crate::config::{ClipboardMode, GestureMode, HotkeysConfig, PeerDirection};
+use crate::config::{ClipboardMode, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride};
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,7 +21,11 @@ pub struct RemotePeerSummary {
     pub sas_code: String,
     pub transport: String,
     pub interface_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
     pub direction: PeerDirection,
+    #[serde(default)]
+    pub has_input_override: bool,
     pub last_heartbeat_rtt_us: Option<u64>,
     pub udp_datagrams_sent: u64,
     pub udp_datagrams_received: u64,
@@ -85,14 +90,62 @@ pub struct PendingPeerSummary {
     pub waiting_secs: u64,
 }
 
+fn default_repeat_one() -> u32 {
+    1
+}
+
 /// Single structured log record retained in the daemon's in-memory ring buffer for UI inspection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogEntrySummary {
     pub seq: u64,
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timestamp_ms: Option<u64>,
     pub level: String,
     pub target: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default = "default_repeat_one")]
+    pub repeat_count: u32,
     pub message: String,
+}
+
+/// Opt-in, time-window aggregated input telemetry entry for live visualization & activity inspection.
+/// High-frequency mouse move and scroll events are coalesced in 250ms buckets with exact counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputActivitySummary {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timestamp_ms: Option<u64>,
+    /// `mouse_move`, `scroll`, `mouse_button`, `key`, `gesture`, or `crossing`.
+    pub kind: String,
+    /// `local`, `outgoing`, or `incoming`.
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_host_id: Option<String>,
+    #[serde(default = "default_repeat_one")]
+    pub count: u32,
+    #[serde(default)]
+    pub dx: f32,
+    #[serde(default)]
+    pub dy: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Progress and completion summary for an encrypted cross-machine file transfer.
@@ -187,6 +240,14 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub key_rules: KeyRuleConfig,
     #[serde(default)]
+    pub gesture_rules: GestureRuleConfig,
+    #[serde(default)]
+    pub peer_overrides: HashMap<String, PeerInputOverride>,
+    #[serde(default)]
+    pub peer_directions: HashMap<String, PeerDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_foreground_app: Option<String>,
+    #[serde(default)]
     pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub pair_code: String,
@@ -278,9 +339,24 @@ pub enum IpcRequest {
     SetGestureMode {
         mode: GestureMode,
     },
+    /// Hot-update global discrete gesture remappings and persist to config.
+    SetGestureRules {
+        gesture_rules: GestureRuleConfig,
+    },
     /// Hot-update cross-OS modifier & shortcut/IME chord rules and persist to config.
     SetKeyRules {
         key_rules: KeyRuleConfig,
+    },
+    /// Hot-update per-peer control direction (`bidirectional`, `outgoing-only`, `incoming-only`).
+    SetPeerDirection {
+        host_id: String,
+        direction: PeerDirection,
+    },
+    /// Hot-update or clear (`input_override: None`) per-peer keymap/scroll/gesture overrides.
+    SetPeerInputOverride {
+        host_id: String,
+        #[serde(default)]
+        input_override: Option<PeerInputOverride>,
     },
     /// Hot-update mouse wheel and trackpad scroll direction/speed profiles and persist to config.
     SetScrollProfiles {
@@ -360,6 +436,18 @@ pub enum IpcRequest {
         #[serde(default)]
         limit: usize,
     },
+    /// Clear the in-memory daemon log and activity buffers.
+    ClearLogs,
+    /// Poll opt-in aggregated input telemetry for the live input visualizer / activity log.
+    /// Passing `enable_capture: true` keeps lightweight daemon telemetry active for 5s.
+    GetInputActivity {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        enable_capture: bool,
+    },
     /// Export a sanitized JSON diagnostics report (no private keys) for troubleshooting.
     ExportDiagnostics,
     /// Reset all display millimeter origins to clean default side-snapped positions and sync peers.
@@ -380,6 +468,8 @@ pub enum IpcResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logs: Option<Vec<LogEntrySummary>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<Vec<InputActivitySummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostics: Option<String>,
     },
     Error {
@@ -393,6 +483,7 @@ impl IpcResponse {
             snapshot,
             message,
             logs: None,
+            activity: None,
             diagnostics: None,
         }
     }
@@ -754,6 +845,7 @@ mod tests {
                             snapshot: None,
                             message: Some(format!("locked={locked:?}")),
                             logs: None,
+                            activity: None,
                             diagnostics: None,
                         });
                     }
@@ -762,6 +854,7 @@ mod tests {
                             snapshot: None,
                             message: Some("bye".into()),
                             logs: None,
+                            activity: None,
                             diagnostics: None,
                         });
                         break;
@@ -784,6 +877,7 @@ mod tests {
                 snapshot: None,
                 message: Some("locked=Some(true)".into()),
                 logs: None,
+                activity: None,
                 diagnostics: None,
             }
         );
@@ -797,6 +891,7 @@ mod tests {
                 snapshot: None,
                 message: Some("bye".into()),
                 logs: None,
+                activity: None,
                 diagnostics: None,
             }
         );

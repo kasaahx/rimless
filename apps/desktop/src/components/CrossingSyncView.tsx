@@ -12,7 +12,7 @@ import {
 import { COPY, type Locale } from "../i18n";
 import type { SafetyPatch } from "../api";
 import type { ClipboardMode, DaemonStatusSnapshot } from "../types";
-import { AppleSegmented, AppleSwitch, SettingsGroup, SettingsRow } from "./AppleControls";
+import { AppleSegmented, AppleSwitch, PageHeader, SettingsGroup, SettingsRow } from "./AppleControls";
 
 interface CrossingSyncViewProps {
   locale: Locale;
@@ -21,7 +21,7 @@ interface CrossingSyncViewProps {
   onUpdateSafety: (opts: SafetyPatch) => void;
   onToggleLock: () => void;
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
-  onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
+  onGoToDevices?: () => void;
 }
 
 type CrossingTriggerMode = "push" | "delay" | "double-tap";
@@ -33,20 +33,9 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   onUpdateSafety,
   onToggleLock,
   onSetFileSharing,
-  onSetIncomingFileSharing,
+  onGoToDevices,
 }) => {
   const t = COPY[locale];
-  const approved = new Set(snapshot.auto_file_peers);
-  const incomingApproved = new Set(snapshot.auto_accept_file_peers);
-  const filePeers = new Map(snapshot.peers.map((peer) => [peer.host_id, peer.host_name]));
-  for (const peer of snapshot.known_peers ?? []) {
-    if (peer.trusted && !filePeers.has(peer.host_id)) {
-      filePeers.set(peer.host_id, peer.host_name);
-    }
-  }
-  for (const id of [...approved, ...incomingApproved]) {
-    if (!filePeers.has(id)) filePeers.set(id, locale === "zh" ? "离线设备" : "Offline device");
-  }
 
   const triggerMode: CrossingTriggerMode = snapshot.double_tap_to_switch
     ? "double-tap"
@@ -56,20 +45,14 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
   const selectTriggerMode = (mode: CrossingTriggerMode) => {
     if (mode === "push") {
-      onUpdateSafety({
-        doubleTapToSwitch: false,
-        switchDelayMs: 0,
-      });
+      onUpdateSafety({ doubleTapToSwitch: false, switchDelayMs: 0 });
     } else if (mode === "delay") {
       onUpdateSafety({
         doubleTapToSwitch: false,
         switchDelayMs: (snapshot.switch_delay_ms ?? 0) > 0 ? snapshot.switch_delay_ms : 200,
       });
     } else {
-      onUpdateSafety({
-        doubleTapToSwitch: true,
-        switchDelayMs: 0,
-      });
+      onUpdateSafety({ doubleTapToSwitch: true, switchDelayMs: 0 });
     }
   };
 
@@ -79,57 +62,39 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
   const clipboardMode: ClipboardMode =
     snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
-  const clipboardModeDesc =
-    clipboardMode === "off"
-      ? t.crossing.clipboardDescOff
-      : clipboardMode === "send-only"
-      ? t.crossing.clipboardDescSendOnly
-      : clipboardMode === "receive-only"
-      ? t.crossing.clipboardDescReceiveOnly
-      : t.crossing.clipboardDescBidirectional;
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
   return (
-    <div className="max-w-[760px] mx-auto space-y-6 pb-8">
-      <div>
-        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
-          {t.crossing.title}
-        </h1>
-        <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">{t.crossing.subtitle}</p>
-      </div>
+    <div className="max-w-[740px] mx-auto space-y-5 pb-8">
+      <PageHeader title={t.crossing.title} subtitle={t.crossing.subtitle} />
 
-      {/* 1. Intuitive 3-Way Crossing Trigger Selector */}
-      <section id="setting-trigger" className={`space-y-2.5 ${hl("setting-trigger")}`}>
-        <div className="px-1">
-          <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-            {t.crossing.triggerTitle}
-          </h3>
-          <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-            {t.crossing.triggerSubtitle}
-          </p>
-        </div>
+      {/* 1. Crossing Trigger */}
+      <section id="setting-trigger" className={`space-y-2 ${hl("setting-trigger")}`}>
+        <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
+          {t.crossing.triggerTitle}
+        </h3>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {(
             [
               {
                 id: "push" as const,
-                icon: <Zap className="w-4 h-4" />,
+                icon: <Zap className="w-3.5 h-3.5" />,
                 title: t.crossing.modePushTitle,
                 badge: t.crossing.modePushBadge,
                 desc: t.crossing.modePushDesc,
               },
               {
                 id: "delay" as const,
-                icon: <Timer className="w-4 h-4" />,
+                icon: <Timer className="w-3.5 h-3.5" />,
                 title: t.crossing.modeDelayTitle,
                 badge: null,
                 desc: t.crossing.modeDelayDesc,
               },
               {
                 id: "double-tap" as const,
-                icon: <MousePointerClick className="w-4 h-4" />,
+                icon: <MousePointerClick className="w-3.5 h-3.5" />,
                 title: t.crossing.modeDoubleTapTitle,
                 badge: null,
                 desc: t.crossing.modeDoubleTapDesc,
@@ -142,55 +107,42 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 key={card.id}
                 type="button"
                 onClick={() => selectTriggerMode(card.id)}
-                className={`text-left rounded-xl border p-3.5 transition cursor-pointer bg-[var(--bg-card)] flex flex-col justify-between ${
+                className={`text-left rounded-xl border p-3 transition cursor-pointer bg-[var(--bg-card)] ${
                   active
-                    ? "border-[var(--accent)] ring-2 ring-[var(--accent-soft)]"
+                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/25"
                     : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
                 }`}
-                style={{ boxShadow: "var(--shadow-card)" }}
               >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[var(--accent)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[var(--text-primary)]">
+                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"}>
                       {card.icon}
-                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        {card.title}
-                      </span>
-                    </div>
-                    {active && (
-                      <span className="w-5 h-5 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0">
-                        <Check className="w-3 h-3" />
+                    </span>
+                    <span className="text-[13px] font-semibold">{card.title}</span>
+                    {card.badge && (
+                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                        {card.badge}
                       </span>
                     )}
                   </div>
-                  {card.badge && (
-                    <span className="inline-block mt-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
-                      {card.badge}
-                    </span>
-                  )}
-                  <p className="text-[12px] text-[var(--text-secondary)] mt-2 leading-relaxed">
-                    {card.desc}
-                  </p>
+                  {active && <Check className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />}
                 </div>
+                <p className="text-[11.5px] text-[var(--text-secondary)] mt-1.5 leading-snug">
+                  {card.desc}
+                </p>
               </button>
             );
           })}
         </div>
 
-        {/* Contextual fine-tuning directly underneath the selected mode */}
         {triggerMode === "push" && (
           <SettingsGroup>
-            <div className="px-4 py-3.5 space-y-2.5">
+            <div className="px-4 py-3 space-y-2">
               <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {t.crossing.edgePushLabel}
-                  </div>
-                  <div className="text-[12px] text-[var(--text-secondary)]">
-                    {t.crossing.edgePushDesc}
-                  </div>
-                </div>
-                <span className="font-mono text-[12px] font-medium text-[var(--accent)] shrink-0">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {t.crossing.edgePushLabel}
+                </span>
+                <span className="font-mono text-[12px] text-[var(--accent)]">
                   {Math.round(snapshot.edge_push_px)} px
                 </span>
               </div>
@@ -233,9 +185,9 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
           <SettingsGroup>
             <SettingsRow
               title={t.crossing.switchDelayLabel}
-              description={t.crossing.switchDelayDesc}
               right={
                 <AppleSegmented<string>
+                  size="sm"
                   value={String(snapshot.switch_delay_ms ?? 200)}
                   onChange={(v) => onUpdateSafety({ switchDelayMs: Number(v) })}
                   options={[
@@ -251,17 +203,17 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
         )}
       </section>
 
-      {/* 2. Accidental-Switch Protection & Pointer Feel */}
+      {/* 2. Safeguards & Pointer */}
       <div id="setting-protection" className={hl("setting-protection")}>
         <SettingsGroup title={t.crossing.protectionTitle}>
           <div id="setting-game-mode" className={hl("setting-game-mode")}>
             <SettingsRow
-              icon={<Gamepad2 className="w-4 h-4 text-[var(--accent)]" />}
+              icon={<Gamepad2 className="w-4 h-4" />}
               title={
                 <div className="flex items-center gap-2">
                   <span>{t.crossing.gameModeLabel}</span>
                   {snapshot.prevent_fullscreen_crossing && snapshot.fullscreen_active && (
-                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[var(--amber-soft)] text-[var(--amber)]">
+                    <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[var(--amber-soft)] text-[var(--amber)]">
                       {t.status.gameModeActive}
                     </span>
                   )}
@@ -279,11 +231,12 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
           <div id="setting-dead-corner" className={hl("setting-dead-corner")}>
             <SettingsRow
-              icon={<Shield className="w-4 h-4 text-[var(--accent)]" />}
+              icon={<Shield className="w-4 h-4" />}
               title={t.crossing.deadCornerLabel}
               description={t.crossing.deadCornerDesc}
               right={
                 <AppleSegmented<string>
+                  size="sm"
                   value={deadCornerBucket}
                   onChange={(v) => onUpdateSafety({ deadCornerMm: Number(v) })}
                   options={[
@@ -321,7 +274,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
           <div id="setting-cursor-lock" className={hl("setting-cursor-lock")}>
             <SettingsRow
-              icon={<Lock className="w-4 h-4 text-[var(--accent)]" />}
+              icon={<Lock className="w-4 h-4" />}
               title={t.crossing.cursorLockLabel}
               description={t.crossing.cursorLockDesc}
               right={<AppleSwitch checked={snapshot.cursor_locked} onChange={onToggleLock} />}
@@ -330,15 +283,15 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
         </SettingsGroup>
       </div>
 
-      {/* 3. Clipboard & Device Sync */}
+      {/* 3. Clipboard & Lock Sync */}
       <div id="setting-clipboard" className={hl("setting-clipboard")}>
         <SettingsGroup title={t.crossing.syncTitle}>
           <SettingsRow
-            icon={<ClipboardCopy className="w-4 h-4 text-[var(--accent)]" />}
+            icon={<ClipboardCopy className="w-4 h-4" />}
             title={t.crossing.clipboardEnabledLabel}
-            description={clipboardModeDesc}
             right={
               <AppleSegmented<ClipboardMode>
+                size="sm"
                 value={clipboardMode}
                 onChange={(mode) =>
                   onUpdateSafety({
@@ -357,52 +310,36 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
           />
 
           <SettingsRow
-            title={locale === "zh" ? "自动发送复制的文件" : "Automatically send copied files"}
-            description={locale === "zh"
-              ? "只发送给下方授权的电脑。关闭后仍可在设备页手动发送。"
-              : "Only to computers you allow below. Manual sending remains available in Devices."}
-            right={<AppleSwitch checked={!!snapshot.auto_send_files} onChange={(v) => onSetFileSharing(null, v)} />}
+            title={t.crossing.autoSendFilesLabel}
+            description={
+              <span className="inline-flex items-center gap-1.5 flex-wrap">
+                <span>{t.crossing.autoSendFilesDesc}</span>
+                {onGoToDevices && (
+                  <button
+                    type="button"
+                    onClick={onGoToDevices}
+                    className="text-[var(--accent)] hover:underline cursor-pointer font-medium"
+                  >
+                    {locale === "zh" ? "去设备页配置" : "Configure per device"}
+                  </button>
+                )}
+              </span>
+            }
+            right={
+              <AppleSwitch
+                checked={!!snapshot.auto_send_files}
+                onChange={(v) => onSetFileSharing(null, v)}
+              />
+            }
           />
-          {snapshot.auto_send_files && filePeers.size === 0 && (
-            <p className="px-4 py-3 text-[12px] text-[var(--text-secondary)]">
-              {locale === "zh" ? "请先连接电脑，再选择接收设备。" : "Connect a computer to choose a recipient."}
-            </p>
-          )}
-          {snapshot.auto_send_files && [...filePeers].map(([id, name]) => (
-            <SettingsRow
-              key={id}
-              title={name}
-              description={id}
-              right={<AppleSwitch checked={approved.has(id)} onChange={(v) => onSetFileSharing(id, v)} />}
-            />
-          ))}
-          <SettingsRow
-            title={locale === "zh" ? "自动接收对方发来的文件" : "Automatically accept incoming files"}
-            description={locale === "zh"
-              ? "默认关闭。打开后，下方授权的电脑发来的文件会直接写入下载目录。"
-              : "Off by default. When enabled, files from the computers you allow below are saved without a prompt."}
-          />
-          {[...filePeers].map(([id, name]) => (
-            <SettingsRow
-              key={`incoming-${id}`}
-              title={name}
-              description={id}
-              right={<AppleSwitch checked={incomingApproved.has(id)} onChange={(v) => onSetIncomingFileSharing(id, v)} />}
-            />
-          ))}
 
           {(clipboardMode !== "off" || snapshot.auto_send_files) && (
-            <div className="px-4 py-3.5 space-y-2 bg-[var(--bg-card-subtle)]">
+            <div className="px-4 py-3 space-y-1.5 bg-[var(--bg-card-subtle)]">
               <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    {t.crossing.clipboardMaxMbLabel}
-                  </div>
-                  <div className="text-[12px] text-[var(--text-secondary)]">
-                    {t.crossing.clipboardMaxMbDesc}
-                  </div>
-                </div>
-                <span className="font-mono text-[12px] font-medium text-[var(--accent)] shrink-0">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {t.crossing.clipboardMaxMbLabel}
+                </span>
+                <span className="font-mono text-[12px] text-[var(--accent)]">
                   {snapshot.clipboard_max_mb ?? 16} MB
                 </span>
               </div>
@@ -433,7 +370,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
           <SettingsRow
             title={t.crossing.syncLockKeysLabel}
-            description={t.crossing.syncLockKeysDesc}
             right={
               <AppleSwitch
                 checked={snapshot.sync_lock_keys ?? true}

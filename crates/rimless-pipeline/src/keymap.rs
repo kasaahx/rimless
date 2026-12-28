@@ -262,6 +262,10 @@ impl KeyRuleEngine {
         self.foreground_app = app_id.map(|s| s.to_ascii_lowercase());
     }
 
+    pub fn foreground_app(&self) -> Option<&str> {
+        self.foreground_app.as_deref()
+    }
+
     pub fn clear_in_flight(&mut self) {
         self.in_flight.clear();
         self.raw_held.clear();
@@ -403,8 +407,18 @@ impl KeyRuleEngine {
         key: PhysicalKey,
         state: KeyState,
     ) -> Vec<(PhysicalKey, KeyState)> {
+        self.translate_events_traced(key, state).0
+    }
+
+    /// Same as [`Self::translate_events`], additionally returning the name of the rule or remap
+    /// stage that transformed the key (if any) for live input inspection.
+    pub fn translate_events_traced(
+        &mut self,
+        key: PhysicalKey,
+        state: KeyState,
+    ) -> (Vec<(PhysicalKey, KeyState)>, Option<String>) {
         let PhysicalKey::Code(raw_code) = key else {
-            return vec![(key, state)];
+            return (vec![(key, state)], None);
         };
 
         match state {
@@ -420,7 +434,8 @@ impl KeyRuleEngine {
                     if !(raw_code == KeyCode::CapsLock && self.source_os == OsKind::MacOS) {
                         self.suppressed_raw_releases.insert(raw_code);
                     }
-                    return self.emit_chord(&rule.target);
+                    let rule_name = rule.name.clone();
+                    return (self.emit_chord(&rule.target), Some(rule_name));
                 }
 
                 let mapped = if let Some(&existing) = self.in_flight.get(&key) {
@@ -433,13 +448,14 @@ impl KeyRuleEngine {
                 if let PhysicalKey::Code(mc) = mapped {
                     self.remote_held.insert(mc);
                 }
-                vec![(mapped, KeyState::Pressed)]
+                let reason = (mapped != key).then(|| "modifier-remap".to_owned());
+                (vec![(mapped, KeyState::Pressed)], reason)
             }
             KeyState::Released => {
                 self.raw_held.remove(&raw_code);
 
                 if self.suppressed_raw_releases.remove(&raw_code) {
-                    return Vec::new();
+                    return (Vec::new(), Some("chord-release-suppressed".to_owned()));
                 }
 
                 // Special macOS CapsLock IME toggle handling: even taps emit `FlagsChanged` Released,
@@ -447,7 +463,8 @@ impl KeyRuleEngine {
                 if raw_code == KeyCode::CapsLock && self.source_os == OsKind::MacOS {
                     let active_mods = ModMask::from_held_keys(&self.raw_held);
                     if let Some(rule) = self.find_matching_chord(raw_code, active_mods) {
-                        return self.emit_chord(&rule.target);
+                        let rule_name = rule.name.clone();
+                        return (self.emit_chord(&rule.target), Some(rule_name));
                     }
                 }
 
@@ -459,11 +476,12 @@ impl KeyRuleEngine {
                     // If a chord rule already lifted this modifier on the remote host, do not send
                     // a duplicate Release event.
                     if is_modifier_keycode(mc) && !self.remote_held.remove(&mc) {
-                        return Vec::new();
+                        return (Vec::new(), None);
                     }
                     self.remote_held.remove(&mc);
                 }
-                vec![(mapped, KeyState::Released)]
+                let reason = (mapped != key).then(|| "modifier-remap".to_owned());
+                (vec![(mapped, KeyState::Released)], reason)
             }
         }
     }

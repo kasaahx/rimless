@@ -1787,6 +1787,23 @@ fn handle_idle_ipc(
                 udp_auth_failures: 0,
                 displays: local_graph.displays().to_vec(),
                 key_rules: cfg.key_rules.clone(),
+                gesture_rules: cfg.gesture_rules.clone(),
+                peer_overrides: cfg
+                    .trusted_peers
+                    .iter()
+                    .filter_map(|(id, p)| {
+                        p.input_override
+                            .as_ref()
+                            .filter(|ov| !ov.is_empty())
+                            .map(|ov| (id.clone(), ov.clone()))
+                    })
+                    .collect(),
+                peer_directions: cfg
+                    .trusted_peers
+                    .iter()
+                    .map(|(id, p)| (id.clone(), p.direction))
+                    .collect(),
+                active_foreground_app: None,
                 hotkeys: cfg.hotkeys.clone(),
                 pair_code: cfg.pair_code.clone(),
                 shake_to_recall: cfg.safety.shake_to_recall,
@@ -1821,6 +1838,31 @@ fn handle_idle_ipc(
                 snapshot: None,
                 message: None,
                 logs: Some(logbuf::query_logs(since_seq, limit)),
+                activity: None,
+                diagnostics: None,
+            });
+            false
+        }
+        IpcRequest::ClearLogs => {
+            logbuf::clear_logs();
+            let _ = cmd
+                .reply
+                .send(IpcResponse::ok(None, Some("cleared logs".into())));
+            false
+        }
+        IpcRequest::GetInputActivity {
+            since_seq,
+            limit,
+            enable_capture,
+        } => {
+            if enable_capture {
+                logbuf::touch_activity_capture();
+            }
+            let _ = cmd.reply.send(IpcResponse::Ok {
+                snapshot: None,
+                message: None,
+                logs: None,
+                activity: Some(logbuf::query_activity(since_seq, limit)),
                 diagnostics: None,
             });
             false

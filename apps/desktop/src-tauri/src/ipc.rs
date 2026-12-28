@@ -53,8 +53,20 @@ pub enum IpcRequest {
     SetGestureMode {
         mode: String,
     },
+    SetGestureRules {
+        gesture_rules: serde_json::Value,
+    },
     SetKeyRules {
         key_rules: serde_json::Value,
+    },
+    SetPeerDirection {
+        host_id: String,
+        direction: String,
+    },
+    SetPeerInputOverride {
+        host_id: String,
+        #[serde(default)]
+        input_override: Option<serde_json::Value>,
     },
     SetScrollProfiles {
         mouse_wheel: serde_json::Value,
@@ -121,6 +133,15 @@ pub enum IpcRequest {
         #[serde(default)]
         limit: usize,
     },
+    ClearLogs,
+    GetInputActivity {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        enable_capture: bool,
+    },
     ExportDiagnostics,
     ResetLayout,
     Shutdown,
@@ -136,6 +157,8 @@ pub enum IpcResponse {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logs: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostics: Option<String>,
     },

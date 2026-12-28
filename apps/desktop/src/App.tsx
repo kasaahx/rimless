@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { version as appVersion } from "../package.json";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeftRight,
   Check,
   Keyboard,
-  Laptop,
-  Layers,
   LayoutGrid,
   Moon,
+  Network,
+  Pause,
+  Play,
   Search,
   Settings2,
   ShieldAlert,
@@ -17,24 +19,24 @@ import {
   X,
 } from "lucide-react";
 import {
+  acceptIncomingFile,
   approvePeer,
+  clearLogs,
   connectPeer,
+  DEFAULT_GESTURE_RULES,
   DEFAULT_HOTKEYS,
   DEFAULT_KEY_RULES,
   DEFAULT_SCROLL_PROFILE,
   DEMO_SNAPSHOT,
   exportDiagnostics,
+  fetchInputActivity,
   fetchLogs,
   fetchStatus,
   installAutostart,
-  setPaused,
-  setFileSharing,
-  setIncomingFileSharing,
-  acceptIncomingFile,
-  rejectIncomingFile,
   isTauriRuntime,
   openInputMonitoringSettings,
   pickAndSendFile,
+  rejectIncomingFile,
   rejectPeer,
   requestAccessibility,
   resetLayout,
@@ -43,10 +45,16 @@ import {
   setAwdl,
   setCursorLock,
   setDisplayOrigin,
+  setFileSharing,
   setGestureMode,
+  setGestureRules,
   setHotkeys,
+  setIncomingFileSharing,
   setKeyRules,
   setPairCode,
+  setPaused,
+  setPeerDirection,
+  setPeerInputOverride,
   setSafety,
   setScrollProfiles,
   setTrayLocale,
@@ -55,6 +63,8 @@ import {
   switchHost,
   uninstallAutostart,
 } from "./api";
+import { ActivityLogsView } from "./components/ActivityLogsView";
+import { BrandMark } from "./components/BrandMark";
 import { CrossingSyncView } from "./components/CrossingSyncView";
 import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
@@ -64,13 +74,16 @@ import { COPY, detectInitialLocale, type Locale } from "./i18n";
 import type {
   DaemonStatusSnapshot,
   GestureMode,
+  GestureRuleConfig,
   HotkeysConfig,
   KeyRuleConfig,
   OsKind,
+  PeerDirection,
+  PeerInputOverride,
   ScrollProfile,
 } from "./types";
 
-type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "general";
+type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "activity" | "general";
 type ThemePref = "auto" | "light" | "dark";
 
 interface SearchableSetting {
@@ -83,130 +96,109 @@ interface SearchableSetting {
 
 const SEARCH_INDEX: SearchableSetting[] = [
   {
-    id: "setting-pair-code",
-    section: "devices",
-    zhLabel: "6 位配对码（查看 / 修改）",
-    enLabel: "6-Digit Pairing Code",
-    keywords: "配对码 pair code 连接 密码 pin",
-  },
-  {
     id: "setting-connected-devices",
     section: "devices",
-    zhLabel: "已连接电脑 / 发送文件",
-    enLabel: "Connected Computers & Send File",
-    keywords: "发文件 传文件 send file 设备 列表 信任",
+    zhLabel: "设备拓扑 / 控制方向 / 单设备专属键位",
+    enLabel: "Device Topology, Control Direction & Per-Device Overrides",
+    keywords: "拓扑 方向 单向 双向 谁控制谁 专属 覆盖 topology direction override peer",
+  },
+  {
+    id: "setting-pair-code",
+    section: "devices",
+    zhLabel: "6 位配对码",
+    enLabel: "6-Digit Pairing Code",
+    keywords: "配对码 pair code pin 连接",
   },
   {
     id: "setting-awdl",
     section: "devices",
     zhLabel: "Apple 点对点直连 (AWDL)",
     enLabel: "Apple P2P (AWDL)",
-    keywords: "awdl p2p 蓝牙 点对点 直连 苹果 mac 无路由器",
+    keywords: "awdl p2p mac 直连",
   },
   {
     id: "setting-manual-ip",
     section: "devices",
-    zhLabel: "手动输入 IP 连接",
-    enLabel: "Connect by IP Address",
-    keywords: "ip 手动 tailscale vlan 跨网段 地址",
+    zhLabel: "手动 IP 连接",
+    enLabel: "Connect by IP",
+    keywords: "ip tailscale vlan 手动",
   },
   {
     id: "setting-trigger",
     section: "crossing",
-    zhLabel: "鼠标切屏方式（轻推 / 停顿 / 双击）",
-    enLabel: "Screen Crossing Trigger (Push / Delay / Double-Tap)",
-    keywords: "切屏 穿越 边缘 阻力 延迟 停顿 双击 push delay double tap",
+    zhLabel: "边缘切屏触发方式（轻推 / 停顿 / 双击）",
+    enLabel: "Crossing Trigger (Push / Dwell / Double-Tap)",
+    keywords: "切屏 穿越 阻力 停顿 双击 push delay double tap",
   },
   {
     id: "setting-game-mode",
     section: "crossing",
-    zhLabel: "全屏游戏防误触（游戏模式）",
-    enLabel: "Game Mode (Fullscreen Lock)",
+    zhLabel: "全屏应用保护（游戏模式）",
+    enLabel: "Fullscreen Protection",
     keywords: "游戏 全屏 防误触 game fullscreen",
   },
   {
     id: "setting-dead-corner",
     section: "crossing",
-    zhLabel: "屏幕角落防误触（死角）",
+    zhLabel: "屏幕角落死区",
     enLabel: "Corner Dead Zone",
-    keywords: "死角 角落 关闭按钮 触发角 corner dead",
-  },
-  {
-    id: "setting-cursor-lock",
-    section: "crossing",
-    zhLabel: "锁定指针在本机 / 摇晃找回 / 速度统一",
-    enLabel: "Cursor Lock / Shake Recall / Pointer Speed",
-    keywords: "锁定 指针 晃动 摇晃 速度 cursor lock shake speed",
+    keywords: "死角 角落 corner dead",
   },
   {
     id: "setting-clipboard",
     section: "crossing",
-    zhLabel: "剪贴板与复制文件自动同步",
-    enLabel: "Clipboard & Copied File Sync",
-    keywords: "剪贴板 粘贴 复制 截图 大小 上限 文件 自动发送 授权 file auto send clipboard paste copy mb",
-  },
-  {
-    id: "setting-screen-lock",
-    section: "crossing",
-    zhLabel: "锁屏联动与大写/数字灯同步",
-    enLabel: "Screen Lock & Caps/Num Lock Sync",
-    keywords: "锁屏 锁定 指示灯 大写 caps num lock screen",
+    zhLabel: "剪贴板与文件自动同步",
+    enLabel: "Clipboard & File Sync",
+    keywords: "剪贴板 复制 粘贴 文件 clipboard file",
   },
   {
     id: "setting-modifiers",
     section: "keyboard",
-    zhLabel: "Mac ↔ Windows 修饰键映射（Cmd / Option / Alt / Win）",
-    enLabel: "Mac ↔ Windows Modifier Key Mapping",
-    keywords: "修饰键 cmd command option alt win ctrl 映射 键位",
+    zhLabel: "跨系统修饰键映射",
+    enLabel: "Modifier Key Mapping",
+    keywords: "修饰键 cmd option alt win ctrl 映射",
   },
   {
     id: "setting-quick-rules",
     section: "keyboard",
-    zhLabel: "常用快捷键（CapsLock 中英文 / ⌘Q / Alt+Tab）",
-    enLabel: "One-Click Cross-OS Shortcuts (IME / ⌘Q / Alt+Tab)",
-    keywords: "输入法 中英文 capslock 快捷键 cmd+q alt+tab ime",
+    zhLabel: "常用快捷键（CapsLock / ⌘Q / Alt+Tab）",
+    enLabel: "Quick Cross-OS Shortcuts",
+    keywords: "输入法 capslock ime cmd+q alt+tab",
   },
   {
     id: "setting-scroll",
     section: "keyboard",
-    zhLabel: "鼠标滚轮与触控板滚动方向 / 速度",
-    enLabel: "Mouse Wheel & Trackpad Scroll",
-    keywords: "滚轮 自然滚动 反转 触控板 速度 scroll wheel trackpad",
-  },
-  {
-    id: "setting-gestures",
-    section: "keyboard",
-    zhLabel: "触控板三指手势（macOS）",
-    enLabel: "Trackpad 3-Finger Gestures (macOS)",
-    keywords: "手势 三指 切桌面 捏合 调度中心 通知中心 gesture multitouch dock pinch",
+    zhLabel: "滚轮、触控板与手势映射",
+    enLabel: "Scroll & Trackpad Gestures",
+    keywords: "滚轮 自然滚动 触控板 手势 gesture scroll trackpad",
   },
   {
     id: "setting-shortcuts",
     section: "keyboard",
-    zhLabel: "全局快捷键（切屏 / 锁指针 / 紧急收回）",
-    enLabel: "Global Hotkeys (Switch / Lock / Escape)",
-    keywords: "快捷键 热键 紧急 暂停 恢复 pause resume esc hotkey shortcut",
+    zhLabel: "全局热键（录制）",
+    enLabel: "Global Hotkeys",
+    keywords: "热键 快捷键 录制 pause switch lock hotkey",
+  },
+  {
+    id: "setting-activity",
+    section: "activity",
+    zhLabel: "运行日志过滤 / 鼠标聚合 / 实时输入监视",
+    enLabel: "Logs, Motion Coalescing & Live Input Visualizer",
+    keywords: "日志 过滤 聚合 可视化 实时 按键 鼠标 log visualizer telemetry",
   },
   {
     id: "setting-permissions",
     section: "general",
-    zhLabel: "系统权限（辅助功能 / 输入监控 / Windows 管理员 UAC）",
-    enLabel: "System Permissions & Windows UAC Elevation",
-    keywords: "权限 辅助功能 输入监控 管理员 uac accessibility elevation",
+    zhLabel: "系统权限与引擎状态",
+    enLabel: "System Permissions",
+    keywords: "权限 辅助功能 输入监控 uac accessibility",
   },
   {
     id: "setting-autostart",
     section: "general",
-    zhLabel: "开机自启、托盘最小化与重启服务",
-    enLabel: "Auto-Start, Start Minimized & Service Controls",
-    keywords: "开机 自启 托盘 菜单栏 最小化 重启 停止 防火墙 autostart tray minimized",
-  },
-  {
-    id: "setting-logs",
-    section: "general",
-    zhLabel: "实时日志、连接详情与脱敏诊断报告",
-    enLabel: "Live Logs, Link Details & Diagnostics",
-    keywords: "日志 诊断 报错 排查 sas 指纹 log diagnostics",
+    zhLabel: "开机自启与后台服务",
+    enLabel: "Auto-Start & Service",
+    keywords: "开机 自启 托盘 重启 停止 autostart tray",
   },
 ];
 
@@ -219,10 +211,24 @@ function detectInitialTheme(): ThemePref {
 
 export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
-  const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(() => inTauri
-    ? { ...DEMO_SNAPSHOT, host_id: "", host_name: "", fingerprint: "", pair_code: "",
-        connected: false, capture_active: false, peers: [], known_peers: [], displays: [] }
-    : DEMO_SNAPSHOT);
+  const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(() =>
+    inTauri
+      ? {
+          ...DEMO_SNAPSHOT,
+          host_id: "",
+          host_name: "",
+          fingerprint: "",
+          pair_code: "",
+          connected: false,
+          capture_active: false,
+          peers: [],
+          known_peers: [],
+          displays: [],
+          peer_overrides: {},
+          peer_directions: {},
+        }
+      : DEMO_SNAPSHOT
+  );
   const [daemonOnline, setDaemonOnline] = useState<boolean>(!inTauri);
   const [section, setSection] = useState<NavSection>("displays");
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
@@ -255,7 +261,7 @@ export const App: React.FC = () => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
-    }, 2400);
+    }, 2200);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -284,13 +290,11 @@ export const App: React.FC = () => {
     setHighlightId(elementId);
     window.setTimeout(() => {
       const el = document.getElementById(elementId);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 60);
     window.setTimeout(() => {
       setHighlightId((cur) => (cur === elementId ? null : cur));
-    }, 2000);
+    }, 1800);
   };
 
   const searchResults = useMemo(() => {
@@ -429,14 +433,69 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSetPeerDirection = async (hostId: string, direction: PeerDirection) => {
+    setSnapshot((prev) => ({
+      ...prev,
+      peers: prev.peers.map((p) => (p.host_id === hostId ? { ...p, direction } : p)),
+      peer_directions: { ...(prev.peer_directions ?? {}), [hostId]: direction },
+    }));
+    if (!inTauri) {
+      showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
+      return;
+    }
+    try {
+      const res = await setPeerDirection(hostId, direction);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleSetPeerInputOverride = async (
+    hostId: string,
+    override: PeerInputOverride | null
+  ) => {
+    setSnapshot((prev) => {
+      const nextOverrides = { ...(prev.peer_overrides ?? {}) };
+      if (override) nextOverrides[hostId] = override;
+      else delete nextOverrides[hostId];
+      return {
+        ...prev,
+        peer_overrides: nextOverrides,
+        peers: prev.peers.map((p) =>
+          p.host_id === hostId ? { ...p, has_input_override: Boolean(override) } : p
+        ),
+      };
+    });
+    if (!inTauri) {
+      showToast(
+        override
+          ? locale === "zh"
+            ? "已保存单设备专属键鼠配置"
+            : "Saved custom device profile"
+          : locale === "zh"
+          ? "已恢复跟随全局默认"
+          : "Reset device to global defaults"
+      );
+      return;
+    }
+    try {
+      const res = await setPeerInputOverride(hostId, override);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
   const handleSwitchHost = async (targetHostId?: string | null) => {
-    if (snapshot.paused) return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
+    if (snapshot.paused) {
+      return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
+    }
     if (!inTauri) {
       setSnapshot((prev) => {
         const nextTarget =
-          targetHostId === prev.host_id
-            ? null
-            : targetHostId ?? prev.peers[0]?.host_id ?? null;
+          targetHostId === prev.host_id ? null : targetHostId ?? prev.peers[0]?.host_id ?? null;
         return {
           ...prev,
           active_target_host_id: nextTarget,
@@ -480,7 +539,7 @@ export const App: React.FC = () => {
       clipboard_enabled:
         opts.clipboardMode != null
           ? opts.clipboardMode !== "off"
-          : (opts.clipboardEnabled ?? prev.clipboard_enabled),
+          : opts.clipboardEnabled ?? prev.clipboard_enabled,
       clipboard_mode:
         opts.clipboardMode ??
         (opts.clipboardEnabled != null
@@ -504,23 +563,24 @@ export const App: React.FC = () => {
 
   const hotkeysRef = useRef<HotkeysConfig>(DEFAULT_HOTKEYS);
   useEffect(() => {
-    if (snapshot.hotkeys) {
-      hotkeysRef.current = snapshot.hotkeys;
-    }
+    if (snapshot.hotkeys) hotkeysRef.current = snapshot.hotkeys;
   }, [snapshot.hotkeys]);
 
-  const handleUpdateHotkeys = async (patch: Partial<HotkeysConfig>) => {
-    const nextHotkeys: HotkeysConfig = { ...hotkeysRef.current, ...patch };
-    hotkeysRef.current = nextHotkeys;
-    setSnapshot((prev) => ({ ...prev, hotkeys: nextHotkeys }));
-    if (!inTauri) return;
-    try {
-      const res = await setHotkeys(nextHotkeys);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleUpdateHotkeys = useCallback(
+    async (patch: Partial<HotkeysConfig>) => {
+      const nextHotkeys: HotkeysConfig = { ...hotkeysRef.current, ...patch };
+      hotkeysRef.current = nextHotkeys;
+      setSnapshot((prev) => ({ ...prev, hotkeys: nextHotkeys }));
+      if (!inTauri) return;
+      try {
+        const res = await setHotkeys(nextHotkeys);
+        if (res.snapshot) setSnapshot(res.snapshot);
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [inTauri, showToast]
+  );
 
   const handleUpdateScroll = async (mouseWheel: ScrollProfile, trackpad: ScrollProfile) => {
     setSnapshot((prev) => ({
@@ -548,6 +608,17 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUpdateGestureRules = async (next: GestureRuleConfig) => {
+    setSnapshot((prev) => ({ ...prev, gesture_rules: next }));
+    if (!inTauri) return;
+    try {
+      const res = await setGestureRules(next);
+      if (res.snapshot) setSnapshot(res.snapshot);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
   const handleKeyRulesUpdate = async (next: KeyRuleConfig, toastMsg?: string) => {
     setSnapshot((prev) => ({ ...prev, key_rules: next }));
     if (!inTauri) {
@@ -565,31 +636,11 @@ export const App: React.FC = () => {
 
   const handleToggleAwdl = async (enabled: boolean) => {
     setSnapshot((prev) => ({ ...prev, awdl_enabled: enabled }));
-    if (!inTauri) {
-      showToast(
-        enabled
-          ? locale === "zh"
-            ? "已开启 Apple 点对点 (AWDL)"
-            : "Enabled Apple P2P (AWDL)"
-          : locale === "zh"
-          ? "已关闭 Apple 点对点 (AWDL)"
-          : "Disabled Apple P2P (AWDL)"
-      );
-      return;
-    }
+    if (!inTauri) return;
     try {
       if (!daemonOnline) await startMeshDaemon();
       const res = await setAwdl(enabled);
       if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(
-        enabled
-          ? locale === "zh"
-            ? "已开启 Apple 点对点 (AWDL)"
-            : "Enabled Apple P2P (AWDL)"
-          : locale === "zh"
-          ? "已关闭 Apple 点对点 (AWDL)"
-          : "Disabled Apple P2P (AWDL)"
-      );
     } catch (err) {
       setSnapshot((prev) => ({ ...prev, awdl_enabled: !enabled }));
       showToast(String(err));
@@ -607,11 +658,7 @@ export const App: React.FC = () => {
       await setPairCode(code);
       await stopMeshDaemon();
       await startMeshDaemon();
-      showToast(
-        locale === "zh"
-          ? "已保存配对码并重启服务"
-          : "Saved pairing code and restarted service"
-      );
+      showToast(locale === "zh" ? "配对码已更新" : "Pairing code updated");
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
@@ -624,13 +671,13 @@ export const App: React.FC = () => {
         ...prev,
         manual_peers: [...(prev.manual_peers ?? []), addr],
       }));
-      showToast(locale === "zh" ? `正在连接 ${addr}…` : `Connecting to ${addr}…`);
+      showToast(locale === "zh" ? `正在连接 ${addr}` : `Connecting ${addr}`);
       return;
     }
     try {
       const res = await connectPeer(addr);
       if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? `正在连接 ${addr}…` : `Dialing ${addr}…`);
+      showToast(locale === "zh" ? `正在连接 ${addr}` : `Dialing ${addr}`);
       window.setTimeout(refresh, 1500);
     } catch (err) {
       showToast(String(err));
@@ -643,9 +690,7 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      if (daemonOnline) {
-        await stopMeshDaemon().catch(() => {});
-      }
+      if (daemonOnline) await stopMeshDaemon().catch(() => {});
       await startMeshDaemon();
       showToast(locale === "zh" ? "后台服务已启动" : "Service started");
       window.setTimeout(refresh, 1000);
@@ -671,8 +716,7 @@ export const App: React.FC = () => {
   const handleRequestAccessibility = async () => {
     if (!inTauri) return;
     try {
-      const msg = await requestAccessibility();
-      showToast(msg);
+      showToast(await requestAccessibility());
     } catch (err) {
       showToast(String(err));
     }
@@ -681,18 +725,14 @@ export const App: React.FC = () => {
   const handleOpenInputMonitoring = async () => {
     if (!inTauri) return;
     try {
-      const msg = await openInputMonitoringSettings();
-      showToast(msg);
+      showToast(await openInputMonitoringSettings());
     } catch (err) {
       showToast(String(err));
     }
   };
 
   const handleInstallAutostart = async () => {
-    if (!inTauri) {
-      showToast(locale === "zh" ? "预览模式：将开启开机自启" : "Preview: installs auto-start");
-      return;
-    }
+    if (!inTauri) return;
     try {
       const msg = await installAutostart();
       showToast(msg || (locale === "zh" ? "已开启开机自启" : "Auto-start enabled"));
@@ -703,13 +743,10 @@ export const App: React.FC = () => {
   };
 
   const handleUninstallAutostart = async () => {
-    if (!inTauri) {
-      showToast(locale === "zh" ? "预览模式：将关闭开机自启" : "Preview: removes auto-start");
-      return;
-    }
+    if (!inTauri) return;
     try {
       const msg = await uninstallAutostart();
-      showToast(msg || (locale === "zh" ? "已取消开机自启" : "Auto-start removed"));
+      showToast(msg || (locale === "zh" ? "已取消开机自启" : "Auto-start disabled"));
     } catch (err) {
       showToast(String(err));
     }
@@ -770,7 +807,9 @@ export const App: React.FC = () => {
   };
 
   const handlePickAndSendFile = async (targetHostId: string) => {
-    if (snapshot.paused) return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
+    if (snapshot.paused) {
+      return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
+    }
     if (!inTauri) {
       showToast(t.devices.fileSentToast);
       return;
@@ -785,15 +824,40 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleFetchLogs = useCallback(async () => {
-    if (!inTauri) return [];
+  const handleFetchLogs = useCallback(
+    async (sinceSeq = 0) => {
+      if (!inTauri) return [];
+      try {
+        const res = await fetchLogs(sinceSeq, 500);
+        return res.logs ?? [];
+      } catch {
+        return [];
+      }
+    },
+    [inTauri]
+  );
+
+  const handleClearLogs = useCallback(async () => {
+    if (!inTauri) return;
     try {
-      const res = await fetchLogs(0, 200);
-      return res.logs ?? [];
-    } catch {
-      return [];
+      await clearLogs();
+    } catch (err) {
+      showToast(String(err));
     }
-  }, [inTauri]);
+  }, [inTauri, showToast]);
+
+  const handleFetchInputActivity = useCallback(
+    async (sinceSeq: number, enableCapture: boolean) => {
+      if (!inTauri) return [];
+      try {
+        const res = await fetchInputActivity(sinceSeq, 160, enableCapture);
+        return res.activity ?? [];
+      } catch {
+        return [];
+      }
+    },
+    [inTauri]
+  );
 
   const handleExportDiagnostics = useCallback(async () => {
     if (!inTauri) {
@@ -825,15 +889,11 @@ export const App: React.FC = () => {
     badge?: string;
     badgeTone?: "amber" | "default";
   }> = [
-    {
-      id: "displays",
-      label: t.nav.displays,
-      icon: <LayoutGrid className="w-4 h-4" />,
-    },
+    { id: "displays", label: t.nav.displays, icon: <LayoutGrid className="w-4 h-4" /> },
     {
       id: "devices",
       label: t.nav.devices,
-      icon: <Laptop className="w-4 h-4" />,
+      icon: <Network className="w-4 h-4" />,
       badge:
         pendingPeers.length > 0
           ? `${pendingPeers.length}!`
@@ -842,16 +902,9 @@ export const App: React.FC = () => {
           : undefined,
       badgeTone: pendingPeers.length > 0 ? "amber" : "default",
     },
-    {
-      id: "crossing",
-      label: t.nav.crossing,
-      icon: <ArrowLeftRight className="w-4 h-4" />,
-    },
-    {
-      id: "keyboard",
-      label: t.nav.keyboard,
-      icon: <Keyboard className="w-4 h-4" />,
-    },
+    { id: "crossing", label: t.nav.crossing, icon: <ArrowLeftRight className="w-4 h-4" /> },
+    { id: "keyboard", label: t.nav.keyboard, icon: <Keyboard className="w-4 h-4" /> },
+    { id: "activity", label: t.nav.activity, icon: <Activity className="w-4 h-4" /> },
     {
       id: "general",
       label: t.nav.general,
@@ -873,49 +926,66 @@ export const App: React.FC = () => {
     ? "bg-[var(--amber)]"
     : snapshot.peers.length > 0
     ? "bg-[var(--green)]"
-    : "bg-[var(--amber)]";
+    : "bg-[var(--text-tertiary)]";
 
   const statusLabel = !inTauri
     ? t.status.preview
     : !daemonOnline
     ? t.status.offline
     : snapshot.paused
-    ? (locale === "zh" ? "共享已暂停" : "Sharing paused")
+    ? locale === "zh"
+      ? "已暂停"
+      : "Paused"
     : snapshot.peers.length > 0
     ? t.status.connectedCount(snapshot.peers.length)
     : t.status.waiting;
 
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
-      {/* Apple macOS System Settings Sidebar */}
-      <aside className="w-[244px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3.5">
-        <div className="space-y-4">
-          {/* App Identity & Live Status */}
-          <div className="flex items-center gap-2.5 px-1.5 pt-1">
-            <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-[#007aff] to-[#5856d6] flex items-center justify-center shadow-sm text-white shrink-0">
-              <Layers className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[15px] font-semibold tracking-tight leading-tight">Rimless</div>
-              <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--text-secondary)] truncate">
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass}`} />
-                <span className="truncate">{statusLabel}</span>
+      {/* Minimalist Native Sidebar */}
+      <aside className="w-[224px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3">
+        <div className="space-y-3.5">
+          {/* Monochrome Brand Identity */}
+          <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-[9px] bg-[#18181b] dark:bg-[#27272b] border border-white/10 flex items-center justify-center text-white shrink-0">
+                <BrandMark className="w-4.5 h-4.5" strokeWidth={1.6} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[14px] font-semibold tracking-tight leading-tight">
+                  Rimless
+                </div>
+                <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[var(--text-secondary)] truncate">
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass}`} />
+                  <span className="truncate">{statusLabel}</span>
+                </div>
               </div>
             </div>
+
+            <button
+              type="button"
+              disabled={inTauri && !daemonOnline}
+              onClick={handlePause}
+              title={
+                snapshot.paused
+                  ? locale === "zh"
+                    ? "恢复共享"
+                    : "Resume sharing"
+                  : locale === "zh"
+                  ? "暂停共享"
+                  : "Pause sharing"
+              }
+              className={`p-1.5 rounded-lg border transition cursor-pointer disabled:opacity-40 ${
+                snapshot.paused
+                  ? "border-[var(--amber)]/40 bg-[var(--amber-soft)] text-[var(--amber)]"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {snapshot.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+            </button>
           </div>
 
-          <button
-            type="button"
-            disabled={inTauri && !daemonOnline}
-            onClick={handlePause}
-            className="w-full mb-3 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] py-1.5 text-[13px] font-medium hover:opacity-80 disabled:opacity-40"
-          >
-            {snapshot.paused
-              ? (locale === "zh" ? "恢复共享" : "Resume sharing")
-              : (locale === "zh" ? "暂停共享" : "Pause sharing")}
-          </button>
-
-          {/* Quick Settings Search */}
+          {/* Compact Search */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -923,7 +993,7 @@ export const App: React.FC = () => {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t.nav.searchPlaceholder}
-              className="w-full rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-7 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+              className="w-full rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] focus:border-[var(--accent)] pl-8 pr-6 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
             />
             {searchQuery && (
               <button
@@ -935,14 +1005,13 @@ export const App: React.FC = () => {
               </button>
             )}
 
-            {/* Instant Search Dropdown */}
             {searchQuery.trim() && (
               <div
-                className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden py-1"
-                style={{ boxShadow: "0 10px 28px rgba(0,0,0,0.18)" }}
+                className="absolute left-0 right-0 top-full mt-1 z-30 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] overflow-hidden py-1"
+                style={{ boxShadow: "0 10px 28px rgba(0,0,0,0.16)" }}
               >
                 {searchResults.length === 0 ? (
-                  <div className="px-3 py-2.5 text-[12px] text-[var(--text-tertiary)] text-center">
+                  <div className="px-3 py-2 text-[11.5px] text-[var(--text-tertiary)] text-center">
                     {t.nav.searchEmpty}
                   </div>
                 ) : (
@@ -951,12 +1020,12 @@ export const App: React.FC = () => {
                       key={item.id}
                       type="button"
                       onClick={() => jumpToSetting(item.section, item.id)}
-                      className="w-full text-left px-3 py-2 hover:bg-[var(--accent-soft)] transition cursor-pointer flex flex-col gap-0.5"
+                      className="w-full text-left px-3 py-1.5 hover:bg-[var(--bg-input)] transition cursor-pointer flex flex-col"
                     >
                       <span className="text-[12px] font-medium text-[var(--text-primary)] leading-snug">
                         {locale === "zh" ? item.zhLabel : item.enLabel}
                       </span>
-                      <span className="text-[10.5px] text-[var(--accent)]">
+                      <span className="text-[10.5px] text-[var(--text-tertiary)]">
                         {sectionLabel(item.section)}
                       </span>
                     </button>
@@ -966,8 +1035,8 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {/* 5 Clear Navigation Sections */}
-          <nav className="space-y-1">
+          {/* 6 Focused Navigation Items */}
+          <nav className="space-y-0.5">
             {navItems.map((item) => {
               const active = section === item.id;
               return (
@@ -975,26 +1044,24 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => setSection(item.id)}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[13px] font-medium transition cursor-pointer ${
+                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
                     active
-                      ? "bg-[var(--accent)] text-white shadow-xs"
-                      : "text-[var(--text-primary)] hover:bg-black/5 dark:hover:bg-white/5"
+                      ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/4 dark:hover:bg-white/4 border border-transparent"
                   }`}
                 >
                   <span className="flex items-center gap-2.5">
-                    <span className={active ? "text-white" : "text-[var(--accent)]"}>
+                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}>
                       {item.icon}
                     </span>
                     {item.label}
                   </span>
                   {item.badge && (
                     <span
-                      className={`text-[11px] font-semibold px-1.5 py-0.2 rounded-full ${
-                        active
-                          ? "bg-white/25 text-white"
-                          : item.badgeTone === "amber"
+                      className={`text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full ${
+                        item.badgeTone === "amber"
                           ? "bg-[var(--amber-soft)] text-[var(--amber)]"
-                          : "bg-[var(--bg-card)] text-[var(--text-secondary)]"
+                          : "bg-[var(--bg-input)] text-[var(--text-secondary)]"
                       }`}
                     >
                       {item.badge}
@@ -1006,51 +1073,49 @@ export const App: React.FC = () => {
           </nav>
         </div>
 
-        {/* Sidebar Footer: Theme, Language & Version */}
-        <div className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]">
-          <div className="flex items-center justify-between gap-1.5">
+        {/* Footer */}
+        <div className="space-y-2 pt-2.5 border-t border-[var(--border-hairline)]">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={cycleTheme}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
               {theme === "light" ? (
-                <Sun className="w-3.5 h-3.5" />
+                <Sun className="w-3 h-3" />
               ) : theme === "dark" ? (
-                <Moon className="w-3.5 h-3.5" />
+                <Moon className="w-3 h-3" />
               ) : (
-                <SunMoon className="w-3.5 h-3.5" />
+                <SunMoon className="w-3 h-3" />
               )}
               {t.theme[theme]}
             </button>
-
             <button
               type="button"
               onClick={() => setLocale((l) => (l === "zh" ? "en" : "zh"))}
-              className="flex-1 inline-flex items-center justify-center rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+              className="flex-1 inline-flex items-center justify-center rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
               {locale === "zh" ? "中 / EN" : "EN / 中"}
             </button>
           </div>
-          <div className="px-1 flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
-            <span>{snapshot.host_name}</span>
-            <span>v{appVersion}</span>
+          <div className="px-1 flex items-center justify-between text-[10.5px] text-[var(--text-tertiary)]">
+            <span className="truncate">{snapshot.host_name || "Rimless"}</span>
+            <span className="font-mono">v{appVersion}</span>
           </div>
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-w-0 overflow-y-auto p-6">
-        {/* Contextual Action Banner */}
+      {/* Main Content */}
+      <main className="flex-1 flex flex-col min-w-0 overflow-y-auto px-6 py-5">
         {inTauri && !daemonOnline && (
-          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="mb-4 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
               <div>
-                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                   {t.permissionBanner.daemonStoppedTitle}
                 </div>
-                <div className="text-[12px] text-[var(--text-secondary)]">
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
                   {t.permissionBanner.daemonStoppedDesc}
                 </div>
               </div>
@@ -1058,7 +1123,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={handleStartDaemon}
-              className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+              className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3 py-1 transition cursor-pointer"
             >
               {t.permissionBanner.startNow}
             </button>
@@ -1066,14 +1131,14 @@ export const App: React.FC = () => {
         )}
 
         {inTauri && daemonOnline && !permissionsOk && (
-          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="mb-4 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
               <div>
-                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                   {t.permissionBanner.title}
                 </div>
-                <div className="text-[12px] text-[var(--text-secondary)]">
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
                   {t.permissionBanner.desc}
                 </div>
               </div>
@@ -1083,7 +1148,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleRequestAccessibility}
-                  className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
                 >
                   {t.permissionBanner.openAx}
                 </button>
@@ -1092,7 +1157,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleOpenInputMonitoring}
-                  className="rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                  className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
                 >
                   {t.permissionBanner.openInput}
                 </button>
@@ -1102,29 +1167,26 @@ export const App: React.FC = () => {
         )}
 
         {inTauri && daemonOnline && permissionsOk && snapshot.secure_input_active && (
-          <div className="mb-5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-4 py-3 flex items-center gap-2.5">
+          <div className="mb-4 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-4 py-2.5 flex items-center gap-2.5">
             <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
-            <div>
-              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {t.permissionBanner.secureInputTitle}
-              </div>
-              <div className="text-[12px] text-[var(--text-secondary)]">
+            <div className="text-[12px] text-[var(--text-primary)]">
+              <span className="font-semibold mr-2">{t.permissionBanner.secureInputTitle}</span>
+              <span className="text-[var(--text-secondary)]">
                 {t.permissionBanner.secureInputDesc}
-              </div>
+              </span>
             </div>
           </div>
         )}
 
-        {/* Global Pending Pairing Approval Banner */}
-        {pendingPeers.length > 0 && (
-          <div className="mb-5 space-y-2.5">
+        {pendingPeers.length > 0 && section !== "devices" && (
+          <div className="mb-4 space-y-2">
             {pendingPeers.map((p) => (
               <div
                 key={p.host_id}
-                className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                className={`rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 ${
                   p.key_changed
-                    ? "border-[var(--red)]/50 bg-[var(--red)]/10"
-                    : "border-[var(--accent)]/40 bg-[var(--accent-soft)]"
+                    ? "border-[var(--red)]/40 bg-[var(--red-soft)]"
+                    : "border-[var(--accent)]/35 bg-[var(--accent-soft)]"
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -1133,44 +1195,33 @@ export const App: React.FC = () => {
                       p.key_changed ? "text-[var(--red)]" : "text-[var(--accent)]"
                     }`}
                   />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
-                      <span>
-                        {t.devices.pendingBannerTitle}：{p.host_name} (
-                        {p.os === "MacOS" ? "macOS" : p.os})
-                      </span>
-                      <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-hairline)]">
-                        {t.devices.securityCodeLabel}{" "}
-                        {p.sas_code.length === 6
-                          ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}`
-                          : p.sas_code}
-                      </span>
-                      {p.key_changed && (
-                        <span className="text-[11px] text-[var(--red)]">
-                          {t.devices.keyChangedWarn}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[12px] text-[var(--text-secondary)] font-mono truncate">
-                      {p.remote_addr}
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {t.devices.pendingBannerTitle}: {p.host_name}
+                    </span>
+                    <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                      {t.devices.securityCodeLabel}{" "}
+                      {p.sas_code.length === 6
+                        ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}`
+                        : p.sas_code}
+                    </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => handleRejectPeer(p.host_id)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-strong)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[12px] font-medium px-3 py-1.5 transition cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-card)] border border-[var(--border-strong)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3" />
                     {t.devices.rejectBtn}
                   </button>
                   <button
                     type="button"
                     onClick={() => handleApprovePeer(p.host_id)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium px-3.5 py-1.5 transition cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
                   >
-                    <Check className="w-3.5 h-3.5" />
+                    <Check className="w-3 h-3" />
                     {t.devices.approveBtn}
                   </button>
                 </div>
@@ -1179,7 +1230,6 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Active Section */}
         <div className="flex-1 min-h-0">
           {section === "displays" && (
             <DisplayCanvas
@@ -1219,18 +1269,22 @@ export const App: React.FC = () => {
               onPickAndSendFile={handlePickAndSendFile}
               onAcceptIncomingFile={handleAcceptIncomingFile}
               onRejectIncomingFile={handleRejectIncomingFile}
+              onSetFileSharing={handleFileSharing}
+              onSetIncomingFileSharing={handleIncomingFileSharing}
+              onSetPeerDirection={handleSetPeerDirection}
+              onSetPeerInputOverride={handleSetPeerInputOverride}
             />
           )}
 
           {section === "crossing" && (
             <CrossingSyncView
-              onSetFileSharing={handleFileSharing}
-              onSetIncomingFileSharing={handleIncomingFileSharing}
               locale={locale}
               snapshot={snapshot}
               highlightId={highlightId}
               onUpdateSafety={handleUpdateSafety}
               onToggleLock={handleToggleLock}
+              onSetFileSharing={handleFileSharing}
+              onGoToDevices={() => setSection("devices")}
             />
           )}
 
@@ -1242,12 +1296,26 @@ export const App: React.FC = () => {
               mouseWheel={snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE}
               trackpad={snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE}
               gestureMode={snapshot.gesture_mode}
+              gestureRules={snapshot.gesture_rules ?? DEFAULT_GESTURE_RULES}
               hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
               highlightId={highlightId}
               onUpdateKeyRules={handleKeyRulesUpdate}
               onUpdateScroll={handleUpdateScroll}
               onGestureModeChange={handleGestureModeChange}
+              onUpdateGestureRules={handleUpdateGestureRules}
               onUpdateHotkeys={handleUpdateHotkeys}
+            />
+          )}
+
+          {section === "activity" && (
+            <ActivityLogsView
+              locale={locale}
+              snapshot={snapshot}
+              inTauri={inTauri}
+              onFetchLogs={handleFetchLogs}
+              onClearLogs={handleClearLogs}
+              onFetchInputActivity={handleFetchInputActivity}
+              onExportDiagnostics={handleExportDiagnostics}
             />
           )}
 
@@ -1264,18 +1332,16 @@ export const App: React.FC = () => {
               onStopDaemon={handleStopDaemon}
               onInstallAutostart={handleInstallAutostart}
               onUninstallAutostart={handleUninstallAutostart}
-              onFetchLogs={handleFetchLogs}
               onExportDiagnostics={handleExportDiagnostics}
             />
           )}
         </div>
       </main>
 
-      {/* Subtle Apple HUD Toast */}
       {toast && (
         <div
-          className="fixed bottom-5 right-6 z-50 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)]/95 px-4 py-2 text-[12px] font-medium text-[var(--text-primary)] backdrop-blur-md"
-          style={{ boxShadow: "0 8px 28px rgba(0,0,0,0.18)" }}
+          className="fixed bottom-4 right-5 z-50 rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)]/95 px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] backdrop-blur-md"
+          style={{ boxShadow: "0 6px 20px rgba(0,0,0,0.14)" }}
         >
           {toast}
         </div>

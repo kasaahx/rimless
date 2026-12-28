@@ -68,11 +68,13 @@ async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
             snapshot,
             message,
             logs,
+            activity,
             diagnostics,
         }) => Ok(serde_json::json!({
             "snapshot": snapshot,
             "message": message,
             "logs": logs,
+            "activity": activity,
             "diagnostics": diagnostics,
         })),
         Ok(IpcResponse::Error { message }) => Err(message),
@@ -134,8 +136,33 @@ async fn set_gesture_mode(mode: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn set_gesture_rules(gesture_rules: serde_json::Value) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetGestureRules { gesture_rules }).await
+}
+
+#[tauri::command]
 async fn set_key_rules(key_rules: serde_json::Value) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetKeyRules { key_rules }).await
+}
+
+#[tauri::command]
+async fn set_peer_direction(
+    host_id: String,
+    direction: String,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetPeerDirection { host_id, direction }).await
+}
+
+#[tauri::command]
+async fn set_peer_input_override(
+    host_id: String,
+    input_override: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetPeerInputOverride {
+        host_id,
+        input_override,
+    })
+    .await
 }
 
 #[tauri::command]
@@ -286,7 +313,26 @@ async fn get_logs(
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::GetLogs {
         since_seq: since_seq.unwrap_or(0),
-        limit: limit.unwrap_or(200),
+        limit: limit.unwrap_or(500),
+    })
+    .await
+}
+
+#[tauri::command]
+async fn clear_logs() -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::ClearLogs).await
+}
+
+#[tauri::command]
+async fn get_input_activity(
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+    enable_capture: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::GetInputActivity {
+        since_seq: since_seq.unwrap_or(0),
+        limit: limit.unwrap_or(120),
+        enable_capture: enable_capture.unwrap_or(false),
     })
     .await
 }
@@ -700,8 +746,8 @@ fn open_or_focus_settings(app: &AppHandle) {
 
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("Rimless")
-        .inner_size(1060.0, 740.0)
-        .min_inner_size(860.0, 600.0)
+        .inner_size(1120.0, 760.0)
+        .min_inner_size(880.0, 600.0)
         .center()
         .build();
 }
@@ -748,32 +794,14 @@ impl SharingStatus {
     }
 
     fn icon(self) -> tauri::Result<Image<'static>> {
-        let base = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
-        let (w, h) = (base.width(), base.height());
-        let mut pixels = base.rgba().to_vec();
-        let color = match self {
-            Self::Connected => [40, 199, 93, 255],
-            Self::Paused => [255, 159, 10, 255],
-            Self::Waiting => [84, 172, 255, 255],
-            Self::Stopped => [142, 142, 147, 255],
-            Self::NeedsAttention => [255, 69, 58, 255],
+        let bytes: &'static [u8] = match self {
+            Self::Connected => include_bytes!("../icons/tray-connected.png"),
+            Self::Waiting => include_bytes!("../icons/tray-waiting.png"),
+            Self::Paused => include_bytes!("../icons/tray-paused.png"),
+            Self::Stopped => include_bytes!("../icons/tray-stopped.png"),
+            Self::NeedsAttention => include_bytes!("../icons/tray-attention.png"),
         };
-        // Paint a high-contrast status dot on the existing icon only on state changes.
-        for y in 0..h {
-            for x in 0..w {
-                let distance =
-                    (x as f32 / w as f32 - 0.77).powi(2) + (y as f32 / h as f32 - 0.77).powi(2);
-                if distance < 0.05 {
-                    let offset = ((y * w + x) * 4) as usize;
-                    pixels[offset..offset + 4].copy_from_slice(if distance < 0.033 {
-                        &color
-                    } else {
-                        &[255; 4]
-                    });
-                }
-            }
-        }
-        Ok(Image::new_owned(pixels, w, h))
+        Image::from_bytes(bytes)
     }
 }
 
@@ -861,6 +889,9 @@ fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
             .unwrap();
         tray.set_menu(Some(tray_menu(app, english, failed, status)?))?;
         tray.set_tooltip(Some(format!("Rimless · {}", status.label(english))))?;
+        #[cfg(target_os = "macos")]
+        tray.set_icon_templated(Some(status.icon()?))?;
+        #[cfg(not(target_os = "macos"))]
         tray.set_icon(Some(status.icon()?))?;
     }
     Ok(())
@@ -896,7 +927,10 @@ fn main() {
             set_display_origin,
             set_edge_push_px,
             set_gesture_mode,
+            set_gesture_rules,
             set_key_rules,
+            set_peer_direction,
+            set_peer_input_override,
             set_scroll_profiles,
             set_safety,
             set_hotkeys,
@@ -912,6 +946,8 @@ fn main() {
             send_file,
             pick_and_send_file,
             get_logs,
+            clear_logs,
+            get_input_activity,
             export_diagnostics,
             open_releases,
             reset_layout,
@@ -930,11 +966,15 @@ fn main() {
             let menu = tray_menu(app.handle(), english, false, initial)?;
             let icon = initial.icon()?;
 
-            TrayIconBuilder::with_id("rimless-tray")
-                .icon(icon)
+            let tray_builder = TrayIconBuilder::with_id("rimless-tray")
                 .tooltip(format!("Rimless · {}", initial.label(english)))
                 .menu(&menu)
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(false);
+            #[cfg(target_os = "macos")]
+            let tray_builder = tray_builder.icon_templated(icon);
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.icon(icon);
+            tray_builder
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,

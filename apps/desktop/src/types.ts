@@ -2,6 +2,34 @@ export type OsKind = "MacOS" | "Windows" | "Linux";
 export type GestureMode = "off" | "multitouch" | "multitouch-dock";
 export type PeerDirection = "bidirectional" | "outgoing-only" | "incoming-only";
 
+export type GestureTrigger =
+  | "swipe-left"
+  | "swipe-right"
+  | "swipe-up"
+  | "swipe-down"
+  | "show-desktop"
+  | "launchpad"
+  | "look-up"
+  | "notification-center"
+  | "smart-magnify";
+
+export type GestureAction =
+  | { kind: "default" }
+  | { kind: "disabled" }
+  | { kind: "chord"; chord: ChordSpec };
+
+export interface GestureRuleConfig {
+  mappings: Partial<Record<GestureTrigger, GestureAction>>;
+}
+
+export interface PeerInputOverride {
+  key_rules?: KeyRuleConfig | null;
+  mouse_wheel_scroll?: ScrollProfile | null;
+  trackpad_scroll?: ScrollProfile | null;
+  gesture_mode?: GestureMode | null;
+  gesture_rules?: GestureRuleConfig | null;
+}
+
 export interface LogicalRect {
   x: number;
   y: number;
@@ -31,7 +59,13 @@ export interface DisplayNode {
   online?: boolean;
 }
 
-export type PeerPresence = "incompatible" | "connected" | "pending" | "connecting" | "available" | "offline";
+export type PeerPresence =
+  | "incompatible"
+  | "connected"
+  | "pending"
+  | "connecting"
+  | "available"
+  | "offline";
 
 export interface KnownPeerSummary {
   host_id: string;
@@ -51,7 +85,9 @@ export interface RemotePeerSummary {
   sas_code: string;
   transport: string;
   interface_name?: string | null;
+  remote_addr?: string | null;
   direction: PeerDirection;
+  has_input_override?: boolean;
   last_heartbeat_rtt_us?: number | null;
   udp_datagrams_sent: number;
   udp_datagrams_received: number;
@@ -74,9 +110,32 @@ export interface PendingPeerSummary {
 export interface LogEntrySummary {
   seq: number;
   timestamp_ms: number;
+  last_timestamp_ms?: number | null;
   level: string;
   target: string;
+  category?: string;
+  peer_id?: string | null;
+  repeat_count?: number;
   message: string;
+}
+
+export interface InputActivitySummary {
+  seq: number;
+  timestamp_ms: number;
+  last_timestamp_ms?: number | null;
+  kind: "mouse_move" | "scroll" | "mouse_button" | "key" | "gesture" | "crossing" | string;
+  direction: "local" | "outgoing" | "incoming" | string;
+  peer_host_id?: string | null;
+  count: number;
+  dx: number;
+  dy: number;
+  source?: string | null;
+  raw_key?: string | null;
+  mapped_keys?: string[];
+  state?: string | null;
+  rule_name?: string | null;
+  foreground_app?: string | null;
+  detail?: string | null;
 }
 
 export interface FileTransferSummary {
@@ -182,6 +241,7 @@ export interface DaemonStatusSnapshot {
   auto_accept_file_peers?: string[];
   pending_incoming_files?: FileTransferSummary[];
   gesture_mode: GestureMode;
+  gesture_rules?: GestureRuleConfig;
   direction: PeerDirection;
   edge_push_px: number;
   normalize_pointer_speed: boolean;
@@ -192,6 +252,9 @@ export interface DaemonStatusSnapshot {
   udp_auth_failures: number;
   displays: DisplayNode[];
   key_rules?: KeyRuleConfig;
+  peer_overrides?: Record<string, PeerInputOverride>;
+  peer_directions?: Record<string, PeerDirection>;
+  active_foreground_app?: string | null;
   hotkeys?: HotkeysConfig;
   pair_code?: string;
   shake_to_recall?: boolean;
@@ -218,6 +281,7 @@ export interface CommandReply {
   snapshot?: DaemonStatusSnapshot | null;
   message?: string | null;
   logs?: LogEntrySummary[] | null;
+  activity?: InputActivitySummary[] | null;
   diagnostics?: string | null;
   cancelled?: boolean;
 }

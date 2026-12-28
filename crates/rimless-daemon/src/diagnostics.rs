@@ -94,6 +94,7 @@ pub(crate) fn export(s: &DaemonStatusSnapshot) -> IpcResponse {
         snapshot: None,
         message: None,
         logs: None,
+        activity: None,
         diagnostics: Some(
             serde_json::to_string_pretty(&report).expect("serialize diagnostic counters"),
         ),

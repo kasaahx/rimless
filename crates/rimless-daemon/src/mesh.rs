@@ -581,6 +581,7 @@ struct ActivePeer {
     sas_code: String,
     transport: TransportKind,
     interface_name: Option<String>,
+    remote_addr: Option<String>,
     direction: PeerDirection,
     watchdog_ms: u64,
     tcp_tx: mpsc::Sender<ControlFrame>,
@@ -605,7 +606,7 @@ impl ActivePeer {
         }
     }
 
-    fn summary(&self) -> RemotePeerSummary {
+    fn summary(&self, has_input_override: bool) -> RemotePeerSummary {
         RemotePeerSummary {
             host_id: self.remote_info.host_id.clone(),
             host_name: self.remote_info.host_name.clone(),
@@ -613,7 +614,9 @@ impl ActivePeer {
             sas_code: self.sas_code.clone(),
             transport: self.transport.to_string(),
             interface_name: self.interface_name.clone(),
+            remote_addr: self.remote_addr.clone(),
             direction: self.direction,
+            has_input_override,
             last_heartbeat_rtt_us: self.last_rtt_us,
             udp_datagrams_sent: self.udp_sender_metrics.stats().datagrams_sent,
             udp_datagrams_received: self.rx_dgrams.load(Ordering::Relaxed),
@@ -1287,6 +1290,7 @@ pub async fn run_peer_hub(
         cfg.trackpad_scroll,
     );
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
+    engine.set_gesture_rules(cfg.gesture_rules.clone());
     engine.set_switch_delay_ms(opts.safety.switch_delay_ms);
     engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
     engine.set_hotkeys(cfg.hotkeys.clone());
@@ -1821,8 +1825,17 @@ pub async fn run_peer_hub(
                                          pending_map: &HashMap<String, PendingPeer>,
                                          transfers: &FileTransferManager,
                                          cfg_ref: &DaemonConfig| {
-                        let mut peer_list: Vec<RemotePeerSummary> =
-                            peers_map.values().map(ActivePeer::summary).collect();
+                        let mut peer_list: Vec<RemotePeerSummary> = peers_map
+                            .values()
+                            .map(|p| {
+                                let has_ov = cfg_ref
+                                    .trusted_peers
+                                    .get(&p.remote_info.host_id)
+                                    .and_then(|t| t.input_override.as_ref())
+                                    .is_some_and(|ov| !ov.is_empty());
+                                p.summary(has_ov)
+                            })
+                            .collect();
                         peer_list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
                         let mut pending_list: Vec<PendingPeerSummary> =
                             pending_map.values().map(PendingPeer::summary).collect();
@@ -1894,6 +1907,23 @@ pub async fn run_peer_hub(
                             udp_auth_failures: total_auth,
                             displays: eng.graph().displays().to_vec(),
                             key_rules: eng.key_rules().clone(),
+                            gesture_rules: eng.gesture_rules().clone(),
+                            peer_overrides: cfg_ref
+                                .trusted_peers
+                                .iter()
+                                .filter_map(|(id, p)| {
+                                    p.input_override
+                                        .as_ref()
+                                        .filter(|ov| !ov.is_empty())
+                                        .map(|ov| (id.clone(), ov.clone()))
+                                })
+                                .collect(),
+                            peer_directions: cfg_ref
+                                .trusted_peers
+                                .iter()
+                                .map(|(id, p)| (id.clone(), p.direction))
+                                .collect(),
+                            active_foreground_app: eng.active_foreground_app().map(str::to_owned),
                             hotkeys: eng.hotkeys().clone(),
                             pair_code: cfg_ref.pair_code.clone(),
                             shake_to_recall: eng.shake_to_recall(),
@@ -2121,12 +2151,118 @@ pub async fn run_peer_hub(
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("gesture_mode={mode:?}"))));
                         }
+                        IpcRequest::SetGestureRules { gesture_rules } => {
+                            engine.set_gesture_rules(gesture_rules.clone());
+                            cfg.gesture_rules = gesture_rules;
+                            let _ = cfg.save(&opts.config_path);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("updated gesture_rules".into())));
+                        }
                         IpcRequest::SetKeyRules { key_rules } => {
                             engine.set_key_rules(key_rules.clone());
                             cfg.key_rules = key_rules;
                             let _ = cfg.save(&opts.config_path);
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("updated key_rules".into())));
+                        }
+                        IpcRequest::SetPeerDirection { host_id, direction } => {
+                            let mut next = cfg.clone();
+                            if let Some(trusted) = next.trusted_peers.get_mut(&host_id) {
+                                trusted.direction = direction;
+                            } else if !peers.contains_key(&host_id) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("unknown peer '{host_id}'"),
+                                });
+                                continue;
+                            }
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            if let Some(active) = peers.get_mut(&host_id) {
+                                active.direction = direction;
+                            }
+                            let actions = engine.set_peer_direction(&host_id, direction, now);
+                            execute_hub_actions(
+                                actions,
+                                &peers,
+                                &safety,
+                                &hb_notify,
+                                &opts,
+                                &mut injector,
+                                &mut cap_async_rx,
+                            )
+                            .await;
+                            logbuf::push_log_with_meta(
+                                "INFO",
+                                "rimless::mesh",
+                                Some("network"),
+                                Some(&host_id),
+                                format!("Updated control direction for {host_id} -> {direction:?}"),
+                            );
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("direction={direction:?}")),
+                            ));
+                        }
+                        IpcRequest::SetPeerInputOverride {
+                            host_id,
+                            input_override,
+                        } => {
+                            let cleaned = input_override.filter(|ov| !ov.is_empty());
+                            let mut next = cfg.clone();
+                            let Some(trusted) = next.trusted_peers.get_mut(&host_id) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("unknown peer '{host_id}'"),
+                                });
+                                continue;
+                            };
+                            trusted.input_override = cleaned.clone();
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            engine.set_peer_input_override(&host_id, cleaned.clone());
+                            #[cfg(target_os = "macos")]
+                            if opts.enable_kvm {
+                                let effective_global = cfg.gesture_mode;
+                                let any_override_mode = cfg
+                                    .trusted_peers
+                                    .values()
+                                    .filter_map(|p| p.input_override.as_ref()?.gesture_mode)
+                                    .find(|m| *m != GestureMode::Off);
+                                let needed_mode = if effective_global != GestureMode::Off {
+                                    effective_global
+                                } else {
+                                    any_override_mode.unwrap_or(GestureMode::Off)
+                                };
+                                _multitouch_handle = None;
+                                _multitouch_handle =
+                                    spawn_multitouch_for_mode(needed_mode, &safety, &mt_async_tx);
+                            }
+                            logbuf::push_log_with_meta(
+                                "INFO",
+                                "rimless::keymap",
+                                Some("input"),
+                                Some(&host_id),
+                                if cleaned.is_some() {
+                                    format!("Saved custom input profile for {host_id}")
+                                } else {
+                                    format!("Reset {host_id} to inherit global input defaults")
+                                },
+                            );
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("updated input override for {host_id}")),
+                            ));
                         }
                         IpcRequest::SetScrollProfiles {
                             mouse_wheel,
@@ -2559,6 +2695,31 @@ pub async fn run_peer_hub(
                                 snapshot: None,
                                 message: None,
                                 logs: Some(logs),
+                                activity: None,
+                                diagnostics: None,
+                            });
+                        }
+                        IpcRequest::ClearLogs => {
+                            logbuf::clear_logs();
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                None,
+                                Some("cleared logs and activity".into()),
+                            ));
+                        }
+                        IpcRequest::GetInputActivity {
+                            since_seq,
+                            limit,
+                            enable_capture,
+                        } => {
+                            if enable_capture {
+                                logbuf::touch_activity_capture();
+                            }
+                            let activity = logbuf::query_activity(since_seq, limit);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: None,
+                                message: None,
+                                logs: None,
+                                activity: Some(activity),
                                 diagnostics: None,
                             });
                         }
@@ -3401,6 +3562,23 @@ async fn admit_peer(
         align,
         &overrides,
     );
+    if let Some(ov) = cfg
+        .trusted_peers
+        .get(&remote_id)
+        .and_then(|p| p.input_override.clone())
+    {
+        engine.set_peer_input_override(&remote_id, Some(ov));
+    }
+    logbuf::push_log_with_meta(
+        "INFO",
+        "rimless::mesh",
+        Some("network"),
+        Some(&remote_id),
+        format!(
+            "Peer '{}' connected via {}{} (direction={:?})",
+            session.remote_info.host_name, session.transport, iface_label, peer_dir
+        ),
+    );
     persist_graph_origins(cfg, engine);
     let _ = cfg.save(&opts.config_path);
     connected_ids.lock().await.insert(remote_id.clone());
@@ -3447,6 +3625,8 @@ fn spawn_peer_io(
     let sas_code = session.noise.sas_code();
     let transport = session.transport;
     let interface_name = session.interface_name;
+    let remote_addr =
+        (!session.peer_tcp_addr.ip().is_unspecified()).then(|| session.peer_tcp_addr.to_string());
     #[cfg(target_os = "macos")]
     let awdl_udp_listener = session._awdl_udp_listener;
 
@@ -3667,6 +3847,7 @@ fn spawn_peer_io(
         sas_code,
         transport,
         interface_name,
+        remote_addr,
         direction,
         watchdog_ms,
         tcp_tx,

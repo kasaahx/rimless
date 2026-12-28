@@ -5,8 +5,11 @@ import type {
   CommandReply,
   DaemonStatusSnapshot,
   GestureMode,
+  GestureRuleConfig,
   HotkeysConfig,
   KeyRuleConfig,
+  PeerDirection,
+  PeerInputOverride,
   ScrollProfile,
 } from "./types";
 
@@ -33,6 +36,10 @@ export const DEFAULT_KEY_RULES: KeyRuleConfig = {
     "cursor",
   ],
   chord_rules: [],
+};
+
+export const DEFAULT_GESTURE_RULES: GestureRuleConfig = {
+  mappings: {},
 };
 
 export const DEFAULT_SCROLL_PROFILE: ScrollProfile = {
@@ -73,6 +80,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   control_state: "local",
   cursor_locked: false,
   gesture_mode: "multitouch",
+  gesture_rules: DEFAULT_GESTURE_RULES,
   direction: "bidirectional",
   edge_push_px: 6,
   normalize_pointer_speed: true,
@@ -83,6 +91,11 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   udp_auth_failures: 0,
   uptime_secs: 4215,
   key_rules: DEFAULT_KEY_RULES,
+  peer_overrides: {},
+  peer_directions: {
+    "desktop-00000002": "bidirectional",
+    "studio-00000003": "outgoing-only",
+  },
   hotkeys: DEFAULT_HOTKEYS,
   pair_code: "849201",
   shake_to_recall: true,
@@ -98,15 +111,33 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   peers: [
     {
       host_id: "desktop-00000002",
-      host_name: "Windows PC",
+      host_name: "Windows Workstation",
       os: "Windows",
-      sas_code: "739-204",
+      sas_code: "739204",
       transport: "ip",
       interface_name: "en0",
+      remote_addr: "192.168.1.42:24820",
       direction: "bidirectional",
+      has_input_override: false,
       last_heartbeat_rtt_us: 1420,
       udp_datagrams_sent: 12110,
       udp_datagrams_received: 6420,
+      udp_replay_drops: 0,
+      udp_auth_failures: 0,
+    },
+    {
+      host_id: "studio-00000003",
+      host_name: "Mac Studio",
+      os: "MacOS",
+      sas_code: "518902",
+      transport: "awdl",
+      interface_name: "awdl0",
+      remote_addr: null,
+      direction: "outgoing-only",
+      has_input_override: false,
+      last_heartbeat_rtt_us: 3200,
+      udp_datagrams_sent: 6310,
+      udp_datagrams_received: 2710,
       udp_replay_drops: 0,
       udp_auth_failures: 0,
     },
@@ -115,7 +146,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
     {
       host_id: "laptop-00000001",
       display_id: "cg-1",
-      name: "内置视网膜显示器",
+      name: "Built-in Retina",
       primary: true,
       logical_rect: { x: 0, y: 0, width: 1728, height: 1117 },
       dpi_scale: 2.0,
@@ -125,22 +156,40 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
     {
       host_id: "desktop-00000002",
       display_id: "win-0",
-      name: "4K 主显示器",
+      name: "4K Display",
       primary: true,
       logical_rect: { x: 0, y: 0, width: 3840, height: 2160 },
-      dpi_scale: 3.0,
+      dpi_scale: 2.0,
       physical_mm: { width_mm: 597, height_mm: 336 },
-      canvas_origin_mm: { x: -126.5, y: -336 },
+      canvas_origin_mm: { x: 0, y: -336 },
+    },
+    {
+      host_id: "studio-00000003",
+      display_id: "mac-2",
+      name: "Vertical 27\"",
+      primary: true,
+      logical_rect: { x: 0, y: 0, width: 1440, height: 2560 },
+      dpi_scale: 2.0,
+      physical_mm: { width_mm: 336, height_mm: 597 },
+      canvas_origin_mm: { x: -336, y: -336 },
     },
   ],
   known_peers: [
     {
       host_id: "desktop-00000002",
-      host_name: "Windows PC",
+      host_name: "Windows Workstation",
       os: "Windows",
       presence: "connected",
       trusted: true,
-      last_addr: "192.0.2.29:24820",
+      last_addr: "192.168.1.42:24820",
+    },
+    {
+      host_id: "studio-00000003",
+      host_name: "Mac Studio",
+      os: "MacOS",
+      presence: "connected",
+      trusted: true,
+      last_addr: null,
     },
   ],
 };
@@ -227,8 +276,29 @@ export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
   return invoke<CommandReply>("set_gesture_mode", { mode });
 }
 
+export async function setGestureRules(gestureRules: GestureRuleConfig): Promise<CommandReply> {
+  return invoke<CommandReply>("set_gesture_rules", { gestureRules });
+}
+
 export async function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
   return invoke<CommandReply>("set_key_rules", { keyRules });
+}
+
+export async function setPeerDirection(
+  hostId: string,
+  direction: PeerDirection
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_peer_direction", { hostId, direction });
+}
+
+export async function setPeerInputOverride(
+  hostId: string,
+  inputOverride: PeerInputOverride | null
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_peer_input_override", {
+    hostId,
+    inputOverride,
+  });
 }
 
 export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
@@ -259,15 +329,24 @@ export async function revokePeer(hostId: string): Promise<CommandReply> {
   return invoke<CommandReply>("revoke_peer", { hostId });
 }
 
-export async function setIncomingFileSharing(hostId: string, enabled: boolean): Promise<CommandReply> {
+export async function setIncomingFileSharing(
+  hostId: string,
+  enabled: boolean
+): Promise<CommandReply> {
   return invoke<CommandReply>("set_incoming_file_sharing", { hostId, enabled });
 }
 
-export async function acceptIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+export async function acceptIncomingFile(
+  peerHostId: string,
+  transferId: number
+): Promise<CommandReply> {
   return invoke<CommandReply>("accept_incoming_file", { peerHostId, transferId });
 }
 
-export async function rejectIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+export async function rejectIncomingFile(
+  peerHostId: string,
+  transferId: number
+): Promise<CommandReply> {
   return invoke<CommandReply>("reject_incoming_file", { peerHostId, transferId });
 }
 
@@ -284,8 +363,24 @@ export async function pickAndSendFile(targetHostId?: string | null): Promise<Com
   });
 }
 
-export async function fetchLogs(sinceSeq = 0, limit = 200): Promise<CommandReply> {
+export async function fetchLogs(sinceSeq = 0, limit = 500): Promise<CommandReply> {
   return invoke<CommandReply>("get_logs", { sinceSeq, limit });
+}
+
+export async function clearLogs(): Promise<CommandReply> {
+  return invoke<CommandReply>("clear_logs");
+}
+
+export async function fetchInputActivity(
+  sinceSeq = 0,
+  limit = 160,
+  enableCapture = true
+): Promise<CommandReply> {
+  return invoke<CommandReply>("get_input_activity", {
+    sinceSeq,
+    limit,
+    enableCapture,
+  });
 }
 
 export async function exportDiagnostics(): Promise<CommandReply> {
@@ -312,7 +407,10 @@ export async function setPaused(paused: boolean): Promise<CommandReply> {
   return invoke<CommandReply>("set_paused", { paused });
 }
 
-export async function setFileSharing(hostId: string | null, enabled: boolean): Promise<CommandReply> {
+export async function setFileSharing(
+  hostId: string | null,
+  enabled: boolean
+): Promise<CommandReply> {
   return invoke<CommandReply>("set_file_sharing", { hostId, enabled });
 }
 

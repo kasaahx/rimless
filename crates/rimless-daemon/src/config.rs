@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rimless_net::{NetError, Result, StaticKeypair};
-use rimless_pipeline::{KeyRuleConfig, ScrollProfile};
+use rimless_pipeline::{GestureRuleConfig, KeyRuleConfig, ScrollProfile};
 use rimless_proto::{Edge, KeyCode};
 use rimless_topology::{CanvasPointMm, SeamAlign};
 use serde::{Deserialize, Serialize};
@@ -290,6 +290,34 @@ fn generate_random_pair_code() -> Result<String> {
     Ok(format!("{val:06}"))
 }
 
+/// Optional per-peer input mapping overrides. Any `None` field inherits the global default.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PeerInputOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_rules: Option<KeyRuleConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_wheel_scroll: Option<ScrollProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_scroll: Option<ScrollProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture_mode: Option<GestureMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture_rules: Option<GestureRuleConfig>,
+}
+
+impl PeerInputOverride {
+    pub fn is_empty(&self) -> bool {
+        self.key_rules.is_none()
+            && self.mouse_wheel_scroll.is_none()
+            && self.trackpad_scroll.is_none()
+            && self.gesture_mode.is_none()
+            && self
+                .gesture_rules
+                .as_ref()
+                .is_none_or(GestureRuleConfig::is_empty)
+    }
+}
+
 /// Persisted metadata and layout preferences for a previously paired peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeerConfig {
@@ -313,6 +341,9 @@ pub struct TrustedPeerConfig {
     pub last_displays: Vec<rimless_proto::DisplayDescriptor>,
     #[serde(default)]
     pub last_os: Option<rimless_proto::OsKind>,
+    /// Optional per-device keymap, scroll, and gesture overrides (None = inherit global defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_override: Option<PeerInputOverride>,
 }
 
 /// Configurable global hotkey binding (modifiers + trigger key).
@@ -424,6 +455,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub key_rules: KeyRuleConfig,
     #[serde(default)]
+    pub gesture_rules: GestureRuleConfig,
+    #[serde(default)]
     pub local_display_origins_mm: HashMap<String, CanvasPointMm>,
     /// Last enumerated local displays, used to migrate layout keys after a display-id change.
     #[serde(default)]
@@ -499,6 +532,7 @@ impl DaemonConfig {
             mouse_wheel_scroll: ScrollProfile::default(),
             trackpad_scroll: ScrollProfile::default(),
             key_rules: KeyRuleConfig::default(),
+            gesture_rules: GestureRuleConfig::default(),
             local_display_origins_mm: HashMap::new(),
             last_local_displays: Vec::new(),
             trusted_peers: HashMap::new(),
@@ -593,6 +627,7 @@ impl DaemonConfig {
                 last_addrs: Vec::new(),
                 last_displays: Vec::new(),
                 last_os: None,
+                input_override: None,
             });
         if entry.public_key_hex != new_pub_hex {
             entry.allow_auto_files = false;

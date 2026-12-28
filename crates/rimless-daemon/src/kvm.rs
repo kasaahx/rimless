@@ -2,17 +2,19 @@ use std::collections::{BTreeMap, HashMap};
 
 use rimless_driver::CapturedEvent;
 use rimless_pipeline::{
-    KeyRuleConfig, KeyRuleEngine, ScrollPipeline, ScrollProfile, TargetScrollOutput,
+    GestureRuleConfig, GestureRuleEngine, GestureTranslation, KeyRuleConfig, KeyRuleEngine,
+    ScrollPipeline, ScrollProfile, TargetScrollOutput,
 };
 use rimless_proto::{
-    ControlFrame, DisplayDescriptor, Edge, InputEvent, KeyCode, OsKind, PhysicalKey, ScrollDelta,
-    SyncedDisplayOrigin, TrackpadGesture,
+    ControlFrame, DisplayDescriptor, Edge, InputEvent, KeyCode, KeyState, OsKind, PhysicalKey,
+    ScrollDelta, ScrollSource, SyncedDisplayOrigin, TrackpadGesture,
 };
 use rimless_topology::{
     CanvasPointMm, DisplayGraph, SeamAlign, ShakeConfig, ShakeDetector, StuckKeyGuard,
 };
 
-use crate::config::{GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection};
+use crate::config::{GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection, PeerInputOverride};
+use crate::logbuf;
 
 /// Guard against accidental handoffs and local reclaim. A deliberate reversal across the same seam is allowed.
 const CROSSING_COOLDOWN_MS: u64 = 250;
@@ -22,6 +24,89 @@ const EDGE_THRESHOLD_PX: i32 = 2;
 const LOCAL_RECLAIM_MIN_DELTA: f32 = 8.0;
 /// Sentinel `offset_mm` indicating a non-edge Leave (e.g. local physical reclaim).
 const NON_EDGE_LEAVE_OFFSET_MM: f32 = -1.0;
+
+fn format_physical_key(key: PhysicalKey) -> String {
+    match key {
+        PhysicalKey::Code(c) => format!("{c:?}"),
+        PhysicalKey::Unidentified(r) => format!("{r:?}"),
+    }
+}
+
+fn format_key_state(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Pressed => "down",
+        KeyState::Released => "up",
+    }
+}
+
+fn format_scroll_source(source: ScrollSource) -> &'static str {
+    match source {
+        ScrollSource::MouseWheel => "mouse_wheel",
+        ScrollSource::Trackpad => "trackpad",
+    }
+}
+
+fn scroll_xy(delta: ScrollDelta) -> (f32, f32) {
+    match delta {
+        ScrollDelta::Line { dx, dy } | ScrollDelta::Pixel { dx, dy } => (dx, dy),
+    }
+}
+
+fn format_gesture_label(gesture: TrackpadGesture) -> String {
+    match gesture {
+        TrackpadGesture::DockSwipe { direction } => format!("Swipe {direction:?}"),
+        TrackpadGesture::DockSwipeProgress { axis, phase, .. } => {
+            format!("SwipeProgress {axis:?} ({phase:?})")
+        }
+        TrackpadGesture::Magnify { .. } => "Pinch Magnify".into(),
+        TrackpadGesture::MagnifyPhased { phase, .. } => format!("Pinch Magnify ({phase:?})"),
+        TrackpadGesture::Rotate { phase, .. } => format!("Rotate ({phase:?})"),
+        TrackpadGesture::SmartMagnify => "Smart Magnify".into(),
+        TrackpadGesture::NotificationCenter => "Notification Center".into(),
+        TrackpadGesture::ShowDesktop => "Show Desktop".into(),
+        TrackpadGesture::Launchpad => "Launchpad".into(),
+        TrackpadGesture::LookUp => "Look Up".into(),
+    }
+}
+
+fn record_local_telemetry(event: InputEvent) {
+    if !logbuf::is_activity_capture_active() {
+        return;
+    }
+    match event {
+        InputEvent::MouseMoveRel { dx, dy } => {
+            logbuf::record_mouse_move("local", None, dx, dy);
+        }
+        InputEvent::Scroll { source, delta } | InputEvent::ScrollPhased { source, delta, .. } => {
+            let (dx, dy) = scroll_xy(delta);
+            logbuf::record_scroll("local", None, format_scroll_source(source), dx, dy);
+        }
+        InputEvent::MouseButton { button, state } => {
+            logbuf::record_mouse_button(
+                "local",
+                None,
+                &format!("{button:?}"),
+                format_key_state(state),
+            );
+        }
+        InputEvent::Key { key, state } => {
+            let raw = format_physical_key(key);
+            logbuf::record_key(
+                "local",
+                None,
+                raw.clone(),
+                vec![raw],
+                format_key_state(state),
+                None,
+                None,
+            );
+        }
+        InputEvent::TrackpadGesture(g) => {
+            logbuf::record_gesture("local", None, format_gesture_label(g), None);
+        }
+        InputEvent::MouseMoveAbs { .. } => {}
+    }
+}
 
 const HOTKEY_MOD_CTRL: u8 = 1 << 0;
 const HOTKEY_MOD_ALT: u8 = 1 << 1;
@@ -104,7 +189,9 @@ struct PeerKvmContext {
     displays: Vec<DisplayDescriptor>,
     side: Edge,
     align: SeamAlign,
+    input_override: Option<PeerInputOverride>,
     key_engine: KeyRuleEngine,
+    gesture_engine: GestureRuleEngine,
     scroll_pipeline: ScrollPipeline,
     sent_guard: StuckKeyGuard,
     received_guard: StuckKeyGuard,
@@ -118,6 +205,7 @@ pub struct KvmEngine {
     local_os: OsKind,
     local_displays: Vec<DisplayDescriptor>,
     gesture_mode: GestureMode,
+    gesture_rules: GestureRuleConfig,
     key_rules: KeyRuleConfig,
     mouse_wheel_scroll: ScrollProfile,
     trackpad_scroll: ScrollProfile,
@@ -178,6 +266,7 @@ impl KvmEngine {
             local_os,
             local_displays,
             gesture_mode,
+            gesture_rules: GestureRuleConfig::default(),
             key_rules,
             mouse_wheel_scroll,
             trackpad_scroll,
@@ -285,12 +374,99 @@ impl KvmEngine {
                 displays: remote_displays.to_vec(),
                 side: remote_side,
                 align: remote_align,
+                input_override: None,
                 key_engine: KeyRuleEngine::new(self.local_os, remote_os, self.key_rules.clone()),
+                gesture_engine: GestureRuleEngine::new(self.gesture_rules.clone()),
                 scroll_pipeline,
                 sent_guard: StuckKeyGuard::new(),
                 received_guard: StuckKeyGuard::new(),
             },
         );
+    }
+
+    /// Hot-updates the control direction policy for a connected peer, cleanly returning control
+    /// to local if an active session is no longer permitted by the new direction.
+    pub fn set_peer_direction(
+        &mut self,
+        peer_host_id: &str,
+        direction: PeerDirection,
+        now_ms: u64,
+    ) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        if let Some(ctx) = self.peers.get_mut(peer_host_id) {
+            ctx.direction = direction;
+        } else {
+            return actions;
+        }
+        match self.state.clone() {
+            ControlState::Sending { target_host_id, .. }
+                if target_host_id == peer_host_id && !direction.allows_outgoing() =>
+            {
+                let warp = self.last_exit_pos.or_else(|| self.local_center_fallback());
+                self.finish_sending_to_local(now_ms, warp, &mut actions);
+            }
+            ControlState::Receiving {
+                source_host_id,
+                epoch,
+                local_display_id,
+            } if source_host_id == peer_host_id && !direction.allows_incoming() => {
+                self.release_received_inputs(&source_host_id, &mut actions);
+                self.state = ControlState::Local;
+                self.last_transition_ms = now_ms;
+                actions.push(KvmAction::SendControl {
+                    target_host_id: source_host_id,
+                    frame: ControlFrame::Leave {
+                        epoch,
+                        source_display_id: local_display_id,
+                        edge: Edge::Left,
+                        offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                    },
+                });
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    /// Hot-updates (or clears when `None`) per-peer keymap, scroll, and gesture overrides.
+    pub fn set_peer_input_override(
+        &mut self,
+        peer_host_id: &str,
+        input_override: Option<PeerInputOverride>,
+    ) {
+        let cleaned = input_override.filter(|ov| !ov.is_empty());
+        let Some(ctx) = self.peers.get_mut(peer_host_id) else {
+            return;
+        };
+        let effective_keys = cleaned
+            .as_ref()
+            .and_then(|ov| ov.key_rules.clone())
+            .unwrap_or_else(|| self.key_rules.clone());
+        let effective_wheel = cleaned
+            .as_ref()
+            .and_then(|ov| ov.mouse_wheel_scroll)
+            .unwrap_or(self.mouse_wheel_scroll);
+        let effective_trackpad = cleaned
+            .as_ref()
+            .and_then(|ov| ov.trackpad_scroll)
+            .unwrap_or(self.trackpad_scroll);
+        let effective_gestures = cleaned
+            .as_ref()
+            .and_then(|ov| ov.gesture_rules.clone())
+            .unwrap_or_else(|| self.gesture_rules.clone());
+
+        ctx.key_engine.set_config(effective_keys);
+        ctx.scroll_pipeline.mouse_wheel = effective_wheel;
+        ctx.scroll_pipeline.trackpad = effective_trackpad;
+        ctx.gesture_engine.set_config(effective_gestures);
+        ctx.input_override = cleaned;
+    }
+
+    pub fn active_foreground_app(&self) -> Option<&str> {
+        let target = self.active_target_host_id()?;
+        self.peers
+            .get(target)
+            .and_then(|ctx| ctx.key_engine.foreground_app())
     }
 
     /// Removes a disconnected peer from the mesh, releasing any held inputs and recovering
@@ -394,15 +570,40 @@ impl KvmEngine {
         self.gesture_mode = mode;
     }
 
+    pub fn gesture_rules(&self) -> &GestureRuleConfig {
+        &self.gesture_rules
+    }
+
+    /// Hot-reloads global discrete gesture remappings for peers that inherit defaults.
+    pub fn set_gesture_rules(&mut self, rules: GestureRuleConfig) {
+        self.gesture_rules = rules.clone();
+        for ctx in self.peers.values_mut() {
+            let has_override = ctx
+                .input_override
+                .as_ref()
+                .and_then(|ov| ov.gesture_rules.as_ref())
+                .is_some_and(|g| !g.is_empty());
+            if !has_override {
+                ctx.gesture_engine.set_config(rules.clone());
+            }
+        }
+    }
+
     pub fn key_rules(&self) -> &KeyRuleConfig {
         &self.key_rules
     }
 
-    /// Hot-reloads key, modifier, and IME/shortcut chord rules across all connected peers.
+    /// Hot-reloads key, modifier, and IME/shortcut chord rules across peers inheriting global rules.
     pub fn set_key_rules(&mut self, rules: KeyRuleConfig) {
         self.key_rules = rules.clone();
         for ctx in self.peers.values_mut() {
-            ctx.key_engine.set_config(rules.clone());
+            let has_override = ctx
+                .input_override
+                .as_ref()
+                .is_some_and(|ov| ov.key_rules.is_some());
+            if !has_override {
+                ctx.key_engine.set_config(rules.clone());
+            }
         }
     }
 
@@ -500,13 +701,27 @@ impl KvmEngine {
         self.trackpad_scroll
     }
 
-    /// Hot-reloads mouse wheel & trackpad scroll profiles across all connected peers.
+    /// Hot-reloads mouse wheel & trackpad scroll profiles across peers inheriting global defaults.
     pub fn set_scroll_profiles(&mut self, mouse_wheel: ScrollProfile, trackpad: ScrollProfile) {
         self.mouse_wheel_scroll = mouse_wheel;
         self.trackpad_scroll = trackpad;
         for ctx in self.peers.values_mut() {
-            ctx.scroll_pipeline.mouse_wheel = mouse_wheel;
-            ctx.scroll_pipeline.trackpad = trackpad;
+            if ctx
+                .input_override
+                .as_ref()
+                .and_then(|ov| ov.mouse_wheel_scroll)
+                .is_none()
+            {
+                ctx.scroll_pipeline.mouse_wheel = mouse_wheel;
+            }
+            if ctx
+                .input_override
+                .as_ref()
+                .and_then(|ov| ov.trackpad_scroll)
+                .is_none()
+            {
+                ctx.scroll_pipeline.trackpad = trackpad;
+            }
         }
     }
 
@@ -934,6 +1149,7 @@ impl KvmEngine {
         }
         match self.state.clone() {
             ControlState::Local => {
+                record_local_telemetry(captured.event);
                 if self.inactive_cursor_hidden {
                     self.inactive_cursor_hidden = false;
                     actions.push(KvmAction::EnsureLocalCursorVisible);
@@ -1091,6 +1307,21 @@ impl KvmEngine {
                 let anchor = self
                     .local_bezel_park_anchor()
                     .unwrap_or_else(|| inset_anchor_from_edge((px, py), crossing.exit_edge, 32));
+                logbuf::push_log_with_meta(
+                    "INFO",
+                    "rimless::crossing",
+                    Some("crossing"),
+                    Some(&target_host_id),
+                    format!(
+                        "Crossed {:?} edge -> {} ({})",
+                        crossing.exit_edge, target_host_id, crossing.target_display_id
+                    ),
+                );
+                logbuf::record_crossing(
+                    "outgoing",
+                    Some(&target_host_id),
+                    format!("Edge {:?} -> {}", crossing.exit_edge, target_host_id),
+                );
                 actions.push(KvmAction::EnterRemoteSwallowing {
                     target_host_id: target_host_id.clone(),
                     anchor,
@@ -1122,9 +1353,25 @@ impl KvmEngine {
                 };
 
                 if let InputEvent::Key { key, state } = captured.event {
-                    for (translated_key, translated_state) in
-                        ctx.key_engine.translate_events(key, state)
-                    {
+                    let (translated, rule_name) =
+                        ctx.key_engine.translate_events_traced(key, state);
+                    if logbuf::is_activity_capture_active() {
+                        let mapped_labels: Vec<String> = translated
+                            .iter()
+                            .filter(|(_, s)| *s == KeyState::Pressed || translated.len() == 1)
+                            .map(|(k, _)| format_physical_key(*k))
+                            .collect();
+                        logbuf::record_key(
+                            "outgoing",
+                            Some(&target_host_id),
+                            format_physical_key(key),
+                            mapped_labels,
+                            format_key_state(state),
+                            rule_name,
+                            ctx.key_engine.foreground_app().map(str::to_owned),
+                        );
+                    }
+                    for (translated_key, translated_state) in translated {
                         let ev = InputEvent::Key {
                             key: translated_key,
                             state: translated_state,
@@ -1140,10 +1387,53 @@ impl KvmEngine {
 
                 let outbound = match captured.event {
                     InputEvent::TrackpadGesture(_) => return actions,
-                    InputEvent::MouseMoveRel { dx, dy } => InputEvent::MouseMoveRel {
-                        dx: dx * self.active_speed_ratio,
-                        dy: dy * self.active_speed_ratio,
-                    },
+                    InputEvent::MouseMoveRel { dx, dy } => {
+                        let sdx = dx * self.active_speed_ratio;
+                        let sdy = dy * self.active_speed_ratio;
+                        logbuf::record_mouse_move("outgoing", Some(&target_host_id), sdx, sdy);
+                        InputEvent::MouseMoveRel { dx: sdx, dy: sdy }
+                    }
+                    InputEvent::Scroll { source, delta } => {
+                        let (sdx, sdy) = scroll_xy(delta);
+                        logbuf::record_scroll(
+                            "outgoing",
+                            Some(&target_host_id),
+                            format_scroll_source(source),
+                            sdx,
+                            sdy,
+                        );
+                        InputEvent::Scroll { source, delta }
+                    }
+                    InputEvent::ScrollPhased {
+                        source,
+                        delta,
+                        scroll_phase,
+                        momentum_phase,
+                    } => {
+                        let (sdx, sdy) = scroll_xy(delta);
+                        logbuf::record_scroll(
+                            "outgoing",
+                            Some(&target_host_id),
+                            format_scroll_source(source),
+                            sdx,
+                            sdy,
+                        );
+                        InputEvent::ScrollPhased {
+                            source,
+                            delta,
+                            scroll_phase,
+                            momentum_phase,
+                        }
+                    }
+                    InputEvent::MouseButton { button, state } => {
+                        logbuf::record_mouse_button(
+                            "outgoing",
+                            Some(&target_host_id),
+                            &format!("{button:?}"),
+                            format_key_state(state),
+                        );
+                        InputEvent::MouseButton { button, state }
+                    }
                     other => other,
                 };
                 ctx.sent_guard.observe(&outbound);
@@ -1498,6 +1788,53 @@ impl KvmEngine {
             other => other,
         };
 
+        if logbuf::is_activity_capture_active() {
+            match transformed {
+                InputEvent::MouseMoveRel { dx, dy } => {
+                    logbuf::record_mouse_move("incoming", Some(from_host_id), dx, dy);
+                }
+                InputEvent::Scroll { source, delta }
+                | InputEvent::ScrollPhased { source, delta, .. } => {
+                    let (dx, dy) = scroll_xy(delta);
+                    logbuf::record_scroll(
+                        "incoming",
+                        Some(from_host_id),
+                        format_scroll_source(source),
+                        dx,
+                        dy,
+                    );
+                }
+                InputEvent::MouseButton { button, state } => {
+                    logbuf::record_mouse_button(
+                        "incoming",
+                        Some(from_host_id),
+                        &format!("{button:?}"),
+                        format_key_state(state),
+                    );
+                }
+                InputEvent::Key { key, state } => {
+                    let label = format_physical_key(key);
+                    logbuf::record_key(
+                        "incoming",
+                        Some(from_host_id),
+                        label.clone(),
+                        vec![label],
+                        format_key_state(state),
+                        None,
+                        None,
+                    );
+                }
+                InputEvent::TrackpadGesture(g) => {
+                    logbuf::record_gesture(
+                        "incoming",
+                        Some(from_host_id),
+                        format_gesture_label(g),
+                        None,
+                    );
+                }
+                InputEvent::MouseMoveAbs { .. } => {}
+            }
+        }
         ctx.received_guard.observe(&transformed);
         actions.push(KvmAction::InjectLocalInput(transformed));
         actions
@@ -1607,17 +1944,66 @@ impl KvmEngine {
     }
 
     /// Routes a 3-finger / 2-finger gesture detected by `MultitouchSupport.framework` to the
-    /// active remote peer while `Sending` (leaving `Local` 100% native to macOS).
+    /// active remote peer while `Sending` (leaving `Local` 100% native to macOS), applying
+    /// per-peer gesture mode and discrete gesture rule overrides.
     pub fn on_multitouch_gesture(&self, gesture: TrackpadGesture) -> Vec<KvmAction> {
-        if self.gesture_mode == GestureMode::Off {
+        let ControlState::Sending { target_host_id, .. } = &self.state else {
+            return Vec::new();
+        };
+        let Some(ctx) = self.peers.get(target_host_id) else {
+            return Vec::new();
+        };
+        let effective_mode = ctx
+            .input_override
+            .as_ref()
+            .and_then(|ov| ov.gesture_mode)
+            .unwrap_or(self.gesture_mode);
+        if effective_mode == GestureMode::Off {
             return Vec::new();
         }
-        match &self.state {
-            ControlState::Sending { target_host_id, .. } => vec![KvmAction::SendInput {
-                target_host_id: target_host_id.clone(),
-                event: InputEvent::TrackpadGesture(gesture),
-            }],
-            ControlState::Local | ControlState::Receiving { .. } => Vec::new(),
+        match ctx.gesture_engine.translate(gesture) {
+            GestureTranslation::PassThrough(g) => {
+                logbuf::record_gesture(
+                    "outgoing",
+                    Some(target_host_id),
+                    format_gesture_label(g),
+                    None,
+                );
+                vec![KvmAction::SendInput {
+                    target_host_id: target_host_id.clone(),
+                    event: InputEvent::TrackpadGesture(g),
+                }]
+            }
+            GestureTranslation::EmitKeys(keys) => {
+                if logbuf::is_activity_capture_active() {
+                    let labels: Vec<String> = keys
+                        .iter()
+                        .filter(|(_, s)| *s == KeyState::Pressed)
+                        .map(|(k, _)| format_physical_key(*k))
+                        .collect();
+                    logbuf::record_gesture(
+                        "outgoing",
+                        Some(target_host_id),
+                        format!("{} → {}", format_gesture_label(gesture), labels.join("+")),
+                        Some("gesture-chord".into()),
+                    );
+                }
+                keys.into_iter()
+                    .map(|(key, state)| KvmAction::SendInput {
+                        target_host_id: target_host_id.clone(),
+                        event: InputEvent::Key { key, state },
+                    })
+                    .collect()
+            }
+            GestureTranslation::Drop => {
+                logbuf::record_gesture(
+                    "outgoing",
+                    Some(target_host_id),
+                    format!("{} (disabled)", format_gesture_label(gesture)),
+                    Some("gesture-disabled".into()),
+                );
+                Vec::new()
+            }
         }
     }
 
@@ -3040,5 +3426,90 @@ mod tests {
                 frame: ControlFrame::Leave { edge: Edge::Top, .. }
             } if target_host_id == "win"
         )));
+    }
+
+    #[test]
+    fn peer_direction_hot_update_revokes_active_sending_and_blocks_crossing() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        let sw = eng.trigger_instant_switch(Some((500, 500)), Some("mac-b"), 1_000);
+        assert!(sw
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+        assert!(eng.is_sending());
+
+        // Switching to IncomingOnly must immediately return control locally.
+        let revoked = eng.set_peer_direction("mac-b", PeerDirection::IncomingOnly, 1_100);
+        assert!(!eng.is_sending());
+        assert!(revoked
+            .iter()
+            .any(|a| matches!(a, KvmAction::ExitRemoteSwallowing { .. })));
+
+        // Subsequent instant switch to mac-b must be blocked.
+        let blocked = eng.trigger_instant_switch(Some((500, 500)), Some("mac-b"), 1_500);
+        assert!(blocked.is_empty());
+        assert!(!eng.is_sending());
+    }
+
+    #[test]
+    fn per_peer_input_override_isolates_keymap_and_gesture_rules() {
+        use rimless_pipeline::{ChordSpec, GestureAction, GestureTrigger, ModMask};
+        use rimless_proto::SwipeDirection;
+
+        let mut eng = make_engine("mac-a", "win-b", Edge::Right, PeerDirection::Bidirectional);
+        eng.set_gesture_mode(GestureMode::Multitouch);
+
+        let mut custom_keys = KeyRuleConfig::default();
+        custom_keys
+            .physical_remaps
+            .insert(KeyCode::CapsLock, KeyCode::Escape);
+        let mut custom_gestures = GestureRuleConfig::default();
+        custom_gestures.mappings.insert(
+            GestureTrigger::SwipeLeft,
+            GestureAction::Chord {
+                chord: ChordSpec {
+                    mods: ModMask {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                    key: KeyCode::Tab,
+                },
+            },
+        );
+        eng.set_peer_input_override(
+            "win-b",
+            Some(PeerInputOverride {
+                key_rules: Some(custom_keys),
+                gesture_rules: Some(custom_gestures),
+                ..Default::default()
+            }),
+        );
+
+        let _ = eng.trigger_instant_switch(Some((500, 500)), Some("win-b"), 1_000);
+        let key_actions = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::CapsLock),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_050,
+        );
+        assert!(key_actions.iter().any(|a| matches!(
+            a,
+            KvmAction::SendInput {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::Escape),
+                    state: KeyState::Pressed,
+                },
+                ..
+            }
+        )));
+
+        let gesture_actions = eng.on_multitouch_gesture(TrackpadGesture::DockSwipe {
+            direction: SwipeDirection::Left,
+        });
+        assert_eq!(gesture_actions.len(), 4);
     }
 }
