@@ -350,6 +350,9 @@ extern "C" {
         buffer_size: isize,
         encoding: u32,
     ) -> bool;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
@@ -540,14 +543,49 @@ pub fn probe_notification_center_clock_ax() -> bool {
     }
 }
 
-/// Returns `true` when macOS `NotificationCenter.app` currently has an open sidebar/panel window
-/// (filtering out small transient toast banners by requiring window height `>= 300` pt).
+/// Returns `true` when macOS Notification Center sidebar/panel is currently open, checking:
+/// 1. `ControlCenter`'s `com.apple.menuextra.clock` `AXSelected` state,
+/// 2. `NotificationCenter.app` on-screen `CGWindowList` panel window (`height >= 300` pt), and
+/// 3. `NotificationCenter.app` Accessibility `AXWindows` (`height >= 300` pt).
 pub fn is_notification_center_open() -> bool {
+    // 1. ControlCenter clock menu extra highlighted (`AXSelected == true`).
+    unsafe {
+        if let Some(clock) = copy_control_center_clock_ax() {
+            let k_selected = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXSelected".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            );
+            let mut val: *const c_void = std::ptr::null();
+            let selected = if AXUIElementCopyAttributeValue(clock, k_selected, &mut val) == 0
+                && !val.is_null()
+            {
+                let is_true = CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val);
+                CFRelease(val);
+                is_true
+            } else {
+                false
+            };
+            CFRelease(k_selected);
+            CFRelease(clock);
+            if selected {
+                return true;
+            }
+        }
+    }
+
     let Some(pid) =
         find_process_pid_by_suffix("/NotificationCenter.app/Contents/MacOS/NotificationCenter")
     else {
         return false;
     };
+
+    // 2. On-screen CGWindowList panel window owned by NotificationCenter (height >= 300 pt).
+    if crate::macos::display::has_tall_onscreen_window(pid, 300.0) {
+        return true;
+    }
+
+    // 3. Accessibility AXWindows owned by NotificationCenter (height >= 300 pt).
     unsafe {
         let ax_app = AXUIElementCreateApplication(pid);
         if ax_app.is_null() {

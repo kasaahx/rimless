@@ -146,6 +146,72 @@ fn cf_dict_get_i64(
     ok.then_some(out)
 }
 
+/// Returns `true` when `pid` currently owns an on-screen window (`alpha > 0.1`) at least
+/// `min_height` logical points tall (used to detect open Notification Center panels).
+pub fn has_tall_onscreen_window(pid: i32, min_height: f64) -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
+    use core_foundation_sys::base::CFRelease;
+    use core_foundation_sys::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
+    use core_foundation_sys::number::{kCFNumberFloat64Type, CFNumberGetValue, CFNumberRef};
+
+    if pid <= 0 {
+        return false;
+    }
+    let list = unsafe { CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0) };
+    if list.is_null() {
+        return false;
+    }
+    let k_bounds = CFString::new("kCGWindowBounds");
+    let k_alpha = CFString::new("kCGWindowAlpha");
+    let count = unsafe { CFArrayGetCount(list) };
+    let mut found = false;
+
+    for idx in 0..count {
+        let dict = unsafe { CFArrayGetValueAtIndex(list, idx) as CFDictionaryRef };
+        if dict.is_null() {
+            continue;
+        }
+        if cf_dict_get_i64(dict, "kCGWindowOwnerPID") != Some(pid as i64) {
+            continue;
+        }
+        let alpha_val =
+            unsafe { CFDictionaryGetValue(dict, k_alpha.as_concrete_TypeRef() as *const c_void) };
+        let mut alpha = 1.0_f64;
+        if !alpha_val.is_null() {
+            let _ = unsafe {
+                CFNumberGetValue(
+                    alpha_val as CFNumberRef,
+                    kCFNumberFloat64Type,
+                    (&mut alpha as *mut f64) as *mut c_void,
+                )
+            };
+        }
+        if alpha <= 0.1 {
+            continue;
+        }
+        let bounds_val =
+            unsafe { CFDictionaryGetValue(dict, k_bounds.as_concrete_TypeRef() as *const c_void) };
+        if bounds_val.is_null() {
+            continue;
+        }
+        let mut rect = CGRectFfi::default();
+        if unsafe {
+            CGRectMakeWithDictionaryRepresentation(bounds_val as CFDictionaryRef, &mut rect)
+        } && rect.size.height >= min_height
+        {
+            found = true;
+            break;
+        }
+    }
+
+    unsafe {
+        CFRelease(list as *const c_void);
+    }
+    found
+}
+
 /// Returns `true` when the active macOS foreground application has an on-screen window
 /// covering an entire display (macOS native Spaces fullscreen or borderless fullscreen game).
 pub fn is_foreground_fullscreen() -> bool {
