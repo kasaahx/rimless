@@ -20,8 +20,11 @@ mod windows;
 
 pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
 #[cfg(target_os = "macos")]
+pub use macos::gesture::{CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE};
+#[cfg(target_os = "macos")]
 pub use macos::multitouch::{
-    start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode, ThreeFingerSwipeEngine,
+    start_multitouch_gestures, start_multitouch_gestures_with_raw_tap, MultitouchHandle,
+    MultitouchOutputMode, RawMultitouchFrame, ThreeFingerSwipeEngine,
 };
 pub use safety::{
     install_cursor_panic_hook, monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker,

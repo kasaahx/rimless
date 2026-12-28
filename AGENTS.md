@@ -11,6 +11,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+- Whenever you modify macOS driver, gesture, hook, or injection code (`crates/rimless-driver/src/macos/*`), also run the automated real-macOS WindowServer / AppKit / `CGEventTap` self-test suite on macOS before finishing or asking the user to test:
+
+```bash
+python3 scripts/test-macos-driver.py
+# When the macOS desktop is unlocked, also run:
+python3 scripts/test-macos-driver.py --live-desktop --system-gestures
+```
+
 - Never commit or push unformatted Rust code (`cargo fmt --all -- --check` is enforced in CI and `.githooks`).
 - If working on a fresh clone, enable the repo git hooks with:
 

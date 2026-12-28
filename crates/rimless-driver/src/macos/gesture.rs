@@ -167,13 +167,77 @@ fn load_hid_dock_api() -> Option<&'static HidDockApi> {
     .as_ref()
 }
 
+unsafe fn populate_dock_swipe_cg_fields(
+    e30: *mut c_void,
+    motion: u32,
+    phase: GesturePhase,
+    progress: f32,
+    exit_vel: Option<f64>,
+) {
+    let phase_val = gesture_phase_bits(phase);
+    let motion_subnormal = encode_motion_subnormal(motion);
+    CGEventSetDoubleValueField(e30, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_DOCK_CONTROL as f64);
+    CGEventSetDoubleValueField(e30, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
+    CGEventSetDoubleValueField(
+        e30,
+        GESTURE_FIELD_HID_TYPE,
+        IOHID_EVENT_TYPE_DOCK_SWIPE as f64,
+    );
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE, phase_val as f64);
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE_ALIAS, phase_val as f64);
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_PROGRESS, progress as f64);
+    CGEventSetIntegerValueField(
+        e30,
+        GESTURE_FIELD_FLAG_BITS,
+        encode_progress_flag_bits(progress),
+    );
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_SCROLL_Y, motion_subnormal);
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_ZOOM_DELTA_X, motion_subnormal);
+    // Match Mac Mouse Fix `TouchSimulator.m`: motion axis fields 123 & 165 are written as
+    // double values (`1.0` horizontal, `2.0` vertical, `3.0` pinch), with field 136
+    // (`invertedFromDevice`) set explicitly so Mission Control / App Exposé follows smoothly.
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION, motion as f64);
+    CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION_ALIAS, motion as f64);
+    CGEventSetIntegerValueField(e30, GESTURE_FIELD_INVERTED, 0);
+
+    if let Some(vel) = exit_vel {
+        CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_X, vel);
+        CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_Y, vel);
+    }
+    CGEventSetIntegerValueField(
+        e30,
+        EventField::EVENT_SOURCE_USER_DATA,
+        RIMLESS_MAGIC_TAG as i64,
+    );
+}
+
+unsafe fn post_companion_e29() -> Result<()> {
+    let e29 = CGEventCreate(std::ptr::null()) as *mut c_void;
+    if e29.is_null() {
+        return Err(DriverError::Platform(
+            "CGEventCreate(gesture companion e29) failed".into(),
+        ));
+    }
+    CGEventSetDoubleValueField(e29, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as f64);
+    CGEventSetDoubleValueField(e29, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
+    CGEventSetIntegerValueField(
+        e29,
+        EventField::EVENT_SOURCE_USER_DATA,
+        RIMLESS_MAGIC_TAG as i64,
+    );
+    CGEventPost(CGEventTapLocation::Session, e29);
+    CFRelease(e29 as *const c_void);
+    Ok(())
+}
+
 unsafe fn post_iohid_dock_swipe(
     api: &HidDockApi,
-    motion: isize,
+    motion: u32,
     flavor: isize,
     phase: GesturePhase,
-    progress: f64,
+    progress: f32,
     exit_vel: Option<f64>,
+    emit_companion_e29: bool,
 ) -> Result<()> {
     let phase_val = gesture_phase_bits(phase) as u32;
     let ts = mach_absolute_time();
@@ -188,9 +252,9 @@ unsafe fn post_iohid_dock_swipe(
             "IOHIDEventCreate(DockSwipe) returned null".into(),
         ));
     }
-    (api.set_int)(hid, IOHID_FIELD_DOCK_SWIPE_MOTION, motion);
+    (api.set_int)(hid, IOHID_FIELD_DOCK_SWIPE_MOTION, motion as isize);
     (api.set_int)(hid, IOHID_FIELD_DOCK_SWIPE_FLAVOR, flavor);
-    (api.set_float)(hid, IOHID_FIELD_DOCK_SWIPE_PROGRESS, progress);
+    (api.set_float)(hid, IOHID_FIELD_DOCK_SWIPE_PROGRESS, progress as f64);
 
     if let Some(vel) = exit_vel {
         let child = (api.create)(std::ptr::null(), IOHID_EVENT_TYPE_VELOCITY, ts, 0);
@@ -210,16 +274,17 @@ unsafe fn post_iohid_dock_swipe(
             "CGEventCreate(iohid dock_swipe) failed".into(),
         ));
     }
-    CGEventSetIntegerValueField(e30, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_DOCK_CONTROL as i64);
+    // Populate BOTH the private CGEvent fields and the attached native IOHIDEvent so
+    // macOS 26 SkyLight/Dock consumers and CGEvent field inspectors both see complete data.
+    populate_dock_swipe_cg_fields(e30, motion, phase, progress, exit_vel);
     (api.set_hid)(e30, hid);
     CFRelease(hid as *const c_void);
-    CGEventSetIntegerValueField(
-        e30,
-        EventField::EVENT_SOURCE_USER_DATA,
-        RIMLESS_MAGIC_TAG as i64,
-    );
     CGEventPost(CGEventTapLocation::Session, e30);
     CFRelease(e30 as *const c_void);
+
+    if emit_companion_e29 {
+        post_companion_e29()?;
+    }
     Ok(())
 }
 
@@ -457,19 +522,20 @@ pub fn toggle_notification_center() {
     if let Some(api) = load_hid_dock_api() {
         std::thread::spawn(move || {
             let steps = [
-                (GesturePhase::Began, 0.15_f64, None),
-                (GesturePhase::Changed, 0.55_f64, None),
-                (GesturePhase::Ended, 1.0_f64, Some(3.0_f64)),
+                (GesturePhase::Began, 0.15_f32, None),
+                (GesturePhase::Changed, 0.55_f32, None),
+                (GesturePhase::Ended, 1.0_f32, Some(3.0_f64)),
             ];
             for (phase, progress, vel) in steps {
                 unsafe {
                     let _ = post_iohid_dock_swipe(
                         api,
-                        GESTURE_MOTION_HORIZONTAL as isize,
+                        GESTURE_MOTION_HORIZONTAL,
                         IOHID_GESTURE_FLAVOR_NOTIFICATION_CENTER,
                         phase,
                         progress,
                         vel,
+                        false,
                     );
                 }
                 std::thread::sleep(Duration::from_millis(12));
@@ -579,7 +645,6 @@ pub fn post_synthesized_dock_swipe(
     delta: f32,
     progress: f32,
 ) -> Result<()> {
-    let phase_val = gesture_phase_bits(phase);
     let motion = match axis {
         SwipeAxis::Horizontal => GESTURE_MOTION_HORIZONTAL,
         SwipeAxis::Vertical => GESTURE_MOTION_VERTICAL,
@@ -599,22 +664,22 @@ pub fn post_synthesized_dock_swipe(
     };
 
     // On macOS 26+, attaching a native `kIOHIDEventTypeDockSwipe` via `SLEventSetIOHIDEvent`
-    // drives smooth finger-following Spaces (Horizontal), Mission Control / App Exposé (Vertical),
-    // and Show Desktop / Launchpad (Pinch) animations directly in Dock / WindowServer.
+    // alongside the private `CGEvent` DockSwipe fields and companion `e29` marker drives smooth
+    // finger-following Spaces (Horizontal), Mission Control / App Exposé (Vertical), and
+    // Show Desktop / Launchpad (Pinch) animations directly in Dock / WindowServer.
     if let Some(api) = load_hid_dock_api() {
         unsafe {
             return post_iohid_dock_swipe(
                 api,
-                motion as isize,
+                motion,
                 IOHID_GESTURE_FLAVOR_DOCK_PRIMARY,
                 phase,
-                progress as f64,
+                progress,
                 exit_vel,
+                true,
             );
         }
     }
-
-    let motion_subnormal = encode_motion_subnormal(motion);
 
     unsafe {
         // 1. Primary DockControl event (type 30, HID subtype 23 = kIOHIDEventTypeDockSwipe).
@@ -624,68 +689,12 @@ pub fn post_synthesized_dock_swipe(
                 "CGEventCreate(dock_control e30) failed".into(),
             ));
         }
-        CGEventSetDoubleValueField(e30, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_DOCK_CONTROL as f64);
-        CGEventSetDoubleValueField(e30, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
-        CGEventSetDoubleValueField(
-            e30,
-            GESTURE_FIELD_HID_TYPE,
-            IOHID_EVENT_TYPE_DOCK_SWIPE as f64,
-        );
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE, phase_val as f64);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE_ALIAS, phase_val as f64);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_PROGRESS, progress as f64);
-        CGEventSetIntegerValueField(
-            e30,
-            GESTURE_FIELD_FLAG_BITS,
-            encode_progress_flag_bits(progress),
-        );
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_SCROLL_Y, motion_subnormal);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_ZOOM_DELTA_X, motion_subnormal);
-        // Match Mac Mouse Fix `TouchSimulator.m`: motion axis fields 123 & 165 are written as
-        // double values (`1.0` horizontal, `2.0` vertical), with field 136 (`invertedFromDevice`)
-        // set explicitly so vertical Mission Control / App Exposé follows finger progress smoothly.
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION, motion as f64);
-        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION_ALIAS, motion as f64);
-        CGEventSetIntegerValueField(e30, GESTURE_FIELD_INVERTED, 0);
-
-        if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
-            let exit_vel = if phase == GesturePhase::Ended {
-                let sign = if progress >= 0.0 { 1.0 } else { -1.0 };
-                (delta.abs() as f64 * 40.0).max(2.5) * sign
-            } else {
-                0.0
-            };
-            CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_X, exit_vel);
-            CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_Y, exit_vel);
-        }
-        CGEventSetIntegerValueField(
-            e30,
-            EventField::EVENT_SOURCE_USER_DATA,
-            RIMLESS_MAGIC_TAG as i64,
-        );
+        populate_dock_swipe_cg_fields(e30, motion, phase, progress, exit_vel);
+        CGEventPost(CGEventTapLocation::Session, e30);
+        CFRelease(e30 as *const c_void);
 
         // 2. Companion Gesture marker event (type 29).
-        let e29 = CGEventCreate(std::ptr::null()) as *mut c_void;
-        if e29.is_null() {
-            CFRelease(e30 as *const c_void);
-            return Err(DriverError::Platform(
-                "CGEventCreate(gesture companion e29) failed".into(),
-            ));
-        }
-        CGEventSetDoubleValueField(e29, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as f64);
-        CGEventSetDoubleValueField(e29, CGS_EVENT_FIELD_41, CGS_FIELD_41_MAGIC);
-        CGEventSetIntegerValueField(
-            e29,
-            EventField::EVENT_SOURCE_USER_DATA,
-            RIMLESS_MAGIC_TAG as i64,
-        );
-
-        // Post e30 followed by companion e29 to the Session tap (matching Dock / WindowServer).
-        CGEventPost(CGEventTapLocation::Session, e30);
-        CGEventPost(CGEventTapLocation::Session, e29);
-
-        CFRelease(e30 as *const c_void);
-        CFRelease(e29 as *const c_void);
+        post_companion_e29()?;
     }
     Ok(())
 }

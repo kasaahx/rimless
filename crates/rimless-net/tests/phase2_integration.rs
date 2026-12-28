@@ -11,8 +11,9 @@ use rimless_net::{
     AwdlControlListener, RawSockAddr, TransportKind,
 };
 use rimless_proto::{
-    ControlFrame, DisplayDescriptor, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton,
-    OsKind, PhysicalKey, PhysicalSizeMm, ProtoError, ScrollDelta, ScrollSource,
+    ControlFrame, DisplayDescriptor, GesturePhase, InputDatagram, InputEvent, KeyCode, KeyState,
+    LogicalRect, MouseButton, OsKind, PhysicalKey, PhysicalSizeMm, ProtoError, ScrollDelta,
+    ScrollSource, SwipeAxis, TrackpadGesture,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -544,4 +545,112 @@ async fn live_peer_displays_changed_hotplug() {
         .expect("send DisplaysChanged unplug");
     write_ack("unplugged");
     wait_stage("done");
+}
+
+#[tokio::test]
+async fn end_to_end_encrypted_ordered_trackpad_gesture_stream() {
+    let srv_kp = StaticKeypair::generate().unwrap();
+    let cli_kp = StaticKeypair::generate().unwrap();
+    let auth = PairingAuth::from_code("404-919");
+
+    let listener = TcpControlListener::bind(
+        "127.0.0.1:0",
+        srv_kp,
+        auth.clone(),
+        TcpControlConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_info = PeerInfo {
+        host_id: "mac-air".into(),
+        host_name: "MacBook Air".into(),
+        os: OsKind::MacOS,
+        displays: vec![],
+    };
+    let cli_info = PeerInfo {
+        host_id: "mac-pro".into(),
+        host_name: "MacBook Pro".into(),
+        os: OsKind::MacOS,
+        displays: vec![],
+    };
+
+    let srv_task = tokio::spawn(async move { accept_peer(&listener, srv_info).await.unwrap() });
+    let mut client = connect_peer(addr, &cli_kp, &auth, &TcpControlConfig::default(), cli_info)
+        .await
+        .unwrap();
+    let mut server = srv_task.await.unwrap();
+
+    let stream = vec![
+        TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Vertical,
+            phase: GesturePhase::Began,
+            delta: 0.14,
+            progress: 0.14,
+        },
+        TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Vertical,
+            phase: GesturePhase::Changed,
+            delta: 0.36,
+            progress: 0.50,
+        },
+        TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Vertical,
+            phase: GesturePhase::Ended,
+            delta: 0.30,
+            progress: 0.80,
+        },
+        TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Pinch,
+            phase: GesturePhase::Began,
+            delta: 0.18,
+            progress: 0.18,
+        },
+        TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Pinch,
+            phase: GesturePhase::Ended,
+            delta: 0.42,
+            progress: 0.60,
+        },
+        TrackpadGesture::Rotate {
+            phase: GesturePhase::Began,
+            degrees: 0.0,
+        },
+        TrackpadGesture::Rotate {
+            phase: GesturePhase::Changed,
+            degrees: 18.0,
+        },
+        TrackpadGesture::Rotate {
+            phase: GesturePhase::Ended,
+            degrees: 0.0,
+        },
+        TrackpadGesture::SmartMagnify,
+        TrackpadGesture::LookUp,
+        TrackpadGesture::NotificationCenter,
+    ];
+
+    for (idx, g) in stream.iter().copied().enumerate() {
+        let frame = ControlFrame::InputBatch(InputDatagram {
+            seq: idx as u64 + 1,
+            events: vec![InputEvent::TrackpadGesture(g)],
+        });
+        client.tcp_writer.send(&frame).await.unwrap();
+    }
+
+    let mut received = Vec::with_capacity(stream.len());
+    for expected_seq in 1..=(stream.len() as u64) {
+        let frame = server.tcp_reader.recv().await.unwrap().unwrap();
+        let ControlFrame::InputBatch(dg) = frame else {
+            panic!("expected ControlFrame::InputBatch, got {frame:?}");
+        };
+        assert_eq!(dg.seq, expected_seq);
+        assert_eq!(dg.events.len(), 1);
+        let InputEvent::TrackpadGesture(g) = dg.events[0] else {
+            panic!("expected TrackpadGesture, got {:?}", dg.events[0]);
+        };
+        received.push(g);
+    }
+
+    assert_eq!(received, stream);
 }

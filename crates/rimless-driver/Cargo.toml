@@ -38,3 +38,8 @@ windows = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+rimless-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true

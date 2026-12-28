@@ -256,8 +256,10 @@ impl ThreeFingerSwipeEngine {
     const LIFT_DEBOUNCE_FRAMES: u8 = 3;
     /// Minimum milliseconds between consecutive `Changed` frames (~80Hz clean pacing).
     const CHANGED_PACING_MS: u64 = 12;
-    /// Right-edge zone (`x >= 0.82`) where a 2-finger left swipe triggers Notification Center.
-    const RIGHT_EDGE_START_X: f32 = 0.82;
+    /// Right-edge zone where a 2-finger left swipe triggers Notification Center:
+    /// at least one finger near the right rim (`>= 0.86`) and centroid in the right 20% (`>= 0.80`).
+    const RIGHT_EDGE_RIM_X: f32 = 0.86;
+    const RIGHT_EDGE_CENTROID_X: f32 = 0.80;
     const RIGHT_EDGE_SWIPE_DX: f32 = -0.09;
     /// Two-finger pinch lock threshold (normalized finger distance delta) and native zoom gain.
     const PINCH_LOCK_DELTA: f32 = 0.040;
@@ -416,6 +418,26 @@ impl ThreeFingerSwipeEngine {
         }
     }
 
+    /// Feeds one contact frame of hardware-identified `(finger_id, x, y)` tuples, sorting by
+    /// stable finger ID first (matching the live `MultitouchSupport` callback path) before
+    /// delegating to [`Self::feed_frame`].
+    pub fn feed_identified_contacts(
+        &mut self,
+        contacts: &[(i32, f32, f32)],
+        now_ms: u64,
+        out: &mut Vec<TrackpadGesture>,
+    ) {
+        let count = contacts.len().min(16);
+        let mut keyed = [(0i32, 0.0f32, 0.0f32); 16];
+        keyed[..count].copy_from_slice(&contacts[..count]);
+        keyed[..count].sort_unstable_by_key(|k| k.0);
+        let mut points = [(0.0f32, 0.0f32); 16];
+        for i in 0..count {
+            points[i] = (keyed[i].1, keyed[i].2);
+        }
+        self.feed_frame(&points[..count], now_ms, out);
+    }
+
     /// Feeds one contact frame of currently touching normalized `(x, y)` finger positions.
     pub fn feed_frame(
         &mut self,
@@ -436,7 +458,7 @@ impl ThreeFingerSwipeEngine {
 
             // 1. Right-edge Notification Center swipe
             if !self.edge2_active && !self.pinch_locked && !self.rotate_locked {
-                if p0.0 >= Self::RIGHT_EDGE_START_X && p1.0 >= Self::RIGHT_EDGE_START_X {
+                if p0.0.max(p1.0) >= Self::RIGHT_EDGE_RIM_X && cx >= Self::RIGHT_EDGE_CENTROID_X {
                     self.edge2_active = true;
                     self.edge2_fired = false;
                     self.edge2_start_x = cx;
@@ -804,8 +826,18 @@ fn direction_from_travel(axis: SwipeAxis, travel: f32) -> SwipeDirection {
     }
 }
 
+/// Raw hardware contact frame captured from Apple `MultitouchSupport.framework`, used by the
+/// trace recorder (`macos_record_trace`) to produce reproducible gesture regression fixtures.
+#[derive(Debug, Clone)]
+pub struct RawMultitouchFrame {
+    pub timestamp_ms: u64,
+    /// Touching contacts as `(hardware_finger_id, normalized_x, normalized_y)`.
+    pub contacts: Vec<(i32, f32, f32)>,
+}
+
 struct GlobalMtState {
     tx: Sender<TrackpadGesture>,
+    raw_tx: Option<Sender<RawMultitouchFrame>>,
     engine: ThreeFingerSwipeEngine,
     active_flag: Arc<AtomicBool>,
 }
@@ -839,20 +871,20 @@ unsafe extern "C" fn mt_contact_callback(
             count += 1;
         }
     }
-    // Sort by stable hardware finger identifier so two fingers never swap indices mid-rotation.
-    keyed[..count].sort_unstable_by_key(|k| k.0);
-    let mut points = [(0.0f32, 0.0f32); 16];
-    for i in 0..count {
-        points[i] = (keyed[i].1, keyed[i].2);
-    }
 
     let now_ms = monotonic_now_ms();
     if let Ok(mut guard) = mt_state_cell().lock() {
         if let Some(state) = guard.as_mut() {
+            if let Some(ref raw_tx) = state.raw_tx {
+                let _ = raw_tx.try_send(RawMultitouchFrame {
+                    timestamp_ms: now_ms,
+                    contacts: keyed[..count].to_vec(),
+                });
+            }
             let mut emitted = Vec::with_capacity(2);
             state
                 .engine
-                .feed_frame(&points[..count], now_ms, &mut emitted);
+                .feed_identified_contacts(&keyed[..count], now_ms, &mut emitted);
             state
                 .active_flag
                 .store(state.engine.is_active(), Ordering::Release);
@@ -942,9 +974,20 @@ fn attach_current_mt_devices(api: &MtApi) -> Vec<usize> {
     devices
 }
 
-/// Starts user-space 3-finger trackpad gesture detection via `MultitouchSupport.framework`.
+/// Starts user-space multi-finger trackpad gesture detection via `MultitouchSupport.framework`.
 pub fn start_multitouch_gestures(
     tx: Sender<TrackpadGesture>,
+    mode: MultitouchOutputMode,
+    active_flag: Arc<AtomicBool>,
+) -> Result<MultitouchHandle> {
+    start_multitouch_gestures_with_raw_tap(tx, None, mode, active_flag)
+}
+
+/// Starts user-space multi-finger trackpad gesture detection while also teeing raw hardware
+/// contact frames (`identifier, x, y`) into `raw_tx` for deterministic trace recording.
+pub fn start_multitouch_gestures_with_raw_tap(
+    tx: Sender<TrackpadGesture>,
+    raw_tx: Option<Sender<RawMultitouchFrame>>,
     mode: MultitouchOutputMode,
     active_flag: Arc<AtomicBool>,
 ) -> Result<MultitouchHandle> {
@@ -958,6 +1001,7 @@ pub fn start_multitouch_gestures(
     if let Ok(mut guard) = mt_state_cell().lock() {
         *guard = Some(GlobalMtState {
             tx,
+            raw_tx,
             engine: ThreeFingerSwipeEngine::new(mode).with_three_finger_drag(three_finger_drag),
             active_flag: Arc::clone(&active_flag),
         });
