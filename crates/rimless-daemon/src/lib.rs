@@ -1621,14 +1621,29 @@ async fn run_start(
     };
 
     let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(16);
-    let connected_ids = Arc::new(Mutex::new(HashSet::new()));
+    let connected_ids = Arc::new(Mutex::new(
+        cfg.trusted_peers
+            .iter()
+            .filter(|(_, peer)| peer.disabled)
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>(),
+    ));
+    let address_owners = cfg
+        .trusted_peers
+        .iter()
+        .flat_map(|(id, peer)| {
+            peer.last_addrs
+                .iter()
+                .map(move |addr| (addr.clone(), id.clone()))
+        })
+        .collect();
     let discovered_peers = Arc::new(Mutex::new(HashMap::new()));
     let in_flight_dials = Arc::new(Mutex::new(HashSet::new()));
     let dial_issue = tokio::sync::watch::Sender::new(None);
     let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
     let dial_ctx = ManualDialContext {
-        dial_issue: dial_issue.clone(),
+        dial_issue,
         keypair: keypair.clone(),
         auth: shared_auth,
         session_tx: session_tx.clone(),
@@ -1642,7 +1657,7 @@ async fn run_start(
         awdl_enabled,
         enable_lan,
         direct_peers,
-        dial_issue,
+        address_owners,
         Arc::clone(&connected_ids),
         session_tx,
         Arc::clone(&discovered_peers),

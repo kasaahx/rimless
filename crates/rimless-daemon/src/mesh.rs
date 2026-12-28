@@ -627,6 +627,43 @@ impl ActivePeer {
     }
 }
 
+#[derive(Default)]
+struct DirectRetry {
+    failures: u32,
+    next: Option<Instant>,
+}
+
+impl DirectRetry {
+    fn ready(&mut self, online: bool, now: Instant) -> bool {
+        if online {
+            *self = Self::default();
+            return false;
+        }
+        self.next.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let seconds = (3_u64 << self.failures.min(5)).min(60);
+        self.next = Some(now + Duration::from_secs(seconds));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
+#[test]
+fn reconnect_backs_off_and_resets_when_peer_connects_elsewhere() {
+    let mut retry = DirectRetry::default();
+    let mut now = Instant::now();
+    for delay in [3, 6, 12, 24, 48, 60, 60] {
+        assert!(retry.ready(false, now));
+        retry.failed(now);
+        now += Duration::from_secs(delay);
+        assert!(!retry.ready(false, now - Duration::from_millis(1)));
+    }
+    retry.failed(now);
+    assert!(!retry.ready(true, now));
+    assert!(retry.ready(false, now));
+}
+
 /// Spawns fully symmetric dual-stack P2P listeners (macOS AWDL `_rimless-awdl._tcp` + LAN IP
 /// `_rimless._tcp.local.`) and continuous discovery browsers feeding accepted & dialed
 /// [`PeerSession`]s into `session_tx`.
@@ -639,7 +676,7 @@ pub async fn spawn_symmetric_mesh_workers(
     awdl_enabled: Arc<AtomicBool>,
     enable_lan: bool,
     direct_addrs: Vec<String>,
-    dial_issue: tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
+    mut addr_to_host: HashMap<String, String>,
     connected_ids: Arc<Mutex<HashSet<String>>>,
     session_tx: mpsc::Sender<IncomingSession>,
     discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
@@ -965,8 +1002,9 @@ pub async fn spawn_symmetric_mesh_workers(
         let auth_c = auth;
         let conn_ids = Arc::clone(&connected_ids);
         workers.push(tokio::spawn(async move {
-            let mut addr_to_host: HashMap<String, String> = HashMap::new();
+            let mut retries = HashMap::<String, DirectRetry>::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let dial_cfg = TcpControlConfig {
                 handshake_timeout: Duration::from_secs(4),
                 ..Default::default()
@@ -974,14 +1012,23 @@ pub async fn spawn_symmetric_mesh_workers(
             loop {
                 ticker.tick().await;
                 for addr in &direct_addrs {
-                    if let Some(known_host) = addr_to_host.get(addr) {
-                        if conn_ids.lock().await.contains(known_host) {
-                            continue;
-                        }
+                    let online = if let Some(id) = addr_to_host.get(addr) {
+                        conn_ids.lock().await.contains(id)
+                    } else {
+                        false
+                    };
+                    let retry = retries.entry(addr.clone()).or_default();
+                    if !retry.ready(online, Instant::now()) {
+                        continue;
                     }
+                    // Background failures must never replace an interactive dial result.
                     let result = connect_peer(addr, &kp, &auth_c, &dial_cfg, info.clone()).await;
-                    record_dial_result(&dial_issue, addr, result.as_ref().err());
+                    if let Err(err) = &result {
+                        retry.failed(Instant::now());
+                        tracing::debug!(%addr, %err, "background reconnect failed");
+                    }
                     if let Ok(sess) = result {
+                        *retry = DirectRetry::default();
                         let remote_id = sess.remote_info.host_id.clone();
                         addr_to_host.insert(addr.clone(), remote_id.clone());
                         if !conn_ids.lock().await.contains(&remote_id) {
