@@ -187,6 +187,11 @@ async fn set_device_name(
 }
 
 #[tauri::command]
+async fn set_peer_disabled(host_id: String, disabled: bool) -> Result<serde_json::Value, String> {
+    call_daemon(IpcRequest::SetPeerDisabled { host_id, disabled }).await
+}
+
+#[tauri::command]
 async fn set_scroll_profiles(
     mouse_wheel: serde_json::Value,
     trackpad: serde_json::Value,
@@ -1215,6 +1220,7 @@ fn main() {
             set_peer_direction,
             set_peer_input_override,
             set_device_name,
+            set_peer_disabled,
             set_scroll_profiles,
             set_safety,
             set_hotkeys,

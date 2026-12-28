@@ -13,6 +13,8 @@ import {
   Keyboard,
   Laptop,
   Monitor,
+  Pause,
+  Play,
   Plus,
   Radio,
   RefreshCw,
@@ -66,6 +68,7 @@ interface DevicesViewProps {
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
   onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
   onSetPeerDirection: (hostId: string, direction: PeerDirection) => void;
+  onSetPeerDisabled: (hostId: string, disabled: boolean) => void;
   onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
   onPickFileSaveDir: () => void;
   onResetFileSaveDir: () => void;
@@ -79,6 +82,7 @@ type UnifiedDeviceState =
   | "pending"
   | "connecting"
   | "available"
+  | "paused"
   | "offline"
   | "incompatible";
 
@@ -124,6 +128,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSetFileSharing,
   onSetIncomingFileSharing,
   onSetPeerDirection,
+  onSetPeerDisabled,
   onSetPeerInputOverride,
   onPickFileSaveDir,
   onResetFileSaveDir,
@@ -191,7 +196,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       if (seen.has(k.host_id)) continue;
       seen.add(k.host_id);
       let state: UnifiedDeviceState = "offline";
-      if (k.presence === "incompatible") state = "incompatible";
+      if (k.disabled || k.presence === "paused") state = "paused";
+      else if (k.presence === "incompatible") state = "incompatible";
       else if (k.presence === "connecting") state = "connecting";
       else if (k.presence === "available") state = "available";
       else state = "offline";
@@ -380,6 +386,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       case "connecting":
       case "available":
         return `bg-[var(--bg-card)] border-[var(--border-strong)] ${ring}`;
+      case "paused":
+        return `bg-amber-500/7 dark:bg-amber-500/12 border-amber-500/30 ${ring}`;
       case "offline":
       default:
         return `bg-[var(--bg-input)] border-[var(--border-hairline)] ${ring}`;
@@ -426,6 +434,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         return (
           <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--red-soft)] text-[var(--red)]">
             {zh ? "协议不兼容" : "Incompatible"}
+          </span>
+        );
+      case "paused":
+        return (
+          <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-amber-600/15 dark:bg-amber-400/20 text-amber-700 dark:text-amber-300">
+            {zh ? "已暂停" : "Paused"}
           </span>
         );
       case "offline":
@@ -722,6 +736,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       ? zh
                         ? "请求配对"
                         : "Pairing"
+                      : dev.state === "paused"
+                      ? zh
+                        ? "已暂停"
+                        : "Paused"
                       : dev.state === "offline"
                       ? zh
                         ? "离线"
@@ -1053,6 +1071,25 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
                 >
                   {t.devices.connectKnownBtn}
+                </button>
+              )}
+              {selectedPeer.state === "paused" ? (
+                <button
+                  type="button"
+                  onClick={() => onSetPeerDisabled(selectedPeer.host_id, false)}
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+                >
+                  <Play className="w-3 h-3" />
+                  {zh ? "恢复连接" : "Resume Device"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onSetPeerDisabled(selectedPeer.host_id, true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--amber)]/50 hover:text-[var(--amber)] text-[var(--text-secondary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+                >
+                  <Pause className="w-3 h-3" />
+                  {zh ? "暂停设备" : "Pause Device"}
                 </button>
               )}
               <button

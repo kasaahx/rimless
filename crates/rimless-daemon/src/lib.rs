@@ -1739,8 +1739,13 @@ fn handle_idle_ipc(
                         host_id: host_id.clone(),
                         host_name: cfg.effective_peer_name(host_id, &peer.host_name).to_owned(),
                         os: peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS),
-                        presence: "offline".into(),
+                        presence: if peer.disabled {
+                            "paused".into()
+                        } else {
+                            "offline".into()
+                        },
                         trusted: true,
+                        disabled: peer.disabled,
                         last_addr: peer.last_addrs.first().cloned(),
                         key_changed: false,
                     })

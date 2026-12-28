@@ -225,6 +225,28 @@ function parseDaemonLogStructured(
     };
   }
 
+  m = message.match(/^Paused peer '([^']+)' \(trust preserved\)$/);
+  if (m) {
+    return {
+      summary: zh
+        ? `已暂停设备「${hostNameOf(m[1])}」（保留信任关系）`
+        : `Paused peer '${hostNameOf(m[1])}' (trust preserved)`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
+
+  m = message.match(/^Resumed peer '([^']+)'$/);
+  if (m) {
+    return {
+      summary: zh
+        ? `已恢复设备「${hostNameOf(m[1])}」连接`
+        : `Resumed peer '${hostNameOf(m[1])}'`,
+      hasHiddenDetail: true,
+      kvFields: kv,
+    };
+  }
+
   if (message.includes("local clipboard change detected")) {
     return {
       summary: zh ? "检测到本机剪贴板变化" : "Local clipboard change detected",

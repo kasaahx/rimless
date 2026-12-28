@@ -83,6 +83,10 @@ pub enum IpcRequest {
         host_id: Option<String>,
         display_name: String,
     },
+    SetPeerDisabled {
+        host_id: String,
+        disabled: bool,
+    },
     SetScrollProfiles {
         mouse_wheel: serde_json::Value,
         trackpad: serde_json::Value,

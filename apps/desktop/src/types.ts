@@ -65,6 +65,7 @@ export type PeerPresence =
   | "pending"
   | "connecting"
   | "available"
+  | "paused"
   | "offline";
 
 export interface KnownPeerSummary {
@@ -74,6 +75,7 @@ export interface KnownPeerSummary {
   protocol_version?: number | null;
   presence: PeerPresence | string;
   trusted: boolean;
+  disabled?: boolean;
   last_addr?: string | null;
   key_changed?: boolean;
 }

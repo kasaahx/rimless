@@ -572,50 +572,77 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             );
           })}
 
-          {/* High-contrast unmistakable crossing seam corridors */}
+          {/* High-contrast white-cased vivid orange crossing corridors with crisp vector double-arrows */}
           {seams.map((s) => {
             const mx = (s.x1 + s.x2) / 2;
             const my = (s.y1 + s.y2) / 2;
+            const isVertical = s.orientation === "vertical";
             return (
               <g key={s.id}>
+                {/* Crisp white outer halo for unmistakable contrast on light & dark panels */}
                 <line
                   x1={s.x1}
                   y1={s.y1}
                   x2={s.x2}
                   y2={s.y2}
-                  stroke="#fb923c"
-                  strokeWidth="11"
+                  stroke="#ffffff"
+                  strokeWidth="15"
                   strokeLinecap="round"
-                  opacity="0.32"
-                  filter="url(#seam-glow)"
+                  opacity="0.92"
                 />
+                {/* Soft warm glow */}
                 <line
                   x1={s.x1}
                   y1={s.y1}
                   x2={s.x2}
                   y2={s.y2}
                   stroke="#f97316"
-                  strokeWidth="6"
+                  strokeWidth="13"
+                  strokeLinecap="round"
+                  opacity="0.35"
+                  filter="url(#seam-glow)"
+                />
+                {/* Vivid high-contrast core seam */}
+                <line
+                  x1={s.x1}
+                  y1={s.y1}
+                  x2={s.x2}
+                  y2={s.y2}
+                  stroke="#ea580c"
+                  strokeWidth="8.5"
                   strokeLinecap="round"
                 />
-                <circle cx={mx} cy={my} r="11" fill="#f97316" stroke="#ffffff" strokeWidth="2.5" />
-                <text
-                  x={mx}
-                  y={my + 4.5}
-                  textAnchor="middle"
-                  fill="#ffffff"
-                  fontSize="13"
-                  fontWeight="700"
-                >
-                  {s.orientation === "vertical" ? "⇄" : "⇅"}
-                </text>
+                {/* Large crisp vector bi-directional arrow badge */}
+                <g transform={`translate(${mx}, ${my})`}>
+                  <circle r="21" fill="#ea580c" stroke="#ffffff" strokeWidth="4" />
+                  {isVertical ? (
+                    <path
+                      d="M -9 0 L 9 0 M -4 -6 L -10 0 L -4 6 M 4 -6 L 10 0 L 4 6"
+                      fill="none"
+                      stroke="#ffffff"
+                      strokeWidth="3.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  ) : (
+                    <path
+                      d="M 0 -9 L 0 9 M -6 -4 L 0 -10 L 6 -4 M -6 4 L 0 10 L 6 4"
+                      fill="none"
+                      stroke="#ffffff"
+                      strokeWidth="3.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  )}
+                </g>
               </g>
             );
           })}
 
-          {/* Subtle ghost placeholder when no peers are connected yet */}
+          {/* Subtle ghost placeholder ONLY when no other computer (online OR remembered offline) exists on the canvas */}
           {peers.length === 0 &&
             effectiveDisplays.length > 0 &&
+            effectiveDisplays.every((d) => d.host_id === localHostId) &&
             (() => {
               const anchor = effectiveDisplays[effectiveDisplays.length - 1];
               const gx = anchor.canvas_origin_mm.x + anchor.physical_mm.width_mm + 24;

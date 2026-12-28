@@ -325,6 +325,16 @@ export async function setDeviceName(
   });
 }
 
+export async function setPeerDisabled(
+  hostId: string,
+  disabled: boolean
+): Promise<CommandReply> {
+  return invoke<CommandReply>("set_peer_disabled", {
+    hostId,
+    disabled,
+  });
+}
+
 export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
   return invoke<CommandReply>("set_hotkeys", { hotkeys });
 }

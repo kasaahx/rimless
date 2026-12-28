@@ -1055,7 +1055,10 @@ fn build_known_peers(
         } else {
             discovered_peer.and_then(|peer| peer.protocol_version)
         };
-        let presence = if protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
+        let is_disabled = trusted.is_some_and(|p| p.disabled);
+        let presence = if is_disabled {
+            "paused"
+        } else if protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
             "incompatible"
         } else if pending_peer.is_some() {
             "pending"
@@ -1083,6 +1086,7 @@ fn build_known_peers(
             os,
             presence: presence.to_owned(),
             trusted: trusted.is_some(),
+            disabled: is_disabled,
             last_addr,
             key_changed: pending_peer.is_some_and(|peer| peer.key_changed),
         });
@@ -1313,6 +1317,16 @@ pub async fn run_peer_hub(
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
     let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
     let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
+    // Seed disabled peer IDs into `connected_ids` so outbound mDNS/AWDL/IP dialers skip them.
+    {
+        let mut guard = connected_ids.lock().await;
+        for (id, peer) in &cfg.trusted_peers {
+            if peer.disabled {
+                guard.insert(id.clone());
+            }
+        }
+    }
+    let has_connected_peers = Arc::new(AtomicBool::new(false));
     let mut file_transfers = FileTransferManager::new(cfg.safety.resolved_file_save_dir());
     let (transfer_status_tx, mut transfer_status_rx) = mpsc::channel::<FileTransferSummary>(64);
     let mut next_conn_gen: u64 = 0;
@@ -1366,6 +1380,7 @@ pub async fn run_peer_hub(
         let clip_state = Arc::clone(&clipboard_sync);
         let clip_on = Arc::clone(&clip_send_flag);
         let files_on = Arc::clone(&files_enabled);
+        let peers_online = Arc::clone(&has_connected_peers);
         let generation = Arc::clone(&clip_generation);
         let mut previous = generation.load(Ordering::Acquire);
         let clip_cap = Arc::clone(&clip_max_bytes_limit);
@@ -1377,8 +1392,10 @@ pub async fn run_peer_hub(
             loop {
                 ticker.tick().await;
                 let epoch = generation.load(Ordering::Acquire);
-                // Never replay clipboard data copied during a pause, even a sub-poll pause.
+                // Skip OS clipboard reads completely when paused OR when zero peers are connected
+                // so an unconnected host behaves 100% identically to Rimless not being installed.
                 if epoch != previous
+                    || !peers_online.load(Ordering::Acquire)
                     || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
                 {
                     previous = epoch;
@@ -1705,6 +1722,7 @@ pub async fn run_peer_hub(
     tokio::pin!(ctrl_c);
 
     let outcome = loop {
+        has_connected_peers.store(!peers.is_empty(), Ordering::Release);
         // Both IPC and the physical hotkey transition the engine. Apply policy before
         // processing the next event, keeping peer heartbeats and the resume hotkey alive.
         if engine.paused() != cfg.safety.paused {
@@ -1743,6 +1761,13 @@ pub async fn run_peer_hub(
                     continue;
                 };
                 let remote_id = session.remote_info.host_id.clone();
+
+                // Silently reject sessions from temporarily paused/disabled trusted peers while
+                // keeping their X25519 trust intact for instant resumption later.
+                if cfg.is_peer_disabled(&remote_id) {
+                    tracing::debug!(peer = %remote_id, "dropping session for paused/disabled peer");
+                    continue;
+                }
 
                 // Drop peers explicitly rejected within the cooldown window so they cannot spam prompts.
                 if let Some(&rejected_at) = rejected_cooldowns.get(&remote_id) {
@@ -2431,6 +2456,136 @@ pub async fn run_peer_hub(
                                 Some("updated device display name".into()),
                             ));
                         }
+                        IpcRequest::SetPeerDisabled { host_id, disabled } => {
+                            let mut next = cfg.clone();
+                            let Some(trusted) = next.trusted_peers.get_mut(&host_id) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("unknown peer '{host_id}'"),
+                                });
+                                continue;
+                            };
+                            trusted.disabled = disabled;
+                            let saved_addrs = trusted.last_addrs.clone();
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+
+                            if disabled {
+                                cancel_peer_transfers(
+                                    &peers,
+                                    &mut file_transfers,
+                                    Some(&host_id),
+                                    "paused",
+                                );
+                                if let Some(mut old) = peers.remove(&host_id) {
+                                    old.abort_tasks();
+                                    let actions = engine.remove_peer(&host_id, now);
+                                    execute_hub_actions(
+                                        actions,
+                                        &peers,
+                                        &safety,
+                                        &hb_notify,
+                                        &opts,
+                                        &mut injector,
+                                        &mut cap_async_rx,
+                                    )
+                                    .await;
+                                }
+                                pending_peers.remove(&host_id);
+                                // Keep host_id in `connected_ids` so background dialers never auto-dial it.
+                                connected_ids.lock().await.insert(host_id.clone());
+                                logbuf::push_log_with_meta(
+                                    "INFO",
+                                    "rimless::mesh",
+                                    Some("network"),
+                                    Some(&host_id),
+                                    format!("Paused peer '{host_id}' (trust preserved)"),
+                                );
+                            } else {
+                                connected_ids.lock().await.remove(&host_id);
+                                logbuf::push_log_with_meta(
+                                    "INFO",
+                                    "rimless::mesh",
+                                    Some("network"),
+                                    Some(&host_id),
+                                    format!("Resumed peer '{host_id}'"),
+                                );
+                                // Immediately nudge an outbound reconnect to discovered or remembered addrs.
+                                if let Some(ctx) = dial_ctx.clone() {
+                                    let discovered_addr = discovered_peers
+                                        .lock()
+                                        .await
+                                        .get(&host_id)
+                                        .and_then(|rec| {
+                                            rec.addresses
+                                                .first()
+                                                .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+                                                .map(|ip| SocketAddr::new(ip, rec.tcp_port).to_string())
+                                        });
+                                    let mut addrs = Vec::new();
+                                    if let Some(a) = discovered_addr {
+                                        addrs.push(a);
+                                    }
+                                    for a in saved_addrs {
+                                        if !addrs.contains(&a) {
+                                            addrs.push(a);
+                                        }
+                                    }
+                                    let info = local_info.clone();
+                                    let conn_ids = Arc::clone(&connected_ids);
+                                    tokio::spawn(async move {
+                                        let auth = ctx
+                                            .auth
+                                            .read()
+                                            .map(|g| g.clone())
+                                            .unwrap_or(PairingAuth::Unauthenticated);
+                                        let dial_cfg = TcpControlConfig {
+                                            handshake_timeout: Duration::from_secs(3),
+                                            ..Default::default()
+                                        };
+                                        for target in addrs {
+                                            if let Ok(sess) = connect_peer(
+                                                &target,
+                                                &ctx.keypair,
+                                                &auth,
+                                                &dial_cfg,
+                                                info.clone(),
+                                            )
+                                            .await
+                                            {
+                                                let rid = sess.remote_info.host_id.clone();
+                                                if !conn_ids.lock().await.contains(&rid) {
+                                                    let _ = ctx
+                                                        .session_tx
+                                                        .send(IncomingSession {
+                                                            session: sess,
+                                                            initiated_locally: true,
+                                                        })
+                                                        .await;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+
+                            let snap = make_snapshot(
+                                &engine,
+                                &peers,
+                                &pending_peers,
+                                &file_transfers,
+                                &cfg,
+                            );
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("peer_disabled={disabled}")),
+                            ));
+                        }
                         IpcRequest::SetScrollProfiles {
                             mouse_wheel,
                             trackpad,
@@ -2799,6 +2954,7 @@ pub async fn run_peer_hub(
                                 disconnected = true;
                             }
                             if removed_trust || disconnected {
+                                connected_ids.lock().await.remove(&host_id);
                                 rejected_cooldowns.insert(host_id.clone(), Instant::now());
                                 println!("[Security] Revoked trust for peer '{host_id}'");
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);

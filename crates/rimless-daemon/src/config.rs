@@ -376,6 +376,10 @@ pub struct TrustedPeerConfig {
     /// Optional per-device keymap, scroll, and gesture overrides (None = inherit global defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_override: Option<PeerInputOverride>,
+    /// When `true`, this paired peer is temporarily paused/disabled: no KVM, clipboard, or file
+    /// link is maintained, while trust credentials and layout/keymap settings stay preserved.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// Configurable global hotkey binding (modifiers + trigger key).
@@ -640,6 +644,12 @@ impl DaemonConfig {
         entry.public_key_hex != encode_hex(remote_static_key)
     }
 
+    pub fn is_peer_disabled(&self, peer_host_id: &str) -> bool {
+        self.trusted_peers
+            .get(peer_host_id)
+            .is_some_and(|peer| peer.disabled)
+    }
+
     pub fn effective_peer_name<'a>(&'a self, peer_host_id: &str, fallback: &'a str) -> &'a str {
         self.trusted_peers
             .get(peer_host_id)
@@ -681,6 +691,7 @@ impl DaemonConfig {
                 last_displays: Vec::new(),
                 last_os: None,
                 input_override: None,
+                disabled: false,
             });
         if entry.public_key_hex != new_pub_hex {
             entry.allow_auto_files = false;

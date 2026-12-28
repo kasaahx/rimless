@@ -56,6 +56,7 @@ import {
   setPairCode,
   setPaused,
   setPeerDirection,
+  setPeerDisabled,
   setPeerInputOverride,
   setSafety,
   setScrollProfiles,
@@ -451,6 +452,45 @@ export const App: React.FC = () => {
       const res = await setPeerDirection(hostId, direction);
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleSetPeerDisabled = async (hostId: string, disabled: boolean) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        peers: disabled ? prev.peers.filter((p) => p.host_id !== hostId) : prev.peers,
+        known_peers: (prev.known_peers ?? []).map((k) =>
+          k.host_id === hostId
+            ? { ...k, disabled, presence: disabled ? "paused" : "offline" }
+            : k
+        ),
+      }));
+      showToast(
+        disabled
+          ? locale === "zh"
+            ? "已暂停该设备（保留认证信任，可随时恢复）"
+            : "Device paused (trust preserved)"
+          : locale === "zh"
+          ? "已恢复该设备连接"
+          : "Device resumed"
+      );
+      return;
+    }
+    try {
+      const res = await setPeerDisabled(hostId, disabled);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(
+        disabled
+          ? locale === "zh"
+            ? "已暂停该设备（保留认证信任，可随时恢复）"
+            : "Device paused (trust preserved)"
+          : locale === "zh"
+          ? "已恢复该设备，正在重连…"
+          : "Device resumed, reconnecting…"
+      );
     } catch (err) {
       showToast(String(err));
     }
@@ -1327,6 +1367,7 @@ export const App: React.FC = () => {
               onSetFileSharing={handleFileSharing}
               onSetIncomingFileSharing={handleIncomingFileSharing}
               onSetPeerDirection={handleSetPeerDirection}
+              onSetPeerDisabled={handleSetPeerDisabled}
               onSetPeerInputOverride={handleSetPeerInputOverride}
               onPickFileSaveDir={handlePickFileSaveDir}
               onResetFileSaveDir={handleResetFileSaveDir}

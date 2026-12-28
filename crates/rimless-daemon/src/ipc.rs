@@ -68,9 +68,11 @@ pub struct KnownPeerSummary {
     pub host_id: String,
     pub host_name: String,
     pub os: OsKind,
-    /// `incompatible`, `connected`, `pending`, `connecting`, `available`, or `offline`.
+    /// `incompatible`, `connected`, `pending`, `connecting`, `available`, `paused`, or `offline`.
     pub presence: String,
     pub trusted: bool,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default)]
     pub last_addr: Option<String>,
     #[serde(default)]
@@ -388,6 +390,11 @@ pub enum IpcRequest {
         #[serde(default)]
         host_id: Option<String>,
         display_name: String,
+    },
+    /// Temporarily pause/disable (or resume) a trusted peer without revoking its X25519 trust.
+    SetPeerDisabled {
+        host_id: String,
+        disabled: bool,
     },
     /// Hot-update mouse wheel and trackpad scroll direction/speed profiles and persist to config.
     SetScrollProfiles {
