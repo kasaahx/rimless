@@ -686,6 +686,10 @@ pub async fn spawn_symmetric_mesh_workers(
 
     // 1. LAN IP TCP listener + mDNS advertiser (`_rimless._tcp.local.`) — works across macOS & Windows!
     if enable_lan {
+        // A loopback-only mesh must neither discover LAN peers nor fall back to a public bind.
+        let loopback = ip_bind_addr
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback());
         let listener_res = match TcpControlListener::bind(
             &ip_bind_addr,
             keypair.clone(),
@@ -695,6 +699,7 @@ pub async fn spawn_symmetric_mesh_workers(
         .await
         {
             Ok(l) => Ok(l),
+            Err(err) if loopback => return Err(err),
             Err(err) => {
                 tracing::warn!(
                     %err,
@@ -719,7 +724,11 @@ pub async fn spawn_symmetric_mesh_workers(
                     local_info.os,
                     local_addr.port(),
                 );
-                let advertiser = MdnsAdvertiser::register(&ad).ok();
+                let advertiser = if loopback {
+                    None
+                } else {
+                    MdnsAdvertiser::register(&ad).ok()
+                };
                 println!(
                     "Mesh IP listener ready on {} (mDNS: {})",
                     local_addr,
@@ -772,7 +781,12 @@ pub async fn spawn_symmetric_mesh_workers(
         }
 
         // Continuous LAN mDNS browser + post-sleep reconnect cache
-        if let Ok(browser) = MdnsBrowser::start(Some(local_info.host_id.clone())) {
+        let browser = if loopback {
+            None
+        } else {
+            MdnsBrowser::start(Some(local_info.host_id.clone())).ok()
+        };
+        if let Some(browser) = browser {
             type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind, String);
             let known_lan: Arc<Mutex<HashMap<String, KnownLanPeerEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));

@@ -59,12 +59,13 @@ def wait_for(home, expected, timeout=15):
 
 def verify_reports(binary, home, code):
     base = [binary, "--socket", endpoint(home), "--config", home / "rimless/config.json"]
+    protocol = rpc(home)["protocol_version"]
     for args in (["diagnose", "--json"], ["diagnostics"]):
         raw = subprocess.check_output([*base, *args], timeout=10, stderr=subprocess.DEVNULL)
         report = json.loads(raw)
         status = report["daemon_status" if args[0] == "diagnose" else "snapshot"]
         assert status["connected"] and status["peer_count"] == 1
-        assert status["protocol_version"] == 3 and status["pending_file_count"] == 1
+        assert status["protocol_version"] == protocol and status["pending_file_count"] == 1
         forbidden = {"pair_code", "host_id", "host_name", "peer_host_id", "fingerprint",
                      "key_fingerprint", "sas_code", "config_path", "socket_path", "logs",
                      "file_name", "saved_path", "manual_peers", "display_id", "interface_name"}
@@ -122,7 +123,8 @@ def exercise(binary, root):
         return proc
 
     def listen():
-        return launch(b, "serve", "--transport", "ip", "--bind", address)
+        # Both sides must use the mesh handshake. Bind only to loopback, without discovery.
+        return launch(b, "start", "--no-awdl", "--bind", address, "--yes")
 
     def dial(*args):
         return launch(a, "start", "--no-lan", "--no-awdl", "--peer", address, *args)
@@ -207,11 +209,16 @@ def exercise(binary, root):
         wait_for(a, True)
         rpc(a, "switch_host", target_host_id=peer)
         expect_control(b, "receiving")
-        for _ in range(3):
+        for attempt in range(3):
             receiver.kill()
             receiver.wait(timeout=5)
             wait_for(a, False)
             expect_control(a, "local")
+            if attempt == 0:
+                # Leave the port closed through a retry. Background failures stay out of the UI.
+                time.sleep(4)
+                offline = rpc(a)
+                assert not offline["connected"] and not offline.get("manual_dial_issue")
             receiver = listen()
             assert wait_for(a, True)["peers"][0]["host_id"] == peer
         if not WINDOWS:
