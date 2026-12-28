@@ -508,6 +508,17 @@ impl DaemonConfig {
             }
             if let Some(name) = host_name_override {
                 cfg.host_name = name.to_owned();
+            } else {
+                let is_fallback_user = std::env::var("USER")
+                    .ok()
+                    .is_some_and(|u| !u.is_empty() && cfg.host_name == u);
+                if cfg.host_name == "rimless-host" || is_fallback_user {
+                    let detected = default_host_name();
+                    if detected != cfg.host_name {
+                        cfg.host_name = detected;
+                        let _ = cfg.save(path);
+                    }
+                }
             }
             return Ok(cfg);
         }
@@ -876,8 +887,35 @@ fn displays_look_like_same_panel(
 }
 
 pub fn default_host_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", key])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "rimless-host".into())
 }

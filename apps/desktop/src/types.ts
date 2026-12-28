@@ -231,6 +231,7 @@ export interface DaemonStatusSnapshot {
   offline_displays?: DisplayNode[];
   layout_restored?: boolean;
   active_target_host_id?: string | null;
+  active_source_host_id?: string | null;
   transport?: string | null;
   interface_name?: string | null;
   control_state: string;

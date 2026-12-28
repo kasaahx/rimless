@@ -349,6 +349,7 @@ pub fn record_mouse_button(direction: &str, peer_host_id: Option<&str>, button: 
 }
 
 /// Records a keystroke event (with raw key, translated remote keys, matched rule, and foreground app).
+/// Consecutive identical key repeats within 250ms coalesce into one entry with `count`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_key(
     direction: &str,
@@ -362,9 +363,34 @@ pub fn record_key(
     if !is_activity_capture_active() {
         return;
     }
-    push_discrete_activity(InputActivitySummary {
-        seq: 0,
-        timestamp_ms: epoch_ms(),
+    let now = epoch_ms();
+    let mut guard = match activity_ring().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(last) = guard.entries.back_mut() {
+        let last_ts = last.last_timestamp_ms.unwrap_or(last.timestamp_ms);
+        if last.kind == "key"
+            && last.direction == direction
+            && last.peer_host_id.as_deref() == peer_host_id
+            && last.raw_key.as_deref() == Some(raw_key.as_str())
+            && last.state.as_deref() == Some(state)
+            && last.rule_name == rule_name
+            && now.saturating_sub(last_ts) <= MOTION_COALESCE_WINDOW_MS
+        {
+            last.count = last.count.saturating_add(1);
+            last.last_timestamp_ms = Some(now);
+            return;
+        }
+    }
+    let seq = guard.next_seq;
+    guard.next_seq = guard.next_seq.wrapping_add(1);
+    if guard.entries.len() >= MAX_ACTIVITY_ENTRIES {
+        guard.entries.pop_front();
+    }
+    guard.entries.push_back(InputActivitySummary {
+        seq,
+        timestamp_ms: now,
         last_timestamp_ms: None,
         kind: "key".into(),
         direction: direction.to_owned(),

@@ -1767,6 +1767,7 @@ fn handle_idle_ipc(
                     .collect(),
                 layout_restored: !cfg.local_display_origins_mm.is_empty(),
                 active_target_host_id: None,
+                active_source_host_id: None,
                 transport: None,
                 interface_name: None,
                 control_state: "local".into(),

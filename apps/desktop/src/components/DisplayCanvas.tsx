@@ -35,7 +35,12 @@ interface DisplayCanvasProps {
   onGoToDevices: () => void;
 }
 
-const HOST_ACCENTS = ["#0071e3", "#10b981", "#8b5cf6", "#f59e0b"];
+const HOST_PALETTE = [
+  { dot: "#0071e3", tint: "rgba(0, 113, 227, 0.08)" },
+  { dot: "#10b981", tint: "rgba(16, 185, 129, 0.09)" },
+  { dot: "#8b5cf6", tint: "rgba(139, 92, 246, 0.09)" },
+  { dot: "#f59e0b", tint: "rgba(245, 158, 11, 0.10)" },
+];
 
 function formatPairCode(code: string): string {
   const digits = code.replace(/\s+/g, "");
@@ -199,7 +204,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         }
       />
 
-      {/* Compact Pairing Strip when unpaired */}
       {peers.length === 0 && (
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -215,7 +219,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               onClick={handleCopyCode}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2 py-1 transition cursor-pointer"
             >
-              {copiedCode ? <Check className="w-3 h-3 text-[var(--green)]" /> : <Copy className="w-3 h-3" />}
+              {copiedCode ? (
+                <Check className="w-3 h-3 text-[var(--green)]" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
               {copiedCode ? t.devices.copied : t.devices.copy}
             </button>
           </div>
@@ -230,7 +238,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         </div>
       )}
 
-      {/* Architectural Monochrome Display Stage */}
+      {/* Adaptive Light/Dark Frosted Display Stage */}
       <div className="relative flex-1 min-h-[340px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden flex flex-col">
         <svg
           ref={svgRef}
@@ -245,12 +253,12 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             <pattern id="mm-dot-grid" width="44" height="44" patternUnits="userSpaceOnUse">
               <circle cx="1.5" cy="1.5" r="1.2" fill="var(--grid-dot)" />
             </pattern>
-            <linearGradient id="matte-panel" x1="0%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stopColor="#26262b" />
-              <stop offset="100%" stopColor="#17171a" />
+            <linearGradient id="adaptive-panel" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="var(--tile-bg-top)" />
+              <stop offset="100%" stopColor="var(--tile-bg-bottom)" />
             </linearGradient>
             <filter id="tile-elev" x="-12%" y="-12%" width="124%" height="130%">
-              <feDropShadow dx="0" dy="6" stdDeviation="8" floodColor="#000000" floodOpacity="0.18" />
+              <feDropShadow dx="0" dy="6" stdDeviation="8" floodColor="#0f172a" floodOpacity="0.12" />
             </filter>
             <filter id="seam-glow" x="-40%" y="-40%" width="180%" height="180%">
               <feGaussianBlur stdDeviation="3.5" result="blur" />
@@ -280,7 +288,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 stroke="var(--accent)"
                 strokeWidth="1.8"
                 strokeDasharray="5 5"
-                opacity="0.7"
+                opacity="0.75"
               />
             ) : (
               <line
@@ -292,7 +300,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 stroke="var(--accent)"
                 strokeWidth="1.8"
                 strokeDasharray="5 5"
-                opacity="0.7"
+                opacity="0.75"
               />
             )
           )}
@@ -304,7 +312,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               os: "MacOS" as OsKind,
               colorIndex: 0,
             };
-            const dotColor = HOST_ACCENTS[meta.colorIndex % HOST_ACCENTS.length];
+            const palette = HOST_PALETTE[meta.colorIndex % HOST_PALETTE.length];
             const isDragging = draggingKey === key;
             const isActiveHost = node.host_id === activeHostId;
             const isLocal = node.host_id === localHostId;
@@ -326,7 +334,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                     : "cursor-grab"
                 }
                 filter="url(#tile-elev)"
-                opacity={node.online === false ? 0.42 : 1}
+                opacity={node.online === false ? 0.48 : 1}
               >
                 {isActiveHost && (
                   <rect
@@ -336,56 +344,67 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                     height={h + 10}
                     rx={17}
                     fill="none"
-                    stroke="var(--accent)"
+                    stroke={palette.dot}
                     strokeWidth={3}
-                    opacity={0.9}
+                    opacity={0.85}
                   />
                 )}
 
+                {/* Main adaptive frosted panel */}
                 <rect
                   x={0}
                   y={0}
                   width={w}
                   height={h}
                   rx={12}
-                  fill="url(#matte-panel)"
-                  stroke={isDragging ? "#ffffff" : "rgba(255,255,255,0.16)"}
+                  fill="url(#adaptive-panel)"
+                  stroke={isDragging ? palette.dot : "var(--tile-border)"}
                   strokeWidth={isDragging ? 2.5 : 1.5}
                 />
 
-                {/* Subtle OS bezel cue */}
+                {/* Soft host identity tint wash */}
+                <rect
+                  x={1}
+                  y={1}
+                  width={w - 2}
+                  height={h - 2}
+                  rx={11}
+                  fill={palette.tint}
+                />
+
+                {/* Top accent bar (macOS menu bar / Windows taskbar cue) */}
                 {isMac ? (
                   <rect
                     x={2}
                     y={2}
                     width={w - 4}
-                    height={12}
-                    rx={8}
-                    fill="rgba(255,255,255,0.06)"
+                    height={14}
+                    rx={9}
+                    fill="var(--tile-bar)"
                   />
                 ) : (
                   <rect
                     x={2}
-                    y={h - 14}
+                    y={h - 16}
                     width={w - 4}
-                    height={12}
-                    rx={6}
-                    fill="rgba(255,255,255,0.05)"
+                    height={14}
+                    rx={8}
+                    fill="var(--tile-bar)"
                   />
                 )}
 
-                {/* Minimal host pill */}
-                <circle cx={22} cy={34} r={4.5} fill={dotColor} />
-                <text x={34} y={39} fill="rgba(255,255,255,0.88)" fontSize="13.5" fontWeight="600">
+                {/* Host badge */}
+                <circle cx={22} cy={35} r={4.5} fill={palette.dot} />
+                <text x={34} y={40} fill="var(--tile-text)" fontSize="13.5" fontWeight="600">
                   {meta.name}
                   {isLocal ? ` · ${localTag}` : ""}
                 </text>
 
                 <text
                   x={w / 2}
-                  y={h / 2 + 2}
+                  y={h / 2 + 4}
                   textAnchor="middle"
-                  fill="#ffffff"
+                  fill="var(--tile-text)"
                   fontSize={w < 360 ? "17" : "22"}
                   fontWeight="600"
                 >
@@ -393,9 +412,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 </text>
                 <text
                   x={w / 2}
-                  y={h / 2 + 26}
+                  y={h / 2 + 28}
                   textAnchor="middle"
-                  fill="rgba(255,255,255,0.52)"
+                  fill="var(--tile-subtext)"
                   fontSize="12.5"
                   fontWeight="500"
                 >
@@ -416,7 +435,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               y1={s.y1}
               x2={s.x2}
               y2={s.y2}
-              stroke="#38bdf8"
+              stroke="#0ea5e9"
               strokeWidth="5"
               strokeLinecap="round"
               filter="url(#seam-glow)"
@@ -427,7 +446,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
 
         <div className="px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
           <div className="flex items-center gap-2">
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#38bdf8]" />
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#0ea5e9]" />
             <span>{layoutRestored ? t.displays.layoutRestoredHint : t.displays.dragHint}</span>
           </div>
           <span className="font-medium text-[var(--text-primary)]">

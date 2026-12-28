@@ -213,6 +213,8 @@ pub struct DaemonStatusSnapshot {
     /// Convenience alias for the active/primary peer (kept for single-peer display).
     pub remote_peer: Option<RemotePeerSummary>,
     pub active_target_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_source_host_id: Option<String>,
     pub transport: Option<String>,
     pub interface_name: Option<String>,
     pub control_state: String,

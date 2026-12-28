@@ -1890,6 +1890,7 @@ pub async fn run_peer_hub(
                             offline_displays,
                             layout_restored,
                             active_target_host_id: eng.active_target_host_id().map(str::to_owned),
+                            active_source_host_id: eng.active_source_host_id().map(str::to_owned),
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
                             paused: eng.paused(),
@@ -4012,7 +4013,7 @@ async fn execute_hub_actions(
             KvmAction::InjectLocalInput(ev) => {
                 if let Some(inj) = injector.as_mut() {
                     if inj.inject(ev).is_ok() {
-                        tracing::debug!(?ev, "injected local input");
+                        tracing::trace!(?ev, "injected local input");
                     }
                 }
             }

@@ -24,6 +24,12 @@
   --red-soft: rgba(220, 38, 38, 0.1);
   --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.025);
   --grid-dot: rgba(0, 0, 0, 0.11);
+  --tile-bg-top: #ffffff;
+  --tile-bg-bottom: #f3f5f9;
+  --tile-border: rgba(15, 23, 42, 0.14);
+  --tile-bar: rgba(15, 23, 42, 0.05);
+  --tile-text: #14171f;
+  --tile-subtext: #5b6475;
 }
 
 html.dark {
@@ -50,6 +56,12 @@ html.dark {
   --red-soft: rgba(255, 69, 58, 0.15);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
   --grid-dot: rgba(255, 255, 255, 0.08);
+  --tile-bg-top: #282c34;
+  --tile-bg-bottom: #1e2128;
+  --tile-border: rgba(255, 255, 255, 0.15);
+  --tile-bar: rgba(255, 255, 255, 0.07);
+  --tile-text: #f4f6fa;
+  --tile-subtext: #9aa3b5;
 }
 
 @layer base {

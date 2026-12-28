@@ -948,8 +948,8 @@ export const App: React.FC = () => {
           {/* Monochrome Brand Identity */}
           <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-[9px] bg-[#18181b] dark:bg-[#27272b] border border-white/10 flex items-center justify-center text-white shrink-0">
-                <BrandMark className="w-4.5 h-4.5" strokeWidth={1.6} />
+              <div className="w-8 h-8 rounded-[9px] bg-gradient-to-br from-[#3889fc] to-[#1c59d1] shadow-xs flex items-center justify-center text-white shrink-0">
+                <BrandMark className="w-4.5 h-4.5" />
               </div>
               <div className="min-w-0">
                 <div className="text-[14px] font-semibold tracking-tight leading-tight">

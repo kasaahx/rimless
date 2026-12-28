@@ -506,6 +506,13 @@ impl KvmEngine {
         }
     }
 
+    pub fn active_source_host_id(&self) -> Option<&str> {
+        match &self.state {
+            ControlState::Receiving { source_host_id, .. } => Some(source_host_id.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn state_label(&self) -> &'static str {
         match self.state {
             ControlState::Local => "local",
