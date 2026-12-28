@@ -193,6 +193,7 @@ async fn set_safety(
     sync_lock_keys: Option<bool>,
     sync_screen_lock: Option<bool>,
     start_minimized: Option<bool>,
+    file_save_dir: Option<String>,
 ) -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetSafety {
         edge_push_px,
@@ -208,6 +209,7 @@ async fn set_safety(
         sync_lock_keys,
         sync_screen_lock,
         start_minimized,
+        file_save_dir,
     })
     .await
 }
@@ -302,6 +304,33 @@ async fn pick_and_send_file(target_host_id: Option<String>) -> Result<serde_json
     call_daemon(IpcRequest::SendFile {
         target_host_id,
         path,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
+    let picked = tokio::task::spawn_blocking(pick_local_folder_path)
+        .await
+        .map_err(|e| format!("folder picker failed: {e}"))??;
+    let Some(dir) = picked else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    call_daemon(IpcRequest::SetSafety {
+        edge_push_px: None,
+        dead_corner_mm: None,
+        switch_delay_ms: None,
+        double_tap_to_switch: None,
+        shake_to_recall: None,
+        prevent_fullscreen_crossing: None,
+        normalize_pointer_speed: None,
+        clipboard_enabled: None,
+        clipboard_mode: None,
+        clipboard_max_mb: None,
+        sync_lock_keys: None,
+        sync_screen_lock: None,
+        start_minimized: None,
+        file_save_dir: Some(dir),
     })
     .await
 }
@@ -630,6 +659,46 @@ fn pick_local_file_path() -> Result<Option<String>, String> {
     }
 }
 
+fn pick_local_folder_path() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "Select download folder for Rimless files")"#,
+            ])
+            .output()
+            .map_err(|e| format!("failed to open folder picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select download folder for Rimless files'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let mut cmd = Command::new("powershell");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd
+            .args(["-STA", "-NoProfile", "-Command", script])
+            .output()
+            .map_err(|e| format!("failed to open folder picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
 fn should_start_minimized() -> bool {
     if std::env::args().any(|a| a == "--minimized" || a == "--tray") {
         return true;
@@ -945,6 +1014,7 @@ fn main() {
             reject_incoming_file,
             send_file,
             pick_and_send_file,
+            pick_file_save_dir,
             get_logs,
             clear_logs,
             get_input_activity,

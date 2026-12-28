@@ -249,6 +249,10 @@ impl FileTransferManager {
         }
     }
 
+    pub fn set_dest_dir(&mut self, dest_dir: PathBuf) {
+        self.dest_dir = dest_dir;
+    }
+
     pub fn allocate_transfer_id(&mut self) -> u64 {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);

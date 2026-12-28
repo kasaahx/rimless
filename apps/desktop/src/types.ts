@@ -273,6 +273,8 @@ export interface DaemonStatusSnapshot {
   sync_lock_keys?: boolean;
   sync_screen_lock?: boolean;
   start_minimized?: boolean;
+  file_save_dir?: string;
+  file_save_dir_custom?: boolean;
   awdl_enabled?: boolean;
   recent_transfers?: FileTransferSummary[];
   uptime_secs: number;

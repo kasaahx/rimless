@@ -99,6 +99,8 @@ pub enum IpcRequest {
         sync_screen_lock: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         start_minimized: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_save_dir: Option<String>,
     },
     SetHotkeys {
         hotkeys: serde_json::Value,
@@ -279,6 +281,7 @@ mod tests {
             sync_lock_keys: Some(true),
             sync_screen_lock: Some(false),
             start_minimized: Some(false),
+            file_save_dir: None,
         })
         .unwrap();
         assert_eq!(safety["method"], "set_safety");

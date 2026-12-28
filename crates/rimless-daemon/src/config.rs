@@ -216,6 +216,9 @@ pub struct SafetyConfig {
     /// Start the desktop UI silently in the system tray / menu bar without opening the window.
     #[serde(default)]
     pub start_minimized: bool,
+    /// Optional custom directory for saving received files (None = default `~/Downloads/Rimless`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_save_dir: Option<String>,
 }
 
 impl Default for SafetyConfig {
@@ -240,11 +243,21 @@ impl Default for SafetyConfig {
             sync_lock_keys: true,
             sync_screen_lock: false,
             start_minimized: false,
+            file_save_dir: None,
         }
     }
 }
 
 impl SafetyConfig {
+    pub fn resolved_file_save_dir(&self) -> PathBuf {
+        self.file_save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::transfer::downloads_dir)
+    }
+
     pub fn effective_clipboard_mode(&self) -> ClipboardMode {
         match self.clipboard_mode {
             Some(mode) => mode,

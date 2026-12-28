@@ -284,6 +284,10 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub start_minimized: bool,
     #[serde(default)]
+    pub file_save_dir: String,
+    #[serde(default)]
+    pub file_save_dir_custom: bool,
+    #[serde(default)]
     pub awdl_enabled: bool,
     #[serde(default)]
     pub recent_transfers: Vec<FileTransferSummary>,
@@ -394,6 +398,9 @@ pub enum IpcRequest {
         sync_screen_lock: Option<bool>,
         #[serde(default)]
         start_minimized: Option<bool>,
+        /// Custom directory for received files; pass empty string `""` to reset to default.
+        #[serde(default)]
+        file_save_dir: Option<String>,
     },
     /// Hot-update global switch-host and cursor-lock hotkeys and persist to config.
     SetHotkeys {

@@ -37,7 +37,7 @@ use crate::ipc::{
 };
 use crate::kvm::{KvmAction, KvmEngine};
 use crate::logbuf;
-use crate::transfer::{downloads_dir, FileTransferManager, TransferReply, MAX_FILE_TRANSFER_BYTES};
+use crate::transfer::{FileTransferManager, TransferReply, MAX_FILE_TRANSFER_BYTES};
 
 /// Evict a half-open peer link (e.g. after display sleep / wake or AWDL radio reset) when zero
 /// TCP frames or UDP datagrams arrive for 8 seconds despite 1-second heartbeats.
@@ -1310,7 +1310,7 @@ pub async fn run_peer_hub(
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
     let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
     let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
-    let mut file_transfers = FileTransferManager::new(downloads_dir());
+    let mut file_transfers = FileTransferManager::new(cfg.safety.resolved_file_save_dir());
     let (transfer_status_tx, mut transfer_status_rx) = mpsc::channel::<FileTransferSummary>(64);
     let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
@@ -1942,6 +1942,16 @@ pub async fn run_peer_hub(
                             sync_lock_keys: cfg_ref.safety.sync_lock_keys,
                             sync_screen_lock: cfg_ref.safety.sync_screen_lock,
                             start_minimized: cfg_ref.safety.start_minimized,
+                            file_save_dir: cfg_ref
+                                .safety
+                                .resolved_file_save_dir()
+                                .to_string_lossy()
+                                .into_owned(),
+                            file_save_dir_custom: cfg_ref
+                                .safety
+                                .file_save_dir
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty()),
                             awdl_enabled: dial_ctx
                                 .as_ref()
                                 .map(|ctx| ctx.awdl_enabled.load(Ordering::Relaxed))
@@ -2290,6 +2300,7 @@ pub async fn run_peer_hub(
                             sync_lock_keys,
                             sync_screen_lock,
                             start_minimized,
+                            file_save_dir,
                         } => {
                             if let Some(px) = edge_push_px {
                                 engine.set_edge_push_px(px);
@@ -2365,6 +2376,12 @@ pub async fn run_peer_hub(
                             }
                             if let Some(sm) = start_minimized {
                                 cfg.safety.start_minimized = sm;
+                            }
+                            if let Some(dir) = file_save_dir {
+                                let trimmed = dir.trim();
+                                cfg.safety.file_save_dir =
+                                    (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                                file_transfers.set_dest_dir(cfg.safety.resolved_file_save_dir());
                             }
                             let _ = cfg.save(&opts.config_path);
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);

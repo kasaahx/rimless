@@ -8,6 +8,7 @@ import {
   Copy,
   Edit3,
   FileUp,
+  FolderOpen,
   Globe,
   Keyboard,
   Laptop,
@@ -65,6 +66,8 @@ interface DevicesViewProps {
   onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
   onSetPeerDirection: (hostId: string, direction: PeerDirection) => void;
   onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
+  onPickFileSaveDir: () => void;
+  onResetFileSaveDir: () => void;
 }
 
 type UnifiedDeviceState =
@@ -119,6 +122,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSetIncomingFileSharing,
   onSetPeerDirection,
   onSetPeerInputOverride,
+  onPickFileSaveDir,
+  onResetFileSaveDir,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -775,111 +780,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               </div>
             </div>
           )}
-        </SettingsGroup>
-      </div>
 
-      {/* 3. Flat Stacked Inspector for Selected Device (NO Tabs!) */}
-      {selectedPeer && (
-        <div className="space-y-4">
-          {/* 3A. Control, File Permissions & Link Details */}
-          <SettingsGroup
-            title={`${selectedPeer.host_name} · ${zh ? "控制与连接详情" : "Control & Link Details"}`}
-            action={
-              <div className="flex items-center gap-2">
-                {(selectedPeer.state === "active" || selectedPeer.state === "connected") && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={snapshot.paused}
-                      onClick={() => onPickAndSendFile(selectedPeer.host_id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-40"
-                    >
-                      <FileUp className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
-                      {t.devices.sendFileBtn}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={snapshot.paused || selectedPeer.direction === "incoming-only"}
-                      onClick={() => onSwitchHost(selectedPeer.host_id)}
-                      className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-                    >
-                      {t.status.focusBtn}
-                    </button>
-                  </>
-                )}
-                {selectedPeer.state === "offline" && selectedPeer.known?.last_addr && (
-                  <button
-                    type="button"
-                    onClick={() => onConnectPeer(selectedPeer.known?.last_addr ?? "")}
-                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
-                  >
-                    {t.devices.connectKnownBtn}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onRevokePeer(selectedPeer.host_id)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-secondary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  {t.devices.revokeBtn}
-                </button>
-              </div>
-            }
-          >
-            <SettingsRow
-              icon={<ArrowLeftRight className="w-4 h-4" />}
-              title={zh ? "控制方向" : "Control Direction"}
-              description={
-                zh
-                  ? "设置本机与该设备之间的鼠标键盘控制流向（剪贴板与传文件独立生效）"
-                  : "Control flow for keyboard & pointer (clipboard & files stay independent)"
-              }
-              right={
-                <AppleSegmented<PeerDirection>
-                  size="sm"
-                  value={selectedPeer.direction}
-                  onChange={(dir) => onSetPeerDirection(selectedPeer.host_id, dir)}
-                  options={[
-                    { value: "bidirectional", label: t.devices.dirBidirectional },
-                    { value: "outgoing-only", label: t.devices.dirOutgoing },
-                    { value: "incoming-only", label: t.devices.dirIncoming },
-                  ]}
-                />
-              }
-            />
-
-            <SettingsRow
-              title={zh ? "复制文件时自动发给它" : "Auto-send copied files to this device"}
-              description={
-                snapshot.auto_send_files
-                  ? undefined
-                  : zh
-                  ? "需同时在「跨屏与同步」开启自动发送总开关"
-                  : "Also enable the master switch under Crossing & Sync"
-              }
-              right={
-                <AppleSwitch
-                  checked={autoFileOut.has(selectedPeer.host_id)}
-                  onChange={(v) => onSetFileSharing(selectedPeer.host_id, v)}
-                />
-              }
-            />
-
-            <SettingsRow
-              title={zh ? "免确认接收它发来的文件" : "Auto-accept incoming files from this device"}
-              right={
-                <AppleSwitch
-                  checked={autoFileIn.has(selectedPeer.host_id)}
-                  onChange={(v) => onSetIncomingFileSharing(selectedPeer.host_id, v)}
-                />
-              }
-            />
-
-            {/* Technical Link Details (shown ONLY when selected!) */}
-            <div className="px-4 py-2.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-[11.5px] bg-[var(--bg-card-subtle)]">
+          {/* Selected Device Link Telemetry Strip — attached directly beneath the topology */}
+          {selectedPeer && (
+            <div className="px-4 py-2.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-[11.5px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)]">
               <div>
-                <div className="text-[var(--text-tertiary)]">{zh ? "通信方式" : "Transport"}</div>
+                <div className="text-[var(--text-tertiary)]">
+                  {selectedPeer.host_name} · {zh ? "通信方式" : "Transport"}
+                </div>
                 <div className="font-mono text-[var(--text-primary)] mt-0.5 flex items-center gap-1">
                   <Wifi className="w-3 h-3 text-[var(--text-secondary)]" />
                   {selectedPeer.remote
@@ -895,7 +803,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               </div>
               <div>
                 <div className="text-[var(--text-tertiary)]">{zh ? "网络地址" : "Address"}</div>
-                <div className="font-mono text-[var(--text-primary)] mt-0.5 truncate">
+                <div
+                  className="font-mono text-[var(--text-primary)] mt-0.5 truncate"
+                  title={selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? ""}
+                >
                   {selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? "—"}
                 </div>
               </div>
@@ -926,165 +837,287 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 </div>
               </div>
             </div>
-          </SettingsGroup>
+          )}
+        </SettingsGroup>
+      </div>
 
-          {/* 3B. Flat Per-Device Input & Gesture Overrides */}
-          <SettingsGroup
-            title={`${selectedPeer.host_name} · ${
-              zh ? "专属键位、滚动与手势覆盖" : "Per-Device Keymap, Scroll & Gestures"
-            }`}
-          >
-            <SettingsRow
-              icon={<Keyboard className="w-4 h-4" />}
-              title={
-                selectedOverride
-                  ? zh
-                    ? "已启用此设备独立配置"
-                    : "Custom profile active for this device"
-                  : zh
-                  ? "跟随全局默认配置"
-                  : "Inheriting global defaults"
-              }
-              description={
-                zh
-                  ? "开启后仅对本机与这台设备生效，不影响其他电脑"
-                  : "Overrides apply only between this computer and the selected device"
-              }
-              right={
-                selectedOverride ? (
+      {/* 3. Unified Single Configuration Card for Selected Device (Control + Files + Input Overrides) */}
+      {selectedPeer && (
+        <SettingsGroup
+          title={`${selectedPeer.host_name} · ${zh ? "设备配置" : "Device Configuration"}`}
+          action={
+            <div className="flex items-center gap-2">
+              {(selectedPeer.state === "active" || selectedPeer.state === "connected") && (
+                <>
                   <button
                     type="button"
-                    onClick={() => onSetPeerInputOverride(selectedPeer.host_id, null)}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                    disabled={snapshot.paused}
+                    onClick={() => onPickAndSendFile(selectedPeer.host_id)}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-40"
+                  >
+                    <FileUp className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                    {t.devices.sendFileBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={snapshot.paused || selectedPeer.direction === "incoming-only"}
+                    onClick={() => onSwitchHost(selectedPeer.host_id)}
+                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+                  >
+                    {t.status.focusBtn}
+                  </button>
+                </>
+              )}
+              {selectedPeer.state === "offline" && selectedPeer.known?.last_addr && (
+                <button
+                  type="button"
+                  onClick={() => onConnectPeer(selectedPeer.known?.last_addr ?? "")}
+                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                >
+                  {t.devices.connectKnownBtn}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onRevokePeer(selectedPeer.host_id)}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-secondary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {t.devices.revokeBtn}
+              </button>
+            </div>
+          }
+        >
+          <SettingsRow
+            icon={<ArrowLeftRight className="w-4 h-4" />}
+            title={zh ? "控制方向" : "Control Direction"}
+            description={
+              zh
+                ? "设置本机与该设备之间的鼠标键盘控制流向（剪贴板与传文件独立生效）"
+                : "Control flow for keyboard & pointer (clipboard & files stay independent)"
+            }
+            right={
+              <AppleSegmented<PeerDirection>
+                size="sm"
+                value={selectedPeer.direction}
+                onChange={(dir) => onSetPeerDirection(selectedPeer.host_id, dir)}
+                options={[
+                  { value: "bidirectional", label: t.devices.dirBidirectional },
+                  { value: "outgoing-only", label: t.devices.dirOutgoing },
+                  { value: "incoming-only", label: t.devices.dirIncoming },
+                ]}
+              />
+            }
+          />
+
+          <SettingsRow
+            title={zh ? "复制文件时自动发给它" : "Auto-send copied files to this device"}
+            description={
+              snapshot.auto_send_files
+                ? undefined
+                : zh
+                ? "需同时在「跨屏与同步」开启自动发送总开关"
+                : "Also enable the master switch under Crossing & Sync"
+            }
+            right={
+              <AppleSwitch
+                checked={autoFileOut.has(selectedPeer.host_id)}
+                onChange={(v) => onSetFileSharing(selectedPeer.host_id, v)}
+              />
+            }
+          />
+
+          <SettingsRow
+            title={zh ? "免确认接收它发来的文件" : "Auto-accept incoming files from this device"}
+            right={
+              <AppleSwitch
+                checked={autoFileIn.has(selectedPeer.host_id)}
+                onChange={(v) => onSetIncomingFileSharing(selectedPeer.host_id, v)}
+              />
+            }
+          />
+
+          <SettingsRow
+            icon={<FolderOpen className="w-4 h-4" />}
+            title={zh ? "接收文件保存目录" : "Incoming File Save Folder"}
+            description={
+              <span className="font-mono text-[11px]">
+                {snapshot.file_save_dir || "~/Downloads/Rimless"}
+              </span>
+            }
+            right={
+              <div className="flex items-center gap-1.5">
+                {snapshot.file_save_dir_custom && (
+                  <button
+                    type="button"
+                    onClick={onResetFileSaveDir}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-secondary)] px-2 py-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" />
-                    {zh ? "恢复跟随全局" : "Reset to Global"}
+                    {zh ? "恢复默认" : "Default"}
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={enableCustomInputForSelected}
-                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
-                  >
-                    {zh ? "为此设备自定义" : "Customize"}
-                  </button>
-                )
-              }
-            />
-
-            {selectedOverride && (
-              <div className="p-4 space-y-4 bg-[var(--bg-card-subtle)]">
-                {/* Per-peer Scroll Override */}
-                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] divide-y divide-[var(--border-hairline)]">
-                  <div className="px-3.5 py-2 text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
-                    <Sliders className="w-3.5 h-3.5" />
-                    {zh ? "滚轮与触控板滚动" : "Scroll Profiles"}
-                  </div>
-                  {(
-                    [
-                      {
-                        field: "mouse_wheel_scroll" as const,
-                        label: zh ? "外接鼠标滚轮" : "Mouse Wheel",
-                        profile:
-                          selectedOverride.mouse_wheel_scroll ??
-                          snapshot.mouse_wheel_scroll ??
-                          DEFAULT_SCROLL_PROFILE,
-                      },
-                      {
-                        field: "trackpad_scroll" as const,
-                        label: zh ? "触控板滚动" : "Trackpad Scroll",
-                        profile:
-                          selectedOverride.trackpad_scroll ??
-                          snapshot.trackpad_scroll ??
-                          DEFAULT_SCROLL_PROFILE,
-                      },
-                    ] as const
-                  ).map(({ field, label, profile }) => (
-                    <div
-                      key={field}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center gap-4 text-[12px]"
-                    >
-                      <span className="w-28 font-medium text-[var(--text-primary)]">{label}</span>
-                      <label className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
-                        <span>{zh ? "反转方向" : "Invert"}</span>
-                        <AppleSwitch
-                          checked={profile.invert_vertical}
-                          onChange={(v) =>
-                            updateSelectedOverride({
-                              [field]: { ...profile, invert_vertical: v } as ScrollProfile,
-                            })
-                          }
-                        />
-                      </label>
-                      <div className="flex items-center gap-2 flex-1 min-w-[140px]">
-                        <input
-                          type="range"
-                          min={0.5}
-                          max={3.0}
-                          step={0.1}
-                          value={profile.multiplier}
-                          onChange={(e) =>
-                            updateSelectedOverride({
-                              [field]: {
-                                ...profile,
-                                multiplier: Number(e.target.value),
-                              } as ScrollProfile,
-                            })
-                          }
-                          className="apple-slider flex-1"
-                        />
-                        <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
-                          {profile.multiplier.toFixed(1)}×
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Per-peer Gesture Mode & Discrete Gesture Mapping */}
-                {snapshot.os === "MacOS" && (
-                  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] overflow-hidden">
-                    <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)]">
-                      <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                        {zh ? "此设备触控板手势模式" : "Trackpad Gesture Mode"}
-                      </span>
-                      <AppleSegmented<GestureMode>
-                        size="sm"
-                        value={selectedOverride.gesture_mode ?? snapshot.gesture_mode}
-                        onChange={(mode) => updateSelectedOverride({ gesture_mode: mode })}
-                        options={[
-                          { value: "off", label: t.keyboard.gestureOff },
-                          { value: "multitouch", label: t.keyboard.gestureShortcut },
-                          { value: "multitouch-dock", label: t.keyboard.gestureDock },
-                        ]}
-                      />
-                    </div>
-                    {(selectedOverride.gesture_mode ?? snapshot.gesture_mode) !== "off" && (
-                      <GestureRulesEditor
-                        locale={locale}
-                        rules={
-                          selectedOverride.gesture_rules ??
-                          snapshot.gesture_rules ??
-                          DEFAULT_GESTURE_RULES
-                        }
-                        onChange={(next: GestureRuleConfig) =>
-                          updateSelectedOverride({ gesture_rules: next })
-                        }
-                      />
-                    )}
-                  </div>
                 )}
-
-                {/* Per-peer Keymap & Chords */}
-                <KeymapPanel
-                  locale={locale}
-                  keyRules={selectedOverride.key_rules ?? snapshot.key_rules ?? DEFAULT_KEY_RULES}
-                  onUpdate={(next: KeyRuleConfig) => updateSelectedOverride({ key_rules: next })}
-                />
+                <button
+                  type="button"
+                  onClick={onPickFileSaveDir}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                >
+                  {zh ? "选择目录" : "Choose Folder"}
+                </button>
               </div>
-            )}
-          </SettingsGroup>
-        </div>
+            }
+          />
+
+          <SettingsRow
+            icon={<Keyboard className="w-4 h-4" />}
+            title={
+              selectedOverride
+                ? zh
+                  ? "专属键位、滚动与手势（已自定义）"
+                  : "Custom Keymap, Scroll & Gestures (Active)"
+                : zh
+                ? "专属键位、滚动与手势（跟随全局默认）"
+                : "Keymap, Scroll & Gestures (Global Default)"
+            }
+            description={
+              zh
+                ? "开启后仅对本机与这台设备生效，不影响其他电脑"
+                : "Overrides apply only between this computer and the selected device"
+            }
+            right={
+              selectedOverride ? (
+                <button
+                  type="button"
+                  onClick={() => onSetPeerInputOverride(selectedPeer.host_id, null)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {zh ? "恢复跟随全局" : "Reset to Global"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={enableCustomInputForSelected}
+                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
+                >
+                  {zh ? "为此设备自定义" : "Customize"}
+                </button>
+              )
+            }
+          />
+
+          {selectedOverride && (
+            <div className="p-4 space-y-4 bg-[var(--bg-card-subtle)]">
+              {/* Per-peer Scroll Override */}
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] divide-y divide-[var(--border-hairline)]">
+                <div className="px-3.5 py-2 text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5" />
+                  {zh ? "滚轮与触控板滚动" : "Scroll Profiles"}
+                </div>
+                {(
+                  [
+                    {
+                      field: "mouse_wheel_scroll" as const,
+                      label: zh ? "外接鼠标滚轮" : "Mouse Wheel",
+                      profile:
+                        selectedOverride.mouse_wheel_scroll ??
+                        snapshot.mouse_wheel_scroll ??
+                        DEFAULT_SCROLL_PROFILE,
+                    },
+                    {
+                      field: "trackpad_scroll" as const,
+                      label: zh ? "触控板滚动" : "Trackpad Scroll",
+                      profile:
+                        selectedOverride.trackpad_scroll ??
+                        snapshot.trackpad_scroll ??
+                        DEFAULT_SCROLL_PROFILE,
+                    },
+                  ] as const
+                ).map(({ field, label, profile }) => (
+                  <div
+                    key={field}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center gap-4 text-[12px]"
+                  >
+                    <span className="w-28 font-medium text-[var(--text-primary)]">{label}</span>
+                    <label className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
+                      <span>{zh ? "反转方向" : "Invert"}</span>
+                      <AppleSwitch
+                        checked={profile.invert_vertical}
+                        onChange={(v) =>
+                          updateSelectedOverride({
+                            [field]: { ...profile, invert_vertical: v } as ScrollProfile,
+                          })
+                        }
+                      />
+                    </label>
+                    <div className="flex items-center gap-2 flex-1 min-w-[140px]">
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={3.0}
+                        step={0.1}
+                        value={profile.multiplier}
+                        onChange={(e) =>
+                          updateSelectedOverride({
+                            [field]: {
+                              ...profile,
+                              multiplier: Number(e.target.value),
+                            } as ScrollProfile,
+                          })
+                        }
+                        className="apple-slider flex-1"
+                      />
+                      <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
+                        {profile.multiplier.toFixed(1)}×
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Per-peer Gesture Mode & Discrete Gesture Mapping */}
+              {snapshot.os === "MacOS" && (
+                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] overflow-hidden">
+                  <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)]">
+                    <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                      {zh ? "此设备触控板手势模式" : "Trackpad Gesture Mode"}
+                    </span>
+                    <AppleSegmented<GestureMode>
+                      size="sm"
+                      value={selectedOverride.gesture_mode ?? snapshot.gesture_mode}
+                      onChange={(mode) => updateSelectedOverride({ gesture_mode: mode })}
+                      options={[
+                        { value: "off", label: t.keyboard.gestureOff },
+                        { value: "multitouch", label: t.keyboard.gestureShortcut },
+                        { value: "multitouch-dock", label: t.keyboard.gestureDock },
+                      ]}
+                    />
+                  </div>
+                  {(selectedOverride.gesture_mode ?? snapshot.gesture_mode) !== "off" && (
+                    <GestureRulesEditor
+                      locale={locale}
+                      rules={
+                        selectedOverride.gesture_rules ??
+                        snapshot.gesture_rules ??
+                        DEFAULT_GESTURE_RULES
+                      }
+                      onChange={(next: GestureRuleConfig) =>
+                        updateSelectedOverride({ gesture_rules: next })
+                      }
+                    />
+                  )}
+                </div>
+              )}
+
+              {/* Per-peer Keymap & Chords */}
+              <KeymapPanel
+                locale={locale}
+                keyRules={selectedOverride.key_rules ?? snapshot.key_rules ?? DEFAULT_KEY_RULES}
+                onUpdate={(next: KeyRuleConfig) => updateSelectedOverride({ key_rules: next })}
+              />
+            </div>
+          )}
+        </SettingsGroup>
       )}
 
       {/* 4. Pending & Recent File Transfers */}

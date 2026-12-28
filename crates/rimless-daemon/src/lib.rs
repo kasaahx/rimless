@@ -1822,6 +1822,16 @@ fn handle_idle_ipc(
                 sync_lock_keys: cfg.safety.sync_lock_keys,
                 sync_screen_lock: cfg.safety.sync_screen_lock,
                 start_minimized: cfg.safety.start_minimized,
+                file_save_dir: cfg
+                    .safety
+                    .resolved_file_save_dir()
+                    .to_string_lossy()
+                    .into_owned(),
+                file_save_dir_custom: cfg
+                    .safety
+                    .file_save_dir
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 awdl_enabled: should_enable_mesh_awdl(false, false, &cfg.transport),
                 recent_transfers: Vec::new(),
                 uptime_secs: started_at.elapsed().as_secs(),

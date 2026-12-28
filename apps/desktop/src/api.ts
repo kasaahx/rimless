@@ -242,6 +242,7 @@ export interface SafetyPatch {
   syncLockKeys?: boolean | null;
   syncScreenLock?: boolean | null;
   startMinimized?: boolean | null;
+  fileSaveDir?: string | null;
 }
 
 export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
@@ -259,6 +260,7 @@ export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
     syncLockKeys: opts.syncLockKeys ?? null,
     syncScreenLock: opts.syncScreenLock ?? null,
     startMinimized: opts.startMinimized ?? null,
+    fileSaveDir: opts.fileSaveDir ?? null,
   });
 }
 
@@ -361,6 +363,10 @@ export async function pickAndSendFile(targetHostId?: string | null): Promise<Com
   return invoke<CommandReply>("pick_and_send_file", {
     targetHostId: targetHostId ?? null,
   });
+}
+
+export async function pickFileSaveDir(): Promise<CommandReply> {
+  return invoke<CommandReply>("pick_file_save_dir");
 }
 
 export async function fetchLogs(sinceSeq = 0, limit = 500): Promise<CommandReply> {

@@ -285,7 +285,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const [rawFormat, setRawFormat] = useState<"text" | "json">("text");
   const [paused, setPaused] = useState(false);
   const [includeInputInLogs, setIncludeInputInLogs] = useState(true);
-  const [privacyMask, setPrivacyMask] = useState(true);
+  const [privacyMask, setPrivacyMask] = useState(false);
   const [showKeyUp, setShowKeyUp] = useState(false);
 
   // Column-header filters
@@ -304,9 +304,10 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollLockedRef = useRef<boolean>(true);
 
-  // Accurate incremental live visualizer state (no double-counting!)
+  // Accurate incremental live visualizer state (no double-counting, idle reset instead of center-pull)
   const appliedBySeqRef = useRef<Map<number, { dx: number; dy: number; count: number }>>(new Map());
   const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastMoveTsRef = useRef<number>(0);
   const [trail, setTrail] = useState<Array<{ x: number; y: number }>>([{ x: 0, y: 0 }]);
   const [velocity, setVelocity] = useState<{ dx: number; dy: number; events: number }>({
     dx: 0,
@@ -473,11 +474,12 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       }
 
       if (replayToRadar && stepMoves > 0) {
-        // Clamp per-frame excursion cleanly inside radar bounds [-96..96, -58..58]
+        // Pure smooth trajectory with zero center pull while moving
         const nx = Math.max(-96, Math.min(96, cursorPosRef.current.x + stepDxSum * 0.35));
         const ny = Math.max(-58, Math.min(58, cursorPosRef.current.y + stepDySum * 0.35));
         cursorPosRef.current = { x: nx, y: ny };
-        setTrail((prev) => [...prev.slice(-28), { x: nx, y: ny }]);
+        lastMoveTsRef.current = now;
+        setTrail((prev) => [...prev.slice(-36), { x: nx, y: ny }]);
         setVelocity({ dx: Math.round(stepDxSum), dy: Math.round(stepDySum), events: stepMoves });
       }
 
@@ -565,21 +567,13 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     };
   }, [inTauri, onFetchInputActivity, privacyMask, shouldStreamActivity, tab]);
 
-  // Smoothly decay radar dot, trail, button flashes, held keys & scroll meter when idle
+  // Clean idle-timeout reset to origin (900ms after motion stops — zero zigzag pull while moving!)
   useEffect(() => {
     if (tab !== "visualizer") return;
     const id = window.setInterval(() => {
       const now = Date.now();
       const { x, y } = cursorPosRef.current;
-      if (Math.abs(x) > 0.6 || Math.abs(y) > 0.6) {
-        const nx = x * 0.88;
-        const ny = y * 0.88;
-        cursorPosRef.current = { x: nx, y: ny };
-        setTrail((prev) => {
-          const next = [...prev.slice(-24), { x: nx, y: ny }];
-          return next;
-        });
-      } else if (x !== 0 || y !== 0) {
+      if ((x !== 0 || y !== 0) && now - lastMoveTsRef.current > 900) {
         cursorPosRef.current = { x: 0, y: 0 };
         setTrail([{ x: 0, y: 0 }]);
         setVelocity({ dx: 0, dy: 0, events: 0 });
@@ -955,15 +949,23 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                 onScroll={handleScrollContainer}
                 className="flex-1 overflow-auto"
               >
-                <table className="w-full text-left border-collapse text-[11.5px]">
+                <table className="w-full table-fixed text-left border-collapse text-[11.5px]">
                   <thead className="sticky top-0 z-10 bg-[var(--bg-card-subtle)] border-b border-[var(--border-hairline)]">
                     <tr>
-                      <th className="px-2.5 py-2 whitespace-nowrap w-[112px]">
-                        <div className="flex items-center gap-1">
+                      <th className="px-2 py-2 whitespace-nowrap w-[96px]">
+                        <div className="flex items-center gap-0.5">
                           <button
                             type="button"
                             onClick={() => setSortAsc((v) => !v)}
-                            title={sortAsc ? (zh ? "时间从早到晚" : "Oldest first") : zh ? "最新在上" : "Newest first"}
+                            title={
+                              sortAsc
+                                ? zh
+                                  ? "时间从早到晚"
+                                  : "Oldest first"
+                                : zh
+                                ? "最新在上"
+                                : "Newest first"
+                            }
                             className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
                             {zh ? "时间" : "Time"}
@@ -979,27 +981,27 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                             onChange={(e) => setTimeWindowMs(Number(e.target.value))}
                             className={headerSelectClass}
                           >
-                            <option value={0}>{zh ? "全部" : "All"}</option>
+                            <option value={0}>{zh ? "全" : "All"}</option>
                             <option value={60_000}>1m</option>
                             <option value={300_000}>5m</option>
                             <option value={1_800_000}>30m</option>
                           </select>
                         </div>
                       </th>
-                      <th className="px-2 py-2 whitespace-nowrap w-[72px]">
+                      <th className="px-1.5 py-2 whitespace-nowrap w-[56px]">
                         <select
                           aria-label="Level"
                           value={levelFilter}
                           onChange={(e) => setLevelFilter(e.target.value)}
                           className={headerSelectClass}
                         >
-                          <option value="ALL">{zh ? "等级" : "Level"}</option>
+                          <option value="ALL">{zh ? "等级" : "Lvl"}</option>
                           <option value="INFO">INFO</option>
                           <option value="WARN">WARN</option>
                           <option value="ERROR">ERROR</option>
                         </select>
                       </th>
-                      <th className="px-2 py-2 whitespace-nowrap w-[74px]">
+                      <th className="px-1.5 py-2 whitespace-nowrap w-[58px]">
                         <select
                           aria-label="Type"
                           value={typeFilter}
@@ -1007,19 +1009,19 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                           className={headerSelectClass}
                         >
                           <option value="all">{zh ? "类型" : "Type"}</option>
-                          <option value="system">{zh ? "系统 (system)" : "system"}</option>
-                          <option value="input">{zh ? "输入 (input)" : "input"}</option>
-                          <option value="inject">{zh ? "注入 (inject)" : "inject"}</option>
+                          <option value="system">{zh ? "系统" : "system"}</option>
+                          <option value="input">{zh ? "输入" : "input"}</option>
+                          <option value="inject">{zh ? "注入" : "inject"}</option>
                         </select>
                       </th>
-                      <th className="px-2 py-2 whitespace-nowrap w-[84px]">
+                      <th className="px-1.5 py-2 whitespace-nowrap w-[66px]">
                         <select
                           aria-label="Channel"
                           value={channelFilter}
                           onChange={(e) => setChannelFilter(e.target.value)}
                           className={headerSelectClass}
                         >
-                          <option value="all">{zh ? "通道" : "Channel"}</option>
+                          <option value="all">{zh ? "通道" : "Kind"}</option>
                           {(Object.keys(channelLabels) as ChannelKind[]).map((ch) => (
                             <option key={ch} value={ch}>
                               {channelLabels[ch]}
@@ -1027,7 +1029,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                           ))}
                         </select>
                       </th>
-                      <th className="px-2 py-2 whitespace-nowrap w-[118px]">
+                      <th className="px-1.5 py-2 whitespace-nowrap w-[104px]">
                         <select
                           aria-label="Source"
                           value={sourceFilter}
@@ -1042,7 +1044,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                           ))}
                         </select>
                       </th>
-                      <th className="px-2 py-2 whitespace-nowrap w-[118px]">
+                      <th className="px-1.5 py-2 whitespace-nowrap w-[104px]">
                         <select
                           aria-label="Target"
                           value={targetFilter}
@@ -1057,7 +1059,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                           ))}
                         </select>
                       </th>
-                      <th className="px-2.5 py-2 text-[11px] font-semibold text-[var(--text-secondary)]">
+                      <th className="px-2 py-2 text-[11px] font-semibold text-[var(--text-secondary)]">
                         {zh ? "详细信息（自动聚合）" : "Details (Coalesced)"}
                       </th>
                     </tr>
@@ -1092,33 +1094,39 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                             key={row.key}
                             className="hover:bg-[var(--bg-card-subtle)] transition"
                           >
-                            <td className="px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
+                            <td className="px-2 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
                               {formatTime(row.last_timestamp_ms ?? row.timestamp_ms)}
                             </td>
-                            <td className="px-2 py-1.5 whitespace-nowrap">
+                            <td className="px-1.5 py-1.5 whitespace-nowrap">
                               <span
-                                className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${lvlClass}`}
+                                className={`font-mono text-[10px] font-semibold px-1 py-0.5 rounded ${lvlClass}`}
                               >
                                 {row.level}
                               </span>
                             </td>
-                            <td className="px-2 py-1.5 whitespace-nowrap">
+                            <td className="px-1.5 py-1.5 whitespace-nowrap">
                               <span
                                 className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${typeClass}`}
                               >
                                 {typeLabel(row.type)}
                               </span>
                             </td>
-                            <td className="px-2 py-1.5 text-[var(--text-secondary)] whitespace-nowrap">
+                            <td className="px-1.5 py-1.5 text-[var(--text-secondary)] whitespace-nowrap truncate">
                               {channelLabels[row.channel]}
                             </td>
-                            <td className="px-2 py-1.5 text-[var(--text-primary)] truncate max-w-[120px]">
+                            <td
+                              className="px-1.5 py-1.5 text-[var(--text-primary)] truncate"
+                              title={row.sourceName}
+                            >
                               {row.sourceName}
                             </td>
-                            <td className="px-2 py-1.5 text-[var(--text-primary)] truncate max-w-[120px]">
+                            <td
+                              className="px-1.5 py-1.5 text-[var(--text-primary)] truncate"
+                              title={row.targetName}
+                            >
                               {row.targetName}
                             </td>
-                            <td className="px-2.5 py-1.5 text-[var(--text-primary)] font-mono text-[11px]">
+                            <td className="px-2 py-1.5 text-[var(--text-primary)] font-mono text-[11px]">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="break-all">{row.detail}</span>
                                 {row.count > 1 && (

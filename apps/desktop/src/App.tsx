@@ -36,6 +36,7 @@ import {
   isTauriRuntime,
   openInputMonitoringSettings,
   pickAndSendFile,
+  pickFileSaveDir,
   rejectIncomingFile,
   rejectPeer,
   requestAccessibility,
@@ -824,6 +825,26 @@ export const App: React.FC = () => {
     }
   };
 
+  const handlePickFileSaveDir = async () => {
+    if (!inTauri) {
+      showToast(locale === "zh" ? "预览模式：将打开系统文件夹选择器" : "Preview: opens folder picker");
+      return;
+    }
+    try {
+      const res = await pickFileSaveDir();
+      if (res.cancelled) return;
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(locale === "zh" ? "已更新文件保存目录" : "Updated download folder");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleResetFileSaveDir = async () => {
+    await handleUpdateSafety({ fileSaveDir: "" });
+    showToast(locale === "zh" ? "已恢复默认下载目录" : "Reset to default Downloads folder");
+  };
+
   const handleFetchLogs = useCallback(
     async (sinceSeq = 0) => {
       if (!inTauri) return [];
@@ -1273,6 +1294,8 @@ export const App: React.FC = () => {
               onSetIncomingFileSharing={handleIncomingFileSharing}
               onSetPeerDirection={handleSetPeerDirection}
               onSetPeerInputOverride={handleSetPeerInputOverride}
+              onPickFileSaveDir={handlePickFileSaveDir}
+              onResetFileSaveDir={handleResetFileSaveDir}
             />
           )}
 
