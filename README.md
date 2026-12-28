@@ -35,6 +35,21 @@ The desktop installer ships one Rimless executable. It runs the tray and launche
 - macOS multi-finger gesture modes use private Apple APIs. The desktop uses the saved gesture mode, including `off`. These modes are unsuitable for Mac App Store distribution.
 - On Windows, controlling apps running as administrator may require starting Rimless with elevated privileges. Enabling login startup launches the tray at normal permissions and the engine through a separate elevated task. On macOS, a LaunchAgent starts the desktop app. Re-enable login startup once after upgrading an older service-only installation. Control of the secure desktop or sign-in screen is not guaranteed.
 
+## Local development
+
+From the repository root, use `scripts/dev.sh` (macOS) or `scripts/dev.ps1` (Windows PowerShell) to stop any stale local daemon and launch a fresh build with live logs:
+
+```sh
+./scripts/dev.sh                # Hot-reload desktop UI + newly built daemon (default)
+./scripts/dev.sh run --pull     # Pull latest commits and run the release desktop binary
+./scripts/dev.sh daemon         # Run the headless daemon in the foreground
+./scripts/dev.sh ui             # Attach the dev UI to an already-running daemon
+./scripts/dev.sh install        # Build and install the desktop app locally
+./scripts/dev.sh stop           # Stop local Rimless daemon and desktop app
+```
+
+On Windows PowerShell, use `.\scripts\dev.ps1` with `-Pull` / `-Release` flags (run `.\scripts\dev.ps1 -Help` for all options).
+
 ## Command line
 
 From the repository root, build the standalone CLI with `cargo build --release -p rimless-daemon`. The examples assume `target/release` is on your PATH. Skip `start` if the desktop app is already running.

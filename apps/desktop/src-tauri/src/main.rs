@@ -503,8 +503,22 @@ fn resolve_daemon_binary() -> PathBuf {
     })
 }
 
+fn is_truthy_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn should_restart_daemon_on_launch() -> bool {
+    is_truthy_env(std::env::var("RIMLESS_RESTART_DAEMON").ok().as_deref())
+}
+
 /// Ensures the background `rimless` mesh daemon is running when the desktop app starts.
 fn ensure_daemon_running(login: bool) {
+    let restart = !login && should_restart_daemon_on_launch();
     tauri::async_runtime::spawn(async move {
         if cfg!(windows) && login {
             // Let the elevated logon task claim the pipe first.
@@ -513,6 +527,11 @@ fn ensure_daemon_running(login: bool) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(125)).await;
+            }
+        }
+        if restart {
+            if let Err(err) = stop_daemon().await {
+                eprintln!("Failed to stop previous Rimless daemon before restart: {err}");
             }
         }
         if let Err(err) = start_daemon().await {
@@ -1033,6 +1052,17 @@ mod tests {
 
     fn os_vec(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn restart_daemon_env_flag_parses_truthy_values_only() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(is_truthy_env(Some(truthy)));
+        }
+        for falsy in ["", "0", "false", "no", "off"] {
+            assert!(!is_truthy_env(Some(falsy)));
+        }
+        assert!(!is_truthy_env(None));
     }
 
     #[test]
