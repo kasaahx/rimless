@@ -9,14 +9,15 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use rimless_proto::{
-    InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey, ScrollDelta,
-    SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
+    GesturePhase, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey,
+    ScrollDelta, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
 
 use crate::macos::cursor::{current_cursor_pos, disable_warp_suppression, warp_cursor_fast};
 use crate::macos::gesture::{
-    post_navigation_swipe, post_synthesized_dock_swipe, toggle_notification_center,
-    trigger_app_expose, trigger_mission_control, CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED,
+    post_magnification, post_navigation_swipe, post_rotation, post_smart_magnify,
+    post_synthesized_dock_swipe, toggle_notification_center, trigger_app_expose, trigger_launchpad,
+    trigger_mission_control, trigger_show_desktop, CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_COUNT,
     CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
@@ -679,25 +680,41 @@ impl MacInjector {
                 Ok(())
             }
             TrackpadGesture::Magnify { delta } => {
-                let zoom_key = if delta >= 0.0 {
-                    KeyCode::Equal
-                } else {
-                    KeyCode::Minus
-                };
-                let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(zoom_key)) else {
+                post_magnification(0.0, GesturePhase::Began, self.cursor_x, self.cursor_y)?;
+                post_magnification(delta, GesturePhase::Changed, self.cursor_x, self.cursor_y)?;
+                post_magnification(0.0, GesturePhase::Ended, self.cursor_x, self.cursor_y)
+            }
+            TrackpadGesture::MagnifyPhased { phase, delta } => {
+                post_magnification(delta, phase, self.cursor_x, self.cursor_y)
+            }
+            TrackpadGesture::Rotate { phase, degrees } => {
+                post_rotation(degrees, phase, self.cursor_x, self.cursor_y)
+            }
+            TrackpadGesture::SmartMagnify => post_smart_magnify(self.cursor_x, self.cursor_y),
+            TrackpadGesture::ShowDesktop => {
+                trigger_show_desktop();
+                Ok(())
+            }
+            TrackpadGesture::Launchpad => {
+                trigger_launchpad();
+                Ok(())
+            }
+            TrackpadGesture::LookUp => {
+                let Some(scancode) = physical_key_to_scancode(PhysicalKey::Code(KeyCode::KeyD))
+                else {
                     return Ok(());
                 };
+                let flags = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagCommand;
                 for pressed in [true, false] {
                     let cg = CGEvent::new_keyboard_event(self.source.clone(), scancode, pressed)
                         .map_err(|_| {
-                            DriverError::Platform("new_keyboard_event(magnify) failed".into())
+                            DriverError::Platform("new_keyboard_event(lookup) failed".into())
                         })?;
-                    cg.set_flags(CGEventFlags::CGEventFlagCommand);
+                    cg.set_flags(flags);
                     Self::tag_and_post(cg);
                 }
                 Ok(())
             }
-            TrackpadGesture::SmartMagnify => Ok(()),
         }
     }
 }

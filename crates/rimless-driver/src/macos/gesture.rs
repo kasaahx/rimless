@@ -22,6 +22,8 @@ pub const CG_SCROLL_WHEEL_EVENT_IS_DIRECTION_INVERTED: u32 = 137;
 const CGS_EVENT_FIELD_41: u32 = 41;
 const CGS_EVENT_TYPE_FIELD: u32 = 55;
 const GESTURE_FIELD_HID_TYPE: u32 = 110;
+const GESTURE_FIELD_ZOOM_DELTA: u32 = 113;
+const GESTURE_FIELD_ROTATION_DELTA: u32 = 114;
 const GESTURE_FIELD_SCROLL_Y: u32 = 119;
 const GESTURE_FIELD_MOTION: u32 = 123;
 const GESTURE_FIELD_PROGRESS: u32 = 124;
@@ -30,11 +32,16 @@ const GESTURE_FIELD_VELOCITY_Y: u32 = 130;
 const GESTURE_FIELD_PHASE: u32 = 132;
 const GESTURE_FIELD_PHASE_ALIAS: u32 = 134;
 const GESTURE_FIELD_FLAG_BITS: u32 = 135;
+const GESTURE_FIELD_INVERTED: u32 = 136;
 const GESTURE_FIELD_ZOOM_DELTA_X: u32 = 139;
+const GESTURE_FIELD_MOTION_ALIAS: u32 = 165;
 
 const CGS_FIELD_41_MAGIC: f64 = 33231.0;
 
+const IOHID_EVENT_TYPE_ROTATION: i64 = 5;
+const IOHID_EVENT_TYPE_ZOOM: i64 = 8;
 const IOHID_EVENT_TYPE_DOCK_SWIPE: i64 = 23;
+const IOHID_EVENT_TYPE_ZOOM_TOGGLE: i64 = 22;
 const IOHID_EVENT_TYPE_NAVIGATION_SWIPE: i64 = 16;
 /// `CGEvent` integer field carrying the 4-bit direction mask for `NSEventTypeSwipe`
 /// (`1 = Up`, `2 = Down`, `4 = Right / Back`, `8 = Left / Forward`).
@@ -44,6 +51,7 @@ const SWIPE_MASK_FORWARD: i64 = 8;
 
 const GESTURE_MOTION_HORIZONTAL: u32 = 1;
 const GESTURE_MOTION_VERTICAL: u32 = 2;
+const GESTURE_MOTION_PINCH: u32 = 3;
 
 const GESTURE_PHASE_BEGAN: i64 = 1;
 const GESTURE_PHASE_CHANGED: i64 = 2;
@@ -73,10 +81,9 @@ extern "C" {
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
 }
 
-/// Posts a native macOS `NSEventTypeSwipe` (`type = 29, field 110 = 16, field 115 = 4/8`)
-/// at `(x, y)` so Chrome, Safari, Arc, Edge, Firefox, Finder, and Xcode trigger native
-/// Back (`forward = false`, `deltaX = +1.0`) / Forward (`forward = true`, `deltaX = -1.0`)
-/// navigation without requiring unforgeable hardware `NSTouch` objects.
+/// Posts a native macOS `NSEventTypeSwipe` (`type = 29, field 110 = 16`, `Began(mask)` +
+/// `Ended(0)`) at `(x, y)` so Chrome, Safari, Arc, Edge, Firefox, Finder, and Xcode trigger
+/// native Back (`forward = false`) / Forward (`forward = true`) navigation reliably.
 pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
     unsafe {
         let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
@@ -93,6 +100,7 @@ pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
             GESTURE_FIELD_HID_TYPE,
             IOHID_EVENT_TYPE_NAVIGATION_SWIPE,
         );
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_PHASE, GESTURE_PHASE_BEGAN);
         CGEventSetIntegerValueField(
             ev,
             GESTURE_FIELD_SWIPE_MASK,
@@ -107,6 +115,11 @@ pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
             EventField::EVENT_SOURCE_USER_DATA,
             RIMLESS_MAGIC_TAG as i64,
         );
+        CGEventPost(CGEventTapLocation::Session, ev);
+
+        // Follow with explicit Ended(0) frame matching Mac Mouse Fix `TouchSimulator.m`.
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_SWIPE_MASK, 0);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_PHASE, GESTURE_PHASE_ENDED);
         CGEventPost(CGEventTapLocation::Session, ev);
         CFRelease(ev as *const c_void);
     }
@@ -154,6 +167,100 @@ pub fn trigger_mission_control() {
 /// Opens or closes macOS App Exposé (current app's window list) with native Dock animation.
 pub fn trigger_app_expose() {
     send_dock_notification(c"com.apple.expose.front.awake");
+}
+
+/// Reveals or restores the macOS Desktop with native Dock animation (4/5-finger spread).
+pub fn trigger_show_desktop() {
+    send_dock_notification(c"com.apple.showdesktop.awake");
+}
+
+/// Opens or closes macOS Launchpad / Apps view with native Dock animation (4/5-finger pinch).
+pub fn trigger_launchpad() {
+    send_dock_notification(c"com.apple.launchpad.toggle");
+}
+
+fn gesture_phase_bits(phase: GesturePhase) -> i64 {
+    match phase {
+        GesturePhase::Began => GESTURE_PHASE_BEGAN,
+        GesturePhase::Changed => GESTURE_PHASE_CHANGED,
+        GesturePhase::Ended => GESTURE_PHASE_ENDED,
+        GesturePhase::Cancelled => GESTURE_PHASE_CANCELLED,
+    }
+}
+
+/// Posts a native macOS pinch-to-zoom event (`type = 29`, `kIOHIDEventTypeZoom = 8`, `field 113`)
+/// at `(x, y)` for smooth, continuous magnification in Preview, Photos, Maps, Safari, Chrome, and Figma.
+pub fn post_magnification(delta: f32, phase: GesturePhase, x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev.is_null() {
+            return Err(DriverError::Platform(
+                "CGEventCreate(magnification) failed".into(),
+            ));
+        }
+        CGEventSetLocation(ev, CGPointGestureFfi { x, y });
+        CGEventSetIntegerValueField(ev, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as i64);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_HID_TYPE, IOHID_EVENT_TYPE_ZOOM);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_PHASE, gesture_phase_bits(phase));
+        CGEventSetDoubleValueField(ev, GESTURE_FIELD_ZOOM_DELTA, delta as f64);
+        CGEventSetIntegerValueField(
+            ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+        CGEventPost(CGEventTapLocation::Session, ev);
+        CFRelease(ev as *const c_void);
+    }
+    Ok(())
+}
+
+/// Posts a native macOS two-finger rotation event (`type = 29`, `kIOHIDEventTypeRotation = 5`, `field 114`)
+/// at `(x, y)` in degrees for Preview, Photos, and design apps.
+pub fn post_rotation(degrees: f32, phase: GesturePhase, x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev.is_null() {
+            return Err(DriverError::Platform(
+                "CGEventCreate(rotation) failed".into(),
+            ));
+        }
+        CGEventSetLocation(ev, CGPointGestureFfi { x, y });
+        CGEventSetIntegerValueField(ev, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as i64);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_HID_TYPE, IOHID_EVENT_TYPE_ROTATION);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_PHASE, gesture_phase_bits(phase));
+        CGEventSetDoubleValueField(ev, GESTURE_FIELD_ROTATION_DELTA, degrees as f64);
+        CGEventSetIntegerValueField(
+            ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+        CGEventPost(CGEventTapLocation::Session, ev);
+        CFRelease(ev as *const c_void);
+    }
+    Ok(())
+}
+
+/// Posts a native macOS two-finger double-tap Smart Zoom event (`type = 29`, `kIOHIDEventTypeZoomToggle = 22`).
+pub fn post_smart_magnify(x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null()) as *mut c_void;
+        if ev.is_null() {
+            return Err(DriverError::Platform(
+                "CGEventCreate(smart_magnify) failed".into(),
+            ));
+        }
+        CGEventSetLocation(ev, CGPointGestureFfi { x, y });
+        CGEventSetIntegerValueField(ev, CGS_EVENT_TYPE_FIELD, CG_EVENT_TYPE_GESTURE as i64);
+        CGEventSetIntegerValueField(ev, GESTURE_FIELD_HID_TYPE, IOHID_EVENT_TYPE_ZOOM_TOGGLE);
+        CGEventSetIntegerValueField(
+            ev,
+            EventField::EVENT_SOURCE_USER_DATA,
+            RIMLESS_MAGIC_TAG as i64,
+        );
+        CGEventPost(CGEventTapLocation::Session, ev);
+        CFRelease(ev as *const c_void);
+    }
+    Ok(())
 }
 
 /// Toggles macOS Notification Center asynchronously (locale-independent: clicks the rightmost
@@ -260,29 +367,11 @@ pub fn post_synthesized_dock_swipe(
     delta: f32,
     progress: f32,
 ) -> Result<()> {
-    // On macOS 26, horizontal Spaces responds smoothly to synthetic `e30 + e29` DockSwipes,
-    // whereas vertical Mission Control / App Exposé ignores synthetic vertical DockSwipe fields;
-    // dispatching `CoreDockSendNotification` on commit triggers the exact native Dock spring animation!
-    if axis == SwipeAxis::Vertical {
-        if phase == GesturePhase::Ended {
-            if progress >= 0.0 {
-                trigger_mission_control();
-            } else {
-                trigger_app_expose();
-            }
-        }
-        return Ok(());
-    }
-
-    let phase_val = match phase {
-        GesturePhase::Began => GESTURE_PHASE_BEGAN,
-        GesturePhase::Changed => GESTURE_PHASE_CHANGED,
-        GesturePhase::Ended => GESTURE_PHASE_ENDED,
-        GesturePhase::Cancelled => GESTURE_PHASE_CANCELLED,
-    };
+    let phase_val = gesture_phase_bits(phase);
     let motion = match axis {
         SwipeAxis::Horizontal => GESTURE_MOTION_HORIZONTAL,
         SwipeAxis::Vertical => GESTURE_MOTION_VERTICAL,
+        SwipeAxis::Pinch => GESTURE_MOTION_PINCH,
     };
     let motion_subnormal = encode_motion_subnormal(motion);
 
@@ -303,7 +392,6 @@ pub fn post_synthesized_dock_swipe(
         );
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE, phase_val as f64);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_PHASE_ALIAS, phase_val as f64);
-        CGEventSetIntegerValueField(e30, GESTURE_FIELD_MOTION, motion as i64);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_PROGRESS, progress as f64);
         CGEventSetIntegerValueField(
             e30,
@@ -312,6 +400,12 @@ pub fn post_synthesized_dock_swipe(
         );
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_SCROLL_Y, motion_subnormal);
         CGEventSetDoubleValueField(e30, GESTURE_FIELD_ZOOM_DELTA_X, motion_subnormal);
+        // Match Mac Mouse Fix `TouchSimulator.m`: motion axis fields 123 & 165 are written as
+        // double values (`1.0` horizontal, `2.0` vertical), with field 136 (`invertedFromDevice`)
+        // set explicitly so vertical Mission Control / App Exposé follows finger progress smoothly.
+        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION, motion as f64);
+        CGEventSetDoubleValueField(e30, GESTURE_FIELD_MOTION_ALIAS, motion as f64);
+        CGEventSetIntegerValueField(e30, GESTURE_FIELD_INVERTED, 0);
 
         if matches!(phase, GesturePhase::Ended | GesturePhase::Cancelled) {
             let exit_vel = if phase == GesturePhase::Ended {
@@ -320,14 +414,8 @@ pub fn post_synthesized_dock_swipe(
             } else {
                 0.0
             };
-            match axis {
-                SwipeAxis::Horizontal => {
-                    CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_X, exit_vel);
-                }
-                SwipeAxis::Vertical => {
-                    CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_Y, exit_vel);
-                }
-            }
+            CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_X, exit_vel);
+            CGEventSetDoubleValueField(e30, GESTURE_FIELD_VELOCITY_Y, exit_vel);
         }
         CGEventSetIntegerValueField(
             e30,
@@ -490,6 +578,7 @@ mod tests {
     fn encodes_mac_mouse_fix_dock_swipe_subnormal_and_flag_bits() {
         assert_eq!(encode_motion_subnormal(1), f32::from_bits(1) as f64);
         assert_eq!(encode_motion_subnormal(2), f32::from_bits(2) as f64);
+        assert_eq!(encode_motion_subnormal(3), f32::from_bits(3) as f64);
         assert_eq!(encode_progress_flag_bits(0.5_f32), 0.5_f32.to_bits() as i64);
         // Negative progress must preserve unsigned 32-bit float bits (zero-extended into i64).
         let neg_bits = encode_progress_flag_bits(-0.5_f32);

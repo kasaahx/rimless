@@ -3,8 +3,8 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rimless_proto::{
-    InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey, ScrollDelta,
-    SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
+    GesturePhase, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey,
+    ScrollDelta, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
 use tracing::{info, warn};
 use windows::Win32::Foundation::POINT;
@@ -112,6 +112,7 @@ pub struct WinInjector {
     uipi_tracker: UipiFallbackTracker,
     display_bounds: Vec<LogicalRect>,
     held_keys: HashSet<PhysicalKey>,
+    magnify_accum: f32,
 }
 
 impl WinInjector {
@@ -131,6 +132,7 @@ impl WinInjector {
             uipi_tracker: UipiFallbackTracker::default(),
             display_bounds: Vec::new(),
             held_keys: HashSet::new(),
+            magnify_accum: 0.0,
         })
     }
 
@@ -382,7 +384,60 @@ impl WinInjector {
                 let _ = Self::send_vk(VK_LCONTROL, false);
                 res
             }
-            TrackpadGesture::DockSwipeProgress { .. } | TrackpadGesture::SmartMagnify => Ok(()),
+            TrackpadGesture::MagnifyPhased { phase, delta } => match phase {
+                GesturePhase::Began | GesturePhase::Ended | GesturePhase::Cancelled => {
+                    self.magnify_accum = 0.0;
+                    Ok(())
+                }
+                GesturePhase::Changed => {
+                    self.magnify_accum += delta;
+                    const STEP: f32 = 0.14;
+                    if self.magnify_accum.abs() < STEP {
+                        return Ok(());
+                    }
+                    let dir = if self.magnify_accum > 0.0 { 1.0 } else { -1.0 };
+                    self.magnify_accum -= dir * STEP;
+                    self.inject_gesture(TrackpadGesture::Magnify { delta: dir })
+                }
+            },
+            TrackpadGesture::ShowDesktop => Self::send_vk_chord(&[VK_LWIN, VK_D]),
+            TrackpadGesture::Launchpad => Self::send_vk_chord(&[VK_LWIN]),
+            TrackpadGesture::DockSwipeProgress {
+                axis,
+                phase: GesturePhase::Ended,
+                progress,
+                ..
+            } => {
+                // Allow macOS `multitouch-dock` senders to drive Windows Virtual Desktops /
+                // Task View / Show Desktop smoothly without switching gesture modes per peer.
+                match axis {
+                    SwipeAxis::Horizontal => self.inject_gesture(TrackpadGesture::DockSwipe {
+                        direction: if progress >= 0.0 {
+                            SwipeDirection::Left
+                        } else {
+                            SwipeDirection::Right
+                        },
+                    }),
+                    SwipeAxis::Vertical => self.inject_gesture(TrackpadGesture::DockSwipe {
+                        direction: if progress >= 0.0 {
+                            SwipeDirection::Up
+                        } else {
+                            SwipeDirection::Down
+                        },
+                    }),
+                    SwipeAxis::Pinch => {
+                        if progress >= 0.0 {
+                            self.inject_gesture(TrackpadGesture::ShowDesktop)
+                        } else {
+                            self.inject_gesture(TrackpadGesture::Launchpad)
+                        }
+                    }
+                }
+            }
+            TrackpadGesture::DockSwipeProgress { .. }
+            | TrackpadGesture::Rotate { .. }
+            | TrackpadGesture::SmartMagnify
+            | TrackpadGesture::LookUp => Ok(()),
         }
     }
 

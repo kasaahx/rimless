@@ -47,6 +47,8 @@ pub enum SwipeDirection {
 pub enum SwipeAxis {
     Horizontal,
     Vertical,
+    /// Four/five-finger pinch/spread driving Show Desktop & Launchpad.
+    Pinch,
 }
 
 /// Lifecycle phase of a continuous multi-finger trackpad gesture.
@@ -76,6 +78,16 @@ pub enum TrackpadGesture {
     SmartMagnify,
     /// Two-finger swipe left from the right edge of the trackpad to toggle Notification Center.
     NotificationCenter,
+    /// Smooth continuous two-finger pinch-to-zoom (`kIOHIDEventTypeZoom`).
+    MagnifyPhased { phase: GesturePhase, delta: f32 },
+    /// Smooth continuous two-finger rotation in degrees (`kIOHIDEventTypeRotation`).
+    Rotate { phase: GesturePhase, degrees: f32 },
+    /// Discrete Show Desktop gesture (4/5-finger spread).
+    ShowDesktop,
+    /// Discrete Launchpad / App Launcher gesture (4/5-finger pinch).
+    Launchpad,
+    /// Three-finger tap Look Up / Data Detectors (`Ctrl + Cmd + D` on macOS).
+    LookUp,
 }
 
 /// Core input events transferred over the low-latency UDP channel.

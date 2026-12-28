@@ -62,7 +62,7 @@ pub fn should_evict_stale_peer(last_rx_ms: u64, now_ms: u64, timeout_ms: u64) ->
 fn input_event_is_reliable(event: &InputEvent) -> bool {
     matches!(
         event,
-        InputEvent::Key { .. } | InputEvent::MouseButton { .. }
+        InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::TrackpadGesture(_)
     )
 }
 
@@ -1691,6 +1691,8 @@ pub async fn run_peer_hub(
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
     let mut safety_ticks: u64 = 0;
     let mut last_display_wake_ms: u64 = 0;
+    #[cfg(target_os = "macos")]
+    let mut last_wall_check = (Instant::now(), SystemTime::now());
     let mut session_channel_open = true;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -2600,11 +2602,36 @@ pub async fn run_peer_hub(
                 // Every ~1s: recover OS input hooks disabled by display sleep/lock and evict
                 // half-open zombie peers so the reconnect watchdog re-establishes fresh links.
                 if safety_ticks % 20 == 0 {
+                    let mut woke_or_rebound = false;
                     if let Some(ref cap) = _capture_handle {
                         if cap.ensure_tap_enabled() {
+                            woke_or_rebound = true;
                             println!("[Mesh] Re-enabled OS input capture tap after wake/timeout.");
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mono_now = Instant::now();
+                        let wall_now = SystemTime::now();
+                        let mono_elapsed = mono_now.saturating_duration_since(last_wall_check.0);
+                        let wall_elapsed = wall_now
+                            .duration_since(last_wall_check.1)
+                            .unwrap_or(Duration::ZERO);
+                        last_wall_check = (mono_now, wall_now);
+                        if wall_elapsed > mono_elapsed.saturating_add(Duration::from_secs(5)) {
+                            woke_or_rebound = true;
+                        }
+                        if woke_or_rebound {
+                            if let Some(ref mut mt) = _multitouch_handle {
+                                mt.rebind_devices();
+                                println!(
+                                    "[Mesh] Rebound macOS MultitouchSupport devices after wake."
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = woke_or_rebound;
                     // Expire stale unanswered pending approval requests and old reject cooldowns.
                     let expired_pending: Vec<String> = pending_peers
                         .iter()
@@ -3876,6 +3903,46 @@ mod tests {
             PEER_IDLE_TIMEOUT_MS
         ));
         assert!(should_evict_stale_peer(5_000, 13_001, PEER_IDLE_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn discrete_gestures_and_swipe_boundaries_use_reliable_channel() {
+        assert!(input_event_is_reliable(&InputEvent::TrackpadGesture(
+            TrackpadGesture::DockSwipe {
+                direction: rimless_proto::SwipeDirection::Up,
+            }
+        )));
+        assert!(input_event_is_reliable(&InputEvent::TrackpadGesture(
+            TrackpadGesture::NotificationCenter
+        )));
+        assert!(input_event_is_reliable(&InputEvent::TrackpadGesture(
+            TrackpadGesture::DockSwipeProgress {
+                axis: rimless_proto::SwipeAxis::Vertical,
+                phase: GesturePhase::Began,
+                delta: 0.0,
+                progress: 0.0,
+            }
+        )));
+        assert!(input_event_is_reliable(&InputEvent::TrackpadGesture(
+            TrackpadGesture::DockSwipeProgress {
+                axis: rimless_proto::SwipeAxis::Vertical,
+                phase: GesturePhase::Ended,
+                delta: 0.1,
+                progress: 0.8,
+            }
+        )));
+        assert!(input_event_is_reliable(&InputEvent::TrackpadGesture(
+            TrackpadGesture::DockSwipeProgress {
+                axis: rimless_proto::SwipeAxis::Vertical,
+                phase: GesturePhase::Changed,
+                delta: 0.05,
+                progress: 0.3,
+            }
+        )));
+        assert!(!input_event_is_reliable(&InputEvent::MouseMoveRel {
+            dx: 1.0,
+            dy: 2.0,
+        }));
     }
 
     #[test]

@@ -119,7 +119,22 @@ impl InputCoalescer {
                         | rimless_proto::TrackpadGesture::Magnify { .. }
                         | rimless_proto::TrackpadGesture::SmartMagnify
                         | rimless_proto::TrackpadGesture::NotificationCenter
+                        | rimless_proto::TrackpadGesture::ShowDesktop
+                        | rimless_proto::TrackpadGesture::Launchpad
+                        | rimless_proto::TrackpadGesture::LookUp
                         | rimless_proto::TrackpadGesture::DockSwipeProgress {
+                            phase: rimless_proto::GesturePhase::Began
+                                | rimless_proto::GesturePhase::Ended
+                                | rimless_proto::GesturePhase::Cancelled,
+                            ..
+                        }
+                        | rimless_proto::TrackpadGesture::MagnifyPhased {
+                            phase: rimless_proto::GesturePhase::Began
+                                | rimless_proto::GesturePhase::Ended
+                                | rimless_proto::GesturePhase::Cancelled,
+                            ..
+                        }
+                        | rimless_proto::TrackpadGesture::Rotate {
                             phase: rimless_proto::GesturePhase::Began
                                 | rimless_proto::GesturePhase::Ended
                                 | rimless_proto::GesturePhase::Cancelled,
@@ -249,6 +264,32 @@ impl InputCoalescer {
             ) if *laxis == axis => {
                 *ldelta += delta;
                 *lprog = progress;
+                true
+            }
+            (
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::MagnifyPhased {
+                    phase: rimless_proto::GesturePhase::Changed,
+                    delta: ldelta,
+                }),
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::MagnifyPhased {
+                    phase: rimless_proto::GesturePhase::Changed,
+                    delta,
+                }),
+            ) => {
+                *ldelta += delta;
+                true
+            }
+            (
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::Rotate {
+                    phase: rimless_proto::GesturePhase::Changed,
+                    degrees: ldeg,
+                }),
+                InputEvent::TrackpadGesture(rimless_proto::TrackpadGesture::Rotate {
+                    phase: rimless_proto::GesturePhase::Changed,
+                    degrees,
+                }),
+            ) => {
+                *ldeg += degrees;
                 true
             }
             _ => false,
