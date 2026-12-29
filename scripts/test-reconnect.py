@@ -103,6 +103,8 @@ def expect_control(home, expected):
 
 
 def exercise(binary, root):
+    # Surface startup failures before waiting for an IPC endpoint that never appears.
+    subprocess.run([binary, "--version"], check=True, timeout=10)
     a, b = root / "sender", root / "receiver"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
