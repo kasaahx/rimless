@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0-beta.2 — protocol 4
+
+- The macOS application menu now shows Rimless when launched directly from the release executable.
+- Upgrade both computers together. Protocol 4 requires a compatible peer.
+- Reconnects skip connected peers and back off after failed attempts. Background retries no longer show manual connection alerts.
+- Update links now open the kasaahx/rimless releases page. On macOS, disable login startup in the previous app before upgrading, then re-enable it and recheck Accessibility and Input Monitoring permissions in the new app.
+
 ## 0.2.0-beta.1 — protocol 3
 
 ### Upgrading from 0.1.1

@@ -27,10 +27,9 @@ use rimless_topology::SeamAlign;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::config::{
-    DaemonConfig, GestureMode, PeerDirection, SafetyConfig, TransportMode, TransportPolicy,
-    TransportPreference,
-};
+use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
+#[cfg(any(target_os = "macos", test))]
+use crate::config::{TransportMode, TransportPolicy, TransportPreference};
 use crate::ipc::{
     discovery_removal_matches, DaemonStatusSnapshot, DiscoveredPeerRecord, FileTransferSummary,
     IpcCommand, IpcRequest, IpcResponse, KnownPeerSummary, PendingPeerSummary, RemotePeerSummary,
@@ -170,6 +169,7 @@ pub struct ManualDialContext {
     pub awdl_enabled: Arc<AtomicBool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn apply_awdl_policy(transport: &mut TransportPolicy, enabled: bool) {
     if enabled {
         transport.mode = TransportMode::Manual;

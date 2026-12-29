@@ -2,7 +2,7 @@
 
 Rimless is an open-source software KVM for macOS and Windows. Use one keyboard and mouse across computers, move control in either direction, and share clipboard contents and files. Each computer keeps its own screen. Rimless does not stream video or require a cloud account.
 
-**0.2.0-beta.1 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+**0.2.0-beta.2 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
 
 ## Connect two computers
 

@@ -909,8 +909,8 @@ impl SharingStatus {
         if windows_uses_light_taskbar() {
             let (w, h) = (img.width(), img.height());
             let mut pixels = img.rgba().to_vec();
-            for chunk in pixels.chunks_exact_mut(4) {
-                if chunk[3] > 0 {
+            for chunk in pixels.chunks_mut(4) {
+                if chunk.len() == 4 && chunk[3] > 0 {
                     // Tint white template silhouette to deep charcoal on light Windows taskbar
                     chunk[0] = 24;
                     chunk[1] = 24;
@@ -1193,6 +1193,11 @@ fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
         .store(locale == "en", std::sync::atomic::Ordering::Relaxed);
     update_tray(&app, false).map_err(|e| e.to_string())
 }
+
+// Tauri embeds the plist in dev builds. Keep the same AppKit menu name
+// when scripts/dev.sh runs the release executable outside its .app.
+#[cfg(all(target_os = "macos", feature = "custom-protocol"))]
+tauri::embed_plist::embed_info_plist!("../Info.plist");
 
 fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
