@@ -2,11 +2,17 @@
 
 English · [简体中文](README.zh-CN.md)
 
-**Use one keyboard and mouse across macOS and Windows.** Move your pointer to the edge of one screen to control the next computer. Copy text, images and files between them over your local network. Each computer keeps its own screen. No video streaming or cloud account required.
+**One keyboard and mouse for Mac and Windows.** Put a Windows monitor above a MacBook beside a portrait display. Move right near the top to reach Windows, or lower down to reach the MacBook. Your keyboard follows the pointer. Share text, images and files over LAN without a cloud account or video streaming.
 
 **Download [v0.2.0-beta.3](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.3)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
 
 These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.3 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+
+## Three computers, four displays
+
+![The upper part of the portrait display’s right edge leads to Windows and the lower part to the MacBook. Both green displays belong to one PC.](docs/images/rimless-layout-en.png)
+
+Arrange display groups on the millimeter canvas in **Desk Layout**. Orange lines preview where you can cross. Each display has its own edges. Displays on one computer move together, so change their relative positions in that computer’s display settings.
 
 ![Illustration of moving the pointer, copying text and sending a file between Mac and Windows](docs/images/sharing.gif)
 
@@ -20,6 +26,17 @@ These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-bet
 Press **Ctrl+Alt+P** (Control+Option+P on Mac) or use the sidebar or tray menu to pause and resume sharing on this computer. Pausing returns control locally, cancels transfers and stops clipboard sync while keeping connections open. The pause setting survives restarts. Change the shortcut under **Keyboard & Input**.
 
 Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to switch directly to a connected device, copy your pairing code, lock the cursor, stop sharing, or choose **Quit Rimless and stop sharing** to close both processes.
+
+## How do you configure a multi-monitor desk?
+
+These are documented setup workflows, not performance benchmarks.
+
+| Tool | How you define crossings |
+| --- | --- |
+| [Rimless](crates/rimless-topology/src/graph.rs) | Move display groups on a millimeter canvas, preview individual display edges and sync the layout. |
+| [Synergy 1 / 3](https://support.symless.com/hc/en-us/articles/51545616912145-Arranging-your-computers-in-Synergy) | Monitors on one computer form a single surface. Synergy 1 also supports [edge ranges in a configuration file](https://support.symless.com/hc/en-us/articles/35726025831697-Multiple-monitor-and-custom-monitor-positioning-support). |
+| [Deskflow](https://github.com/deskflow/deskflow/blob/master/docs/Configuration.md) | Define screen links on the server. Configuration files can map different ranges of one edge to different computers. |
+| [Barrier](https://github.com/debauchee/barrier#usage) | Place clients in the server layout and match screen names to client names. |
 
 ## Find a setting
 
