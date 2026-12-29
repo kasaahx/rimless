@@ -25,6 +25,7 @@ struct PendingImageTransfer {
 /// remote clipboard update into the local OS clipboard never triggers an echo loop.
 #[derive(Debug, Clone)]
 pub struct ClipboardSync {
+    epoch: u64,
     max_bytes: usize,
     max_html_bytes: usize,
     max_image_bytes: usize,
@@ -47,6 +48,7 @@ impl Default for ClipboardSync {
 impl ClipboardSync {
     pub fn new(max_bytes: usize) -> Self {
         Self {
+            epoch: 0,
             max_bytes,
             max_html_bytes: DEFAULT_MAX_CLIPBOARD_HTML_BYTES,
             max_image_bytes: DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES,
@@ -88,10 +90,30 @@ impl ClipboardSync {
         self.suppressed_count
     }
 
+    /// Resets echo-suppression digests and partial image state whenever the daemon's
+    /// clipboard generation changes (e.g. pause/resume or mode toggle), so content that was
+    /// queued and discarded across a pause can still sync once resumed.
+    pub fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.last_digest = None;
+            self.last_html_digest = None;
+            self.last_image_digest = None;
+            self.pending_image = None;
+        }
+    }
+
     /// Clears the last text digest (e.g. when writing to the OS clipboard failed because the
     /// workstation was locked or busy) so the same text can be re-applied cleanly on retry.
     pub fn clear_text_digest(&mut self) {
         self.last_digest = None;
+    }
+
+    /// Clears the text digest only if no newer clipboard generation has superseded it.
+    pub fn clear_text_digest_for_epoch(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            self.last_digest = None;
+        }
     }
 
     /// Clears the last HTML digest after a failed OS clipboard write so retries are not dropped.
@@ -99,9 +121,24 @@ impl ClipboardSync {
         self.last_html_digest = None;
     }
 
+    /// Clears the HTML and paired text digests only if no newer clipboard generation superseded them.
+    pub fn clear_html_digest_for_epoch(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            self.last_html_digest = None;
+            self.last_digest = None;
+        }
+    }
+
     /// Clears the last image digest after a failed OS clipboard write so retries are not dropped.
     pub fn clear_image_digest(&mut self) {
         self.last_image_digest = None;
+    }
+
+    /// Clears the image digest only if no newer clipboard generation has superseded it.
+    pub fn clear_image_digest_for_epoch(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            self.last_image_digest = None;
+        }
     }
 
     /// Seeds the initial local clipboard text without emitting a sync frame.

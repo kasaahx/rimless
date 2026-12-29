@@ -2,11 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 use tokio::task::AbortHandle;
 
 use rimless_proto::ControlFrame;
@@ -18,6 +19,10 @@ use crate::ipc::FileTransferSummary;
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 /// Chunk size per TCP control frame (64 KiB) so control/heartbeat frames stay snappy.
 pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
+/// Per-peer in-flight chunk window before TCP reader applies backpressure (128 * 64 KiB = 8 MiB).
+pub const FILE_READ_WINDOW_CHUNKS: usize = 128;
+/// Hard per-transfer memory ceiling for queued incoming chunks (32 MiB) when not paced by TCP permits.
+const MAX_INCOMING_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECENT_TRANSFERS: usize = 20;
 
 /// Sanitizes an untrusted remote filename against path traversal (`..`, slashes, drive prefixes,
@@ -110,49 +115,212 @@ fn snapshot_file(path: &Path, limit: u64) -> Result<(File, u64, [u8; 32]), Strin
     Ok((snapshot, size, hasher.finalize().into()))
 }
 
+struct QueuedChunk {
+    data: Vec<u8>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+struct ReceiveQueue {
+    chunks: VecDeque<QueuedChunk>,
+    queued_bytes: usize,
+    finished: bool,
+    cancelled: bool,
+    writer_alive: bool,
+    last_progress: Instant,
+}
+
+#[derive(Clone)]
+struct ReceiveQueueHandle {
+    inner: Arc<(StdMutex<ReceiveQueue>, Condvar)>,
+}
+
+impl ReceiveQueueHandle {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                StdMutex::new(ReceiveQueue {
+                    chunks: VecDeque::new(),
+                    queued_bytes: 0,
+                    finished: false,
+                    cancelled: false,
+                    writer_alive: true,
+                    last_progress: Instant::now(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn push_chunk(
+        &self,
+        data: Vec<u8>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<(), &'static str> {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.writer_alive || q.cancelled {
+            return Err("file writer stopped");
+        }
+        if q.queued_bytes.saturating_add(data.len()) > MAX_INCOMING_QUEUED_BYTES {
+            return Err("file writer busy or stopped");
+        }
+        q.queued_bytes = q.queued_bytes.saturating_add(data.len());
+        q.chunks.push_back(QueuedChunk {
+            data,
+            _permit: permit,
+        });
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), &'static str> {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.writer_alive || q.cancelled {
+            return Err("file writer stopped");
+        }
+        q.finished = true;
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.cancelled = true;
+        q.chunks.clear();
+        q.queued_bytes = 0;
+        cvar.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    fn last_progress(&self) -> Instant {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).last_progress
+    }
+}
+
+struct WriterAliveGuard(ReceiveQueueHandle);
+
+impl Drop for WriterAliveGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.writer_alive = false;
+        q.chunks.clear();
+        q.queued_bytes = 0;
+        cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestWriterGate {
+    inner: Arc<(StdMutex<bool>, Condvar)>,
+}
+
+#[cfg(test)]
+impl TestWriterGate {
+    fn paused() -> Self {
+        Self {
+            inner: Arc::new((StdMutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn wait(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*released {
+            released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *released = true;
+        cvar.notify_all();
+    }
+}
+
 struct ActiveIncoming {
     peer_host_id: String,
     file_name: String,
     total_bytes: u64,
     received_bytes: u64,
     last_activity: Instant,
-    chunks: mpsc::Sender<DiskJob>,
+    queue: ReceiveQueueHandle,
     result: oneshot::Receiver<Result<PathBuf, String>>,
     finishing: bool,
 }
 
-enum DiskJob {
-    Data(Vec<u8>),
-    Finish,
+impl Drop for ActiveIncoming {
+    fn drop(&mut self) {
+        self.queue.cancel();
+    }
 }
+
 const MAX_RECEIVERS: usize = 8;
 type DiskResult = (String, u64, Result<PathBuf, String>);
 
-// Each file has a private bounded FIFO and completion channel. Dropping the
-// receiver invalidates a cancelled session even if a transfer ID is reused.
+// Each file has a private queue and completion channel. Dropping the receiver
+// invalidates a cancelled session even if a transfer ID is reused, while
+// `finish()` is tracked separately from chunk storage so slow disks never reject
+// completion just because chunk backlog is still draining.
 fn receive_file(
     dir: PathBuf,
     name: String,
     total: u64,
     digest: [u8; 32],
-    mut rx: mpsc::Receiver<DiskJob>,
+    queue: ReceiveQueueHandle,
     reply: &oneshot::Sender<Result<PathBuf, String>>,
+    #[cfg(test)] test_gate: Option<TestWriterGate>,
 ) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(gate) = test_gate {
+        gate.wait();
+    }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut file = NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut written = 0u64;
-    while let Some(job) = rx.blocking_recv() {
-        if reply.is_closed() {
-            return Err("cancelled".into());
-        }
-        match job {
-            DiskJob::Data(data) => {
-                file.write_all(&data).map_err(|e| e.to_string())?;
-                hasher.update(&data);
-                written += data.len() as u64;
+    loop {
+        let (next, draining_backlog) = {
+            let (lock, cvar) = &*queue.inner;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.cancelled || reply.is_closed() {
+                    q.chunks.clear();
+                    q.queued_bytes = 0;
+                    return Err("cancelled".into());
+                }
+                if let Some(chunk) = q.chunks.pop_front() {
+                    q.queued_bytes = q.queued_bytes.saturating_sub(chunk.data.len());
+                    let backlog = q.finished || !q.chunks.is_empty();
+                    break (Some(chunk), backlog);
+                }
+                if q.finished {
+                    break (None, false);
+                }
+                q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
             }
-            DiskJob::Finish => {
+        };
+        match next {
+            Some(chunk) => {
+                file.write_all(&chunk.data).map_err(|e| e.to_string())?;
+                hasher.update(&chunk.data);
+                written += chunk.data.len() as u64;
+                drop(chunk);
+                if draining_backlog {
+                    let (lock, _) = &*queue.inner;
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).last_progress = Instant::now();
+                }
+            }
+            None => {
                 if written != total {
                     return Err("received file size mismatch".into());
                 }
@@ -161,7 +329,7 @@ fn receive_file(
                 }
                 file.flush().map_err(|e| e.to_string())?;
                 let path = unique_dest_path(&dir, &name);
-                if reply.is_closed() {
+                if reply.is_closed() || queue.is_cancelled() {
                     return Err("cancelled".into());
                 }
                 file.persist_noclobber(&path).map_err(|e| e.to_string())?;
@@ -169,7 +337,6 @@ fn receive_file(
             }
         }
     }
-    Err("transfer cancelled".into())
 }
 
 /// Incoming file offer waiting for local approval. No payload is written until accepted.
@@ -289,6 +456,8 @@ pub struct FileTransferManager {
     pending: HashMap<(String, u64), PendingOffer>,
     recent: VecDeque<FileTransferSummary>,
     next_transfer_id: u64,
+    #[cfg(test)]
+    test_writer_gate: Option<TestWriterGate>,
 }
 
 impl FileTransferManager {
@@ -301,6 +470,8 @@ impl FileTransferManager {
             pending: HashMap::new(),
             recent: VecDeque::with_capacity(MAX_RECENT_TRANSFERS),
             next_transfer_id: 1,
+            #[cfg(test)]
+            test_writer_gate: None,
         }
     }
 
@@ -453,12 +624,27 @@ impl FileTransferManager {
         let safe_name = sanitize_file_name(file_name);
         let dir = self.dest_dir.clone();
         let name = safe_name.clone();
-        let (chunks, rx) = mpsc::channel(128);
+        let queue = ReceiveQueueHandle::new();
+        let queue_worker = queue.clone();
         let (reply, result) = oneshot::channel();
+        #[cfg(test)]
+        let test_gate = self.test_writer_gate.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let saved = receive_file(dir, name, total_bytes, sha256, rx, &reply);
-            let _ = reply.send(saved);
+            let _alive = WriterAliveGuard(queue_worker.clone());
+            let saved = receive_file(
+                dir,
+                name,
+                total_bytes,
+                sha256,
+                queue_worker,
+                &reply,
+                #[cfg(test)]
+                test_gate,
+            );
+            if let Err(Ok(path)) = reply.send(saved) {
+                let _ = fs::remove_file(&path);
+            }
         });
         self.incoming.insert(
             (peer_host_id.to_owned(), transfer_id),
@@ -468,7 +654,7 @@ impl FileTransferManager {
                 total_bytes,
                 last_activity: Instant::now(),
                 received_bytes: 0,
-                chunks,
+                queue,
                 result,
                 finishing: false,
             },
@@ -486,12 +672,24 @@ impl FileTransferManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn on_chunk(
         &mut self,
         peer_host_id: &str,
         transfer_id: u64,
         offset: u64,
         data: &[u8],
+    ) -> std::result::Result<(), String> {
+        self.on_chunk_with_permit(peer_host_id, transfer_id, offset, data.to_vec(), None)
+    }
+
+    pub fn on_chunk_with_permit(
+        &mut self,
+        peer_host_id: &str,
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> std::result::Result<(), String> {
         let key = (peer_host_id.to_owned(), transfer_id);
         let Some(active) = self.incoming.get_mut(&key) else {
@@ -511,9 +709,9 @@ impl FileTransferManager {
             return Err("invalid file chunk".into());
         }
         active
-            .chunks
-            .try_send(DiskJob::Data(data.to_vec()))
-            .map_err(|_| "file writer busy or stopped")?;
+            .queue
+            .push_chunk(data, permit)
+            .map_err(str::to_owned)?;
         active.last_activity = Instant::now();
         active.received_bytes = next_total;
 
@@ -539,22 +737,41 @@ impl FileTransferManager {
         if active.finishing {
             return Err("already finishing".into());
         }
-        active
-            .chunks
-            .try_send(DiskJob::Finish)
-            .map_err(|_| "file writer busy or stopped")?;
+        active.queue.finish().map_err(str::to_owned)?;
         active.finishing = true;
         active.last_activity = Instant::now();
         Ok(())
     }
 
+    fn record_incoming_result(
+        &mut self,
+        active: &ActiveIncoming,
+        transfer_id: u64,
+        result: &Result<PathBuf, String>,
+    ) {
+        self.record_summary(FileTransferSummary {
+            transfer_id,
+            peer_host_id: active.peer_host_id.clone(),
+            file_name: active.file_name.clone(),
+            direction: "receive".into(),
+            transferred_bytes: active.received_bytes,
+            total_bytes: active.total_bytes,
+            status: match result {
+                Ok(_) => "completed".into(),
+                Err(err) => format!("failed: {err}"),
+            },
+            saved_path: result.as_ref().ok().map(|path| path.display().to_string()),
+        });
+    }
+
     pub fn poll_receivers(&mut self, now: Instant) -> Vec<DiskResult> {
         let mut done = Vec::new();
         for ((host, id), active) in &mut self.incoming {
+            let last_active = active.last_activity.max(active.queue.last_progress());
             let result = match active.result.try_recv() {
                 Ok(result) => result,
                 Err(oneshot::error::TryRecvError::Closed) => Err("file writer stopped".into()),
-                Err(_) if now.saturating_duration_since(active.last_activity) >= REPLY_TIMEOUT => {
+                Err(_) if now.saturating_duration_since(last_active) >= REPLY_TIMEOUT => {
                     Err("receive timed out".into())
                 }
                 Err(_) => continue,
@@ -566,19 +783,7 @@ impl FileTransferManager {
             let Some(active) = self.incoming.remove(&(host.clone(), *id)) else {
                 continue;
             };
-            self.record_summary(FileTransferSummary {
-                transfer_id,
-                peer_host_id: active.peer_host_id,
-                file_name: active.file_name,
-                direction: "receive".into(),
-                transferred_bytes: active.received_bytes,
-                total_bytes: active.total_bytes,
-                status: match result {
-                    Ok(_) => "completed".into(),
-                    Err(err) => format!("failed: {err}"),
-                },
-                saved_path: result.as_ref().ok().map(|path| path.display().to_string()),
-            });
+            self.record_incoming_result(&active, transfer_id, result);
         }
         let expired: Vec<_> = self
             .pending
@@ -594,6 +799,8 @@ impl FileTransferManager {
     }
 
     /// Drop both directions before admitting another session for the same host.
+    /// Any receive or send that already completed before the cancel is preserved
+    /// as `completed` rather than overwritten with `aborted`.
     pub fn cancel(&mut self, peer: Option<&str>, reason: &str) -> Vec<(String, ControlFrame)> {
         let mut frames = Vec::new();
         let ids: Vec<_> = self
@@ -604,14 +811,18 @@ impl FileTransferManager {
             .cloned()
             .collect();
         for (host, transfer_id) in ids {
-            self.on_abort(&host, transfer_id, reason);
-            frames.push((
-                host,
-                ControlFrame::FileTransferReject {
+            let frame = match self.on_abort(&host, transfer_id, reason) {
+                Some(Ok(_)) => ControlFrame::FileTransferSaved { transfer_id },
+                Some(Err(err)) => ControlFrame::FileTransferReject {
+                    transfer_id,
+                    reason: err,
+                },
+                None => ControlFrame::FileTransferReject {
                     transfer_id,
                     reason: reason.into(),
                 },
-            ));
+            };
+            frames.push((host, frame));
         }
         let outgoing: Vec<_> = self
             .outgoing
@@ -620,28 +831,39 @@ impl FileTransferManager {
             .map(|(&id, send)| (id, send.summary.peer_host_id.clone()))
             .collect();
         for (transfer_id, host) in outgoing {
-            self.stop_send(transfer_id, reason);
-            frames.push((
-                host,
-                ControlFrame::FileTransferAbort {
-                    transfer_id,
-                    reason: reason.into(),
-                },
-            ));
+            if self.stop_send(transfer_id, reason) {
+                frames.push((
+                    host,
+                    ControlFrame::FileTransferAbort {
+                        transfer_id,
+                        reason: reason.into(),
+                    },
+                ));
+            }
         }
         frames
     }
 
-    pub fn on_abort(&mut self, peer_host_id: &str, transfer_id: u64, reason: &str) {
+    pub fn on_abort(
+        &mut self,
+        peer_host_id: &str,
+        transfer_id: u64,
+        reason: &str,
+    ) -> Option<Result<PathBuf, String>> {
         if self.reject_pending(peer_host_id, transfer_id, reason) {
-            return;
+            return None;
         }
         let key = (peer_host_id.to_owned(), transfer_id);
-        if let Some(active) = self.incoming.remove(&key) {
+        if let Some(mut active) = self.incoming.remove(&key) {
+            if let Ok(result) = active.result.try_recv() {
+                self.record_incoming_result(&active, transfer_id, &result);
+                return Some(result);
+            }
+            active.queue.cancel();
             self.record_summary(FileTransferSummary {
                 transfer_id,
-                peer_host_id: active.peer_host_id,
-                file_name: active.file_name,
+                peer_host_id: active.peer_host_id.clone(),
+                file_name: active.file_name.clone(),
                 direction: "receive".into(),
                 transferred_bytes: active.received_bytes,
                 total_bytes: active.total_bytes,
@@ -649,6 +871,7 @@ impl FileTransferManager {
                 saved_path: None,
             });
         }
+        None
     }
 
     pub fn start_send(
@@ -697,12 +920,22 @@ impl FileTransferManager {
         transfer_id
     }
 
-    fn stop_send(&mut self, id: u64, reason: &str) {
-        if let Some(mut send) = self.outgoing.remove(&id) {
-            send.task.abort();
-            send.summary.status = format!("aborted: {reason}");
+    fn stop_send(&mut self, id: u64, reason: &str) -> bool {
+        let Some(mut send) = self.outgoing.remove(&id) else {
+            return false;
+        };
+        send.task.abort();
+        // If FileTransferSaved was already delivered before disconnect/cancel,
+        // keep the transfer marked completed instead of overwriting with aborted.
+        if send.accept.is_none() && send.saved.is_none() {
+            send.summary.transferred_bytes = send.summary.total_bytes;
+            send.summary.status = "completed".into();
             self.record_summary(send.summary);
+            return false;
         }
+        send.summary.status = format!("aborted: {reason}");
+        self.record_summary(send.summary);
+        true
     }
 
     pub fn reply(&mut self, peer: &str, conn_gen: u64, id: u64, reply: TransferReply) {
@@ -725,7 +958,9 @@ impl FileTransferManager {
                     }
                 }
             }
-            TransferReply::Reject(reason) => self.stop_send(id, &reason),
+            TransferReply::Reject(reason) => {
+                let _ = self.stop_send(id, &reason);
+            }
         }
     }
 
@@ -921,4 +1156,145 @@ async fn cancelled_writer_cannot_deliver_a_result_to_reused_id() {
     assert_eq!(done.len(), 1);
     assert_eq!(fs::read(done[0].2.as_ref().unwrap()).unwrap(), b"b");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn slow_writer_accepts_over_8mib_backlog_and_complete_without_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = TestWriterGate::paused();
+    let mut mgr = FileTransferManager::new(dir.path().to_owned());
+    mgr.test_writer_gate = Some(gate.clone());
+
+    // 160 * 64 KiB = 10 MiB (> old 8 MiB channel limit) queued before writer writes 1 byte.
+    let chunk_count = FILE_READ_WINDOW_CHUNKS + 32;
+    let total_bytes = (chunk_count * FILE_CHUNK_BYTES) as u64;
+    let mut hasher = Sha256::new();
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for idx in 0..chunk_count {
+        let block = vec![(idx % 251) as u8; FILE_CHUNK_BYTES];
+        hasher.update(&block);
+        chunks.push(block);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+
+    mgr.on_start("peer-slow", 1, "big.bin", total_bytes, digest)
+        .unwrap();
+    for (idx, block) in chunks.iter().enumerate() {
+        mgr.on_chunk("peer-slow", 1, (idx * FILE_CHUNK_BYTES) as u64, block)
+            .unwrap();
+    }
+    // Completion must never fail just because chunks are still queued for a slow disk.
+    mgr.on_complete("peer-slow", 1).unwrap();
+
+    gate.release();
+    let _all = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgr.workers.clone().acquire_many_owned(MAX_RECEIVERS as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let done = mgr.poll_receivers(Instant::now());
+    assert_eq!(done.len(), 1);
+    let saved = done[0].2.as_ref().expect("file should save cleanly");
+    assert_eq!(fs::metadata(saved).unwrap().len(), total_bytes);
+    let actual_digest: [u8; 32] = Sha256::digest(fs::read(saved).unwrap()).into();
+    assert_eq!(actual_digest, digest);
+}
+
+#[tokio::test]
+async fn chunk_permits_release_after_write_and_on_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = TestWriterGate::paused();
+    let mut mgr = FileTransferManager::new(dir.path().to_owned());
+    mgr.test_writer_gate = Some(gate.clone());
+    let permits = Arc::new(tokio::sync::Semaphore::new(2));
+
+    mgr.on_start("peer-p", 1, "cancel.bin", 12, [0; 32])
+        .unwrap();
+    let p1 = permits.clone().try_acquire_owned().unwrap();
+    let p2 = permits.clone().try_acquire_owned().unwrap();
+    assert_eq!(permits.available_permits(), 0);
+    mgr.on_chunk_with_permit("peer-p", 1, 0, b"123456".to_vec(), Some(p1))
+        .unwrap();
+    mgr.on_chunk_with_permit("peer-p", 1, 6, b"789012".to_vec(), Some(p2))
+        .unwrap();
+    assert_eq!(permits.available_permits(), 0);
+
+    // Cancelling while writer is still blocked must immediately release backpressure permits.
+    let _ = mgr.cancel(Some("peer-p"), "cancelled");
+    assert_eq!(permits.available_permits(), 2);
+    gate.release();
+}
+
+#[tokio::test]
+async fn disconnect_cancel_preserves_completed_file_saved_before_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mgr = FileTransferManager::new(dir.path().to_owned());
+    let payload = b"already persisted before disconnect";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+
+    mgr.on_start("peer-a", 42, "saved.txt", payload.len() as u64, digest)
+        .unwrap();
+    mgr.on_chunk("peer-a", 42, 0, payload).unwrap();
+    mgr.on_complete("peer-a", 42).unwrap();
+
+    // Wait for background writer to finish saving WITHOUT calling poll_receivers.
+    let _all = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.workers.clone().acquire_many_owned(MAX_RECEIVERS as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let frames = mgr.cancel(Some("peer-a"), "disconnected");
+    assert!(matches!(
+        frames.as_slice(),
+        [(host, ControlFrame::FileTransferSaved { transfer_id: 42 })] if host == "peer-a"
+    ));
+    let recent = mgr.recent_summaries();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].status, "completed");
+    let saved_path = PathBuf::from(recent[0].saved_path.as_deref().unwrap());
+    assert_eq!(fs::read(&saved_path).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn disconnect_cancel_preserves_outgoing_saved_before_status_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    fs::write(&path, b"hello").unwrap();
+    let mut mgr = FileTransferManager::new(dir.path().join("recv"));
+    let (frames_tx, mut frames_rx) = mpsc::channel(8);
+    let (updates_tx, _updates_rx) = mpsc::channel(8);
+
+    let id = mgr.start_send(
+        "peer-a",
+        9,
+        path,
+        MAX_FILE_TRANSFER_BYTES,
+        frames_tx,
+        updates_tx,
+    );
+    let _ = frames_rx.recv().await.unwrap();
+    mgr.reply("peer-a", 9, id, TransferReply::Accept);
+    loop {
+        if matches!(
+            frames_rx.recv().await.unwrap(),
+            ControlFrame::FileTransferComplete { .. }
+        ) {
+            break;
+        }
+    }
+    // Receiver confirmed FileTransferSaved, then disconnected before SendJob's final update was polled.
+    mgr.reply("peer-a", 9, id, TransferReply::Saved);
+    let frames = mgr.cancel(Some("peer-a"), "disconnected");
+    assert!(frames.is_empty());
+    let summary = mgr
+        .recent_summaries()
+        .into_iter()
+        .find(|s| s.transfer_id == id && s.direction == "send")
+        .unwrap();
+    assert_eq!(summary.status, "completed");
 }

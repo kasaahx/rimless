@@ -237,8 +237,30 @@ def exercise(binary, root):
         if not WINDOWS:
             config = a / "rimless/config.json"
             original = config.read_bytes()
+            before_ro = rpc(a)
             config.chmod(0o400)
             try:
+                # Every persistent config IPC must report an error and avoid diverging from disk.
+                rpc(a, "set_edge_push_px", px=23, expect_error=True)
+                rpc(a, "set_safety", edge_push_px=23, expect_error=True)
+                rpc(a, "set_scroll_profiles",
+                    mouse_wheel=before_ro["mouse_wheel_scroll"],
+                    trackpad=before_ro["trackpad_scroll"],
+                    expect_error=True)
+                rpc(a, "set_gesture_rules",
+                    gesture_rules=before_ro["gesture_rules"],
+                    expect_error=True)
+                rpc(a, "set_key_rules",
+                    key_rules=before_ro["key_rules"],
+                    expect_error=True)
+                rpc(a, "set_hotkeys",
+                    hotkeys=before_ro["hotkeys"],
+                    expect_error=True)
+                rpc(a, "connect_peer", addr="127.0.0.1:19999", expect_error=True)
+                after_failed_saves = rpc(a)
+                assert after_failed_saves["edge_push_px"] == 11
+                assert "127.0.0.1:19999" not in after_failed_saves["manual_peers"]
+                assert config.read_bytes() == original
                 rpc(a, "revoke_peer", host_id=peer, expect_error=True)
                 assert config.read_bytes() == original
                 assert not rpc(a)["connected"]
@@ -250,7 +272,8 @@ def exercise(binary, root):
                 time.sleep(.1)
             else:
                 raise AssertionError("revocation was not persisted after write access returned")
-            print("PASS: stale layout rejected and read-only revocation retried")
+            assert json.loads(config.read_text())["safety"]["edge_push_px"] == 11
+            print("PASS: stale layout rejected, read-only settings rejected, and revocation retried")
         print("PASS: restart, trust, settings, manual file, pause and reconnect")
     finally:
         for child in children:
