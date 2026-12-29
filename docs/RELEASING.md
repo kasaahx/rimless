@@ -58,7 +58,7 @@ For input load, run `rimless bench --transport ip --rate-hz 8000 --events 40000 
 
 ## Release workflow
 
-Run `python3 scripts/check-version.py` before tagging. The script checks both Cargo locks, package versions, WiX version and any GitHub tag. For `0.2.0-beta.2`, WiX uses numeric `0.2.0.2`. Update this value for subsequent betas and remove the override for a stable release. Tags with a prerelease suffix produce GitHub prereleases.
+Run `python3 scripts/check-version.py` before tagging. The script checks both Cargo locks, package versions, WiX version and any GitHub tag. For `0.2.0-beta.3`, WiX uses numeric `0.2.0.3`. Update this value for subsequent betas and remove the override for a stable release. Tags with a prerelease suffix produce GitHub prereleases.
 
 Before making the repository public, scan reachable history with `gitleaks git --log-opts="--all --full-history" --redact`. Review personal paths and contact details in old fixtures separately. Once public, enable private vulnerability reporting and check the report button from a non-maintainer account. Confirm that GitHub Actions can actually start jobs before tagging.
 

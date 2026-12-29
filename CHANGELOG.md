@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0-beta.3 — protocol 4
+
+- The desktop waits for two failed polls before showing the service as offline and avoids overlapping activity requests.
+- Windows retries busy IPC pipes briefly, bounds startup waits and reserves more stack space for CLI startup.
+- Enable automatic update checks in System to see new GitHub releases while settings are open. Downloads remain manual.
+
 ## 0.2.0-beta.2 — protocol 4
 
 - The macOS application menu now shows Rimless when launched directly from the release executable.
