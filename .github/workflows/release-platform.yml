@@ -1,0 +1,162 @@
+name: Build and publish one platform
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      ext:
+        type: string
+        default: ""
+      publish:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: ${{ inputs.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release version
+        run: python scripts/check-version.py
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+          components: clippy, rustfmt
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
+
+      - name: Run workspace fmt, clippy & tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ inputs.target }}"
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+      - name: Build standalone headless CLI binary
+        run: cargo build --locked --release --target ${{ inputs.target }} -p rimless-daemon
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Check desktop UI and standalone Tauri crate
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types --test tests/status-updates.mjs
+          pnpm build
+          cd src-tauri
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --features custom-protocol -- -D warnings
+          cargo test --locked --features custom-protocol
+
+      - name: Package macOS desktop
+        if: runner.os == 'macOS'
+        run: ./scripts/bundle-desktop.sh
+
+      - name: Package Windows desktop
+        if: runner.os == 'Windows'
+        run: ./scripts/bundle-desktop.ps1
+
+      - name: Collect release assets and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir release-assets
+          cli="rimless-${{ inputs.target }}${{ inputs.ext }}"
+          python scripts/test-reconnect.py "target/${{ inputs.target }}/release/rimless${{ inputs.ext }}"
+          cp "target/${{ inputs.target }}/release/rimless${{ inputs.ext }}" "release-assets/$cli"
+          bundle=apps/desktop/src-tauri/target/release/bundle
+          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "$bundle/msi/Rimless_${version}_x64_en-US.msi" release-assets/
+            cp "$bundle/nsis/Rimless_${version}_x64-setup.exe" release-assets/
+          else
+            dmg="$bundle/dmg/Rimless_${version}_$(uname -m).dmg"
+            hdiutil verify "$dmg"
+            cp "$dmg" release-assets/
+          fi
+          cd release-assets
+          for file in *; do test -s "$file"; done
+          sums="SHA256SUMS-${{ inputs.target }}.txt"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sha256sum * > "$sums"
+            sha256sum -c "$sums"
+          else
+            shasum -a 256 * > "$sums"
+            shasum -a 256 -c "$sums"
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rimless-${{ inputs.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rimless-${{ inputs.target }}
+          path: release-assets
+      - name: Verify and upload only this platform
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          sha256sum -c "SHA256SUMS-$TARGET.txt"
+          existing=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          missing=()
+          for file in *; do
+            if ! grep -Fxq "$file" <<< "$existing"; then missing+=("$file"); fi
+          done
+          if (( ${#missing[@]} == 0 )); then exit 0; fi
+          files=(*)
+          if (( ${#missing[@]} != ${#files[@]} )); then
+            echo "Partial upload exists. Restore missing files from the original artifact." >&2
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}"

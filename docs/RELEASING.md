@@ -62,6 +62,19 @@ Run `python3 scripts/check-version.py` before tagging. The script checks both Ca
 
 Before making the repository public, scan reachable history with `gitleaks git --log-opts="--all --full-history" --redact`. Review personal paths and contact details in old fixtures separately. Once public, enable private vulnerability reporting and check the report button from a non-maintainer account. Confirm that GitHub Actions can actually start jobs before tagging.
 
-The [release workflow](../.github/workflows/release.yml) builds target-specific CLI binaries and desktop bundles, then generates SHA-256 manifests. A manual run uploads verified artifacts for Apple Silicon, Intel macOS and Windows x64. The build fails if the native architecture, a required installer or a checksum is wrong. Manual runs never publish a release. A pushed `v*` tag also triggers GitHub Release publication. Check each expected installer and checksum in the artifacts before distributing them.
+The [release workflow](../.github/workflows/release.yml) validates the version and creates the release on a tag push. Each [platform workflow](../.github/workflows/release-platform.yml) checks the native architecture, runs the tests, packages its CLI and installers, and verifies a platform-specific SHA-256 manifest. Each successful platform uploads its files independently. The release page may appear before downloads are ready. A manual run only creates Actions artifacts.
+
+### Recovering a missing platform
+
+1. Check the run's commit against the published tag. Re-run a failed job to retry that platform. If a runner remains unavailable, build from a clean checkout of the same tag and follow the artifact checks above.
+2. Use the filenames from the platform workflow. Include the CLI, installers and one checksum manifest per target. For example, from a directory containing only the Apple Silicon CLI and DMG for beta.3, run the following commands with an authenticated GitHub CLI.
+
+```sh
+shasum -a 256 rimless-aarch64-apple-darwin Rimless_0.2.0-beta.3_arm64.dmg > SHA256SUMS-aarch64-apple-darwin.txt
+shasum -a 256 -c SHA256SUMS-aarch64-apple-darwin.txt
+gh release upload v0.2.0-beta.3 --repo kasaahx/rimless rimless-aarch64-apple-darwin Rimless_0.2.0-beta.3_arm64.dmg SHA256SUMS-aarch64-apple-darwin.txt
+```
+
+3. Compare the uploaded digests with the local files. A retry skips a complete set of existing filenames. For a partial upload, recover only missing files from the original verified artifact. Keep existing downloads and tags unchanged.
 
 The local scripts do not provision signing certificates or notarization credentials. Verify the published app’s signature, notarization or Authenticode status separately before describing it as signed.
