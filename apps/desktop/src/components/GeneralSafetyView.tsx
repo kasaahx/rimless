@@ -24,6 +24,8 @@ function formatUptime(secs: number): string {
 }
 
 interface GeneralSafetyViewProps {
+  autoCheck: boolean;
+  onAutoCheck: (enabled: boolean) => void;
   locale: Locale;
   snapshot: DaemonStatusSnapshot;
   daemonOnline: boolean;
@@ -39,6 +41,8 @@ interface GeneralSafetyViewProps {
 }
 
 export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
+  autoCheck,
+  onAutoCheck,
   locale,
   snapshot,
   daemonOnline,
@@ -235,6 +239,13 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
           </div>
         </div>
 
+        <SettingsRow
+          title={locale === "zh" ? "自动检查更新" : "Automatically check for updates"}
+          description={locale === "zh"
+            ? "设置窗口打开时每天最多查询一次 GitHub，仅提醒，不自动下载。"
+            : "Check GitHub at most once a day while settings are open. No automatic downloads."}
+          right={<AppleSwitch checked={autoCheck} onChange={onAutoCheck} />}
+        />
         <SettingsRow
           title={`Rimless v${appVersion} · ${locale === "zh" ? "协议" : "Protocol"} v${snapshot.protocol_version ?? "—"}`}
           description={

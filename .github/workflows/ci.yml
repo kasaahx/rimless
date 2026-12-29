@@ -77,6 +77,9 @@ jobs:
       - name: Install & build React/TypeScript frontend
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile && pnpm build
+      - name: Test desktop status and update checks
+        working-directory: apps/desktop
+        run: node --experimental-strip-types --test tests/status-updates.mjs
       - name: Clippy & test Tauri Rust tray host
         working-directory: apps/desktop/src-tauri
         shell: bash

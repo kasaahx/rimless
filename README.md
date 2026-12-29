@@ -30,7 +30,7 @@ Closing settings keeps sharing active. Click the tray or menu bar icon to reopen
 
 ## How it runs
 
-The desktop installer ships one Rimless executable. It runs the tray and launches itself with `--daemon` for input handling and networking. Closing the window releases the WebView. A standalone `rimless` CLI is also available for headless use.
+The desktop installer ships one Rimless executable. It runs the tray and launches itself with `--daemon` for input handling and networking. Closing the window releases the WebView. Optional update checks in System contact GitHub Releases at most once a day while the settings window is open. Checks are off by default. Beta builds include beta releases. Downloads and installation remain manual. A standalone `rimless` CLI is also available for headless use.
 
 - Peers discover each other over LAN mDNS. The mesh uses encrypted TCP for control, keys, clicks, and file transfer, plus coalesced UDP pointer motion. Mac-to-Mac AWDL discovery is opt-in via `start --awdl`.
 - macOS multi-finger gesture modes use private Apple APIs. The desktop uses the saved gesture mode, including `off`. These modes are unsuitable for Mac App Store distribution.

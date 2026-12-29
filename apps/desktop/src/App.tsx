@@ -34,6 +34,7 @@ import {
   fetchStatus,
   installAutostart,
   isTauriRuntime,
+  openReleases,
   openInputMonitoringSettings,
   pickAndSendFile,
   pickFileSaveDir,
@@ -73,6 +74,7 @@ import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
 import { GeneralSafetyView } from "./components/GeneralSafetyView";
 import { KeyboardScrollView } from "./components/KeyboardScrollView";
+import { checkUpdates } from "./updates";
 import { failedPoll, type DaemonStatus } from "./daemonLink";
 import { COPY, detectInitialLocale, type Locale } from "./i18n";
 import type {
@@ -240,6 +242,21 @@ export const App: React.FC = () => {
   const daemonOffline = daemonLink === "offline";
   const statusGeneration = useRef(0);
   const statusRefreshInFlightRef = useRef(false);
+  const [autoCheck, setAutoCheck] = useState(() => localStorage.getItem("rimless-auto-check") === "1");
+  const [newRelease, setNewRelease] = useState<string | null>(null);
+  useEffect(() => {
+    if (!inTauri || !autoCheck) return;
+    let active = true;
+    const check = () => void checkUpdates(appVersion).then((tag) => {
+      if (active) setNewRelease(tag);
+    });
+    check();
+    const timer = window.setInterval(check, 24 * 60 * 60 * 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [autoCheck, inTauri]);
   const [section, setSection] = useState<NavSection>("displays");
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
@@ -1241,6 +1258,14 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-y-auto px-6 py-5">
+        {autoCheck && newRelease && (
+          <button
+            className="mb-4 rounded-xl bg-[var(--accent-soft)] px-4 py-2 text-sm text-[var(--accent)] cursor-pointer"
+            onClick={() => void openReleases().catch(() => showToast("https://github.com/kasaahx/rimless/releases"))}
+          >
+            {locale === "zh" ? `发现新版 ${newRelease}，查看发布页` : `${newRelease} available · View releases`}
+          </button>
+        )}
         {inTauri && daemonOffline && (
           <div className="mb-4 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -1463,6 +1488,11 @@ export const App: React.FC = () => {
 
           {section === "general" && (
             <GeneralSafetyView
+              autoCheck={autoCheck}
+              onAutoCheck={(enabled) => {
+                localStorage.setItem("rimless-auto-check", enabled ? "1" : "0");
+                setAutoCheck(enabled);
+              }}
               locale={locale}
               snapshot={snapshot}
               daemonOnline={daemonOnline}
