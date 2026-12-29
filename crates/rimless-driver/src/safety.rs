@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -41,9 +41,6 @@ pub struct CaptureSafety {
     /// stale pre-transition `MouseMoveRel` events buffered in the sync->async capture bridge
     /// are dropped deterministically across both macOS and Windows.
     pub capture_epoch: Arc<AtomicU64>,
-    /// Optional bounded channel receiving serialized macOS `CGEventCreateData` frames for
-    /// `NSEventTypeGesture (29)` while swallowing is active.
-    pub raw_gesture_tx: Arc<Mutex<Option<Sender<Vec<u8>>>>>,
     /// True while a 3-finger multitouch swipe is active so stray pointer micro-jitter doesn't
     /// fight Dock's Spaces / Mission Control animation.
     pub multitouch_active: Arc<AtomicBool>,
@@ -78,37 +75,7 @@ impl CaptureSafety {
             anchor_enabled: Arc::new(AtomicBool::new(false)),
             last_warp_ms: Arc::new(AtomicU64::new(0)),
             capture_epoch: Arc::new(AtomicU64::new(0)),
-            raw_gesture_tx: Arc::new(Mutex::new(None)),
             multitouch_active: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub fn with_raw_gesture_channel(self, tx: Sender<Vec<u8>>) -> Self {
-        if let Ok(mut guard) = self.raw_gesture_tx.lock() {
-            *guard = Some(tx);
-        }
-        self
-    }
-
-    pub fn has_gesture_channel(&self) -> bool {
-        self.raw_gesture_tx
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
-    }
-
-    pub fn try_send_raw_gesture(&self, bytes: Vec<u8>) {
-        if let Ok(guard) = self.raw_gesture_tx.lock() {
-            if let Some(ref tx) = *guard {
-                let _ = tx.try_send(bytes);
-            }
-        }
-    }
-
-    /// Drops the raw gesture sender so any blocking reader thread exits immediately on shutdown.
-    pub fn close_gesture_channel(&self) {
-        if let Ok(mut guard) = self.raw_gesture_tx.lock() {
-            *guard = None;
         }
     }
 

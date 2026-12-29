@@ -37,14 +37,17 @@ pub enum TargetScrollOutput {
 }
 
 /// Stateful per-target scroll processor with separate MouseWheel and Trackpad
-/// profiles plus fractional remainder accumulation so fine scrolls never drop to zero.
+/// profiles plus fractional remainder accumulation isolated by `(source, unit)` so
+/// fine scrolls never drop to zero and switching devices never mixes units.
 #[derive(Debug, Clone)]
 pub struct ScrollPipeline {
     pub target_os: OsKind,
     pub mouse_wheel: ScrollProfile,
     pub trackpad: ScrollProfile,
-    rem_x: f32,
-    rem_y: f32,
+    /// Separate `(rem_x, rem_y)` slots for:
+    /// `0 = (MouseWheel, Line)`, `1 = (MouseWheel, Pixel)`,
+    /// `2 = (Trackpad, Line)`, `3 = (Trackpad, Pixel)`.
+    remainders: [(f32, f32); 4],
 }
 
 impl ScrollPipeline {
@@ -53,14 +56,24 @@ impl ScrollPipeline {
             target_os,
             mouse_wheel: ScrollProfile::default(),
             trackpad: ScrollProfile::default(),
-            rem_x: 0.0,
-            rem_y: 0.0,
+            remainders: [(0.0, 0.0); 4],
         }
     }
 
     pub fn reset_remainder(&mut self) {
-        self.rem_x = 0.0;
-        self.rem_y = 0.0;
+        self.remainders = [(0.0, 0.0); 4];
+    }
+
+    fn remainder_slot(source: ScrollSource, delta: ScrollDelta) -> usize {
+        let src_idx = match source {
+            ScrollSource::MouseWheel => 0,
+            ScrollSource::Trackpad => 2,
+        };
+        let unit_idx = match delta {
+            ScrollDelta::Line { .. } => 0,
+            ScrollDelta::Pixel { .. } => 1,
+        };
+        src_idx + unit_idx
     }
 
     pub fn process(
@@ -72,33 +85,45 @@ impl ScrollPipeline {
             ScrollSource::MouseWheel => self.mouse_wheel,
             ScrollSource::Trackpad => self.trackpad,
         };
+        let multiplier = if profile.multiplier.is_finite() {
+            profile.multiplier.clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        let ppl = if profile.pixels_per_line.is_finite() {
+            profile.pixels_per_line.max(1.0)
+        } else {
+            36.0
+        };
 
         let sign_x = if profile.invert_horizontal { -1.0 } else { 1.0 };
         let sign_y = if profile.invert_vertical { -1.0 } else { 1.0 };
+        let slot = Self::remainder_slot(source, delta);
 
         match self.target_os {
             OsKind::Windows => {
                 // Convert to fractional Windows WHEEL_DELTA units (120 per notch).
                 let (units_x, units_y) = match delta {
                     ScrollDelta::Line { dx, dy } => (
-                        dx * 120.0 * profile.multiplier * sign_x,
-                        dy * 120.0 * profile.multiplier * sign_y,
+                        dx * 120.0 * multiplier * sign_x,
+                        dy * 120.0 * multiplier * sign_y,
                     ),
-                    ScrollDelta::Pixel { dx, dy } => {
-                        let ppl = profile.pixels_per_line.max(1.0);
-                        (
-                            (dx / ppl) * 120.0 * profile.multiplier * sign_x,
-                            (dy / ppl) * 120.0 * profile.multiplier * sign_y,
-                        )
-                    }
+                    ScrollDelta::Pixel { dx, dy } => (
+                        (dx / ppl) * 120.0 * multiplier * sign_x,
+                        (dy / ppl) * 120.0 * multiplier * sign_y,
+                    ),
                 };
-                self.rem_x += units_x;
-                self.rem_y += units_y;
+                if !units_x.is_finite() || !units_y.is_finite() {
+                    return None;
+                }
+                let (rem_x, rem_y) = &mut self.remainders[slot];
+                *rem_x += units_x;
+                *rem_y += units_y;
 
-                let out_x = self.rem_x.trunc() as i32;
-                let out_y = self.rem_y.trunc() as i32;
-                self.rem_x -= out_x as f32;
-                self.rem_y -= out_y as f32;
+                let out_x = rem_x.trunc() as i32;
+                let out_y = rem_y.trunc() as i32;
+                *rem_x -= out_x as f32;
+                *rem_y -= out_y as f32;
 
                 if out_x == 0 && out_y == 0 {
                     None
@@ -111,24 +136,24 @@ impl ScrollPipeline {
             }
             OsKind::MacOS => {
                 let (continuous_pixels, raw_x, raw_y) = match delta {
-                    ScrollDelta::Pixel { dx, dy } => (
-                        true,
-                        dx * profile.multiplier * sign_x,
-                        dy * profile.multiplier * sign_y,
-                    ),
-                    ScrollDelta::Line { dx, dy } => (
-                        false,
-                        dx * profile.multiplier * sign_x,
-                        dy * profile.multiplier * sign_y,
-                    ),
+                    ScrollDelta::Pixel { dx, dy } => {
+                        (true, dx * multiplier * sign_x, dy * multiplier * sign_y)
+                    }
+                    ScrollDelta::Line { dx, dy } => {
+                        (false, dx * multiplier * sign_x, dy * multiplier * sign_y)
+                    }
                 };
-                self.rem_x += raw_x;
-                self.rem_y += raw_y;
+                if !raw_x.is_finite() || !raw_y.is_finite() {
+                    return None;
+                }
+                let (rem_x, rem_y) = &mut self.remainders[slot];
+                *rem_x += raw_x;
+                *rem_y += raw_y;
 
-                let out_x = self.rem_x.trunc() as i32;
-                let out_y = self.rem_y.trunc() as i32;
-                self.rem_x -= out_x as f32;
-                self.rem_y -= out_y as f32;
+                let out_x = rem_x.trunc() as i32;
+                let out_y = rem_y.trunc() as i32;
+                *rem_x -= out_x as f32;
+                *rem_y -= out_y as f32;
 
                 if out_x == 0 && out_y == 0 {
                     None
@@ -185,6 +210,65 @@ mod tests {
                 ScrollDelta::Pixel { dx: 0.0, dy: 0.4 }
             ),
             Some(TargetScrollOutput::WindowsWheelUnits { dx: 0, dy: 1 })
+        );
+    }
+
+    #[test]
+    fn isolates_fractional_remainders_between_sources_and_ignores_non_finite() {
+        let mut pipe = ScrollPipeline::new(OsKind::MacOS);
+        pipe.trackpad.multiplier = 1.0;
+        pipe.mouse_wheel.multiplier = 1.0;
+
+        // Accumulate +0.7 on trackpad pixel slot.
+        assert_eq!(
+            pipe.process(
+                ScrollSource::Trackpad,
+                ScrollDelta::Pixel { dx: 0.0, dy: 0.7 }
+            ),
+            None
+        );
+        // Switching to mouse wheel line must NOT consume or pollute trackpad remainder.
+        assert_eq!(
+            pipe.process(
+                ScrollSource::MouseWheel,
+                ScrollDelta::Line { dx: 0.0, dy: 0.6 }
+            ),
+            None
+        );
+        // Another +0.4 on trackpad pixel crosses 1.0 cleanly (0.7 + 0.4 = 1.1 -> 1).
+        assert_eq!(
+            pipe.process(
+                ScrollSource::Trackpad,
+                ScrollDelta::Pixel { dx: 0.0, dy: 0.4 }
+            ),
+            Some(TargetScrollOutput::MacOSScroll {
+                continuous_pixels: true,
+                dx: 0,
+                dy: 1,
+            })
+        );
+        // Non-finite input is rejected without poisoning state.
+        assert_eq!(
+            pipe.process(
+                ScrollSource::MouseWheel,
+                ScrollDelta::Line {
+                    dx: f32::NAN,
+                    dy: f32::INFINITY,
+                }
+            ),
+            None
+        );
+        // Existing mouse wheel remainder (0.6) still intact (+0.5 -> 1.1 -> 1).
+        assert_eq!(
+            pipe.process(
+                ScrollSource::MouseWheel,
+                ScrollDelta::Line { dx: 0.0, dy: 0.5 }
+            ),
+            Some(TargetScrollOutput::MacOSScroll {
+                continuous_pixels: false,
+                dx: 0,
+                dy: 1,
+            })
         );
     }
 }

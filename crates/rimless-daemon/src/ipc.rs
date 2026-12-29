@@ -455,6 +455,10 @@ pub enum IpcRequest {
         #[serde(default)]
         pair_code: Option<String>,
     },
+    /// Remove a previously saved manual peer IP address from `transport.direct_addrs`.
+    RemoveDirectAddr {
+        addr: String,
+    },
     /// Approve one pending pairing request. A missing `host_id` is rejected so a single
     /// click cannot admit every waiting device.
     ApprovePeer {

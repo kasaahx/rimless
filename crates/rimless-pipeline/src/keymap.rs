@@ -381,8 +381,12 @@ impl KeyRuleEngine {
         }
 
         // Stage 3: cross-OS semantic Super <-> Control mapping with terminal/IDE awareness.
+        // Skipped when an explicit `ByName` preset is selected so `ByName` stays identity-mapped.
         let cross_os = self.source_os != self.target_os;
-        if cross_os && self.config.swap_super_control_cross_os {
+        if cross_os
+            && self.config.swap_super_control_cross_os
+            && !matches!(self.config.preset_mode, Some(KeymapPresetMode::ByName))
+        {
             if !self.is_ctrl_preserved_app() {
                 code = match code {
                     KeyCode::SuperLeft => KeyCode::ControlLeft,

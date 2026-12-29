@@ -1,9 +1,7 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
-use std::thread;
+use std::sync::Once;
 
-use crossbeam_channel::{bounded, Sender};
 use rimless_proto::RIMLESS_MAGIC_TAG;
 use windows::Win32::Foundation::{BOOL, POINT};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -13,29 +11,20 @@ use windows::Win32::System::Power::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, GetCursorPos, SetSystemCursor, ShowCursor, SystemParametersInfoW,
-    OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW,
-    OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_WAIT, SPI_SETCURSORS, SYSTEM_CURSOR_ID,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, ShowCursor};
 
 const WIN_MAGIC_TAG: usize = (RIMLESS_MAGIC_TAG as u32) as usize;
 
 static CURSOR_DESIRED_HIDDEN: AtomicBool = AtomicBool::new(false);
-static CURSOR_APPLIED_HIDDEN: AtomicBool = AtomicBool::new(false);
 static CONSOLE_HANDLER_ONCE: Once = Once::new();
-static CURSOR_WORKER_TX: OnceLock<Sender<()>> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
-    // Always restore Windows system cursors synchronously if the console window is closed (`X`),
-    // user logs off, or Ctrl+C / Ctrl+Break arrives while cursor hiding is engaged.
     show_cursor();
     BOOL(0)
 }
 
 /// Registers an idempotent Windows console control handler (`CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`,
-/// `CTRL_SHUTDOWN_EVENT`, `CTRL_C_EVENT`) so system cursors are never left invisible on exit.
+/// `CTRL_SHUTDOWN_EVENT`, `CTRL_C_EVENT`) so the hider overlay is always dismissed on exit.
 pub fn install_console_ctrl_handler() {
     CONSOLE_HANDLER_ONCE.call_once(|| unsafe {
         let _ = SetConsoleCtrlHandler(Some(Some(console_ctrl_handler)), true);
@@ -63,85 +52,6 @@ pub fn wake_display() {
     }
 }
 
-const SYSTEM_CURSORS: [SYSTEM_CURSOR_ID; 12] = [
-    OCR_NORMAL,
-    OCR_IBEAM,
-    OCR_WAIT,
-    OCR_CROSS,
-    OCR_HAND,
-    OCR_SIZENWSE,
-    OCR_SIZENESW,
-    OCR_SIZEWE,
-    OCR_SIZENS,
-    OCR_SIZEALL,
-    OCR_NO,
-    OCR_APPSTARTING,
-];
-
-fn restore_system_cursors_fast() {
-    // Pass flags `0` (not `SPIF_SENDCHANGE`) so Windows reloads the cursor scheme immediately
-    // without blocking 100-300ms waiting on synchronous `WM_SETTINGCHANGE` top-level broadcasts.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETCURSORS,
-            0,
-            None,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-}
-
-fn apply_hidden_cursors_interruptible() {
-    // 1x1 transparent monochrome cursor: AND mask = 0xFF (preserve screen), XOR mask = 0x00.
-    let and_mask = [0xFFu8; 4];
-    let xor_mask = [0x00u8; 4];
-    CURSOR_APPLIED_HIDDEN.store(true, Ordering::SeqCst);
-    unsafe {
-        for cursor_id in SYSTEM_CURSORS {
-            // Abort immediately and restore if control already returned while hiding.
-            if !CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire) {
-                CURSOR_APPLIED_HIDDEN.store(false, Ordering::SeqCst);
-                restore_system_cursors_fast();
-                return;
-            }
-            if let Ok(blank) = CreateCursor(
-                None,
-                0,
-                0,
-                1,
-                1,
-                and_mask.as_ptr() as *const _,
-                xor_mask.as_ptr() as *const _,
-            ) {
-                let _ = SetSystemCursor(blank, cursor_id);
-            }
-        }
-    }
-}
-
-fn cursor_worker() -> &'static Sender<()> {
-    CURSOR_WORKER_TX.get_or_init(|| {
-        let (tx, rx) = bounded::<()>(4);
-        let _ = thread::Builder::new()
-            .name("rimless-win-cursor".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    // Drain coalesced notifications so rapid cross/return only applies latest state.
-                    while rx.try_recv().is_ok() {}
-                    let want_hidden = CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire);
-                    if want_hidden {
-                        if !CURSOR_APPLIED_HIDDEN.load(Ordering::Acquire) {
-                            apply_hidden_cursors_interruptible();
-                        }
-                    } else if CURSOR_APPLIED_HIDDEN.swap(false, Ordering::SeqCst) {
-                        restore_system_cursors_fast();
-                    }
-                }
-            });
-        tx
-    })
-}
-
 fn hide_show_cursor_until(hidden: bool) {
     // Deskflow loops `ShowCursor` until the display counter crosses the visibility threshold.
     for _ in 0..10 {
@@ -156,31 +66,23 @@ fn hide_show_cursor_until(hidden: bool) {
     }
 }
 
-/// Hides the cursor immediately, then parks the Deskflow-style hider under the pointer.
-///
-/// The first hide covers the pointer's current position, which is still on the taskbar
-/// when leaving across the bottom edge. The later warp moves both the pointer and the
-/// hider to `anchor`. Global `SetSystemCursor` replacement stays on the worker thread.
+/// Hides the cursor safely using the Deskflow-style 1x1 blank-cursor topmost overlay window
+/// plus `ShowCursor` without mutating global Windows system cursors (`SetSystemCursor`), so
+/// an unexpected process crash or Task Manager termination can never leave Windows cursors
+/// permanently invisible.
 pub fn hide_cursor_at(anchor: Option<(i32, i32)>) {
     let (x, y) = crate::windows::injector::cursor_position()
         .or(anchor)
         .unwrap_or((0, 0));
+    CURSOR_DESIRED_HIDDEN.store(true, Ordering::SeqCst);
     crate::windows::cursor_hider::show_at(x, y);
     hide_show_cursor_until(true);
-    if CURSOR_DESIRED_HIDDEN.swap(true, Ordering::SeqCst) {
-        let (px, py) = anchor.unwrap_or((x, y));
+    if let Some((px, py)) = anchor {
         crate::windows::cursor_hider::show_at(px, py);
-        return;
     }
-    let _ = cursor_worker().try_send(());
 }
 
-/// Replaces standard Windows system cursors with a 1x1 transparent cursor on a dedicated worker
-/// thread so `EnterRemoteSwallowing` never blocks the KVM forwarding loop for 150-250ms while
-/// `SetSystemCursor` runs 12 times.
-///
-/// Always paired with [`show_cursor`], invoked unconditionally on `CaptureHandle::Drop`,
-/// emergency escape, and panic hook.
+/// Hides the local Windows cursor while control is routed to a remote host.
 pub fn hide_cursor() {
     hide_cursor_at(None);
 }
@@ -190,15 +92,11 @@ pub fn hide_inactive_cursor_at(anchor: Option<(i32, i32)>) {
     hide_cursor_at(anchor);
 }
 
-/// Unconditionally restores all standard Windows system cursors from the active OS scheme.
+/// Restores normal cursor visibility by hiding the blank-cursor overlay window.
 pub fn show_cursor() {
+    CURSOR_DESIRED_HIDDEN.store(false, Ordering::SeqCst);
     crate::windows::cursor_hider::hide();
     hide_show_cursor_until(false);
-    let was_desired = CURSOR_DESIRED_HIDDEN.swap(false, Ordering::SeqCst);
-    let was_applied = CURSOR_APPLIED_HIDDEN.swap(false, Ordering::SeqCst);
-    if was_desired || was_applied {
-        restore_system_cursors_fast();
-    }
 }
 
 /// Ensures the Windows hardware cursor is visible when receiving remote input.

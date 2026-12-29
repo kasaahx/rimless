@@ -96,7 +96,6 @@ impl TransportPreference {
 pub struct TransportPolicy {
     pub mode: TransportMode,
     pub priority: Vec<TransportPreference>,
-    pub preferred_interface: Option<String>,
     pub direct_addrs: Vec<String>,
 }
 
@@ -105,13 +104,12 @@ impl Default for TransportPolicy {
         // Default to LAN IP + Direct on all platforms (including macOS). Keeping an AWDL
         // `includePeerToPeer` listener/browser open forces macOS Wi-Fi to hop off-channel for
         // ~60ms every 512 TU (~0.5s), causing rhythmic mouse stutter over shared Wi-Fi LANs.
-        // Router-less Mac-to-Mac users can explicitly opt into AWDL via `--awdl` or config.
+        // Router-less Mac-to-Mac users can explicitly opt into AWDL via `--awdl` or UI toggle.
         let priority = vec![TransportPreference::Lan, TransportPreference::Direct];
 
         Self {
             mode: TransportMode::Auto,
             priority,
-            preferred_interface: None,
             direct_addrs: Vec::new(),
         }
     }
@@ -270,7 +268,7 @@ impl SafetyConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(expand_user_path)
             .unwrap_or_else(crate::transfer::downloads_dir)
     }
 
@@ -424,6 +422,54 @@ impl HotkeyBinding {
         }
     }
 
+    /// Returns `true` when this global hotkey has at least one modifier key or uses a
+    /// dedicated function key (`F1`..=`F24`) so normal typing keys cannot be hijacked.
+    pub fn is_valid_global(&self) -> bool {
+        let has_mod = self.ctrl || self.alt || self.shift || self.super_key;
+        let is_function_key = matches!(
+            self.key,
+            KeyCode::F1
+                | KeyCode::F2
+                | KeyCode::F3
+                | KeyCode::F4
+                | KeyCode::F5
+                | KeyCode::F6
+                | KeyCode::F7
+                | KeyCode::F8
+                | KeyCode::F9
+                | KeyCode::F10
+                | KeyCode::F11
+                | KeyCode::F12
+                | KeyCode::F13
+                | KeyCode::F14
+                | KeyCode::F15
+                | KeyCode::F16
+                | KeyCode::F17
+                | KeyCode::F18
+                | KeyCode::F19
+                | KeyCode::F20
+                | KeyCode::F21
+                | KeyCode::F22
+                | KeyCode::F23
+                | KeyCode::F24
+                | KeyCode::Pause
+                | KeyCode::ScrollLock
+                | KeyCode::PrintScreen
+        );
+        let is_modifier_only = matches!(
+            self.key,
+            KeyCode::ControlLeft
+                | KeyCode::ControlRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::SuperLeft
+                | KeyCode::SuperRight
+        );
+        !is_modifier_only && (has_mod || is_function_key)
+    }
+
     pub fn display_label(&self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
@@ -452,6 +498,29 @@ pub struct HotkeysConfig {
     pub cursor_lock: HotkeyBinding,
     #[serde(default = "HotkeyBinding::default_pause")]
     pub pause: HotkeyBinding,
+}
+
+impl HotkeysConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for (name, binding) in [
+            ("switch_host", &self.switch_host),
+            ("cursor_lock", &self.cursor_lock),
+            ("pause", &self.pause),
+        ] {
+            if !binding.is_valid_global() {
+                return Err(format!(
+                    "hotkey '{name}' must include at least one modifier key (or use a function key)"
+                ));
+            }
+        }
+        if self.switch_host == self.cursor_lock
+            || self.switch_host == self.pause
+            || self.cursor_lock == self.pause
+        {
+            return Err("global hotkeys cannot share the same key combination".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for HotkeysConfig {
@@ -662,9 +731,24 @@ impl DaemonConfig {
             .unwrap_or(fallback)
     }
 
-    /// Removes `peer_host_id` from `trusted_peers`, requiring fresh local approval on future links.
+    /// Removes `peer_host_id` from `trusted_peers`, cleans up any remembered direct addresses
+    /// belonging exclusively to that peer, and keeps `safety.auto_send_files` in sync.
     pub fn revoke_peer(&mut self, peer_host_id: &str) -> bool {
-        self.trusted_peers.remove(peer_host_id).is_some()
+        let Some(removed) = self.trusted_peers.remove(peer_host_id) else {
+            return false;
+        };
+        if !removed.last_addrs.is_empty() {
+            let still_used: std::collections::HashSet<&str> = self
+                .trusted_peers
+                .values()
+                .flat_map(|p| p.last_addrs.iter().map(String::as_str))
+                .collect();
+            self.transport.direct_addrs.retain(|addr| {
+                !removed.last_addrs.contains(addr) || still_used.contains(addr.as_str())
+            });
+        }
+        self.safety.auto_send_files = self.trusted_peers.values().any(|p| p.allow_auto_files);
+        true
     }
 
     /// Records or updates a successfully authenticated peer's static public key.
@@ -828,6 +912,30 @@ impl DaemonConfig {
             self.transport.direct_addrs.push(addr);
         }
     }
+
+    /// Removes a manually saved peer IP address from `transport.direct_addrs`.
+    pub fn remove_direct_addr(&mut self, addr: &str) -> bool {
+        let trimmed = addr.trim();
+        let before = self.transport.direct_addrs.len();
+        self.transport.direct_addrs.retain(|a| a != trimmed);
+        self.transport.direct_addrs.len() != before
+    }
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home) = home {
+            if trimmed == "~" {
+                return home;
+            }
+            return home.join(&trimmed[2..]);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 fn migrate_origin_keys(
@@ -1357,6 +1465,81 @@ mod tests {
         assert_ne!(reloaded.pair_code, "123456");
         assert_eq!(reloaded.host_id, cfg.host_id);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn hotkeys_validation_rejects_bare_keys_and_duplicates() {
+        let valid = HotkeysConfig::default();
+        assert!(valid.validate().is_ok());
+
+        let bare = HotkeysConfig {
+            cursor_lock: HotkeyBinding {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: false,
+                key: KeyCode::KeyA,
+            },
+            ..Default::default()
+        };
+        assert!(bare.validate().is_err());
+
+        // Function key without modifier is allowed.
+        let fkey = HotkeysConfig {
+            cursor_lock: HotkeyBinding {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                super_key: false,
+                key: KeyCode::F12,
+            },
+            ..Default::default()
+        };
+        assert!(fkey.validate().is_ok());
+
+        // Duplicate bindings across two actions are rejected.
+        let mut dup = HotkeysConfig::default();
+        dup.switch_host = dup.cursor_lock.clone();
+        assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn revoke_peer_prunes_direct_addrs_and_recomputes_auto_send_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = DaemonConfig::load_or_create(&path, Some("Mac")).unwrap();
+        cfg.remember_peer("win", "Win", &[7; 32], Edge::Right, SeamAlign::Center);
+        cfg.remember_peer_addr("win", "192.168.1.50:24800".into());
+        cfg.add_direct_addr("192.168.1.50:24800".into());
+        cfg.add_direct_addr("192.168.1.99:24800".into());
+        cfg.trusted_peers.get_mut("win").unwrap().allow_auto_files = true;
+        cfg.safety.auto_send_files = true;
+
+        assert!(cfg.revoke_peer("win"));
+        assert!(!cfg
+            .transport
+            .direct_addrs
+            .contains(&"192.168.1.50:24800".to_string()));
+        assert!(cfg
+            .transport
+            .direct_addrs
+            .contains(&"192.168.1.99:24800".to_string()));
+        assert!(!cfg.safety.auto_send_files);
+    }
+
+    #[test]
+    fn resolved_file_save_dir_expands_tilde() {
+        let safety = SafetyConfig {
+            file_save_dir: Some("~/Downloads/Rimless".into()),
+            ..Default::default()
+        };
+        let resolved = safety.resolved_file_save_dir();
+        assert!(
+            !resolved.to_string_lossy().starts_with('~'),
+            "tilde should be expanded, got: {:?}",
+            resolved
+        );
+        assert!(resolved.ends_with("Downloads/Rimless"));
     }
 }
 

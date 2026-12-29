@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use core_graphics::event::{CGEventTapLocation, EventField};
-use rimless_proto::{GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG};
+use rimless_proto::{GesturePhase, SwipeAxis, RIMLESS_MAGIC_TAG};
 
 use crate::{DriverError, Result};
 
@@ -71,9 +71,6 @@ const GESTURE_PHASE_CHANGED: i64 = 2;
 const GESTURE_PHASE_ENDED: i64 = 4;
 const GESTURE_PHASE_CANCELLED: i64 = 8;
 
-/// Maximum serialized `CGEventCreateData` payload allowed for a single gesture frame.
-pub const MAX_RAW_GESTURE_BYTES: usize = 4096;
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct CGPointGestureFfi {
@@ -84,13 +81,9 @@ struct CGPointGestureFfi {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGEventCreate(source: *const c_void) -> *const c_void;
-    fn CGEventCreateData(allocator: *const c_void, event: *const c_void) -> *const c_void;
-    fn CGEventCreateFromData(allocator: *const c_void, data: *const c_void) -> *mut c_void;
     fn CGEventSetLocation(event: *mut c_void, location: CGPointGestureFfi);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
-    fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
-    fn CGEventGetDoubleValueField(event: *const c_void, field: u32) -> f64;
     fn CGEventPost(tap: CGEventTapLocation, event: *mut c_void);
 }
 
@@ -336,9 +329,6 @@ pub fn post_navigation_swipe(forward: bool, x: f64, y: f64) -> Result<()> {
 extern "C" {
     fn CFArrayGetCount(the_array: *const c_void) -> isize;
     fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
-    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
-    fn CFDataGetLength(the_data: *const c_void) -> isize;
-    fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         s: *const std::ffi::c_char,
@@ -856,60 +846,6 @@ fn encode_motion_subnormal(motion: u32) -> f64 {
     f32::from_bits(motion) as f64
 }
 
-/// Serializes a live macOS `CGEventRef` via `CGEventCreateData` for Mac-to-Mac native gesture passthrough.
-pub unsafe fn serialize_cg_event(raw_event: *const c_void) -> Option<Vec<u8>> {
-    if raw_event.is_null() {
-        return None;
-    }
-    let cf_data = CGEventCreateData(std::ptr::null(), raw_event);
-    if cf_data.is_null() {
-        return None;
-    }
-    let len = CFDataGetLength(cf_data);
-    let result = if len > 0 && (len as usize) <= MAX_RAW_GESTURE_BYTES {
-        let ptr = CFDataGetBytePtr(cf_data);
-        if !ptr.is_null() {
-            Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    CFRelease(cf_data);
-    result
-}
-
-/// Reconstructs a serialized macOS `CGEvent` via `CGEventCreateFromData` and posts it to `Session`.
-pub fn post_serialized_cg_event(bytes: &[u8]) -> Result<()> {
-    if bytes.is_empty() || bytes.len() > MAX_RAW_GESTURE_BYTES {
-        return Err(DriverError::Platform(
-            "raw macOS gesture payload length out of bounds".into(),
-        ));
-    }
-    unsafe {
-        let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
-        if cf_data.is_null() {
-            return Err(DriverError::Platform("CFDataCreate failed".into()));
-        }
-        let raw_ev = CGEventCreateFromData(std::ptr::null(), cf_data);
-        CFRelease(cf_data);
-        if raw_ev.is_null() {
-            return Err(DriverError::Platform(
-                "CGEventCreateFromData returned null".into(),
-            ));
-        }
-        CGEventSetIntegerValueField(
-            raw_ev,
-            EventField::EVENT_SOURCE_USER_DATA,
-            RIMLESS_MAGIC_TAG as i64,
-        );
-        CGEventPost(CGEventTapLocation::Session, raw_ev);
-        CFRelease(raw_ev as *const c_void);
-    }
-    Ok(())
-}
-
 /// Synthesizes a macOS DockSwipe paired event (`e30` DockControl + `e29` Gesture companion)
 /// posted to `kCGSessionEventTap` using the exact Mac Mouse Fix / `iss` private field layout
 /// verified on macOS 10.11 – 26 (Tahoe) to drive real-time finger-following Spaces, Mission
@@ -974,127 +910,6 @@ pub fn post_synthesized_dock_swipe(
     Ok(())
 }
 
-/// Stateful detector converting macOS `CGEventType = 30` (`DockSwipe`) streams into
-/// one clean semantic [`TrackpadGesture::DockSwipe`] per 3/4-finger swipe.
-#[derive(Debug, Default)]
-pub struct DockSwipeDetector {
-    active: bool,
-    fired: bool,
-    axis: i64,
-    accum_progress: f64,
-}
-
-impl DockSwipeDetector {
-    const TRIGGER_THRESHOLD: f64 = 0.14;
-    const END_MIN_THRESHOLD: f64 = 0.04;
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reads internal gesture fields from a `CGEventType = 30` event and feeds [`Self::feed_fields`].
-    pub unsafe fn on_cg_gesture(&mut self, raw_event: *const c_void) -> Option<TrackpadGesture> {
-        if raw_event.is_null() {
-            return None;
-        }
-        let hid_type = CGEventGetIntegerValueField(raw_event, GESTURE_FIELD_HID_TYPE);
-        let phase = CGEventGetIntegerValueField(raw_event, GESTURE_FIELD_PHASE);
-        let motion = CGEventGetIntegerValueField(raw_event, GESTURE_FIELD_MOTION);
-        let progress = CGEventGetDoubleValueField(raw_event, GESTURE_FIELD_PROGRESS);
-        tracing::trace!(
-            hid_type,
-            phase,
-            motion,
-            progress,
-            "macOS dock-control gesture event"
-        );
-        self.feed_fields(hid_type, phase, motion, progress)
-    }
-
-    /// Pure unit-testable state machine for `DockSwipe` / `NavigationSwipe` gesture fields.
-    pub fn feed_fields(
-        &mut self,
-        hid_type: i64,
-        phase: i64,
-        motion: i64,
-        progress: f64,
-    ) -> Option<TrackpadGesture> {
-        if hid_type != IOHID_EVENT_TYPE_DOCK_SWIPE && hid_type != IOHID_EVENT_TYPE_NAVIGATION_SWIPE
-        {
-            return None;
-        }
-
-        match phase {
-            GESTURE_PHASE_BEGAN => {
-                self.active = true;
-                self.fired = false;
-                self.axis = motion;
-                self.accum_progress = progress;
-                None
-            }
-            GESTURE_PHASE_CHANGED => {
-                if !self.active {
-                    self.active = true;
-                    self.fired = false;
-                    self.axis = motion;
-                    self.accum_progress = 0.0;
-                }
-                if self.axis == 0 && motion != 0 {
-                    self.axis = motion;
-                }
-                self.accum_progress += progress;
-                if !self.fired && self.accum_progress.abs() >= Self::TRIGGER_THRESHOLD {
-                    self.fired = true;
-                    return direction_from_axis(self.axis, self.accum_progress)
-                        .map(|direction| TrackpadGesture::DockSwipe { direction });
-                }
-                None
-            }
-            GESTURE_PHASE_ENDED => {
-                let result = if self.active
-                    && !self.fired
-                    && self.accum_progress.abs() >= Self::END_MIN_THRESHOLD
-                {
-                    direction_from_axis(self.axis, self.accum_progress)
-                        .map(|direction| TrackpadGesture::DockSwipe { direction })
-                } else {
-                    None
-                };
-                self.reset();
-                result
-            }
-            GESTURE_PHASE_CANCELLED => {
-                self.reset();
-                None
-            }
-            _ => None,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.active = false;
-        self.fired = false;
-        self.axis = 0;
-        self.accum_progress = 0.0;
-    }
-}
-
-fn direction_from_axis(axis: i64, accum: f64) -> Option<SwipeDirection> {
-    match axis {
-        1 => Some(if accum >= 0.0 {
-            SwipeDirection::Right
-        } else {
-            SwipeDirection::Left
-        }),
-        2 => Some(if accum >= 0.0 {
-            SwipeDirection::Up
-        } else {
-            SwipeDirection::Down
-        }),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,39 +924,5 @@ mod tests {
         let neg_bits = encode_progress_flag_bits(-0.5_f32);
         assert!(neg_bits > 0);
         assert_eq!(neg_bits as u32, (-0.5_f32).to_bits());
-    }
-
-    #[test]
-    fn dock_swipe_detector_emits_once_per_three_finger_swipe() {
-        let mut det = DockSwipeDetector::new();
-
-        assert_eq!(det.feed_fields(23, 1, 1, 0.02), None);
-        assert_eq!(det.feed_fields(23, 2, 1, 0.08), None);
-        assert_eq!(
-            det.feed_fields(23, 2, 1, 0.08),
-            Some(TrackpadGesture::DockSwipe {
-                direction: SwipeDirection::Right
-            })
-        );
-        assert_eq!(det.feed_fields(23, 2, 1, 0.15), None);
-        assert_eq!(det.feed_fields(23, 4, 1, 0.0), None);
-
-        assert_eq!(det.feed_fields(23, 1, 2, 0.02), None);
-        assert_eq!(det.feed_fields(23, 2, 2, 0.05), None);
-        assert_eq!(
-            det.feed_fields(23, 4, 2, 0.0),
-            Some(TrackpadGesture::DockSwipe {
-                direction: SwipeDirection::Up
-            })
-        );
-    }
-
-    #[test]
-    fn dock_swipe_detector_ignores_cancelled_and_non_swipe_gestures() {
-        let mut det = DockSwipeDetector::new();
-        assert_eq!(det.feed_fields(8, 2, 1, 0.5), None);
-        assert_eq!(det.feed_fields(23, 1, 2, -0.05), None);
-        assert_eq!(det.feed_fields(23, 8, 2, 0.0), None);
-        assert_eq!(det.feed_fields(23, 4, 2, 0.0), None);
     }
 }

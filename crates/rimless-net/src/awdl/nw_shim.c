@@ -396,9 +396,7 @@ int32_t rimless_nw_conn_send_udp_fast(
         content,
         NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,
         true,
-        ^(nw_error_t error) {
-            (void)error;
-        }
+        NW_CONNECTION_SEND_IDEMPOTENT_CONTENT
     );
 
     if (content != NULL) {

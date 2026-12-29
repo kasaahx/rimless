@@ -20,11 +20,11 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     REG_VALUE_TYPE,
 };
-use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS,
-    DESKTOP_CONTROL_FLAGS, UOI_NAME,
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
 };
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -34,8 +34,9 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
-    GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
+    GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE, MONITORINFOF_PRIMARY, WS_CAPTION,
+    WS_THICKFRAME,
 };
 
 use crate::edid::{parse_edid_identity, parse_edid_physical_mm};
@@ -359,6 +360,12 @@ pub fn is_foreground_fullscreen() -> bool {
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return false;
         }
+        // Normal maximized windows (with a title bar / sizing frame) can cover `rcMonitor`
+        // when the Windows taskbar is set to auto-hide; do not misclassify them as fullscreen.
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if IsZoomed(hwnd).as_bool() && (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0 {
+            return false;
+        }
         let m = mi.rcMonitor;
         win_rect.left <= m.left
             && win_rect.top <= m.top
@@ -390,39 +397,33 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-/// Returns `true` when Windows is currently on the lock/secure desktop (`Winlogon`) rather than
-/// the normal interactive `"Default"` desktop.
+/// Returns `true` when the active Windows session is actually locked (not merely displaying
+/// a UAC secure-desktop elevation prompt).
 pub fn is_screen_locked() -> bool {
-    const DESKTOP_READOBJECTS: u32 = 0x0001;
     unsafe {
-        let Ok(hdesk) = OpenInputDesktop(
-            DESKTOP_CONTROL_FLAGS(0),
-            false,
-            DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
-        ) else {
-            // Non-elevated process cannot open the `Winlogon` desktop while locked/UAC is active.
-            return true;
-        };
-        let mut name_buf = [0u16; 128];
-        let mut needed: u32 = 0;
-        let ok = GetUserObjectInformationW(
-            HANDLE(hdesk.0),
-            UOI_NAME,
-            Some(name_buf.as_mut_ptr() as *mut _),
-            (name_buf.len() * 2) as u32,
-            Some(&mut needed),
+        let mut ptr = windows::core::PWSTR::null();
+        let mut bytes: u32 = 0;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut ptr,
+            &mut bytes,
         )
-        .is_ok();
-        let _ = CloseDesktop(hdesk);
-        if !ok {
-            return false;
+        .is_ok()
+            && !ptr.0.is_null()
+            && (bytes as usize) >= size_of::<WTSINFOEXW>()
+        {
+            let info = &*(ptr.0 as *const WTSINFOEXW);
+            let locked = info.Level == 1
+                && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+            WTSFreeMemory(ptr.0 as *mut _);
+            return locked;
         }
-        let end = name_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(name_buf.len());
-        let name = String::from_utf16_lossy(&name_buf[..end]);
-        !name.eq_ignore_ascii_case("Default")
+        if !ptr.0.is_null() {
+            WTSFreeMemory(ptr.0 as *mut _);
+        }
+        false
     }
 }
 

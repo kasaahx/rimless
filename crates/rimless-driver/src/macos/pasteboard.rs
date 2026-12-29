@@ -338,22 +338,6 @@ pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
     }
 }
 
-/// Reads staged drag-and-drop file paths from `NSDragPboard` when a Finder/Desktop drag is active.
-pub fn get_drag_pasteboard_files() -> Result<Vec<std::path::PathBuf>> {
-    unsafe {
-        let pool_cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
-        let pool = send_0_ptr(send_0_ptr(pool_cls, c"alloc"), c"init");
-        let pb_cls = objc_getClass(c"NSPasteboard".as_ptr());
-        let drag_name = nsstring_from_cstr(c"Apple CFPasteboard drag");
-        let pb = send_1_ptr(pb_cls, c"pasteboardWithName:", drag_name);
-        let out = read_file_urls_from_pasteboard(pb);
-        if !pool.is_null() {
-            let _ = send_0_ptr(pool, c"drain");
-        }
-        Ok(out)
-    }
-}
-
 /// Writes local file paths onto the macOS general pasteboard (`public.file-url`) so Cmd+V pastes
 /// the received file directly into Finder, Desktop, or any macOS application.
 pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
@@ -429,6 +413,5 @@ mod tests {
         let _ = get_clipboard_image_png();
         let _ = get_clipboard_html();
         let _ = get_clipboard_files();
-        let _ = get_drag_pasteboard_files();
     }
 }

@@ -6,7 +6,6 @@ mod logbuf;
 mod mesh;
 mod peer;
 mod transfer;
-mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,26 +21,27 @@ use rimless_net::{
 };
 use rimless_net::{
     discover_peers, run_bench_client, run_bench_server, run_loopback_bench, BenchConfig,
-    MdnsAdvertiser, NetError, PairingAuth, PeerAdvertisement, PeerInfo,
+    MdnsAdvertiser, PairingAuth, PeerAdvertisement,
 };
 use rimless_proto::Edge;
-use rimless_topology::{DisplayGraph, SeamAlign};
+use rimless_topology::SeamAlign;
 use serde::Serialize;
 use tokio::sync::{mpsc, Mutex};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{DaemonConfig, GestureMode, PeerDirection, TransportPreference};
+#[cfg(target_os = "macos")]
+use crate::config::TransportPreference;
+use crate::config::{DaemonConfig, GestureMode, PeerDirection};
 use crate::ipc::{
-    default_socket_path, send_ipc_request, DaemonStatusSnapshot, IpcCommand, IpcRequest,
-    IpcResponse, IpcServer,
+    default_socket_path, send_ipc_request, IpcCommand, IpcRequest, IpcResponse, IpcServer,
 };
 use crate::mesh::{
-    run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession, ManualDialContext,
+    normalize_peer_addr, run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession,
+    ManualDialContext,
 };
-use crate::peer::{build_local_peer_info, run_peer_session, PeerRuntimeOptions, SessionOutcome};
-use crate::transport::TransportManager;
+use crate::peer::build_local_peer_info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliTransport {
@@ -136,10 +136,8 @@ impl From<CliDirection> for PeerDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ServiceRole {
-    /// Symmetric peer-to-peer mesh daemon (`rimless start`, recommended).
+    /// Symmetric peer-to-peer mesh daemon (`rimless start`).
     Start,
-    Serve,
-    Connect,
 }
 
 #[derive(Debug, Parser)]
@@ -405,116 +403,6 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Listen for an encrypted Rimless peer connection (bidirectional KVM + clipboard).
-    Serve {
-        /// Transport backend (`auto`, `ip`, or `awdl` on macOS).
-        #[arg(long, value_enum, default_value_t = CliTransport::Auto)]
-        transport: CliTransport,
-        /// Comma-separated transport priority override (e.g. `awdl,lan,direct`).
-        #[arg(long)]
-        transport_priority: Option<String>,
-        /// TCP listen address (used with `--transport ip`).
-        #[arg(long, default_value = "0.0.0.0:24800")]
-        bind: String,
-        /// Bonjour P2P service name to advertise (used with `--transport awdl`/`auto`).
-        #[arg(long)]
-        service_name: Option<String>,
-        /// 6-digit pairing code used for `Noise_XXpsk3` authentication.
-        #[arg(long, default_value = "123456")]
-        pair_code: String,
-        /// Advertise this daemon over LAN mDNS (`_rimless._tcp.local.`, IP transport).
-        #[arg(long)]
-        advertise: bool,
-        /// Override local host name reported in `Hello` and discovery TXT metadata.
-        #[arg(long)]
-        host_name: Option<String>,
-        /// Physical side of this host where the remote peer's display sits.
-        #[arg(long, value_enum, default_value_t = CliSide::Right)]
-        side: CliSide,
-        /// Seam alignment (`center`, `start` = left/top flush, `end` = right/bottom flush).
-        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
-        align: CliAlign,
-        /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
-        #[arg(long, value_enum)]
-        direction: Option<CliDirection>,
-        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
-        #[arg(long, value_enum)]
-        gesture_mode: Option<CliGestureMode>,
-        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `16`).
-        #[arg(long)]
-        edge_push_px: Option<f32>,
-        /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
-        #[arg(long)]
-        no_speed_norm: bool,
-        /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
-        #[arg(long, default_value_t = 0)]
-        auto_release_secs: u64,
-        /// Disable keyboard/mouse capture & injection (heartbeat + clipboard only).
-        #[arg(long)]
-        no_kvm: bool,
-        /// Plain-text clipboard polling interval in milliseconds.
-        #[arg(long, default_value_t = 300)]
-        clipboard_poll_ms: u64,
-        /// Disable OS plain-text clipboard synchronization.
-        #[arg(long)]
-        no_clipboard: bool,
-        /// Exit after one peer disconnects instead of waiting for reconnection.
-        #[arg(long)]
-        once: bool,
-    },
-    /// Connect to a remote Rimless daemon (bidirectional KVM + clipboard).
-    Connect {
-        /// Target peer (`<ip:port>` for IP; optional Bonjour service name or `auto` for AWDL/auto).
-        target: Option<String>,
-        /// Transport backend (`auto`, `ip`, or `awdl` on macOS).
-        #[arg(long, value_enum, default_value_t = CliTransport::Auto)]
-        transport: CliTransport,
-        /// Comma-separated transport priority override (e.g. `awdl,lan,direct`).
-        #[arg(long)]
-        transport_priority: Option<String>,
-        /// Discovery timeout in milliseconds when auto-discovering peers.
-        #[arg(long, default_value_t = 5000)]
-        discover_timeout_ms: u64,
-        /// 6-digit pairing code used for `Noise_XXpsk3` authentication.
-        #[arg(long, default_value = "123456")]
-        pair_code: String,
-        /// Override local host name reported in `Hello`.
-        #[arg(long)]
-        host_name: Option<String>,
-        /// Physical side of this host where the remote peer's display sits (defaults to `left` to match `serve --side right`).
-        #[arg(long, value_enum, default_value_t = CliSide::Left)]
-        side: CliSide,
-        /// Seam alignment (`center`, `start` = left/top flush, `end` = right/bottom flush).
-        #[arg(long, value_enum, default_value_t = CliAlign::Center)]
-        align: CliAlign,
-        /// Control direction policy (`bidirectional`, `send-only`, or `receive-only`).
-        #[arg(long, value_enum)]
-        direction: Option<CliDirection>,
-        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
-        #[arg(long, value_enum)]
-        gesture_mode: Option<CliGestureMode>,
-        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `16`).
-        #[arg(long)]
-        edge_push_px: Option<f32>,
-        /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
-        #[arg(long)]
-        no_speed_norm: bool,
-        /// Optional safety valve: automatically release remote control after N seconds (`0` = disabled).
-        #[arg(long, default_value_t = 0)]
-        auto_release_secs: u64,
-        /// Disable keyboard/mouse capture & injection (heartbeat + clipboard only).
-        #[arg(long)]
-        no_kvm: bool,
-        /// Plain-text clipboard polling interval in milliseconds.
-        #[arg(long, default_value_t = 300)]
-        clipboard_poll_ms: u64,
-        /// Disable OS plain-text clipboard synchronization.
-        #[arg(long)]
-        no_clipboard: bool,
-        /// Exit after one session instead of automatically reconnecting on disconnect.
-        #[arg(long)]
-        once: bool,
-    },
 }
 
 /// Returns `true` if `arg` is a recognized Rimless daemon/CLI subcommand or standard help/version
@@ -536,6 +424,8 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "reject"
             | "revoke"
             | "send-file"
+            | "accept-file"
+            | "reject-file"
             | "logs"
             | "diagnostics"
             | "service-supervisor"
@@ -546,8 +436,6 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "monitor"
             | "discover"
             | "bench"
-            | "serve"
-            | "connect"
             | "help"
             | "--help"
             | "-h"
@@ -581,11 +469,8 @@ where
         .unwrap_or_else(DaemonConfig::default_path);
     let socket_path = cli.socket.clone().unwrap_or_else(default_socket_path);
 
-    let needs_macos_app_loop = cfg!(target_os = "macos")
-        && matches!(
-            cli.command,
-            Commands::Start { .. } | Commands::Serve { .. } | Commands::Connect { .. }
-        );
+    let needs_macos_app_loop =
+        cfg!(target_os = "macos") && matches!(cli.command, Commands::Start { .. });
 
     if needs_macos_app_loop {
         let worker = std::thread::Builder::new()
@@ -749,7 +634,9 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
         }
         Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
         Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
-        Commands::ServiceSupervisor { args } => run_service_supervisor(&args, &socket_path).await,
+        Commands::ServiceSupervisor { args } => {
+            run_service_supervisor(&args, &config_path, &socket_path).await
+        }
         Commands::Diagnose { json } => run_diagnose(&socket_path, json).await,
         Commands::PromptAccessibility => {
             let trusted = rimless_driver::prompt_accessibility_permission();
@@ -855,107 +742,14 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                 return 1;
             }
         }
-        Commands::Serve {
-            transport,
-            transport_priority,
-            bind,
-            service_name,
-            pair_code,
-            advertise,
-            host_name,
-            side,
-            align,
-            direction,
-            gesture_mode,
-            edge_push_px,
-            no_speed_norm,
-            auto_release_secs,
-            no_kvm,
-            clipboard_poll_ms,
-            no_clipboard,
-            once,
-        } => {
-            if let Err(err) = run_serve(
-                &config_path,
-                &socket_path,
-                transport,
-                transport_priority,
-                &bind,
-                service_name,
-                &pair_code,
-                advertise,
-                host_name,
-                side.into(),
-                align.into(),
-                direction.map(Into::into),
-                gesture_mode.map(Into::into),
-                edge_push_px,
-                no_speed_norm,
-                auto_release_secs,
-                !no_kvm,
-                !no_clipboard,
-                Duration::from_millis(clipboard_poll_ms),
-                once,
-            )
-            .await
-            {
-                eprintln!("serve failed: {err}");
-                return 1;
-            }
-        }
-        Commands::Connect {
-            target,
-            transport,
-            transport_priority,
-            discover_timeout_ms,
-            pair_code,
-            host_name,
-            side,
-            align,
-            direction,
-            gesture_mode,
-            edge_push_px,
-            no_speed_norm,
-            auto_release_secs,
-            no_kvm,
-            clipboard_poll_ms,
-            no_clipboard,
-            once,
-        } => {
-            if let Err(err) = run_connect(
-                &config_path,
-                &socket_path,
-                transport,
-                transport_priority,
-                target,
-                discover_timeout_ms,
-                &pair_code,
-                host_name,
-                side.into(),
-                align.into(),
-                direction.map(Into::into),
-                gesture_mode.map(Into::into),
-                edge_push_px,
-                no_speed_norm,
-                auto_release_secs,
-                !no_kvm,
-                !no_clipboard,
-                Duration::from_millis(clipboard_poll_ms),
-                once,
-            )
-            .await
-            {
-                eprintln!("connect failed: {err}");
-                return 1;
-            }
-        }
     }
     0
 }
 
 fn run_show_config(path: &std::path::Path) {
     match DaemonConfig::load_or_create(path, None) {
-        Ok(cfg) => {
+        Ok(mut cfg) => {
+            cfg.static_private_hex = "<redacted>".into();
             println!("# Config path: {}", path.display());
             println!(
                 "{}",
@@ -1021,16 +815,8 @@ fn run_monitor() {
 
 fn resolve_discover_transport(transport: CliTransport) -> CliTransport {
     match transport {
-        CliTransport::Auto => {
-            #[cfg(target_os = "macos")]
-            {
-                CliTransport::Awdl
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                CliTransport::Ip
-            }
-        }
+        // Match `rimless start` defaults: LAN mDNS is always active; pass `--transport awdl` to scan AWDL.
+        CliTransport::Auto => CliTransport::Ip,
         other => other,
     }
 }
@@ -1137,7 +923,7 @@ async fn run_discover(
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (timeout_ms, advertise, port, json, self_filter);
-                Err(NetError::Awdl(
+                Err(rimless_net::NetError::Awdl(
                     "AWDL P2P transport is only supported on macOS".into(),
                 ))
             }
@@ -1199,7 +985,7 @@ async fn run_bench(
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (listen, connect, discover_timeout_ms, config, json);
-                return Err(NetError::Awdl(
+                return Err(rimless_net::NetError::Awdl(
                     "AWDL P2P transport is only supported on macOS".into(),
                 ));
             }
@@ -1217,337 +1003,25 @@ async fn run_bench(
     Ok(())
 }
 
-fn apply_priority_override(
-    cfg: &mut DaemonConfig,
-    override_csv: Option<&str>,
-) -> rimless_net::Result<()> {
-    if let Some(csv) = override_csv {
-        let mut parsed = Vec::new();
-        for token in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let pref = TransportPreference::parse_str(token).ok_or_else(|| {
-                NetError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unknown transport preference '{token}' (expected: wired,lan,awdl,direct,wifi-direct,bluetooth)"),
-                ))
-            })?;
-            parsed.push(pref);
-        }
-        if !parsed.is_empty() {
-            cfg.transport.priority = parsed;
-        }
-    }
-    Ok(())
-}
-
-fn explicit_transport_pref(transport: CliTransport) -> Option<TransportPreference> {
-    match transport {
-        CliTransport::Auto => None,
-        CliTransport::Ip => Some(TransportPreference::Lan),
-        CliTransport::Awdl => Some(TransportPreference::Awdl),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_serve(
-    config_path: &Path,
-    socket_path: &Path,
-    transport: CliTransport,
-    transport_priority: Option<String>,
-    bind: &str,
-    service_name: Option<String>,
-    pair_code: &str,
-    advertise: bool,
-    host_name: Option<String>,
-    side: Edge,
-    align: SeamAlign,
-    direction_override: Option<PeerDirection>,
-    gesture_mode_override: Option<GestureMode>,
-    edge_push_px_override: Option<f32>,
-    no_speed_norm: bool,
-    auto_release_secs: u64,
-    enable_kvm: bool,
-    enable_clipboard: bool,
-    clipboard_poll_interval: Duration,
-    once: bool,
-) -> rimless_net::Result<()> {
-    let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
-    apply_priority_override(&mut cfg, transport_priority.as_deref())?;
-    let keypair = cfg.keypair()?;
-    let fingerprint = keypair.fingerprint_hex();
-    let auth = PairingAuth::from_code(pair_code);
-    let mgr = TransportManager::new(cfg.transport.clone());
-    let backend = mgr.resolve_serve_backend(
-        explicit_transport_pref(transport),
-        bind,
-        service_name,
-        advertise,
-    )?;
-
-    let daemon_started_at = Instant::now();
-    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(32);
-    let _ipc_server = match IpcServer::bind(socket_path.to_path_buf(), ipc_tx) {
-        Ok(srv) => {
-            println!("Local IPC listening on {}", socket_path.display());
-            Some(srv)
-        }
-        Err(err) => {
-            tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
-            return Err(err.into());
-        }
-    };
-
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        let local_info = build_local_peer_info(&cfg);
-        let session = {
-            let accept_fut = mgr.accept_one(&backend, local_info.clone(), &keypair, &auth);
-            tokio::pin!(accept_fut);
-            loop {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        println!("Stopping daemon...");
-                        return Ok(());
-                    }
-                    maybe_ipc = ipc_rx.recv() => {
-                        if let Some(cmd) = maybe_ipc {
-                            if handle_idle_ipc(cmd, &cfg, &local_info, &fingerprint, daemon_started_at) {
-                                println!("Shutdown requested via local IPC.");
-                                return Ok(());
-                            }
-                        }
-                    }
-                    res = &mut accept_fut => match res {
-                        Ok(s) => {
-                            backoff = Duration::from_secs(1);
-                            break Some(s);
-                        }
-                        Err(err) => {
-                            eprintln!("Accept failed: {err}");
-                            if once {
-                                return Err(err);
-                            }
-                            break None;
-                        }
-                    }
-                }
-            }
-        };
-
-        let Some(session) = session else {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
-            continue;
-        };
-
-        cfg.remember_peer(
-            &session.remote_info.host_id,
-            &session.remote_info.host_name,
-            session.noise.remote_static_key(),
-            side,
-            align,
-        );
-        let _ = cfg.save(config_path);
-
-        let peer_dir = direction_override
-            .or_else(|| {
-                cfg.trusted_peers
-                    .get(&session.remote_info.host_id)
-                    .map(|p| p.direction)
-            })
-            .unwrap_or(cfg.direction);
-        let mut safety_cfg = cfg.safety.clone();
-        if let Some(px) = edge_push_px_override {
-            safety_cfg.edge_push_px = px.max(0.0);
-        }
-        if no_speed_norm {
-            safety_cfg.normalize_pointer_speed = false;
-        }
-
-        let opts = PeerRuntimeOptions {
-            config_path: config_path.to_path_buf(),
-            key_fingerprint: fingerprint.clone(),
-            daemon_started_at,
-            enable_kvm,
-            enable_clipboard,
-            clipboard_poll_interval,
-            remote_side: side,
-            remote_align: align,
-            direction: peer_dir,
-            gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
-            safety: safety_cfg,
-            auto_release_secs,
-        };
-
-        let outcome = run_peer_session(cfg.clone(), session, opts, &mut ipc_rx).await;
-        if once || outcome == SessionOutcome::UserShutdown {
-            return Ok(());
-        }
-        println!("Waiting for peer to reconnect...");
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_connect(
-    config_path: &Path,
-    socket_path: &Path,
-    transport: CliTransport,
-    transport_priority: Option<String>,
-    target: Option<String>,
-    discover_timeout_ms: u64,
-    pair_code: &str,
-    host_name: Option<String>,
-    side: Edge,
-    align: SeamAlign,
-    direction_override: Option<PeerDirection>,
-    gesture_mode_override: Option<GestureMode>,
-    edge_push_px_override: Option<f32>,
-    no_speed_norm: bool,
-    auto_release_secs: u64,
-    enable_kvm: bool,
-    enable_clipboard: bool,
-    clipboard_poll_interval: Duration,
-    once: bool,
-) -> rimless_net::Result<()> {
-    let mut cfg = DaemonConfig::load_or_create(config_path, host_name.as_deref())?;
-    apply_priority_override(&mut cfg, transport_priority.as_deref())?;
-    let keypair = cfg.keypair()?;
-    let fingerprint = keypair.fingerprint_hex();
-    let auth = PairingAuth::from_code(pair_code);
-    let mgr = TransportManager::new(cfg.transport.clone());
-    let plan = mgr.resolve_connect_plan(explicit_transport_pref(transport), target.as_deref())?;
-
-    let daemon_started_at = Instant::now();
-    let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(32);
-    let _ipc_server = match IpcServer::bind(socket_path.to_path_buf(), ipc_tx) {
-        Ok(srv) => {
-            println!("Local IPC listening on {}", socket_path.display());
-            Some(srv)
-        }
-        Err(err) => {
-            tracing::warn!(%err, path = %socket_path.display(), "local IPC bind failed");
-            return Err(err.into());
-        }
-    };
-
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        let local_info = build_local_peer_info(&cfg);
-        let session = {
-            let connect_fut = mgr.connect_first(
-                &plan,
-                Duration::from_millis(discover_timeout_ms),
-                local_info.clone(),
-                &keypair,
-                &auth,
-            );
-            tokio::pin!(connect_fut);
-            loop {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        println!("Stopping daemon...");
-                        return Ok(());
-                    }
-                    maybe_ipc = ipc_rx.recv() => {
-                        if let Some(cmd) = maybe_ipc {
-                            if handle_idle_ipc(cmd, &cfg, &local_info, &fingerprint, daemon_started_at) {
-                                println!("Shutdown requested via local IPC.");
-                                return Ok(());
-                            }
-                        }
-                    }
-                    res = &mut connect_fut => match res {
-                        Ok(s) => {
-                            backoff = Duration::from_secs(1);
-                            break Some(s);
-                        }
-                        Err(err) => {
-                            eprintln!("Connect attempt failed: {err}");
-                            if once {
-                                return Err(err);
-                            }
-                            break None;
-                        }
-                    }
-                }
-            }
-        };
-
-        let Some(session) = session else {
-            println!("Retrying in {}s...", backoff.as_secs());
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
-            continue;
-        };
-
-        cfg.remember_peer(
-            &session.remote_info.host_id,
-            &session.remote_info.host_name,
-            session.noise.remote_static_key(),
-            side,
-            align,
-        );
-        let _ = cfg.save(config_path);
-
-        let peer_dir = direction_override
-            .or_else(|| {
-                cfg.trusted_peers
-                    .get(&session.remote_info.host_id)
-                    .map(|p| p.direction)
-            })
-            .unwrap_or(cfg.direction);
-
-        let mut safety_cfg = cfg.safety.clone();
-        if let Some(px) = edge_push_px_override {
-            safety_cfg.edge_push_px = px.max(0.0);
-        }
-        if no_speed_norm {
-            safety_cfg.normalize_pointer_speed = false;
-        }
-
-        let opts = PeerRuntimeOptions {
-            config_path: config_path.to_path_buf(),
-            key_fingerprint: fingerprint.clone(),
-            daemon_started_at,
-            enable_kvm,
-            enable_clipboard,
-            clipboard_poll_interval,
-            remote_side: side,
-            remote_align: align,
-            direction: peer_dir,
-            gesture_mode: gesture_mode_override.unwrap_or(cfg.gesture_mode),
-            safety: safety_cfg,
-            auto_release_secs,
-        };
-
-        let outcome = run_peer_session(cfg.clone(), session, opts, &mut ipc_rx).await;
-        if once || outcome == SessionOutcome::UserShutdown {
-            return Ok(());
-        }
-        println!("Reconnecting in {}s...", backoff.as_secs());
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep(backoff) => {}
-        }
-    }
-}
-
 fn should_enable_mesh_awdl(
     explicit_awdl: bool,
     no_awdl: bool,
     transport: &config::TransportPolicy,
 ) -> bool {
-    if no_awdl {
-        return false;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (explicit_awdl, no_awdl, transport);
+        false
     }
-    explicit_awdl
-        || (transport.mode == config::TransportMode::Manual
-            && transport.priority.first() == Some(&TransportPreference::Awdl))
+    #[cfg(target_os = "macos")]
+    {
+        if no_awdl {
+            return false;
+        }
+        explicit_awdl
+            || (transport.mode == config::TransportMode::Manual
+                && transport.priority.first() == Some(&TransportPreference::Awdl))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1582,8 +1056,12 @@ async fn run_start(
         }
     }
     let effective_pair_code = cfg.pair_code.clone();
-    // Automatically merge persisted manual peers and remembered peer IP endpoints so restarts
-    // reconnect seamlessly across routed subnets / Tailscale without passing `--peer` again.
+    // Normalize CLI `--peer` arguments (`192.168.1.5` -> `192.168.1.5:24820`) and merge
+    // persisted manual peers + remembered peer IP endpoints so restarts reconnect seamlessly.
+    direct_peers = direct_peers
+        .into_iter()
+        .filter_map(|p| normalize_peer_addr(&p))
+        .collect();
     for addr in cfg
         .transport
         .direct_addrs
@@ -1599,8 +1077,10 @@ async fn run_start(
     let keypair = cfg.keypair()?;
     let fingerprint = keypair.fingerprint_hex();
     let auth = PairingAuth::mesh_code(&effective_pair_code);
-    let shared_auth = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let shared_auth = Arc::new(std::sync::RwLock::new(auth));
     let local_info = build_local_peer_info(&cfg);
+    let shared_local_info = Arc::new(std::sync::RwLock::new(local_info.clone()));
+    let shared_direct_addrs = Arc::new(std::sync::RwLock::new(direct_peers));
     let daemon_started_at = Instant::now();
 
     println!(
@@ -1645,18 +1125,20 @@ async fn run_start(
     let dial_ctx = ManualDialContext {
         dial_issue,
         keypair: keypair.clone(),
-        auth: shared_auth,
+        auth: Arc::clone(&shared_auth),
+        local_info: Arc::clone(&shared_local_info),
+        direct_addrs: Arc::clone(&shared_direct_addrs),
         session_tx: session_tx.clone(),
         awdl_enabled: Arc::clone(&awdl_enabled),
     };
     let workers = spawn_symmetric_mesh_workers(
-        local_info.clone(),
+        shared_local_info,
         keypair,
-        auth,
+        shared_auth,
         bind.to_owned(),
         awdl_enabled,
         enable_lan,
-        direct_peers,
+        shared_direct_addrs,
         address_owners,
         Arc::clone(&connected_ids),
         session_tx,
@@ -1707,211 +1189,6 @@ async fn run_start(
         w.abort();
     }
     Ok(())
-}
-
-/// Handles IPC requests while the daemon is waiting for a peer connection.
-/// Returns `true` when `Shutdown` was requested.
-fn handle_idle_ipc(
-    cmd: IpcCommand,
-    cfg: &DaemonConfig,
-    local_info: &PeerInfo,
-    fingerprint: &str,
-    started_at: Instant,
-) -> bool {
-    match cmd.request {
-        IpcRequest::Status | IpcRequest::ExportDiagnostics => {
-            let local_graph = DisplayGraph::build_adjacent_layout(
-                &local_info.host_id,
-                &local_info.displays,
-                "__none__",
-                &[],
-                Edge::Right,
-                &std::collections::HashMap::new(),
-            );
-            let snap = DaemonStatusSnapshot {
-                kvm_enabled: Some(false),
-                manual_dial_issue: None,
-                protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                host_id: local_info.host_id.clone(),
-                host_name: local_info.host_name.clone(),
-                os: local_info.os,
-                fingerprint: fingerprint.to_owned(),
-                accessibility_trusted: rimless_driver::is_accessibility_trusted(),
-                input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
-                capture_active: false,
-                secure_input_active: rimless_driver::is_secure_input_enabled(),
-                elevated: rimless_driver::is_process_elevated(),
-                connected: false,
-                remote_peer: None,
-                peers: Vec::new(),
-                pending_peers: Vec::new(),
-                known_peers: cfg
-                    .trusted_peers
-                    .iter()
-                    .map(|(host_id, peer)| crate::ipc::KnownPeerSummary {
-                        protocol_version: None,
-                        host_id: host_id.clone(),
-                        host_name: cfg.effective_peer_name(host_id, &peer.host_name).to_owned(),
-                        os: peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS),
-                        presence: if peer.disabled {
-                            "paused".into()
-                        } else {
-                            "offline".into()
-                        },
-                        trusted: true,
-                        disabled: peer.disabled,
-                        last_addr: peer.last_addrs.first().cloned(),
-                        key_changed: false,
-                    })
-                    .collect(),
-                offline_displays: cfg
-                    .trusted_peers
-                    .iter()
-                    .flat_map(|(host_id, peer)| {
-                        peer.last_displays.iter().map(|desc| {
-                            let origin = peer
-                                .display_origins_mm
-                                .get(&desc.display_id)
-                                .copied()
-                                .unwrap_or(rimless_topology::CanvasPointMm { x: 0.0, y: 0.0 });
-                            let mut node = rimless_topology::DisplayNode::from_descriptor(
-                                host_id.clone(),
-                                desc.clone(),
-                                origin,
-                            );
-                            node.online = false;
-                            node
-                        })
-                    })
-                    .collect(),
-                layout_restored: !cfg.local_display_origins_mm.is_empty(),
-                active_target_host_id: None,
-                active_source_host_id: None,
-                transport: None,
-                interface_name: None,
-                control_state: "local".into(),
-                cursor_locked: false,
-                paused: cfg.safety.paused,
-                auto_send_files: cfg.safety.auto_send_files,
-                auto_file_peers: cfg.automatic_file_destinations(),
-                auto_accept_file_peers: cfg.automatic_incoming_file_peers(),
-                pending_incoming_files: Vec::new(),
-                gesture_mode: cfg.gesture_mode,
-                direction: cfg.direction,
-                edge_push_px: cfg.safety.edge_push_px,
-                normalize_pointer_speed: cfg.safety.normalize_pointer_speed,
-                last_heartbeat_rtt_us: None,
-                udp_datagrams_sent: 0,
-                udp_datagrams_received: 0,
-                udp_replay_drops: 0,
-                udp_auth_failures: 0,
-                displays: local_graph.displays().to_vec(),
-                key_rules: cfg.key_rules.clone(),
-                gesture_rules: cfg.gesture_rules.clone(),
-                peer_overrides: cfg
-                    .trusted_peers
-                    .iter()
-                    .filter_map(|(id, p)| {
-                        p.input_override
-                            .as_ref()
-                            .filter(|ov| !ov.is_empty())
-                            .map(|ov| (id.clone(), ov.clone()))
-                    })
-                    .collect(),
-                peer_directions: cfg
-                    .trusted_peers
-                    .iter()
-                    .map(|(id, p)| (id.clone(), p.direction))
-                    .collect(),
-                active_foreground_app: None,
-                hotkeys: cfg.hotkeys.clone(),
-                pair_code: cfg.pair_code.clone(),
-                shake_to_recall: cfg.safety.shake_to_recall,
-                prevent_fullscreen_crossing: cfg.safety.prevent_fullscreen_crossing,
-                fullscreen_active: false,
-                mouse_wheel_scroll: cfg.mouse_wheel_scroll,
-                trackpad_scroll: cfg.trackpad_scroll,
-                manual_peers: cfg.transport.direct_addrs.clone(),
-                dead_corner_mm: cfg.safety.dead_corner_mm,
-                switch_delay_ms: cfg.safety.switch_delay_ms,
-                double_tap_to_switch: cfg.safety.double_tap_to_switch,
-                crossing_modifier: cfg.safety.crossing_modifier,
-                clipboard_enabled: cfg.safety.effective_clipboard_mode().is_enabled(),
-                clipboard_mode: cfg.safety.effective_clipboard_mode(),
-                clipboard_max_mb: cfg.safety.clipboard_max_mb,
-                sync_lock_keys: cfg.safety.sync_lock_keys,
-                sync_screen_lock: cfg.safety.sync_screen_lock,
-                start_minimized: cfg.safety.start_minimized,
-                file_save_dir: cfg
-                    .safety
-                    .resolved_file_save_dir()
-                    .to_string_lossy()
-                    .into_owned(),
-                file_save_dir_custom: cfg
-                    .safety
-                    .file_save_dir
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                awdl_enabled: should_enable_mesh_awdl(false, false, &cfg.transport),
-                recent_transfers: Vec::new(),
-                uptime_secs: started_at.elapsed().as_secs(),
-            };
-            let reply = if matches!(cmd.request, IpcRequest::ExportDiagnostics) {
-                diagnostics::export(&snap)
-            } else {
-                IpcResponse::ok(Some(Box::new(snap)), Some("waiting for peer".into()))
-            };
-            let _ = cmd.reply.send(reply);
-            false
-        }
-        IpcRequest::GetLogs { since_seq, limit } => {
-            let _ = cmd.reply.send(IpcResponse::Ok {
-                snapshot: None,
-                message: None,
-                logs: Some(logbuf::query_logs(since_seq, limit)),
-                activity: None,
-                diagnostics: None,
-            });
-            false
-        }
-        IpcRequest::ClearLogs => {
-            logbuf::clear_logs();
-            let _ = cmd
-                .reply
-                .send(IpcResponse::ok(None, Some("cleared logs".into())));
-            false
-        }
-        IpcRequest::GetInputActivity {
-            since_seq,
-            limit,
-            enable_capture,
-        } => {
-            if enable_capture {
-                logbuf::touch_activity_capture();
-            }
-            let _ = cmd.reply.send(IpcResponse::Ok {
-                snapshot: None,
-                message: None,
-                logs: None,
-                activity: Some(logbuf::query_activity(since_seq, limit)),
-                diagnostics: None,
-            });
-            false
-        }
-        IpcRequest::Shutdown => {
-            let _ = cmd
-                .reply
-                .send(IpcResponse::ok(None, Some("shutting down daemon".into())));
-            true
-        }
-        _ => {
-            let _ = cmd.reply.send(IpcResponse::Error {
-                message: "daemon is waiting for a peer connection".into(),
-            });
-            false
-        }
-    }
 }
 
 async fn run_ipc_logs(socket_path: &Path, limit: usize, json: bool) {
@@ -1989,7 +1266,7 @@ async fn run_ipc_diagnostics(socket_path: &Path) {
     }
 }
 
-async fn run_service_supervisor(forwarded_args: &[String], socket_path: &Path) {
+async fn run_service_supervisor(forwarded_args: &[String], config_path: &Path, socket_path: &Path) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rimless"));
     loop {
         let mut cmd = std::process::Command::new(&exe);
@@ -1999,7 +1276,11 @@ async fn run_service_supervisor(forwarded_args: &[String], socket_path: &Path) {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.arg("--socket").arg(socket_path).arg("start");
+        cmd.arg("--config")
+            .arg(config_path)
+            .arg("--socket")
+            .arg(socket_path)
+            .arg("start");
         cmd.args(forwarded_args);
         match cmd.status() {
             Ok(status) if status.success() => {
@@ -2359,7 +1640,7 @@ fn xml_escape(s: &str) -> String {
 
 fn run_install_service(
     role: ServiceRole,
-    transport: CliTransport,
+    _transport: CliTransport,
     side: CliSide,
     align: CliAlign,
     gesture_mode: Option<CliGestureMode>,
@@ -2373,22 +1654,8 @@ fn run_install_service(
     let exe_xml = xml_escape(&exe);
     let role_str = match role {
         ServiceRole::Start => "start",
-        ServiceRole::Serve => "serve",
-        ServiceRole::Connect => "connect",
     };
-    let transport_args = match role {
-        ServiceRole::Start => String::new(),
-        ServiceRole::Serve | ServiceRole::Connect => {
-            let transport_str = match transport {
-                CliTransport::Auto => "auto",
-                CliTransport::Ip => "ip",
-                CliTransport::Awdl => "awdl",
-            };
-            format!(
-                "        <string>--transport</string>\n        <string>{transport_str}</string>\n"
-            )
-        }
-    };
+    let transport_args = String::new();
     let side_str = match side {
         CliSide::Left => "left",
         CliSide::Right => "right",
@@ -2680,20 +1947,24 @@ mod tests {
                 TransportPreference::Lan,
                 TransportPreference::Direct,
             ],
-            preferred_interface: None,
             direct_addrs: Vec::new(),
         };
         assert!(!should_enable_mesh_awdl(false, false, &legacy_auto));
+        #[cfg(target_os = "macos")]
         assert!(should_enable_mesh_awdl(true, false, &legacy_auto));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!should_enable_mesh_awdl(true, false, &legacy_auto));
         assert!(!should_enable_mesh_awdl(true, true, &legacy_auto));
 
         let manual_awdl = TransportPolicy {
             mode: TransportMode::Manual,
             priority: vec![TransportPreference::Awdl],
-            preferred_interface: None,
             direct_addrs: Vec::new(),
         };
+        #[cfg(target_os = "macos")]
         assert!(should_enable_mesh_awdl(false, false, &manual_awdl));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!should_enable_mesh_awdl(false, false, &manual_awdl));
         assert!(!should_enable_mesh_awdl(false, true, &manual_awdl));
     }
 }

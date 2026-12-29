@@ -115,6 +115,46 @@ const HOTKEY_MOD_ALT: u8 = 1 << 1;
 const HOTKEY_MOD_SHIFT: u8 = 1 << 2;
 const HOTKEY_MOD_SUPER: u8 = 1 << 3;
 
+const HELD_MOD_LCTRL: u8 = 1 << 0;
+const HELD_MOD_RCTRL: u8 = 1 << 1;
+const HELD_MOD_LALT: u8 = 1 << 2;
+const HELD_MOD_RALT: u8 = 1 << 3;
+const HELD_MOD_LSHIFT: u8 = 1 << 4;
+const HELD_MOD_RSHIFT: u8 = 1 << 5;
+const HELD_MOD_LSUPER: u8 = 1 << 6;
+const HELD_MOD_RSUPER: u8 = 1 << 7;
+
+fn held_mod_bit(code: KeyCode) -> Option<u8> {
+    match code {
+        KeyCode::ControlLeft => Some(HELD_MOD_LCTRL),
+        KeyCode::ControlRight => Some(HELD_MOD_RCTRL),
+        KeyCode::AltLeft => Some(HELD_MOD_LALT),
+        KeyCode::AltRight => Some(HELD_MOD_RALT),
+        KeyCode::ShiftLeft => Some(HELD_MOD_LSHIFT),
+        KeyCode::ShiftRight => Some(HELD_MOD_RSHIFT),
+        KeyCode::SuperLeft => Some(HELD_MOD_LSUPER),
+        KeyCode::SuperRight => Some(HELD_MOD_RSUPER),
+        _ => None,
+    }
+}
+
+fn held_mods_mask(held_keys: u8) -> u8 {
+    let mut mods = 0u8;
+    if held_keys & (HELD_MOD_LCTRL | HELD_MOD_RCTRL) != 0 {
+        mods |= HOTKEY_MOD_CTRL;
+    }
+    if held_keys & (HELD_MOD_LALT | HELD_MOD_RALT) != 0 {
+        mods |= HOTKEY_MOD_ALT;
+    }
+    if held_keys & (HELD_MOD_LSHIFT | HELD_MOD_RSHIFT) != 0 {
+        mods |= HOTKEY_MOD_SHIFT;
+    }
+    if held_keys & (HELD_MOD_LSUPER | HELD_MOD_RSUPER) != 0 {
+        mods |= HOTKEY_MOD_SUPER;
+    }
+    mods
+}
+
 fn hotkey_matches(binding: &HotkeyBinding, code: KeyCode, held_mods: u8) -> bool {
     if binding.key != code {
         return false;
@@ -182,11 +222,11 @@ pub enum KvmAction {
         event: InputEvent,
     },
     InjectLocalInput(InputEvent),
-    InjectRawMacOsGesture(Vec<u8>),
 }
 
 /// Per-peer translation pipeline and safety guard stored inside [`KvmEngine`].
 struct PeerKvmContext {
+    remote_os: OsKind,
     direction: PeerDirection,
     displays: Vec<DisplayDescriptor>,
     side: Edge,
@@ -225,6 +265,7 @@ pub struct KvmEngine {
     edge_push_edge: Option<Edge>,
     switch_delay_ms: u64,
     edge_dwell_start_ms: Option<u64>,
+    edge_dwell_last_ms: u64,
     edge_dwell_edge: Option<Edge>,
     double_tap_to_switch: bool,
     double_tap_armed_ms: Option<u64>,
@@ -238,9 +279,11 @@ pub struct KvmEngine {
     cursor_locked: bool,
     paused: bool,
     pause_key_down: bool,
+    cursor_lock_key_down: bool,
+    switch_host_key_down: bool,
     inactive_cursor_hidden: bool,
     hotkeys: HotkeysConfig,
-    local_held_mods: u8,
+    local_held_mod_keys: u8,
     shake_enabled: bool,
     shake_detector: ShakeDetector,
 }
@@ -287,6 +330,7 @@ impl KvmEngine {
             edge_push_edge: None,
             switch_delay_ms: 0,
             edge_dwell_start_ms: None,
+            edge_dwell_last_ms: 0,
             edge_dwell_edge: None,
             double_tap_to_switch: false,
             double_tap_armed_ms: None,
@@ -300,9 +344,11 @@ impl KvmEngine {
             cursor_locked: false,
             paused: false,
             pause_key_down: false,
+            cursor_lock_key_down: false,
+            switch_host_key_down: false,
             inactive_cursor_hidden: false,
             hotkeys: HotkeysConfig::default(),
-            local_held_mods: 0,
+            local_held_mod_keys: 0,
             shake_enabled,
             shake_detector: ShakeDetector::new(ShakeConfig::default()),
         }
@@ -328,7 +374,20 @@ impl KvmEngine {
 
     pub fn set_hotkeys(&mut self, hotkeys: HotkeysConfig) {
         self.pause_key_down = false;
+        self.cursor_lock_key_down = false;
+        self.switch_host_key_down = false;
         self.hotkeys = hotkeys;
+    }
+
+    /// Returns the originating OS of the remote host currently injecting input locally, if any.
+    pub fn active_receiving_os(&self) -> Option<OsKind> {
+        let ControlState::Receiving {
+            ref source_host_id, ..
+        } = self.state
+        else {
+            return None;
+        };
+        self.peers.get(source_host_id).map(|ctx| ctx.remote_os)
     }
 
     /// Registers or updates a connected peer in the multi-host mesh and snaps its displays
@@ -367,13 +426,17 @@ impl KvmEngine {
             );
         }
 
-        let mut scroll_pipeline = ScrollPipeline::new(self.local_os);
+        // Run scroll translation on the SENDING side targeting `remote_os`, matching Keymap
+        // and Gesture rules so local & per-device scroll preferences take effect when controlling
+        // this peer.
+        let mut scroll_pipeline = ScrollPipeline::new(remote_os);
         scroll_pipeline.mouse_wheel = self.mouse_wheel_scroll;
         scroll_pipeline.trackpad = self.trackpad_scroll;
 
         self.peers.insert(
             peer_host_id,
             PeerKvmContext {
+                remote_os,
                 direction,
                 displays: remote_displays.to_vec(),
                 side: remote_side,
@@ -673,12 +736,13 @@ impl KvmEngine {
     }
 
     fn crossing_modifier_satisfied(&self) -> bool {
+        let held = held_mods_mask(self.local_held_mod_keys);
         match self.crossing_modifier {
             CrossingModifier::None => true,
-            CrossingModifier::Alt => (self.local_held_mods & HOTKEY_MOD_ALT) != 0,
-            CrossingModifier::Ctrl => (self.local_held_mods & HOTKEY_MOD_CTRL) != 0,
-            CrossingModifier::Shift => (self.local_held_mods & HOTKEY_MOD_SHIFT) != 0,
-            CrossingModifier::Super => (self.local_held_mods & HOTKEY_MOD_SUPER) != 0,
+            CrossingModifier::Alt => (held & HOTKEY_MOD_ALT) != 0,
+            CrossingModifier::Ctrl => (held & HOTKEY_MOD_CTRL) != 0,
+            CrossingModifier::Shift => (held & HOTKEY_MOD_SHIFT) != 0,
+            CrossingModifier::Super => (held & HOTKEY_MOD_SUPER) != 0,
         }
     }
 
@@ -717,7 +781,9 @@ impl KvmEngine {
 
     pub fn set_normalize_pointer_speed(&mut self, enabled: bool) {
         self.normalize_pointer_speed = enabled;
-        if !enabled {
+        if enabled {
+            self.refresh_active_speed_ratio();
+        } else {
             self.active_speed_ratio = 1.0;
         }
     }
@@ -775,7 +841,11 @@ impl KvmEngine {
         &mut self,
         synced: &[SyncedDisplayOrigin],
     ) -> Vec<(String, String, CanvasPointMm)> {
-        if synced.is_empty() {
+        if synced.is_empty()
+            || synced
+                .iter()
+                .any(|s| !s.origin_x_mm.is_finite() || !s.origin_y_mm.is_finite())
+        {
             return Vec::new();
         }
         // Compute translation vector anchoring our primary local display at (0, 0).
@@ -905,7 +975,12 @@ impl KvmEngine {
             ..
         } = self.state
         {
-            if let Some(src_disp) = self.local_displays.first() {
+            let src_disp = self
+                .local_displays
+                .iter()
+                .find(|d| d.primary)
+                .or_else(|| self.local_displays.first());
+            if let Some(src_disp) = src_disp {
                 self.active_speed_ratio = self.graph.pointer_speed_ratio(
                     &self.local_host_id,
                     &src_disp.display_id,
@@ -1095,6 +1170,7 @@ impl KvmEngine {
         self.shake_detector.reset();
         if let Some(ctx) = self.peers.get_mut(target_host_id) {
             ctx.key_engine.clear_in_flight();
+            ctx.scroll_pipeline.reset_remainder();
         }
         actions.push(KvmAction::SendControl {
             target_host_id: target_host_id.to_owned(),
@@ -1116,45 +1192,21 @@ impl KvmEngine {
             state,
         } = captured.event
         {
-            match code {
-                KeyCode::ControlLeft | KeyCode::ControlRight => {
-                    if state.is_pressed() {
-                        self.local_held_mods |= HOTKEY_MOD_CTRL;
-                    } else {
-                        self.local_held_mods &= !HOTKEY_MOD_CTRL;
-                    }
+            if let Some(bit) = held_mod_bit(code) {
+                if state.is_pressed() {
+                    self.local_held_mod_keys |= bit;
+                } else {
+                    self.local_held_mod_keys &= !bit;
                 }
-                KeyCode::AltLeft | KeyCode::AltRight => {
-                    if state.is_pressed() {
-                        self.local_held_mods |= HOTKEY_MOD_ALT;
-                    } else {
-                        self.local_held_mods &= !HOTKEY_MOD_ALT;
-                    }
-                }
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                    if state.is_pressed() {
-                        self.local_held_mods |= HOTKEY_MOD_SHIFT;
-                    } else {
-                        self.local_held_mods &= !HOTKEY_MOD_SHIFT;
-                    }
-                }
-                KeyCode::SuperLeft | KeyCode::SuperRight => {
-                    if state.is_pressed() {
-                        self.local_held_mods |= HOTKEY_MOD_SUPER;
-                    } else {
-                        self.local_held_mods &= !HOTKEY_MOD_SUPER;
-                    }
-                }
-                _ => {}
             }
+            let held_mods = held_mods_mask(self.local_held_mod_keys);
             if code == self.hotkeys.pause.key {
                 if !state.is_pressed() && self.pause_key_down {
                     self.pause_key_down = false;
                     return actions;
                 }
                 if state.is_pressed()
-                    && (self.pause_key_down
-                        || hotkey_matches(&self.hotkeys.pause, code, self.local_held_mods))
+                    && (self.pause_key_down || hotkey_matches(&self.hotkeys.pause, code, held_mods))
                 {
                     if self.pause_key_down {
                         return actions;
@@ -1163,11 +1215,37 @@ impl KvmEngine {
                     return self.set_paused(!self.paused, now_ms);
                 }
             }
-            if !self.paused && state.is_pressed() {
-                if hotkey_matches(&self.hotkeys.cursor_lock, code, self.local_held_mods) {
+            if code == self.hotkeys.cursor_lock.key {
+                if !state.is_pressed() && self.cursor_lock_key_down {
+                    self.cursor_lock_key_down = false;
+                    return actions;
+                }
+                if !self.paused
+                    && state.is_pressed()
+                    && (self.cursor_lock_key_down
+                        || hotkey_matches(&self.hotkeys.cursor_lock, code, held_mods))
+                {
+                    if self.cursor_lock_key_down {
+                        return actions;
+                    }
+                    self.cursor_lock_key_down = true;
                     return self.set_cursor_lock(None);
                 }
-                if hotkey_matches(&self.hotkeys.switch_host, code, self.local_held_mods) {
+            }
+            if code == self.hotkeys.switch_host.key {
+                if !state.is_pressed() && self.switch_host_key_down {
+                    self.switch_host_key_down = false;
+                    return actions;
+                }
+                if !self.paused
+                    && state.is_pressed()
+                    && (self.switch_host_key_down
+                        || hotkey_matches(&self.hotkeys.switch_host, code, held_mods))
+                {
+                    if self.switch_host_key_down {
+                        return actions;
+                    }
+                    self.switch_host_key_down = true;
                     return self.trigger_instant_switch(captured.pointer_abs, None, now_ms);
                 }
             }
@@ -1245,8 +1323,12 @@ impl KvmEngine {
                     return actions;
                 }
 
-                // Optional Deskflow-parity Double-Tap-to-Switch: first outward tap arms the edge;
-                // a second outward tap after a brief pause (>= 60ms) or pullback within 600ms crosses.
+                // Crossing trigger gates are evaluated cleanly without conflicting with each other:
+                // 1. Double-tap mode: first outward tap arms; second tap after a brief gap crosses
+                //    immediately without re-requiring `edge_push_px` or `switch_delay_ms`.
+                // 2. Edge dwell mode (`switch_delay_ms > 0`): tracks its own timestamp window
+                //    separately from `edge_push_last_ms` and crosses once dwell is satisfied.
+                // 3. Edge push mode (`edge_push_px > 0`): accumulates outward push within 400ms.
                 if self.double_tap_to_switch {
                     let armed_same_edge = self.double_tap_edge == Some(crossing.exit_edge);
                     let elapsed = self
@@ -1270,18 +1352,15 @@ impl KvmEngine {
                         self.edge_push_last_ms = now_ms;
                         return actions;
                     }
-                }
-
-                // Optional Deskflow-parity Edge Switch Delay: require holding outward pressure
-                // against the seam for `switch_delay_ms` before transitioning.
-                if self.switch_delay_ms > 0 {
+                } else if self.switch_delay_ms > 0 {
+                    let dwell_gap_limit = self.switch_delay_ms.saturating_add(400).max(800);
                     if self.edge_dwell_edge != Some(crossing.exit_edge)
-                        || now_ms.saturating_sub(self.edge_push_last_ms) > 400
+                        || now_ms.saturating_sub(self.edge_dwell_last_ms) > dwell_gap_limit
                     {
                         self.edge_dwell_start_ms = Some(now_ms);
                         self.edge_dwell_edge = Some(crossing.exit_edge);
                     }
-                    self.edge_push_last_ms = now_ms;
+                    self.edge_dwell_last_ms = now_ms;
                     let dwell_elapsed = self
                         .edge_dwell_start_ms
                         .map(|t0| now_ms.saturating_sub(t0))
@@ -1289,9 +1368,7 @@ impl KvmEngine {
                     if dwell_elapsed < self.switch_delay_ms {
                         return actions;
                     }
-                }
-
-                if self.edge_push_px > 0.0 {
+                } else if self.edge_push_px > 0.0 {
                     if self.edge_push_edge != Some(crossing.exit_edge)
                         || now_ms.saturating_sub(self.edge_push_last_ms) > 400
                     {
@@ -1331,6 +1408,7 @@ impl KvmEngine {
                 self.shake_detector.reset();
                 if let Some(ctx) = self.peers.get_mut(&target_host_id) {
                     ctx.key_engine.clear_in_flight();
+                    ctx.scroll_pipeline.reset_remainder();
                 }
 
                 let anchor = self
@@ -1423,15 +1501,47 @@ impl KvmEngine {
                         InputEvent::MouseMoveRel { dx: sdx, dy: sdy }
                     }
                     InputEvent::Scroll { source, delta } => {
-                        let (sdx, sdy) = scroll_xy(delta);
-                        logbuf::record_scroll(
-                            "outgoing",
-                            Some(&target_host_id),
-                            format_scroll_source(source),
-                            sdx,
-                            sdy,
-                        );
-                        InputEvent::Scroll { source, delta }
+                        let transformed = match ctx.scroll_pipeline.process(source, delta) {
+                            Some(TargetScrollOutput::MacOSScroll {
+                                continuous_pixels,
+                                dx,
+                                dy,
+                            }) => InputEvent::Scroll {
+                                source,
+                                delta: if continuous_pixels {
+                                    ScrollDelta::Pixel {
+                                        dx: dx as f32,
+                                        dy: dy as f32,
+                                    }
+                                } else {
+                                    ScrollDelta::Line {
+                                        dx: dx as f32,
+                                        dy: dy as f32,
+                                    }
+                                },
+                            },
+                            Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => {
+                                InputEvent::Scroll {
+                                    source,
+                                    delta: ScrollDelta::Line {
+                                        dx: dx as f32 / 120.0,
+                                        dy: dy as f32 / 120.0,
+                                    },
+                                }
+                            }
+                            None => return actions,
+                        };
+                        if let InputEvent::Scroll { delta: out_d, .. } = transformed {
+                            let (sdx, sdy) = scroll_xy(out_d);
+                            logbuf::record_scroll(
+                                "outgoing",
+                                Some(&target_host_id),
+                                format_scroll_source(source),
+                                sdx,
+                                sdy,
+                            );
+                        }
+                        transformed
                     }
                     InputEvent::ScrollPhased {
                         source,
@@ -1439,20 +1549,61 @@ impl KvmEngine {
                         scroll_phase,
                         momentum_phase,
                     } => {
-                        let (sdx, sdy) = scroll_xy(delta);
-                        logbuf::record_scroll(
-                            "outgoing",
-                            Some(&target_host_id),
-                            format_scroll_source(source),
-                            sdx,
-                            sdy,
-                        );
-                        InputEvent::ScrollPhased {
-                            source,
-                            delta,
-                            scroll_phase,
-                            momentum_phase,
+                        let is_boundary = matches!(scroll_phase, 1 | 4 | 8 | 128)
+                            || matches!(momentum_phase, 1 | 3);
+                        let transformed = match ctx.scroll_pipeline.process(source, delta) {
+                            Some(TargetScrollOutput::MacOSScroll {
+                                continuous_pixels,
+                                dx,
+                                dy,
+                            }) => InputEvent::ScrollPhased {
+                                source,
+                                delta: if continuous_pixels {
+                                    ScrollDelta::Pixel {
+                                        dx: dx as f32,
+                                        dy: dy as f32,
+                                    }
+                                } else {
+                                    ScrollDelta::Line {
+                                        dx: dx as f32,
+                                        dy: dy as f32,
+                                    }
+                                },
+                                scroll_phase,
+                                momentum_phase,
+                            },
+                            Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => {
+                                InputEvent::Scroll {
+                                    source,
+                                    delta: ScrollDelta::Line {
+                                        dx: dx as f32 / 120.0,
+                                        dy: dy as f32 / 120.0,
+                                    },
+                                }
+                            }
+                            None if is_boundary => InputEvent::ScrollPhased {
+                                source,
+                                delta: ScrollDelta::Pixel { dx: 0.0, dy: 0.0 },
+                                scroll_phase,
+                                momentum_phase,
+                            },
+                            None => return actions,
+                        };
+                        match transformed {
+                            InputEvent::Scroll { delta: out_d, .. }
+                            | InputEvent::ScrollPhased { delta: out_d, .. } => {
+                                let (sdx, sdy) = scroll_xy(out_d);
+                                logbuf::record_scroll(
+                                    "outgoing",
+                                    Some(&target_host_id),
+                                    format_scroll_source(source),
+                                    sdx,
+                                    sdy,
+                                );
+                            }
+                            _ => {}
                         }
+                        transformed
                     }
                     InputEvent::MouseButton { button, state } => {
                         logbuf::record_mouse_button(
@@ -1564,8 +1715,26 @@ impl KvmEngine {
                         ctx.key_engine.clear_in_flight();
                     }
                     actions.push(KvmAction::ExitRemoteSwallowing { warp_to: None });
-                } else if let ControlState::Receiving { source_host_id, .. } = self.state.clone() {
+                } else if let ControlState::Receiving {
+                    source_host_id,
+                    epoch: prev_epoch,
+                    local_display_id,
+                } = self.state.clone()
+                {
                     self.release_received_inputs(&source_host_id, &mut actions);
+                    // Notify the evicted sender so it immediately exits `Sending` instead of
+                    // staying stuck swallowing local input while we now receive from `from_host_id`.
+                    if source_host_id != from_host_id {
+                        actions.push(KvmAction::SendControl {
+                            target_host_id: source_host_id,
+                            frame: ControlFrame::Leave {
+                                epoch: prev_epoch,
+                                source_display_id: local_display_id,
+                                edge: Edge::Left,
+                                offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                            },
+                        });
+                    }
                 }
 
                 if let Some(ctx) = self.peers.get_mut(from_host_id) {
@@ -1711,12 +1880,6 @@ impl KvmEngine {
                     ctx.key_engine.set_foreground_app(Some(app_id));
                 }
             }
-            ControlFrame::MacOsRawGesture(bytes)
-                if matches!(&self.state, ControlState::Receiving { source_host_id, .. } if source_host_id == from_host_id)
-                    && self.gesture_mode == GestureMode::MultitouchDock =>
-            {
-                actions.push(KvmAction::InjectRawMacOsGesture(bytes));
-            }
             _ => {}
         }
         actions
@@ -1738,84 +1901,9 @@ impl KvmEngine {
             return actions;
         };
 
-        let transformed = match event {
-            InputEvent::Scroll { source, delta } => {
-                match ctx.scroll_pipeline.process(source, delta) {
-                    Some(TargetScrollOutput::MacOSScroll {
-                        continuous_pixels,
-                        dx,
-                        dy,
-                    }) => InputEvent::Scroll {
-                        source,
-                        delta: if continuous_pixels {
-                            ScrollDelta::Pixel {
-                                dx: dx as f32,
-                                dy: dy as f32,
-                            }
-                        } else {
-                            ScrollDelta::Line {
-                                dx: dx as f32,
-                                dy: dy as f32,
-                            }
-                        },
-                    },
-                    Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => InputEvent::Scroll {
-                        source,
-                        delta: ScrollDelta::Line {
-                            dx: dx as f32 / 120.0,
-                            dy: dy as f32 / 120.0,
-                        },
-                    },
-                    None => return actions,
-                }
-            }
-            InputEvent::ScrollPhased {
-                source,
-                delta,
-                scroll_phase,
-                momentum_phase,
-            } => {
-                let is_boundary =
-                    matches!(scroll_phase, 1 | 4 | 8 | 128) || matches!(momentum_phase, 1 | 3);
-                match ctx.scroll_pipeline.process(source, delta) {
-                    Some(TargetScrollOutput::MacOSScroll {
-                        continuous_pixels,
-                        dx,
-                        dy,
-                    }) => InputEvent::ScrollPhased {
-                        source,
-                        delta: if continuous_pixels {
-                            ScrollDelta::Pixel {
-                                dx: dx as f32,
-                                dy: dy as f32,
-                            }
-                        } else {
-                            ScrollDelta::Line {
-                                dx: dx as f32,
-                                dy: dy as f32,
-                            }
-                        },
-                        scroll_phase,
-                        momentum_phase,
-                    },
-                    Some(TargetScrollOutput::WindowsWheelUnits { dx, dy }) => InputEvent::Scroll {
-                        source,
-                        delta: ScrollDelta::Line {
-                            dx: dx as f32 / 120.0,
-                            dy: dy as f32 / 120.0,
-                        },
-                    },
-                    None if is_boundary => InputEvent::ScrollPhased {
-                        source,
-                        delta: ScrollDelta::Pixel { dx: 0.0, dy: 0.0 },
-                        scroll_phase,
-                        momentum_phase,
-                    },
-                    None => return actions,
-                }
-            }
-            other => other,
-        };
+        // Scroll translation runs on the sending host so global and per-device scroll settings
+        // match keymap and gesture semantics. Pass received scroll events straight to injection.
+        let transformed = event;
 
         if logbuf::is_activity_capture_active() {
             match transformed {
@@ -1889,6 +1977,11 @@ impl KvmEngine {
         else {
             return actions;
         };
+        if self.prevent_fullscreen_crossing && self.fullscreen_active {
+            self.edge_push_accum = 0.0;
+            self.edge_push_edge = None;
+            return actions;
+        }
         let (cx, cy) = cursor_pos;
         let Some(crossing) =
             self.graph
@@ -2132,18 +2225,40 @@ impl KvmEngine {
     }
 
     fn local_primary_id(&self) -> Option<String> {
-        self.graph
-            .displays()
+        self.local_displays
             .iter()
-            .find(|d| d.host_id == self.local_host_id)
+            .find(|d| d.primary)
+            .or_else(|| self.local_displays.first())
             .map(|d| d.display_id.clone())
+            .or_else(|| {
+                self.graph
+                    .displays()
+                    .iter()
+                    .find(|d| d.host_id == self.local_host_id)
+                    .map(|d| d.display_id.clone())
+            })
     }
 
     fn host_primary_center(&self, host_id: &str) -> Option<(String, i32, i32)> {
-        self.graph
-            .displays()
-            .iter()
-            .find(|d| d.host_id == host_id)
+        let primary_id = if host_id == self.local_host_id {
+            self.local_displays
+                .iter()
+                .find(|d| d.primary)
+                .map(|d| d.display_id.as_str())
+        } else {
+            self.peers
+                .get(host_id)
+                .and_then(|p| p.displays.iter().find(|d| d.primary))
+                .map(|d| d.display_id.as_str())
+        };
+        primary_id
+            .and_then(|pid| {
+                self.graph
+                    .displays()
+                    .iter()
+                    .find(|d| d.host_id == host_id && d.display_id == pid)
+            })
+            .or_else(|| self.graph.displays().iter().find(|d| d.host_id == host_id))
             .map(|d| {
                 (
                     d.display_id.clone(),
@@ -3607,5 +3722,268 @@ mod tests {
         assert!(crossed
             .iter()
             .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+    }
+
+    #[test]
+    fn scroll_translation_runs_on_sender_for_remote_os_not_receiver() {
+        let mut eng = make_engine("mac-a", "win-b", Edge::Right, PeerDirection::Bidirectional);
+        // Replace peer win-b with Windows OS and inverted mouse wheel scroll.
+        eng.remove_peer("win-b", 500);
+        eng.add_peer(
+            "win-b".into(),
+            OsKind::Windows,
+            &[make_display("w1", 2000, 1000, 600.0, 300.0)],
+            PeerDirection::Bidirectional,
+            Edge::Right,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        let wheel = ScrollProfile {
+            invert_vertical: true,
+            multiplier: 2.0,
+            ..Default::default()
+        };
+        eng.set_scroll_profiles(wheel, ScrollProfile::default());
+
+        let _ = eng.trigger_instant_switch(Some((500, 500)), Some("win-b"), 1_000);
+        let sent = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Scroll {
+                    source: ScrollSource::MouseWheel,
+                    delta: ScrollDelta::Line { dx: 0.0, dy: 1.0 },
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_050,
+        );
+        // Sender converts 1.0 * 2.0 inverted line into -2.0 line units (Windows wheel -240 / 120).
+        assert!(sent.iter().any(|a| matches!(
+            a,
+            KvmAction::SendInput {
+                event: InputEvent::Scroll {
+                    delta: ScrollDelta::Line { dy, .. },
+                    ..
+                },
+                ..
+            } if (*dy + 2.0).abs() < 0.01
+        )));
+
+        // When receiving scroll from remote, receiver passes it through without double-inverting.
+        let _ = eng.on_emergency_or_disconnect(1_100);
+        let _ = eng.on_remote_control(
+            "win-b",
+            ControlFrame::Enter {
+                epoch: 10,
+                target_display_id: "d1".into(),
+                x: 500,
+                y: 500,
+            },
+            1_200,
+        );
+        let injected = eng.on_remote_input(
+            "win-b",
+            InputEvent::Scroll {
+                source: ScrollSource::MouseWheel,
+                delta: ScrollDelta::Line { dx: 0.0, dy: 1.0 },
+            },
+        );
+        assert!(injected.iter().any(|a| matches!(
+            a,
+            KvmAction::InjectLocalInput(InputEvent::Scroll {
+                delta: ScrollDelta::Line { dy, .. },
+                ..
+            }) if (*dy - 1.0).abs() < 0.01
+        )));
+    }
+
+    #[test]
+    fn double_tap_crossing_works_even_when_edge_push_px_is_nonzero() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+        eng.set_edge_push_px(80.0);
+        eng.set_double_tap_to_switch(true);
+
+        // First tap at edge -> primes double-tap without crossing.
+        let first = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 6.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
+            },
+            1_000,
+        );
+        assert!(!eng.is_sending());
+        assert!(first.is_empty());
+
+        // Brief pullback + second tap within 450ms -> crosses immediately (no 80px push required).
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: -10.0, dy: 0.0 },
+                pointer_abs: Some((1980, 500)),
+                capture_epoch: 0,
+            },
+            1_120,
+        );
+        let second = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::MouseMoveRel { dx: 8.0, dy: 0.0 },
+                pointer_abs: Some((1999, 500)),
+                capture_epoch: 0,
+            },
+            1_200,
+        );
+        assert!(eng.is_sending());
+        assert!(second
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+    }
+
+    #[test]
+    fn three_host_receiving_preemption_notifies_evicted_sender_with_leave() {
+        let mut eng = make_engine("host-b", "host-a", Edge::Left, PeerDirection::Bidirectional);
+        eng.add_peer(
+            "host-c".into(),
+            OsKind::MacOS,
+            &[make_display("d3", 2000, 1000, 600.0, 300.0)],
+            PeerDirection::Bidirectional,
+            Edge::Right,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        let _ = eng.on_remote_control(
+            "host-a",
+            ControlFrame::Enter {
+                epoch: 5,
+                target_display_id: "d1".into(),
+                x: 400,
+                y: 500,
+            },
+            1_000,
+        );
+        assert_eq!(eng.active_source_host_id(), Some("host-a"));
+
+        // host-c preempts host-b -> host-a must receive ControlFrame::Leave so it stops swallowing.
+        let actions = eng.on_remote_control(
+            "host-c",
+            ControlFrame::Enter {
+                epoch: 7,
+                target_display_id: "d1".into(),
+                x: 1600,
+                y: 500,
+            },
+            1_200,
+        );
+        assert_eq!(eng.active_source_host_id(), Some("host-c"));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::Leave { epoch: 5, .. },
+            } if target_host_id == "host-a"
+        )));
+    }
+
+    #[test]
+    fn hotkeys_ignore_key_repeat_and_track_left_right_modifiers_independently() {
+        let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
+
+        // Press CtrlLeft + CtrlRight, release CtrlLeft -> Ctrl is STILL held!
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::ControlLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_000,
+        );
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::ControlRight),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_010,
+        );
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::ControlLeft),
+                    state: KeyState::Released,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_020,
+        );
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::AltLeft),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_030,
+        );
+        // Default cursor_lock hotkey is Ctrl+Alt+KeyL.
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyL),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_040,
+        );
+        assert!(eng.cursor_locked());
+
+        // OS key-repeat Pressed(KeyL) while still held must NOT toggle cursor_locked back off!
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyL),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_080,
+        );
+        assert!(eng.cursor_locked());
+
+        // Release KeyL and press again -> now toggles off cleanly.
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyL),
+                    state: KeyState::Released,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_120,
+        );
+        let _ = eng.on_local_captured(
+            CapturedEvent {
+                event: InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::KeyL),
+                    state: KeyState::Pressed,
+                },
+                pointer_abs: None,
+                capture_epoch: 0,
+            },
+            1_160,
+        );
+        assert!(!eng.cursor_locked());
     }
 }

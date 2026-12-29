@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rimless_proto::{
-    GesturePhase, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, PhysicalKey,
+    GesturePhase, InputEvent, KeyCode, KeyState, LogicalRect, MouseButton, OsKind, PhysicalKey,
     ScrollDelta, SwipeAxis, SwipeDirection, TrackpadGesture, RIMLESS_MAGIC_TAG,
 };
 use tracing::{info, warn};
@@ -112,6 +112,7 @@ pub struct WinInjector {
     uipi_tracker: UipiFallbackTracker,
     display_bounds: Vec<LogicalRect>,
     held_keys: HashSet<PhysicalKey>,
+    held_buttons: HashSet<MouseButton>,
     magnify_accum: f32,
 }
 
@@ -132,6 +133,7 @@ impl WinInjector {
             uipi_tracker: UipiFallbackTracker::default(),
             display_bounds: Vec::new(),
             held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
             magnify_accum: 0.0,
         })
     }
@@ -219,12 +221,27 @@ impl WinInjector {
         best
     }
 
-    /// Releases every currently tracked held key on disconnect, escape, or control leave
-    /// so Windows never ends up with stuck `Ctrl`/`Alt`/`Shift`/`Win` modifiers.
+    /// Releases every currently tracked held key and mouse button on disconnect, escape, or
+    /// control leave so Windows never ends up with stuck modifiers or stuck drags.
     pub fn reset_modifiers(&mut self) {
         let to_release: Vec<PhysicalKey> = self.held_keys.drain().collect();
         for key in to_release {
-            let _ = self.inject_key_raw(key, false);
+            if key == PhysicalKey::Code(KeyCode::CapsLock) {
+                continue;
+            }
+            let _ = self.inject_key_raw(key, false, None);
+        }
+        let buttons_to_release: Vec<MouseButton> = self.held_buttons.drain().collect();
+        for button in buttons_to_release {
+            let (flags, data) = match button {
+                MouseButton::Left => (MOUSEEVENTF_LEFTUP, 0),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTUP, 0),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEUP, 0),
+                MouseButton::Back => (MOUSEEVENTF_XUP, 1),
+                MouseButton::Forward => (MOUSEEVENTF_XUP, 2),
+                MouseButton::Other(n) => (MOUSEEVENTF_XUP, n as u32),
+            };
+            let _ = Self::send_mouse(flags, data, 0, 0);
         }
     }
 
@@ -305,10 +322,23 @@ impl WinInjector {
         }
     }
 
-    fn inject_key_raw(&mut self, key: PhysicalKey, pressed: bool) -> Result<()> {
-        // CapsLock parity: macOS emits Pressed when CapsLock turns ON and Released when OFF.
-        // Sync directly against Windows' actual `VK_CAPITAL` toggle state to prevent inversion!
+    fn inject_key_raw(
+        &mut self,
+        key: PhysicalKey,
+        pressed: bool,
+        sender_os: Option<OsKind>,
+    ) -> Result<()> {
+        // CapsLock parity:
+        // - macOS sends Pressed when CapsLock turns ON and Released when OFF: mirror directly.
+        // - Windows sends momentary Pressed + Released per physical tap: toggle once on Pressed.
         if key == PhysicalKey::Code(KeyCode::CapsLock) {
+            if matches!(sender_os, Some(OsKind::Windows)) {
+                if pressed {
+                    let _ = Self::send_vk(VK_CAPITAL, true);
+                    let _ = Self::send_vk(VK_CAPITAL, false);
+                }
+                return Ok(());
+            }
             let currently_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
             if currently_on != pressed {
                 let _ = Self::send_vk(VK_CAPITAL, true);
@@ -441,7 +471,11 @@ impl WinInjector {
         }
     }
 
-    pub fn inject(&mut self, event: InputEvent) -> Result<()> {
+    pub fn inject_with_sender_os(
+        &mut self,
+        event: InputEvent,
+        sender_os: Option<OsKind>,
+    ) -> Result<()> {
         match event {
             InputEvent::MouseMoveRel { dx, dy } => {
                 // Track cursor position monotonically (matching `MacInjector`), and detect when
@@ -488,6 +522,7 @@ impl WinInjector {
                         unsafe {
                             let _ = SetCursorPos(ix, iy);
                         }
+                        return Ok(());
                     }
                     res?;
                 }
@@ -499,6 +534,11 @@ impl WinInjector {
                 self.send_absolute_cursor(cx, cy)?;
             }
             InputEvent::MouseButton { button, state } => {
+                if state.is_pressed() {
+                    self.held_buttons.insert(button);
+                } else {
+                    self.held_buttons.remove(&button);
+                }
                 let (flags, data) = match (button, state) {
                     (MouseButton::Left, KeyState::Pressed) => (MOUSEEVENTF_LEFTDOWN, 0),
                     (MouseButton::Left, KeyState::Released) => (MOUSEEVENTF_LEFTUP, 0),
@@ -538,12 +578,19 @@ impl WinInjector {
                 self.inject_gesture(gesture)?;
             }
             InputEvent::Key { key, state } => {
-                if state.is_pressed() {
-                    self.held_keys.insert(key);
+                let is_repeat = if state.is_pressed() {
+                    !self.held_keys.insert(key)
                 } else {
                     self.held_keys.remove(&key);
+                    false
+                };
+                if key == PhysicalKey::Code(KeyCode::CapsLock)
+                    && matches!(sender_os, Some(OsKind::Windows))
+                    && is_repeat
+                {
+                    return Ok(());
                 }
-                self.inject_key_raw(key, state.is_pressed())?;
+                self.inject_key_raw(key, state.is_pressed(), sender_os)?;
             }
         }
         Ok(())
@@ -686,17 +733,22 @@ fn toggle_windows_vk(vk: VIRTUAL_KEY) {
     }
 }
 
-/// Synchronizes Windows CapsLock / NumLock / ScrollLock indicator states to match `target`.
-pub fn sync_lock_key_state(target: crate::LockKeyStates) {
+/// Synchronizes Windows CapsLock (and optionally NumLock / ScrollLock) to match `target`.
+///
+/// When `sync_num_and_scroll` is `false` (e.g. sender is macOS, which does not expose NumLock or
+/// ScrollLock hardware states), local Windows NumLock and ScrollLock are preserved untouched.
+pub fn sync_lock_key_state_for_source(target: crate::LockKeyStates, sync_num_and_scroll: bool) {
     let cur = get_lock_key_state();
     if cur.caps_lock != target.caps_lock {
         toggle_windows_vk(VK_CAPITAL);
     }
-    if cur.num_lock != target.num_lock {
-        toggle_windows_vk(VK_NUMLOCK);
-    }
-    if cur.scroll_lock != target.scroll_lock {
-        toggle_windows_vk(VK_SCROLL);
+    if sync_num_and_scroll {
+        if cur.num_lock != target.num_lock {
+            toggle_windows_vk(VK_NUMLOCK);
+        }
+        if cur.scroll_lock != target.scroll_lock {
+            toggle_windows_vk(VK_SCROLL);
+        }
     }
 }
 

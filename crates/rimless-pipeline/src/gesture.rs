@@ -107,6 +107,35 @@ impl GestureRuleEngine {
     }
 
     pub fn translate(&self, gesture: TrackpadGesture) -> GestureTranslation {
+        if let TrackpadGesture::DockSwipeProgress { axis, delta, .. } = gesture {
+            let (neg_trigger, pos_trigger) = match axis {
+                rimless_proto::SwipeAxis::Horizontal => {
+                    (GestureTrigger::SwipeLeft, GestureTrigger::SwipeRight)
+                }
+                rimless_proto::SwipeAxis::Vertical => {
+                    (GestureTrigger::SwipeDown, GestureTrigger::SwipeUp)
+                }
+                rimless_proto::SwipeAxis::Pinch => {
+                    (GestureTrigger::Launchpad, GestureTrigger::ShowDesktop)
+                }
+            };
+            let neg_disabled = matches!(
+                self.config.mappings.get(&neg_trigger),
+                Some(GestureAction::Disabled)
+            );
+            let pos_disabled = matches!(
+                self.config.mappings.get(&pos_trigger),
+                Some(GestureAction::Disabled)
+            );
+            if (neg_disabled && pos_disabled)
+                || (delta < 0.0 && neg_disabled)
+                || (delta > 0.0 && pos_disabled)
+            {
+                return GestureTranslation::Drop;
+            }
+            return GestureTranslation::PassThrough(gesture);
+        }
+
         let Some(trigger) = GestureTrigger::from_gesture(gesture) else {
             return GestureTranslation::PassThrough(gesture);
         };
@@ -191,5 +220,47 @@ mod tests {
             eng.translate(continuous),
             GestureTranslation::PassThrough(continuous)
         );
+    }
+
+    #[test]
+    fn disabled_rules_filter_continuous_dock_swipe_progress() {
+        let mut cfg = GestureRuleConfig::default();
+        cfg.mappings
+            .insert(GestureTrigger::SwipeLeft, GestureAction::Disabled);
+        cfg.mappings
+            .insert(GestureTrigger::SwipeRight, GestureAction::Disabled);
+        cfg.mappings
+            .insert(GestureTrigger::ShowDesktop, GestureAction::Disabled);
+        let eng = GestureRuleEngine::new(cfg);
+
+        // Both horizontal triggers disabled -> continuous Horizontal progress is dropped.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Changed,
+                delta: 0.2,
+                progress: 0.5,
+            }),
+            GestureTranslation::Drop
+        );
+        // Vertical is still enabled -> passes through.
+        let vertical = TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Vertical,
+            phase: GesturePhase::Changed,
+            delta: 0.2,
+            progress: 0.5,
+        };
+        assert_eq!(
+            eng.translate(vertical),
+            GestureTranslation::PassThrough(vertical)
+        );
+        // Pinch with one trigger disabled (ShowDesktop) still passes through because Launchpad is enabled.
+        let pinch = TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Pinch,
+            phase: GesturePhase::Changed,
+            delta: -0.1,
+            progress: 0.2,
+        };
+        assert_eq!(eng.translate(pinch), GestureTranslation::PassThrough(pinch));
     }
 }

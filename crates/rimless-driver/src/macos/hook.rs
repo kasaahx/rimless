@@ -21,7 +21,6 @@ use tracing::{debug, warn};
 
 use crate::macos::cursor::{warp_cursor_fast, CGPointFfi};
 use crate::macos::gesture::{
-    serialize_cg_event, DockSwipeDetector, CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
     CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
 };
 use crate::macos::keymap::{modifier_state_from_flags, scancode_to_physical_key};
@@ -104,8 +103,8 @@ struct TapContext {
     tx: Sender<CapturedEvent>,
     safety: CaptureSafety,
     tap_port_ptr: Arc<AtomicUsize>,
+    session_tap_port_ptr: Arc<AtomicUsize>,
     escape_tracker: Mutex<EmergencyEscapeTracker>,
-    swipe_detector: Mutex<DockSwipeDetector>,
     last_local_pt: Mutex<Option<(f64, f64)>>,
 }
 
@@ -306,12 +305,16 @@ unsafe extern "C" fn raw_event_tap_callback(
     }
     let ctx = &*(user_info as *const TapContext);
 
-    // Auto-recover if macOS temporarily disabled the tap due to load.
+    // Auto-recover if macOS temporarily disabled either the HID or Session tap due to load.
     if ev_type == EV_TAP_DISABLED_BY_TIMEOUT || ev_type == EV_TAP_DISABLED_BY_USER_INPUT {
-        let ptr = ctx.tap_port_ptr.load(Ordering::Acquire) as *const c_void;
-        if !ptr.is_null() {
-            warn!(ev_type, "CGEventTap disabled by macOS; re-enabling");
-            CGEventTapEnable(ptr, true);
+        let hid_ptr = ctx.tap_port_ptr.load(Ordering::Acquire) as *const c_void;
+        let session_ptr = ctx.session_tap_port_ptr.load(Ordering::Acquire) as *const c_void;
+        warn!(ev_type, "CGEventTap disabled by macOS; re-enabling");
+        if !hid_ptr.is_null() {
+            CGEventTapEnable(hid_ptr, true);
+        }
+        if !session_ptr.is_null() {
+            CGEventTapEnable(session_ptr, true);
         }
         return raw_event;
     }
@@ -344,27 +347,6 @@ unsafe extern "C" fn raw_event_tap_callback(
     if is_macos_gesture_event(ev_type) {
         if !swallowing_now {
             return raw_event;
-        }
-        if (ev_type == CG_EVENT_TYPE_GESTURE || ev_type == CG_EVENT_TYPE_DOCK_CONTROL)
-            && ctx.safety.has_gesture_channel()
-        {
-            if let Some(bytes) = serialize_cg_event(raw_event) {
-                ctx.safety.try_send_raw_gesture(bytes);
-            }
-        }
-        if ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
-            if let Ok(mut det) = ctx.swipe_detector.lock() {
-                if let Some(gesture) = det.on_cg_gesture(raw_event) {
-                    ctx.safety.forward_capture(
-                        &ctx.tx,
-                        CapturedEvent::with_epoch(
-                            InputEvent::TrackpadGesture(gesture),
-                            None,
-                            ctx.safety.capture_epoch(),
-                        ),
-                    );
-                }
-            }
         }
         return std::ptr::null_mut();
     }
@@ -459,12 +441,13 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
             let session_gesture_mask: u64 = MACOS_GESTURE_EVENT_MASK;
 
             let tap_port_ptr = Arc::new(AtomicUsize::new(0));
+            let session_tap_port_ptr = Arc::new(AtomicUsize::new(0));
             let ctx = Box::new(TapContext {
                 tx,
                 safety: safety_for_thread,
                 tap_port_ptr: Arc::clone(&tap_port_ptr),
+                session_tap_port_ptr: Arc::clone(&session_tap_port_ptr),
                 escape_tracker: Mutex::new(EmergencyEscapeTracker::new()),
-                swipe_detector: Mutex::new(DockSwipeDetector::new()),
                 last_local_pt: Mutex::new(None),
             });
             let ctx_ptr = Box::into_raw(ctx);
@@ -538,6 +521,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 .as_ref()
                 .map(|sp| sp.as_concrete_TypeRef() as usize)
                 .unwrap_or(0);
+            session_tap_port_ptr.store(session_tap_port_raw, Ordering::Release);
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, true);
                 if session_tap_port_raw != 0 {

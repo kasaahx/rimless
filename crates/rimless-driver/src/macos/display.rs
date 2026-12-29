@@ -586,11 +586,35 @@ pub fn is_screen_locked() -> bool {
     }
 }
 
-/// Triggers macOS display sleep / lock screen via `pmset displaysleepnow`.
+/// Locks the macOS screen immediately using `login.framework`'s `SACLockScreenImmediate`,
+/// falling back to `pmset displaysleepnow` (reaped on a helper thread so no zombie remains).
 pub fn lock_screen() -> Result<()> {
-    let _ = std::process::Command::new("pmset")
-        .arg("displaysleepnow")
-        .spawn()
+    extern "C" {
+        fn dlopen(filename: *const std::ffi::c_char, flag: std::ffi::c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+    const RTLD_LAZY: std::ffi::c_int = 0x1;
+    unsafe {
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(),
+            RTLD_LAZY,
+        );
+        if !handle.is_null() {
+            let sym = dlsym(handle, c"SACLockScreenImmediate".as_ptr());
+            if !sym.is_null() {
+                let lock_fn: extern "C" fn() = std::mem::transmute(sym);
+                lock_fn();
+                return Ok(());
+            }
+        }
+    }
+    std::thread::Builder::new()
+        .name("rimless-macos-lock".into())
+        .spawn(|| {
+            let _ = std::process::Command::new("pmset")
+                .arg("displaysleepnow")
+                .status();
+        })
         .map_err(|e| DriverError::Platform(format!("pmset displaysleepnow failed: {e}")))?;
     Ok(())
 }

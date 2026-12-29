@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
-use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect};
+use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect, OsKind};
 use thiserror::Error;
 
 mod clipboard;
@@ -186,28 +186,25 @@ impl InputInjector {
     }
 
     pub fn inject(&mut self, event: InputEvent) -> Result<()> {
+        self.inject_with_sender_os(event, None)
+    }
+
+    /// Injects an [`InputEvent`] with knowledge of the originating host OS so platform-asymmetric
+    /// keys like `CapsLock` (macOS state-transition flags vs Windows momentary tap) behave
+    /// consistently across Mac↔Win, Mac↔Mac, and Win↔Win links.
+    pub fn inject_with_sender_os(
+        &mut self,
+        event: InputEvent,
+        sender_os: Option<OsKind>,
+    ) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            self.inner.inject(event)
+            self.inner.inject_with_sender_os(event, sender_os)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = event;
+            let _ = (event, sender_os);
             Err(DriverError::UnsupportedPlatform)
-        }
-    }
-
-    /// Injects a serialized macOS `CGEventCreateData` gesture frame (`NSEventTypeGesture = 29`)
-    /// tagged with `RIMLESS_MAGIC_TAG` to prevent loopback.
-    pub fn inject_macos_raw_gesture(&mut self, bytes: &[u8]) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            macos::gesture::post_serialized_cg_event(bytes)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = bytes;
-            Ok(())
         }
     }
 }
@@ -592,12 +589,21 @@ pub fn get_lock_key_state() -> LockKeyStates {
 
 /// Synchronizes local OS lock-key indicators to match `target`.
 pub fn sync_lock_key_state(target: LockKeyStates) {
+    sync_lock_key_state_for_source(target, true);
+}
+
+/// Synchronizes local OS lock-key indicators to match `target`, optionally preserving local
+/// NumLock / ScrollLock when the sender OS (e.g. macOS) does not report those indicators.
+pub fn sync_lock_key_state_for_source(target: LockKeyStates, sync_num_and_scroll: bool) {
     #[cfg(target_os = "macos")]
-    macos::injector::sync_lock_key_state(target);
+    {
+        let _ = sync_num_and_scroll;
+        macos::injector::sync_lock_key_state(target);
+    }
     #[cfg(target_os = "windows")]
-    windows::injector::sync_lock_key_state(target);
+    windows::injector::sync_lock_key_state_for_source(target, sync_num_and_scroll);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = target;
+    let _ = (target, sync_num_and_scroll);
 }
 
 /// Returns `true` when the local OS desktop session is currently locked.
@@ -660,18 +666,6 @@ pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
         windows::clipboard::get_clipboard_files()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Ok(Vec::new())
-    }
-}
-
-/// Reads staged drag-and-drop file paths from the OS drag pasteboard when available (macOS `NSDragPboard`).
-pub fn get_drag_pasteboard_files() -> Result<Vec<std::path::PathBuf>> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::pasteboard::get_drag_pasteboard_files()
-    }
-    #[cfg(not(target_os = "macos"))]
     {
         Ok(Vec::new())
     }

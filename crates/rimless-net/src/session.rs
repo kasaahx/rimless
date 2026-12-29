@@ -118,8 +118,18 @@ pub async fn accept_peer(
     listener: &TcpControlListener,
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
+    accept_peer_with_auth(listener, local_info, listener.auth()).await
+}
+
+/// Accepts one incoming peer on `listener` using an explicit live [`PairingAuth`] (for
+/// hot-reloaded pairing codes without restarting the TCP listener).
+pub async fn accept_peer_with_auth(
+    listener: &TcpControlListener,
+    local_info: PeerInfo,
+    auth: &PairingAuth,
+) -> Result<PeerSession> {
     let conn = listener.accept().await?;
-    negotiate_session(conn, local_info, listener.auth().mesh_pair_code()).await
+    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
 }
 
 /// Connects to a remote peer, completes `Noise_XX` authentication, and negotiates
@@ -350,6 +360,17 @@ pub async fn accept_peer_awdl(
     listener: &AwdlControlListener,
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
+    accept_peer_awdl_with_auth(listener, local_info, &listener.auth).await
+}
+
+/// Accepts one incoming macOS AWDL P2P peer using an explicit live [`PairingAuth`] (for
+/// hot-reloaded pairing codes without restarting the AWDL listener).
+#[cfg(target_os = "macos")]
+pub async fn accept_peer_awdl_with_auth(
+    listener: &AwdlControlListener,
+    local_info: PeerInfo,
+    auth: &PairingAuth,
+) -> Result<PeerSession> {
     let tcp_conn = listener
         .listener
         .accept(listener.config.handshake_timeout)
@@ -357,13 +378,8 @@ pub async fn accept_peer_awdl(
     let tcp_path = tcp_conn.path_info();
     let interface_name = tcp_path.interface_name.clone();
     let tcp_remote_sa = tcp_path.remote_sockaddr.clone();
-    let conn = accept_awdl_control(
-        tcp_conn,
-        &listener.local_keypair,
-        &listener.auth,
-        &listener.config,
-    )
-    .await?;
+    let conn =
+        accept_awdl_control(tcp_conn, &listener.local_keypair, auth, &listener.config).await?;
 
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
@@ -371,8 +387,7 @@ pub async fn accept_peer_awdl(
     let fwd_listener = AwdlUdpListener::bind(0).await?;
     let local_udp_port = fwd_listener.local_port();
 
-    let pair_proof = listener
-        .auth
+    let pair_proof = auth
         .mesh_pair_code()
         .and_then(|code| compute_pair_proof(noise.handshake_hash(), code).ok());
 

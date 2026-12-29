@@ -515,7 +515,8 @@ mod macos_impl {
             }
 
             // Case B: swallowing = true -> untagged type-29, 30, 31 (Swipe), and 32 (SmartMagnify)
-            // MUST all be swallowed, AND DockSwipeDetector must emit TrackpadGesture::DockSwipe(Right)!
+            // MUST all be swallowed before reaching downstream Session taps (gesture capture itself
+            // runs via MultitouchSupport rather than CGEventTap).
             safety.begin_swallowing();
             while rx.try_recv().is_ok() {}
             post_gesture(CG_EVENT_TYPE_GESTURE, TEST_PROBE_TAG, 1, 1, 0.05);
@@ -531,19 +532,6 @@ mod macos_impl {
                 return Err(format!(
                     "swallowing=true leaked {leaked} untagged gesture events to downstream Session tap!"
                 ));
-            }
-            let mut saw_dock_swipe = false;
-            while let Ok(cap) = rx.try_recv() {
-                if cap.event
-                    == InputEvent::TrackpadGesture(TrackpadGesture::DockSwipe {
-                        direction: SwipeDirection::Right,
-                    })
-                {
-                    saw_dock_swipe = true;
-                }
-            }
-            if !saw_dock_swipe {
-                return Err("swallowing=true did not capture expected DockSwipe(Right)".into());
             }
 
             // Case C: swallowing = true -> RIMLESS_MAGIC_TAG event MUST bypass capture & pass through!

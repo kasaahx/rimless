@@ -456,6 +456,14 @@ impl MacInjector {
     }
 
     pub fn inject(&mut self, event: InputEvent) -> Result<()> {
+        self.inject_with_sender_os(event, None)
+    }
+
+    pub fn inject_with_sender_os(
+        &mut self,
+        event: InputEvent,
+        sender_os: Option<rimless_proto::OsKind>,
+    ) -> Result<()> {
         match event {
             InputEvent::MouseMoveAbs { x, y } => {
                 let (cx, cy) = self.clamp_to_displays(x as f64, y as f64);
@@ -590,11 +598,24 @@ impl MacInjector {
                 self.inject_semantic_gesture(gesture)?;
             }
             InputEvent::Key { key, state } => {
-                // Toggle macOS HID CapsLock natively on press so Windows CapsLock taps flip
-                // macOS CapsLock (and the hardware LED) reliably rather than acting momentary.
+                // CapsLock parity:
+                // - macOS senders emit `FlagsChanged` with Pressed = Caps ON, Released = Caps OFF.
+                //   Mirror the exact target state so Mac -> Mac never gets stuck/inverted.
+                // - Windows senders emit momentary Pressed + Released per physical tap.
+                //   Toggle macOS HID CapsLock once on the initial Pressed edge (ignoring key repeat).
                 if key == PhysicalKey::Code(KeyCode::CapsLock) {
-                    if state.is_pressed() {
-                        let _ = toggle_macos_caps_lock();
+                    if matches!(sender_os, Some(rimless_proto::OsKind::MacOS)) {
+                        sync_lock_key_state(crate::LockKeyStates {
+                            caps_lock: state.is_pressed(),
+                            num_lock: false,
+                            scroll_lock: false,
+                        });
+                    } else if state.is_pressed() {
+                        if self.held_keys.insert(key) {
+                            let _ = toggle_macos_caps_lock();
+                        }
+                    } else {
+                        self.held_keys.remove(&key);
                     }
                     return Ok(());
                 }
