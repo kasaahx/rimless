@@ -1,13 +1,13 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Check,
   ClipboardCopy,
   Command,
+  FolderOpen,
   Gamepad2,
-  Lock,
   MousePointerClick,
+  RotateCcw,
   Shield,
-  Timer,
   Zap,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
@@ -26,23 +26,28 @@ interface CrossingSyncViewProps {
   snapshot: DaemonStatusSnapshot;
   highlightId: string | null;
   onUpdateSafety: (opts: SafetyPatch) => void;
-  onToggleLock: () => void;
-  onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
+  onPickFileSaveDir: () => void;
+  onResetFileSaveDir: () => void;
   onGoToDevices?: () => void;
 }
 
-type CrossingTriggerMode = "push" | "delay" | "double-tap" | "modifier";
+type CrossingTriggerMode = "push" | "double-tap" | "modifier";
 
 export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   locale,
   snapshot,
   highlightId,
   onUpdateSafety,
-  onToggleLock,
+  onPickFileSaveDir,
+  onResetFileSaveDir,
   onGoToDevices,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
+
+  const [edgePushDraft, setEdgePushDraft] = useState<number | null>(null);
+  const [maxMbDraft, setMaxMbDraft] = useState<number | null>(null);
+  const [pickingDir, setPickingDir] = useState(false);
 
   const crossingMod: CrossingModifier = snapshot.crossing_modifier ?? "none";
   const triggerMode: CrossingTriggerMode =
@@ -50,34 +55,30 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
       ? "modifier"
       : snapshot.double_tap_to_switch
       ? "double-tap"
-      : (snapshot.switch_delay_ms ?? 0) > 0
-      ? "delay"
       : "push";
 
   const selectTriggerMode = (mode: CrossingTriggerMode) => {
+    setEdgePushDraft(null);
     if (mode === "push") {
       onUpdateSafety({
         doubleTapToSwitch: false,
         switchDelayMs: 0,
         crossingModifier: "none",
-      });
-    } else if (mode === "delay") {
-      onUpdateSafety({
-        doubleTapToSwitch: false,
-        switchDelayMs: (snapshot.switch_delay_ms ?? 0) > 0 ? snapshot.switch_delay_ms : 200,
-        crossingModifier: "none",
+        edgePushPx: snapshot.edge_push_px > 0 ? snapshot.edge_push_px : 6,
       });
     } else if (mode === "double-tap") {
       onUpdateSafety({
         doubleTapToSwitch: true,
         switchDelayMs: 0,
         crossingModifier: "none",
+        edgePushPx: 0,
       });
     } else {
       onUpdateSafety({
         doubleTapToSwitch: false,
         switchDelayMs: 0,
         crossingModifier: crossingMod !== "none" ? crossingMod : "alt",
+        edgePushPx: 0,
       });
     }
   };
@@ -90,6 +91,22 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
 
   const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
+  const displayedEdgePush = edgePushDraft ?? Math.round(snapshot.edge_push_px);
+  const displayedMaxMb = maxMbDraft ?? (snapshot.clipboard_max_mb ?? 16);
+
+  const commitEdgePush = () => {
+    if (edgePushDraft != null) {
+      onUpdateSafety({ edgePushPx: edgePushDraft });
+      setEdgePushDraft(null);
+    }
+  };
+
+  const commitMaxMb = () => {
+    if (maxMbDraft != null) {
+      onUpdateSafety({ clipboardMaxMb: maxMbDraft });
+      setMaxMbDraft(null);
+    }
+  };
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -97,13 +114,13 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.crossing.title} subtitle={t.crossing.subtitle} />
 
-      {/* 1. 4-Way Crossing Trigger (Push / Dwell / Double-Tap / Hold Modifier) */}
+      {/* 1. 3-Way Mutually Exclusive Crossing Trigger (Push / Double-Tap / Hold Modifier) */}
       <section id="setting-trigger" className={`space-y-2 ${hl("setting-trigger")}`}>
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.crossing.triggerTitle}
         </h3>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {(
             [
               {
@@ -112,13 +129,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 title: t.crossing.modePushTitle,
                 badge: t.crossing.modePushBadge,
                 desc: t.crossing.modePushDesc,
-              },
-              {
-                id: "delay" as const,
-                icon: <Timer className="w-3.5 h-3.5" />,
-                title: t.crossing.modeDelayTitle,
-                badge: null,
-                desc: t.crossing.modeDelayDesc,
               },
               {
                 id: "double-tap" as const,
@@ -133,8 +143,8 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 title: zh ? "按住修饰键" : "Hold Modifier",
                 badge: null,
                 desc: zh
-                  ? "按住指定修饰键推边才穿越，平时零误触。"
-                  : "Hold a chosen modifier key to cross edges.",
+                  ? "按住指定修饰键划过边缘才切换，平时零误触。"
+                  : "Hold a chosen modifier key while sliding across edges.",
               },
             ] as const
           ).map((card) => {
@@ -182,7 +192,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   {t.crossing.edgePushLabel}
                 </span>
                 <span className="font-mono text-[12px] text-[var(--accent)]">
-                  {Math.round(snapshot.edge_push_px)} px
+                  {displayedEdgePush} px
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3">
@@ -191,8 +201,11 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   min={0}
                   max={24}
                   step={1}
-                  value={Math.round(snapshot.edge_push_px)}
-                  onChange={(e) => onUpdateSafety({ edgePushPx: Number(e.target.value) })}
+                  value={displayedEdgePush}
+                  onChange={(e) => setEdgePushDraft(Number(e.target.value))}
+                  onPointerUp={commitEdgePush}
+                  onKeyUp={commitEdgePush}
+                  onBlur={commitEdgePush}
                   className="apple-slider flex-1 min-w-[160px]"
                 />
                 <div className="flex items-center gap-1">
@@ -204,9 +217,12 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                     <button
                       key={preset.px}
                       type="button"
-                      onClick={() => onUpdateSafety({ edgePushPx: preset.px })}
+                      onClick={() => {
+                        setEdgePushDraft(null);
+                        onUpdateSafety({ edgePushPx: preset.px });
+                      }}
                       className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
-                        Math.round(snapshot.edge_push_px) === preset.px
+                        displayedEdgePush === preset.px
                           ? "bg-[var(--accent)] text-white"
                           : "bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
@@ -217,27 +233,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 </div>
               </div>
             </div>
-          </SettingsGroup>
-        )}
-
-        {triggerMode === "delay" && (
-          <SettingsGroup>
-            <SettingsRow
-              title={t.crossing.switchDelayLabel}
-              right={
-                <AppleSegmented<string>
-                  size="sm"
-                  value={String(snapshot.switch_delay_ms ?? 200)}
-                  onChange={(v) => onUpdateSafety({ switchDelayMs: Number(v) })}
-                  options={[
-                    { value: "150", label: "150 ms" },
-                    { value: "200", label: "200 ms" },
-                    { value: "300", label: "300 ms" },
-                    { value: "500", label: "500 ms" },
-                  ]}
-                />
-              }
-            />
           </SettingsGroup>
         )}
 
@@ -256,10 +251,10 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   value={crossingMod === "none" ? "alt" : crossingMod}
                   onChange={(m) => onUpdateSafety({ crossingModifier: m })}
                   options={[
-                    { value: "alt", label: "⌥ Option / Alt" },
-                    { value: "ctrl", label: "⌃ Ctrl" },
-                    { value: "shift", label: "⇧ Shift" },
-                    { value: "super", label: "⌘ Cmd / Win" },
+                    { value: "alt", label: "Alt / ⌥" },
+                    { value: "ctrl", label: "Ctrl / ⌃" },
+                    { value: "shift", label: "Shift / ⇧" },
+                    { value: "super", label: "Cmd / Win" },
                   ]}
                 />
               }
@@ -336,19 +331,10 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
               />
             }
           />
-
-          <div id="setting-cursor-lock" className={hl("setting-cursor-lock")}>
-            <SettingsRow
-              icon={<Lock className="w-4 h-4" />}
-              title={t.crossing.cursorLockLabel}
-              description={t.crossing.cursorLockDesc}
-              right={<AppleSwitch checked={snapshot.cursor_locked} onChange={onToggleLock} />}
-            />
-          </div>
         </SettingsGroup>
       </div>
 
-      {/* 3. Clipboard & Lock Sync */}
+      {/* 3. Clipboard, Files & Lock Sync */}
       <div id="setting-clipboard" className={hl("setting-clipboard")}>
         <SettingsGroup title={t.crossing.syncTitle}>
           <SettingsRow
@@ -374,30 +360,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
             }
           />
 
-          <SettingsRow
-            title={zh ? "复制文件自动发送" : "Auto-send Copied Files"}
-            description={
-              autoFilePeerCount > 0
-                ? zh
-                  ? `已为 ${autoFilePeerCount} 台设备开启；可在「设备与连接」中按设备单独管理。`
-                  : `Enabled for ${autoFilePeerCount} device(s). Manage per peer in Devices & Links.`
-                : zh
-                ? "在「设备与连接」中选中任意设备并开启开关即可自动发送复制的文件。"
-                : "Enable per device under Devices & Links to auto-send copied files."
-            }
-            right={
-              onGoToDevices && (
-                <button
-                  type="button"
-                  onClick={onGoToDevices}
-                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
-                >
-                  {zh ? "按设备管理" : "Manage Peers"}
-                </button>
-              )
-            }
-          />
-
           {(clipboardMode !== "off" || autoFilePeerCount > 0) && (
             <div className="px-4 py-3 space-y-1.5 bg-[var(--bg-card-subtle)]">
               <div className="flex items-center justify-between gap-3">
@@ -405,7 +367,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   {t.crossing.clipboardMaxMbLabel}
                 </span>
                 <span className="font-mono text-[12px] text-[var(--accent)]">
-                  {snapshot.clipboard_max_mb ?? 16} MB
+                  {displayedMaxMb} MiB
                 </span>
               </div>
               <input
@@ -413,17 +375,79 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 min={1}
                 max={64}
                 step={1}
-                value={snapshot.clipboard_max_mb ?? 16}
-                onChange={(e) => onUpdateSafety({ clipboardMaxMb: Number(e.target.value) })}
+                value={displayedMaxMb}
+                onChange={(e) => setMaxMbDraft(Number(e.target.value))}
+                onPointerUp={commitMaxMb}
+                onKeyUp={commitMaxMb}
+                onBlur={commitMaxMb}
                 className="apple-slider w-full"
               />
+              <p className="text-[11px] text-[var(--text-tertiary)]">
+                {zh
+                  ? "控制图片剪贴板与复制文件自动发送的单文件大小上限（手动发送文件上限为 256 MiB）。"
+                  : "Applies to clipboard images and auto-sent copied files (manual file send supports up to 256 MiB)."}
+              </p>
             </div>
           )}
+
+          <div id="setting-file-save-dir" className={hl("setting-file-save-dir")}>
+            <SettingsRow
+              icon={<FolderOpen className="w-4 h-4" />}
+              title={zh ? "接收文件默认保存目录（全局）" : "Incoming File Save Folder (Global)"}
+              description={
+                <div className="space-y-0.5">
+                  <div className="font-mono text-[11px]">
+                    {snapshot.file_save_dir || "~/Downloads/Rimless"}
+                  </div>
+                  {autoFilePeerCount > 0 && onGoToDevices && (
+                    <button
+                      type="button"
+                      onClick={onGoToDevices}
+                      className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      {zh
+                        ? `已为 ${autoFilePeerCount} 台设备开启自动发文件 · 前往管理`
+                        : `Auto-send enabled for ${autoFilePeerCount} device(s) · Manage`}
+                    </button>
+                  )}
+                </div>
+              }
+              right={
+                <div className="flex items-center gap-1.5">
+                  {snapshot.file_save_dir_custom && (
+                    <button
+                      type="button"
+                      onClick={onResetFileSaveDir}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-secondary)] px-2 py-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      {zh ? "恢复默认" : "Default"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={pickingDir}
+                    onClick={() => {
+                      setPickingDir(true);
+                      Promise.resolve(onPickFileSaveDir()).finally(() => setPickingDir(false));
+                    }}
+                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] disabled:opacity-50 text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                  >
+                    {zh ? "选择目录" : "Choose Folder"}
+                  </button>
+                </div>
+              }
+            />
+          </div>
 
           <div id="setting-screen-lock" className={hl("setting-screen-lock")}>
             <SettingsRow
               title={t.crossing.syncScreenLockLabel}
-              description={t.crossing.syncScreenLockDesc}
+              description={
+                zh
+                  ? "本机锁屏时通知已连接设备一起锁屏（需两端都开启此开关）。"
+                  : "Notify connected devices to lock when this computer locks (must be enabled on both computers)."
+              }
               right={
                 <AppleSwitch
                   checked={Boolean(snapshot.sync_screen_lock)}
@@ -435,6 +459,11 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
           <SettingsRow
             title={t.crossing.syncLockKeysLabel}
+            description={
+              zh
+                ? "跨屏时同步 CapsLock 状态（Windows 间同步 NumLock，Mac 跨入 Windows 不会关闭小键盘）。"
+                : "Sync CapsLock across hosts (Windows↔Windows also syncs NumLock; Mac→Windows preserves Windows NumLock)."
+            }
             right={
               <AppleSwitch
                 checked={snapshot.sync_lock_keys ?? true}

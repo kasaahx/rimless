@@ -114,30 +114,6 @@ export function snapDisplayGroup(
 }
 
 /**
- * Magnetically snaps a single dragged display to any other display on the desk canvas.
- */
-export function snapDisplayPosition(
-  dragging: DisplayNode,
-  proposedX: number,
-  proposedY: number,
-  others: DisplayNode[],
-  thresholdMm = 18
-): SnapResult {
-  const res = snapDisplayGroup(
-    [dragging],
-    proposedX - dragging.canvas_origin_mm.x,
-    proposedY - dragging.canvas_origin_mm.y,
-    others,
-    thresholdMm
-  );
-  return {
-    x: Math.round((dragging.canvas_origin_mm.x + res.dx) * 10) / 10,
-    y: Math.round((dragging.canvas_origin_mm.y + res.dy) * 10) / 10,
-    guides: res.guides,
-  };
-}
-
-/**
  * Finds all active cross-host physical seams (within 12 mm tolerance) so the canvas
  * can highlight exact cursor crossing corridors in real time.
  */

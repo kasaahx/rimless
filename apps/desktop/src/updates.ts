@@ -52,14 +52,14 @@ export function checkUpdates(current: string, platform: string): Promise<string 
   if (age >= 0 && age < day) {
     return Promise.resolve(localStorage.getItem(key + "-tag"));
   }
-  localStorage.setItem(key, String(Date.now()));
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   pending = fetch(releases, {
-    credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: controller.signal,
+    credentials: "omit", referrerPolicy: "no-referrer", redirect: "follow", signal: controller.signal,
   }).then(async (response) => {
     if (!response.ok) throw new Error("Release lookup failed");
     const tag = newerRelease(current, await response.json(), platform);
+    localStorage.setItem(key, String(Date.now()));
     if (tag) localStorage.setItem(key + "-tag", tag);
     else localStorage.removeItem(key + "-tag");
     return tag;

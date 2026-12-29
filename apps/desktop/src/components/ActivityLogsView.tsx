@@ -4,11 +4,11 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Copy,
-  Download,
   Eye,
   EyeOff,
   Keyboard,
@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
 import type { DaemonStatusSnapshot, InputActivitySummary, LogEntrySummary } from "../types";
-import { AppleSegmented, Kbd, PageHeader } from "./AppleControls";
+import { AppleSegmented, Kbd } from "./AppleControls";
 
 interface ActivityLogsViewProps {
   locale: Locale;
@@ -33,7 +33,6 @@ interface ActivityLogsViewProps {
     sinceSeq: number,
     enableCapture: boolean
   ) => Promise<InputActivitySummary[]>;
-  onExportDiagnostics: () => Promise<void>;
 }
 
 type LogTypeKind = "system" | "input" | "inject";
@@ -123,7 +122,6 @@ function formatEdgeI18n(edge: string, zh: boolean): string {
  */
 function parseDaemonLogStructured(
   entry: LogEntrySummary,
-  channel: ChannelKind,
   zh: boolean,
   hostNameOf: (id?: string | null) => string
 ): { summary: string; hasHiddenDetail: boolean; kvFields: Array<[string, string]> } {
@@ -290,20 +288,10 @@ function parseDaemonLogStructured(
     };
   }
 
-  // Fallback for any custom/low-level tracing record: clean localized category summary in main list,
-  // full raw English trace + KV fields hidden inside expandable detail drawer (zero mixed language!)
-  const fallbackMap: Record<ChannelKind, { zh: string; en: string }> = {
-    clipboard: { zh: "剪贴板同步日志（点击展开详情）", en: "Clipboard event (click for details)" },
-    file: { zh: "文件传输日志（点击展开详情）", en: "File transfer event (click for details)" },
-    crossing: { zh: "跨屏路由日志（点击展开详情）", en: "Crossing event (click for details)" },
-    network: { zh: "网络连接日志（点击展开详情）", en: "Network link event (click for details)" },
-    keyboard: { zh: "键盘引擎日志（点击展开详情）", en: "Keyboard engine event (click for details)" },
-    mouse: { zh: "鼠标驱动日志（点击展开详情）", en: "Mouse driver event (click for details)" },
-    trackpad: { zh: "触控板驱动日志（点击展开详情）", en: "Trackpad driver event (click for details)" },
-    system: { zh: "系统运行日志（点击展开详情）", en: "System daemon log (click for details)" },
-  };
+  // Show actual daemon message in both ZH and EN so WARN/ERROR traces are never hidden behind
+  // generic placeholders.
   return {
-    summary: zh ? fallbackMap[channel].zh : message,
+    summary: message,
     hasHiddenDetail: true,
     kvFields: kv,
   };
@@ -388,7 +376,12 @@ function describeActivityI18n(
   return item.detail ?? (zh ? "边缘穿越" : "Edge crossing");
 }
 
-function buildActivityKv(item: InputActivitySummary): Array<[string, string]> {
+function buildActivityKv(
+  item: InputActivitySummary,
+  privacyMask: boolean
+): Array<[string, string]> {
+  const maskKey = (k: string) =>
+    privacyMask && /^(Key[A-Z]|Digit\d|Numpad\d)$/.test(k) ? "•" : k;
   const kv: Array<[string, string]> = [
     ["seq", String(item.seq)],
     ["kind", item.kind],
@@ -400,9 +393,9 @@ function buildActivityKv(item: InputActivitySummary): Array<[string, string]> {
   if (item.dx !== 0 || item.dy !== 0) {
     kv.push(["dx", item.dx.toFixed(1)], ["dy", item.dy.toFixed(1)]);
   }
-  if (item.raw_key) kv.push(["raw_key", item.raw_key]);
+  if (item.raw_key) kv.push(["raw_key", maskKey(item.raw_key)]);
   if (item.mapped_keys && item.mapped_keys.length > 0) {
-    kv.push(["mapped_keys", item.mapped_keys.join(", ")]);
+    kv.push(["mapped_keys", item.mapped_keys.map(maskKey).join(", ")]);
   }
   if (item.state) kv.push(["state", item.state]);
   if (item.rule_name) kv.push(["rule", item.rule_name]);
@@ -418,7 +411,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   onFetchLogs,
   onClearLogs,
   onFetchInputActivity,
-  onExportDiagnostics,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -429,17 +421,16 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const [paused, setPaused] = useState(false);
   const [includeInputInLogs, setIncludeInputInLogs] = useState(true);
   const [privacyMask, setPrivacyMask] = useState(false);
+  const privacyMaskRef = useRef(privacyMask);
+  privacyMaskRef.current = privacyMask;
+  const [copiedLogs, setCopiedLogs] = useState(false);
   const [showKeyUp, setShowKeyUp] = useState(false);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   // Clean filter bar states
   const [sortAsc, setSortAsc] = useState(true);
-  const [timeWindowMs, setTimeWindowMs] = useState<number>(0);
   const [levelFilter, setLevelFilter] = useState<string>("ALL");
-  const [typeFilter, setTypeFilter] = useState<string>("all");
   const [channelFilter, setChannelFilter] = useState<string>("all");
-  const [sourceFilter, setSourceFilter] = useState<string>("all");
-  const [targetFilter, setTargetFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
 
   const [logs, setLogs] = useState<LogEntrySummary[]>([]);
@@ -593,7 +584,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           });
         } else if (item.kind === "key" && item.raw_key) {
           const label =
-            privacyMask && isPlainTypingKey(item.raw_key) && !item.rule_name
+            privacyMaskRef.current && isPlainTypingKey(item.raw_key) && !item.rule_name
               ? "•"
               : shortKeyLabel(item.raw_key);
           if (item.state === "down") {
@@ -688,7 +679,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [inTauri, onFetchInputActivity, privacyMask, shouldStreamActivity, tab]);
+  }, [inTauri, onFetchInputActivity, shouldStreamActivity, tab]);
 
   // Clean idle-timeout reset to origin (900ms after motion stops — zero zigzag pull!)
   useEffect(() => {
@@ -734,7 +725,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       const isNetworkOrPeer = Boolean(peerId);
       const count = e.repeat_count ?? 1;
       const channel = inferChannelFromLog(e);
-      const parsed = parseDaemonLogStructured(e, channel, zh, hostNameOf);
+      const parsed = parseDaemonLogStructured(e, zh, hostNameOf);
       const rawLine = `${formatTime(e.last_timestamp_ms ?? e.timestamp_ms)} ${e.level
         .toUpperCase()
         .padEnd(5)} [${e.target}]${peerId ? ` peer=${peerId}` : ""} ${e.message}${
@@ -767,11 +758,18 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         const targetId = a.direction === "outgoing" ? a.peer_host_id || "remote" : localId;
         const sourceName = hostNameOf(sourceId);
         const targetName = hostNameOf(targetId);
+        const maskKey = (k: string) =>
+          privacyMask && /^(Key[A-Z]|Digit\d|Numpad\d)$/.test(k) ? "•" : k;
+        const maskedRawKey = a.raw_key ? maskKey(a.raw_key) : undefined;
+        const maskedMapped = a.mapped_keys ? a.mapped_keys.map(maskKey) : undefined;
+        const safeObj = privacyMask
+          ? { ...a, raw_key: maskedRawKey, mapped_keys: maskedMapped }
+          : a;
         const rawLine = `${formatTime(a.last_timestamp_ms ?? a.timestamp_ms)} INFO  [${type}::${
           a.kind
         }] ${sourceName} -> ${targetName} ${
-          a.raw_key
-            ? `key=${a.raw_key}(${a.state ?? ""})`
+          maskedRawKey
+            ? `key=${maskedRawKey}(${a.state ?? ""})`
             : `dx=${a.dx.toFixed(1)} dy=${a.dy.toFixed(1)}`
         }${a.rule_name ? ` rule="${a.rule_name}"` : ""}${a.count > 1 ? ` (×${a.count})` : ""}`;
         rows.push({
@@ -788,9 +786,9 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           count: a.count,
           summary: describeActivityI18n(a, zh, privacyMask),
           hasHiddenDetail: true,
-          kvFields: buildActivityKv(a),
+          kvFields: buildActivityKv(a, privacyMask),
           rawLine,
-          rawJson: JSON.stringify(a),
+          rawJson: JSON.stringify(safeObj),
         });
       }
     }
@@ -804,31 +802,17 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   }, [logs, activity, includeInputInLogs, zh, privacyMask, sortAsc, hostNames, localId, localLabel]);
 
   const filteredRows = useMemo(() => {
-    const cutoff = timeWindowMs > 0 ? Date.now() - timeWindowMs : 0;
     const q = search.trim().toLowerCase();
     return allRows.filter((row) => {
       if (levelFilter !== "ALL" && row.level !== levelFilter) return false;
-      if (typeFilter !== "all" && row.type !== typeFilter) return false;
       if (channelFilter !== "all" && row.channel !== channelFilter) return false;
-      if (sourceFilter !== "all" && row.sourceId !== sourceFilter) return false;
-      if (targetFilter !== "all" && row.targetId !== targetFilter) return false;
-      if (cutoff > 0 && (row.last_timestamp_ms ?? row.timestamp_ms) < cutoff) return false;
       if (q) {
         const hay = `${row.summary} ${row.rawLine} ${row.sourceName} ${row.targetName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [
-    allRows,
-    levelFilter,
-    typeFilter,
-    channelFilter,
-    sourceFilter,
-    targetFilter,
-    timeWindowMs,
-    search,
-  ]);
+  }, [allRows, levelFilter, channelFilter, search]);
 
   useEffect(() => {
     if (tab !== "logs" || !sortAsc || !autoScrollLockedRef.current) return;
@@ -841,17 +825,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     if (!el || !sortAsc) return;
     autoScrollLockedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
   };
-
-  const uniqueHosts = useMemo(() => {
-    const map = new Map<string, string>();
-    map.set(localId, localLabel);
-    for (const p of snapshot.peers) map.set(p.host_id, p.host_name);
-    for (const r of allRows) {
-      map.set(r.sourceId, r.sourceName);
-      map.set(r.targetId, r.targetName);
-    }
-    return [...map.entries()];
-  }, [allRows, localId, localLabel, snapshot.peers]);
 
   const recentKeys = useMemo(
     () =>
@@ -897,6 +870,8 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
             .join("\n");
     try {
       await navigator.clipboard.writeText(text || "(empty)");
+      setCopiedLogs(true);
+      window.setTimeout(() => setCopiedLogs(false), 1800);
     } catch {
       // ignore
     }
@@ -961,32 +936,26 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const activeHeldList = Object.keys(heldKeys);
 
   return (
-    <div className="max-w-[1040px] mx-auto flex flex-col h-full gap-3">
-      <PageHeader
-        title={t.activity.title}
-        subtitle={t.activity.subtitle}
-        right={
-          <div className="flex items-center gap-2">
-            <AppleSegmented<"logs" | "visualizer">
-              size="sm"
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: "logs", label: t.activity.tabLogs },
-                { value: "visualizer", label: t.activity.tabVisualizer },
-              ]}
-            />
-            <button
-              type="button"
-              onClick={() => setPaused((p) => !p)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
-            >
-              {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-              {paused ? t.activity.resume : t.activity.pause}
-            </button>
-          </div>
-        }
-      />
+    <div id="setting-activity" className="max-w-[1040px] mx-auto flex flex-col min-h-[460px] gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <AppleSegmented<"logs" | "visualizer">
+          size="sm"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "logs", label: t.activity.tabLogs },
+            { value: "visualizer", label: t.activity.tabVisualizer },
+          ]}
+        />
+        <button
+          type="button"
+          onClick={() => setPaused((p) => !p)}
+          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
+        >
+          {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+          {paused ? t.activity.resume : t.activity.pause}
+        </button>
+      </div>
 
       {tab === "logs" && (
         <div className="flex-1 min-h-0 flex flex-col gap-2.5">
@@ -1063,20 +1032,16 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                   title={t.activity.copy}
                   className="p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] cursor-pointer"
                 >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={onExportDiagnostics}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-input)] hover:opacity-85 text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
-                >
-                  <Download className="w-3 h-3" />
-                  {t.activity.exportDiag}
+                  {copiedLogs ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
                 </button>
               </div>
             </div>
 
-            {/* Clean Adaptive Filter Row */}
+            {/* Simplified Filter Row */}
             <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
               <select
                 aria-label="Level"
@@ -1091,18 +1056,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
               </select>
 
               <select
-                aria-label="Type"
-                value={typeFilter}
-                onChange={(e) => setTypeFilter(e.target.value)}
-                className={filterSelectClass}
-              >
-                <option value="all">{zh ? "全部类型" : "All Types"}</option>
-                <option value="system">{zh ? "系统" : "System"}</option>
-                <option value="input">{zh ? "输入" : "Input"}</option>
-                <option value="inject">{zh ? "注入" : "Inject"}</option>
-              </select>
-
-              <select
                 aria-label="Channel"
                 value={channelFilter}
                 onChange={(e) => setChannelFilter(e.target.value)}
@@ -1114,46 +1067,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                     {channelLabels[ch]}
                   </option>
                 ))}
-              </select>
-
-              <select
-                aria-label="Source"
-                value={sourceFilter}
-                onChange={(e) => setSourceFilter(e.target.value)}
-                className={filterSelectClass}
-              >
-                <option value="all">{zh ? "全部来源" : "Any Source"}</option>
-                {uniqueHosts.map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {zh ? `来源: ${name}` : `From: ${name}`}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Target"
-                value={targetFilter}
-                onChange={(e) => setTargetFilter(e.target.value)}
-                className={filterSelectClass}
-              >
-                <option value="all">{zh ? "全部目标" : "Any Target"}</option>
-                {uniqueHosts.map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {zh ? `目标: ${name}` : `To: ${name}`}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Time Window"
-                value={timeWindowMs}
-                onChange={(e) => setTimeWindowMs(Number(e.target.value))}
-                className={filterSelectClass}
-              >
-                <option value={0}>{zh ? "全部时间" : "All Time"}</option>
-                <option value={60_000}>{zh ? "近 1 分钟" : "Last 1m"}</option>
-                <option value={300_000}>{zh ? "近 5 分钟" : "Last 5m"}</option>
-                <option value={1_800_000}>{zh ? "近 30 分钟" : "Last 30m"}</option>
               </select>
 
               <button

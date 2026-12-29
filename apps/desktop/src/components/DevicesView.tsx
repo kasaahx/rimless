@@ -8,7 +8,6 @@ import {
   Copy,
   Edit3,
   FileUp,
-  FolderOpen,
   Globe,
   Keyboard,
   Laptop,
@@ -59,10 +58,11 @@ interface DevicesViewProps {
   onSavePairCode: (code: string) => void;
   onToggleAwdl: (enabled: boolean) => void;
   onConnectPeer: (addr: string, pairCode?: string | null) => void;
+  onRemoveDirectAddr: (addr: string) => void;
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
-  onPickAndSendFile: (targetHostId: string) => void;
+  onPickAndSendFile: (targetHostId: string) => Promise<void> | void;
   onAcceptIncomingFile: (peerHostId: string, transferId: number) => void;
   onRejectIncomingFile: (peerHostId: string, transferId: number) => void;
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
@@ -70,10 +70,7 @@ interface DevicesViewProps {
   onSetPeerDirection: (hostId: string, direction: PeerDirection) => void;
   onSetPeerDisabled: (hostId: string, disabled: boolean) => void;
   onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
-  onPickFileSaveDir: () => void;
-  onResetFileSaveDir: () => void;
   onSetDeviceName: (hostId: string | null, displayName: string) => void;
-  onRefresh?: () => void;
 }
 
 type UnifiedDeviceState =
@@ -119,6 +116,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSavePairCode,
   onToggleAwdl,
   onConnectPeer,
+  onRemoveDirectAddr,
   onApprovePeer,
   onRejectPeer,
   onRevokePeer,
@@ -130,10 +128,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSetPeerDirection,
   onSetPeerDisabled,
   onSetPeerInputOverride,
-  onPickFileSaveDir,
-  onResetFileSaveDir,
   onSetDeviceName,
-  onRefresh,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -252,6 +247,19 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [dismissedDialAddr, setDismissedDialAddr] = useState<string | null>(null);
   const [renamingTarget, setRenamingTarget] = useState<string | null>(null); // "local" or peer host_id
   const [renameDraft, setRenameDraft] = useState("");
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
+  const [overrideEditorOpen, setOverrideEditorOpen] = useState(false);
+  const [overrideSpeedDraft, setOverrideSpeedDraft] = useState<Record<string, number>>({});
+
+  const peerNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of snapshot.peers) map[p.host_id] = p.host_name;
+    for (const k of snapshot.known_peers ?? []) {
+      if (!map[k.host_id]) map[k.host_id] = k.host_name;
+    }
+    return map;
+  }, [snapshot.peers, snapshot.known_peers]);
 
   const activePairPromptAddr =
     remoteCodeModalAddr ??
@@ -272,7 +280,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     const addr = activePairPromptAddr;
     const code = remoteCodeInput.trim();
     setRemoteCodeModalAddr(null);
-    setDismissedDialAddr(addr);
+    // Keep dismissedDialAddr clear so a mistyped code re-prompts cleanly when dial_issue updates.
+    setDismissedDialAddr(null);
     setRemoteCodeInput("");
     onConnectPeer(addr, code);
   };
@@ -301,9 +310,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   };
 
   const handleSaveCode = () => {
-    const cleaned = draftCode.trim();
-    if (!cleaned) return;
-    onSavePairCode(cleaned);
+    const digits = draftCode.replace(/\D/g, "");
+    if (digits.length !== 6) return;
+    onSavePairCode(digits);
     setEditingCode(false);
   };
 
@@ -514,20 +523,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <div className="flex items-center gap-1.5 shrink-0">
                 <input
                   type="text"
+                  inputMode="numeric"
                   value={draftCode}
-                  onChange={(e) => setDraftCode(e.target.value)}
-                  maxLength={16}
+                  onChange={(e) => setDraftCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  maxLength={6}
                   autoFocus
+                  placeholder="6 digits"
                   onKeyDown={(e) => {
                     if (e.key === "Enter") handleSaveCode();
                     if (e.key === "Escape") setEditingCode(false);
                   }}
-                  className="w-28 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2.5 py-1 font-mono text-[14px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
+                  className="w-24 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2.5 py-1 font-mono text-[14px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
                 />
                 <button
                   type="button"
+                  disabled={draftCode.replace(/\D/g, "").length !== 6}
                   onClick={handleSaveCode}
-                  className="rounded-md bg-[var(--accent)] text-white text-[11.5px] font-medium px-2.5 py-1.5 cursor-pointer"
+                  className="rounded-md bg-[var(--accent)] disabled:opacity-40 text-white text-[11.5px] font-medium px-2.5 py-1.5 cursor-pointer"
                 >
                   {t.devices.saveApply}
                 </button>
@@ -573,17 +585,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 {t.devices.connectBtn}
               </button>
-              {onRefresh && (
-                <button
-                  type="button"
-                  onClick={onRefresh}
-                  title={zh ? "刷新局域网发现状态" : "Refresh LAN discovery"}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-[12px] font-medium px-2.5 py-1.5 transition cursor-pointer shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {zh ? "刷新发现" : "Scan"}
-                </button>
-              )}
             </form>
             {dialIssue && !dialIssue.needs_pair_code && (
               <p role="alert" className="text-[11.5px] text-[var(--amber)]">
@@ -603,17 +604,29 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-[var(--text-tertiary)]">{t.devices.savedManual}:</span>
                 {snapshot.manual_peers.map((addr) => (
-                  <button
+                  <span
                     key={addr}
-                    type="button"
-                    onClick={() => {
-                      setDismissedDialAddr(null);
-                      onConnectPeer(addr);
-                    }}
-                    className="font-mono px-1.5 py-0.5 rounded bg-[var(--bg-input)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] border border-[var(--border-hairline)] text-[var(--text-primary)] transition cursor-pointer"
+                    className="inline-flex items-center rounded bg-[var(--bg-input)] border border-[var(--border-hairline)] overflow-hidden"
                   >
-                    {addr}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDismissedDialAddr(null);
+                        onConnectPeer(addr);
+                      }}
+                      className="font-mono px-1.5 py-0.5 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-[var(--text-primary)] transition cursor-pointer"
+                    >
+                      {addr}
+                    </button>
+                    <button
+                      type="button"
+                      title={zh ? "删除已保存地址" : "Remove saved address"}
+                      onClick={() => onRemoveDirectAddr(addr)}
+                      className="px-1 py-0.5 text-[var(--text-tertiary)] hover:text-[var(--red)] hover:bg-[var(--red-soft)] transition cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
                 ))}
               </div>
             )}
@@ -1047,12 +1060,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <>
                   <button
                     type="button"
-                    disabled={snapshot.paused}
-                    onClick={() => onPickAndSendFile(selectedPeer.host_id)}
+                    disabled={snapshot.paused || sendingFileTo === selectedPeer.host_id}
+                    onClick={() => {
+                      setSendingFileTo(selectedPeer.host_id);
+                      Promise.resolve(onPickAndSendFile(selectedPeer.host_id)).finally(() =>
+                        setSendingFileTo((cur) => (cur === selectedPeer.host_id ? null : cur))
+                      );
+                    }}
                     className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-40"
                   >
                     <FileUp className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
-                    {t.devices.sendFileBtn}
+                    {sendingFileTo === selectedPeer.host_id
+                      ? zh
+                        ? "选择中…"
+                        : "Choosing…"
+                      : t.devices.sendFileBtn}
                   </button>
                   <button
                     type="button"
@@ -1092,14 +1114,36 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   {zh ? "暂停设备" : "Pause Device"}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => onRevokePeer(selectedPeer.host_id)}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-secondary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                {t.devices.revokeBtn}
-              </button>
+              {confirmRevokeId === selectedPeer.host_id ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmRevokeId(null);
+                      onRevokePeer(selectedPeer.host_id);
+                    }}
+                    className="rounded-md bg-[var(--red)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                  >
+                    {zh ? "确认移除" : "Confirm Forget"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRevokeId(null)}
+                    className="rounded-md bg-[var(--bg-input)] text-[var(--text-secondary)] px-2 py-1 text-[11.5px] cursor-pointer"
+                  >
+                    {t.devices.cancel}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmRevokeId(selectedPeer.host_id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--red)]/40 hover:text-[var(--red)] text-[var(--text-secondary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {t.devices.revokeBtn}
+                </button>
+              )}
             </div>
           }
         >
@@ -1151,37 +1195,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           />
 
           <SettingsRow
-            icon={<FolderOpen className="w-4 h-4" />}
-            title={zh ? "接收文件保存目录" : "Incoming File Save Folder"}
-            description={
-              <span className="font-mono text-[11px]">
-                {snapshot.file_save_dir || "~/Downloads/Rimless"}
-              </span>
-            }
-            right={
-              <div className="flex items-center gap-1.5">
-                {snapshot.file_save_dir_custom && (
-                  <button
-                    type="button"
-                    onClick={onResetFileSaveDir}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-secondary)] px-2 py-1 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    {zh ? "恢复默认" : "Default"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onPickFileSaveDir}
-                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
-                >
-                  {zh ? "选择目录" : "Choose Folder"}
-                </button>
-              </div>
-            }
-          />
-
-          <SettingsRow
             icon={<Keyboard className="w-4 h-4" />}
             title={
               selectedOverride
@@ -1194,23 +1207,44 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             }
             description={
               zh
-                ? "开启后仅对本机与这台设备生效，不影响其他电脑"
-                : "Overrides apply only between this computer and the selected device"
+                ? "开启后仅在本机控制这台设备时生效，不影响其他电脑"
+                : "Overrides apply only when this computer controls the selected device"
             }
             right={
               selectedOverride ? (
-                <button
-                  type="button"
-                  onClick={() => onSetPeerInputOverride(selectedPeer.host_id, null)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  {zh ? "恢复跟随全局" : "Reset to Global"}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setOverrideEditorOpen((v) => !v)}
+                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                  >
+                    {overrideEditorOpen
+                      ? zh
+                        ? "收起编辑"
+                        : "Hide Editor"
+                      : zh
+                      ? "编辑专属配置"
+                      : "Edit Overrides"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverrideEditorOpen(false);
+                      onSetPeerInputOverride(selectedPeer.host_id, null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {zh ? "恢复跟随全局" : "Reset to Global"}
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
-                  onClick={enableCustomInputForSelected}
+                  onClick={() => {
+                    enableCustomInputForSelected();
+                    setOverrideEditorOpen(true);
+                  }}
                   className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
                 >
                   {zh ? "为此设备自定义" : "Customize"}
@@ -1219,7 +1253,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             }
           />
 
-          {selectedOverride && (
+          {selectedOverride && overrideEditorOpen && (
             <div className="p-4 space-y-4 bg-[var(--bg-card-subtle)]">
               {/* Per-peer Scroll Override */}
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] divide-y divide-[var(--border-hairline)]">
@@ -1246,46 +1280,64 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         DEFAULT_SCROLL_PROFILE,
                     },
                   ] as const
-                ).map(({ field, label, profile }) => (
-                  <div
-                    key={field}
-                    className="px-3.5 py-2.5 flex flex-wrap items-center gap-4 text-[12px]"
-                  >
-                    <span className="w-28 font-medium text-[var(--text-primary)]">{label}</span>
-                    <label className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
-                      <span>{zh ? "反转方向" : "Invert"}</span>
-                      <AppleSwitch
-                        checked={profile.invert_vertical}
-                        onChange={(v) =>
-                          updateSelectedOverride({
-                            [field]: { ...profile, invert_vertical: v } as ScrollProfile,
-                          })
-                        }
-                      />
-                    </label>
-                    <div className="flex items-center gap-2 flex-1 min-w-[140px]">
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={3.0}
-                        step={0.1}
-                        value={profile.multiplier}
-                        onChange={(e) =>
-                          updateSelectedOverride({
-                            [field]: {
-                              ...profile,
-                              multiplier: Number(e.target.value),
-                            } as ScrollProfile,
-                          })
-                        }
-                        className="apple-slider flex-1"
-                      />
-                      <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
-                        {profile.multiplier.toFixed(1)}×
-                      </span>
+                ).map(({ field, label, profile }) => {
+                  const draftKey = `${selectedPeer.host_id}:${field}`;
+                  const displayedSpeed = overrideSpeedDraft[draftKey] ?? profile.multiplier;
+                  const commitSpeed = () => {
+                    const val = overrideSpeedDraft[draftKey];
+                    if (val != null) {
+                      updateSelectedOverride({
+                        [field]: { ...profile, multiplier: val } as ScrollProfile,
+                      });
+                      setOverrideSpeedDraft((prev) => {
+                        const next = { ...prev };
+                        delete next[draftKey];
+                        return next;
+                      });
+                    }
+                  };
+                  return (
+                    <div
+                      key={field}
+                      className="px-3.5 py-2.5 flex flex-wrap items-center gap-4 text-[12px]"
+                    >
+                      <span className="w-28 font-medium text-[var(--text-primary)]">{label}</span>
+                      <label className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
+                        <span>{zh ? "反转方向" : "Invert"}</span>
+                        <AppleSwitch
+                          checked={profile.invert_vertical}
+                          onChange={(v) =>
+                            updateSelectedOverride({
+                              [field]: { ...profile, invert_vertical: v } as ScrollProfile,
+                            })
+                          }
+                        />
+                      </label>
+                      <div className="flex items-center gap-2 flex-1 min-w-[140px]">
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={3.0}
+                          step={0.1}
+                          value={displayedSpeed}
+                          onChange={(e) =>
+                            setOverrideSpeedDraft((prev) => ({
+                              ...prev,
+                              [draftKey]: Number(e.target.value),
+                            }))
+                          }
+                          onPointerUp={commitSpeed}
+                          onKeyUp={commitSpeed}
+                          onBlur={commitSpeed}
+                          className="apple-slider flex-1"
+                        />
+                        <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
+                          {displayedSpeed.toFixed(1)}×
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Per-peer Gesture Mode & Discrete Gesture Mapping */}
@@ -1309,6 +1361,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   {(selectedOverride.gesture_mode ?? snapshot.gesture_mode) !== "off" && (
                     <GestureRulesEditor
                       locale={locale}
+                      localOs={snapshot.os}
                       rules={
                         selectedOverride.gesture_rules ??
                         snapshot.gesture_rules ??
@@ -1325,6 +1378,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               {/* Per-peer Keymap & Chords (unified 3-mode selector + custom matrix) */}
               <KeymapPanel
                 locale={locale}
+                localOs={snapshot.os}
                 showPresetSelector
                 keyRules={selectedOverride.key_rules ?? snapshot.key_rules ?? DEFAULT_KEY_RULES}
                 onUpdate={(next: KeyRuleConfig) => updateSelectedOverride({ key_rules: next })}
@@ -1341,7 +1395,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <SettingsRow
               key={`pending-${xf.peer_host_id}-${xf.transfer_id}`}
               title={xf.file_name}
-              description={`${xf.peer_host_id} · ${
+              description={`${peerNameMap[xf.peer_host_id] ?? xf.peer_host_id} · ${
                 xf.total_bytes >= 1024 * 1024
                   ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
                   : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`
@@ -1386,7 +1440,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     </span>
                   </div>
                 }
-                description={xf.saved_path ?? xf.peer_host_id}
+                description={xf.saved_path ?? peerNameMap[xf.peer_host_id] ?? xf.peer_host_id}
                 right={
                   <span
                     className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${badge.tone}`}

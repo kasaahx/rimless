@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { version as appVersion } from "../package.json";
 import {
-  Activity,
   AlertTriangle,
   ArrowLeftRight,
   Check,
+  FileDown,
   Keyboard,
   LayoutGrid,
   Moon,
@@ -32,6 +32,7 @@ import {
   fetchInputActivity,
   fetchLogs,
   fetchStatus,
+  getAutostartStatus,
   installAutostart,
   isTauriRuntime,
   openReleases,
@@ -41,6 +42,7 @@ import {
   pickFileSaveDir,
   rejectIncomingFile,
   rejectPeer,
+  removeDirectAddr,
   requestAccessibility,
   resetLayout,
   revokePeer,
@@ -68,7 +70,6 @@ import {
   switchHost,
   uninstallAutostart,
 } from "./api";
-import { ActivityLogsView } from "./components/ActivityLogsView";
 import { BrandMark } from "./components/BrandMark";
 import { CrossingSyncView } from "./components/CrossingSyncView";
 import { DevicesView } from "./components/DevicesView";
@@ -90,7 +91,7 @@ import type {
   ScrollProfile,
 } from "./types";
 
-type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "activity" | "general";
+type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "general";
 type ThemePref = "auto" | "light" | "dark";
 
 interface SearchableSetting {
@@ -133,9 +134,9 @@ const SEARCH_INDEX: SearchableSetting[] = [
   {
     id: "setting-trigger",
     section: "crossing",
-    zhLabel: "边缘切屏触发方式（轻推 / 停顿 / 双击）",
-    enLabel: "Crossing Trigger (Push / Dwell / Double-Tap)",
-    keywords: "切屏 穿越 阻力 停顿 双击 push delay double tap",
+    zhLabel: "边缘切屏触发方式（轻推 / 双击 / 按住修饰键）",
+    enLabel: "Crossing Trigger (Push / Double-Tap / Modifier)",
+    keywords: "切屏 穿越 阻力 双击 修饰键 push double tap modifier",
   },
   {
     id: "setting-game-mode",
@@ -154,9 +155,23 @@ const SEARCH_INDEX: SearchableSetting[] = [
   {
     id: "setting-clipboard",
     section: "crossing",
-    zhLabel: "剪贴板与文件自动同步",
-    enLabel: "Clipboard & File Sync",
-    keywords: "剪贴板 复制 粘贴 文件 clipboard file",
+    zhLabel: "剪贴板同步与大小上限",
+    enLabel: "Clipboard Sync & Size Limit",
+    keywords: "剪贴板 复制 粘贴 clipboard size",
+  },
+  {
+    id: "setting-file-save-dir",
+    section: "crossing",
+    zhLabel: "接收文件默认保存目录（全局）",
+    enLabel: "Incoming File Save Folder (Global)",
+    keywords: "文件 保存 目录 下载 folder download file",
+  },
+  {
+    id: "setting-screen-lock",
+    section: "crossing",
+    zhLabel: "同步锁屏 / 大小写锁定灯",
+    enLabel: "Screen Lock & Lock Keys Sync",
+    keywords: "锁屏 大小写 numlock capslock lock screen",
   },
   {
     id: "setting-modifiers",
@@ -188,9 +203,9 @@ const SEARCH_INDEX: SearchableSetting[] = [
   },
   {
     id: "setting-activity",
-    section: "activity",
-    zhLabel: "运行日志过滤 / 鼠标聚合 / 实时输入监视",
-    enLabel: "Logs, Motion Coalescing & Live Input Visualizer",
+    section: "general",
+    zhLabel: "运行日志与实时输入监视",
+    enLabel: "Activity Logs & Live Input Inspector",
     keywords: "日志 过滤 聚合 可视化 实时 按键 鼠标 log visualizer telemetry",
   },
   {
@@ -268,6 +283,13 @@ export const App: React.FC = () => {
   const [section, setSection] = useState<NavSection>("displays");
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    const saved = detectInitialTheme();
+    return saved === "dark" || (saved === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  });
+  const [autostartEnabled, setAutostartEnabled] = useState<boolean | null>(inTauri ? null : false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightId, setHighlightId] = useState<string | null>(null);
@@ -275,11 +297,27 @@ export const App: React.FC = () => {
   const t = COPY[locale];
 
   useEffect(() => {
+    if (!inTauri) return;
+    let cancelled = false;
+    void getAutostartStatus()
+      .then((enabled) => {
+        if (!cancelled) setAutostartEnabled(enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setAutostartEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inTauri]);
+
+  useEffect(() => {
     window.localStorage.setItem("rimless-theme", theme);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const dark = theme === "dark" || (theme === "auto" && mq.matches);
       document.documentElement.classList.toggle("dark", dark);
+      setIsDark(dark);
     };
     apply();
     mq.addEventListener("change", apply);
@@ -385,7 +423,10 @@ export const App: React.FC = () => {
     return map;
   }, [snapshot]);
 
-  const activeHostId = snapshot.active_target_host_id ?? snapshot.host_id;
+  const activeHostId =
+    snapshot.control_state === "receiving"
+      ? null
+      : snapshot.active_target_host_id ?? snapshot.host_id;
 
   const handleCommitBatchOrigins = async (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
@@ -463,6 +504,15 @@ export const App: React.FC = () => {
   };
 
   const handleAcceptIncomingFile = async (peerHostId: string, transferId: number) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        pending_incoming_files: (prev.pending_incoming_files ?? []).filter(
+          (f) => !(f.peer_host_id === peerHostId && f.transfer_id === transferId)
+        ),
+      }));
+      return;
+    }
     try {
       const res = await acceptIncomingFile(peerHostId, transferId);
       if (res.snapshot) setSnapshot(res.snapshot);
@@ -472,6 +522,15 @@ export const App: React.FC = () => {
   };
 
   const handleRejectIncomingFile = async (peerHostId: string, transferId: number) => {
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        pending_incoming_files: (prev.pending_incoming_files ?? []).filter(
+          (f) => !(f.peer_host_id === peerHostId && f.transfer_id === transferId)
+        ),
+      }));
+      return;
+    }
     try {
       const res = await rejectIncomingFile(peerHostId, transferId);
       if (res.snapshot) setSnapshot(res.snapshot);
@@ -500,6 +559,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetPeerDirection = async (hostId: string, direction: PeerDirection) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({
       ...prev,
       peers: prev.peers.map((p) => (p.host_id === hostId ? { ...p, direction } : p)),
@@ -515,6 +575,7 @@ export const App: React.FC = () => {
       showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
@@ -561,6 +622,7 @@ export const App: React.FC = () => {
     hostId: string,
     override: PeerInputOverride | null
   ) => {
+    statusGeneration.current++;
     setSnapshot((prev) => {
       const nextOverrides = { ...(prev.peer_overrides ?? {}) };
       if (override) nextOverrides[hostId] = override;
@@ -590,6 +652,7 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
@@ -631,6 +694,7 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateSafety = async (opts: SafetyPatch) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({
       ...prev,
       edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
@@ -664,6 +728,7 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
@@ -674,6 +739,7 @@ export const App: React.FC = () => {
 
   const handleUpdateHotkeys = useCallback(
     async (patch: Partial<HotkeysConfig>) => {
+      statusGeneration.current++;
       const nextHotkeys: HotkeysConfig = { ...hotkeysRef.current, ...patch };
       hotkeysRef.current = nextHotkeys;
       setSnapshot((prev) => ({ ...prev, hotkeys: nextHotkeys }));
@@ -683,12 +749,14 @@ export const App: React.FC = () => {
         if (res.snapshot) setSnapshot(res.snapshot);
       } catch (err) {
         showToast(String(err));
+        void refresh();
       }
     },
-    [inTauri, showToast]
+    [inTauri, refresh, showToast]
   );
 
   const handleUpdateScroll = async (mouseWheel: ScrollProfile, trackpad: ScrollProfile) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({
       ...prev,
       mouse_wheel_scroll: mouseWheel,
@@ -700,10 +768,12 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
   const handleGestureModeChange = async (mode: GestureMode) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({ ...prev, gesture_mode: mode }));
     if (!inTauri) return;
     try {
@@ -711,10 +781,12 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
   const handleUpdateGestureRules = async (next: GestureRuleConfig) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({ ...prev, gesture_rules: next }));
     if (!inTauri) return;
     try {
@@ -722,10 +794,12 @@ export const App: React.FC = () => {
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
   const handleKeyRulesUpdate = async (next: KeyRuleConfig, toastMsg?: string) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({ ...prev, key_rules: next }));
     if (!inTauri) {
       if (toastMsg) showToast(toastMsg);
@@ -737,14 +811,19 @@ export const App: React.FC = () => {
       if (toastMsg) showToast(toastMsg);
     } catch (err) {
       showToast(String(err));
+      void refresh();
     }
   };
 
   const handleToggleAwdl = async (enabled: boolean) => {
+    statusGeneration.current++;
     setSnapshot((prev) => ({ ...prev, awdl_enabled: enabled }));
     if (!inTauri) return;
     try {
-      if (!daemonOnline) await startMeshDaemon();
+      if (!daemonOnline) {
+        await startMeshDaemon();
+        setDaemonStatus({ link: "online", failures: 0 });
+      }
       const res = await setAwdl(enabled);
       if (res.snapshot) setSnapshot(res.snapshot);
     } catch (err) {
@@ -754,13 +833,17 @@ export const App: React.FC = () => {
   };
 
   const handleSavePairCode = async (code: string) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({ ...prev, pair_code: code }));
       showToast(locale === "zh" ? "配对码已热更新（不影响已连接设备）" : "Pairing code updated");
       return;
     }
     try {
-      if (!daemonOnline) await startMeshDaemon();
+      if (!daemonOnline) {
+        await startMeshDaemon();
+        setDaemonStatus({ link: "online", failures: 0 });
+      }
       const res = await setPairCode(code);
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(
@@ -819,17 +902,45 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleRemoveDirectAddr = async (addr: string) => {
+    statusGeneration.current++;
+    if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        manual_peers: (prev.manual_peers ?? []).filter((a) => a !== addr),
+      }));
+      return;
+    }
+    try {
+      const res = await removeDirectAddr(addr);
+      if (res.snapshot) setSnapshot(res.snapshot);
+      showToast(locale === "zh" ? `已删除地址 ${addr}` : `Removed ${addr}`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
   const handleStartDaemon = async () => {
     if (!inTauri) {
       setDaemonStatus({ link: "online", failures: 0 });
       return;
     }
     try {
-      if (daemonOnline) await stopMeshDaemon().catch(() => {});
+      if (daemonOnline) {
+        await stopMeshDaemon();
+      }
       await startMeshDaemon();
       statusGeneration.current++;
       setDaemonStatus({ link: "online", failures: 0 });
-      showToast(locale === "zh" ? "后台服务已启动" : "Service started");
+      showToast(
+        daemonOnline
+          ? locale === "zh"
+            ? "后台服务已重启"
+            : "Service restarted"
+          : locale === "zh"
+          ? "后台服务已启动"
+          : "Service started"
+      );
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
@@ -870,23 +981,45 @@ export const App: React.FC = () => {
   };
 
   const handleInstallAutostart = async () => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      setAutostartEnabled(true);
+      return;
+    }
+    setAutostartBusy(true);
     try {
       const msg = await installAutostart();
+      setAutostartEnabled(true);
       showToast(msg || (locale === "zh" ? "已开启开机自启" : "Auto-start enabled"));
       window.setTimeout(refresh, 1000);
     } catch (err) {
       showToast(String(err));
+    } finally {
+      setAutostartBusy(false);
     }
   };
 
   const handleUninstallAutostart = async () => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      setAutostartEnabled(false);
+      return;
+    }
+    setAutostartBusy(true);
     try {
       const msg = await uninstallAutostart();
+      setAutostartEnabled(false);
       showToast(msg || (locale === "zh" ? "已取消开机自启" : "Auto-start disabled"));
     } catch (err) {
       showToast(String(err));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const handleToggleAutostart = async (enabled: boolean) => {
+    if (enabled) {
+      await handleInstallAutostart();
+    } else {
+      await handleUninstallAutostart();
     }
   };
 
@@ -1040,6 +1173,9 @@ export const App: React.FC = () => {
     (snapshot.input_monitoring_trusted ?? true) &&
     (snapshot.capture_active ?? true);
 
+  const pendingIncomingFiles = snapshot.pending_incoming_files ?? [];
+  const devicesAttentionCount = pendingPeers.length + pendingIncomingFiles.length;
+
   const navItems: Array<{
     id: NavSection;
     label: string;
@@ -1053,22 +1189,21 @@ export const App: React.FC = () => {
       label: t.nav.devices,
       icon: <Network className="w-4 h-4" />,
       badge:
-        pendingPeers.length > 0
-          ? `${pendingPeers.length}!`
+        devicesAttentionCount > 0
+          ? `${devicesAttentionCount}!`
           : snapshot.peers.length > 0
           ? String(snapshot.peers.length)
           : undefined,
-      badgeTone: pendingPeers.length > 0 ? "amber" : "default",
+      badgeTone: devicesAttentionCount > 0 ? "amber" : "default",
     },
     { id: "crossing", label: t.nav.crossing, icon: <ArrowLeftRight className="w-4 h-4" /> },
     { id: "keyboard", label: t.nav.keyboard, icon: <Keyboard className="w-4 h-4" /> },
-    { id: "activity", label: t.nav.activity, icon: <Activity className="w-4 h-4" /> },
     {
       id: "general",
       label: t.nav.general,
       icon: <Settings2 className="w-4 h-4" />,
-      badge: inTauri && !permissionsOk ? "!" : undefined,
-      badgeTone: inTauri && !permissionsOk ? "amber" : "default",
+      badge: inTauri && daemonOnline && !permissionsOk ? "!" : undefined,
+      badgeTone: inTauri && daemonOnline && !permissionsOk ? "amber" : "default",
     },
   ];
 
@@ -1305,15 +1440,23 @@ export const App: React.FC = () => {
               <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
               <div>
                 <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                  {t.permissionBanner.title}
+                  {snapshot.os === "MacOS"
+                    ? t.permissionBanner.title
+                    : locale === "zh"
+                    ? "输入捕获未激活"
+                    : "Input capture is not active"}
                 </div>
                 <div className="text-[11.5px] text-[var(--text-secondary)]">
-                  {t.permissionBanner.desc}
+                  {snapshot.os === "MacOS"
+                    ? t.permissionBanner.desc
+                    : locale === "zh"
+                    ? "Windows 输入钩子未启动，请在「系统」页重启后台服务或以管理员权限运行。"
+                    : "Windows input hooks are inactive. Restart the service or run Rimless as Administrator in System."}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {!snapshot.accessibility_trusted && (
+              {snapshot.os === "MacOS" && !snapshot.accessibility_trusted && (
                 <button
                   type="button"
                   onClick={handleRequestAccessibility}
@@ -1329,6 +1472,15 @@ export const App: React.FC = () => {
                   className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
                 >
                   {t.permissionBanner.openInput}
+                </button>
+              )}
+              {snapshot.os !== "MacOS" && (
+                <button
+                  type="button"
+                  onClick={() => setSection("general")}
+                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
+                >
+                  {locale === "zh" ? "前往系统页" : "Open System"}
                 </button>
               )}
             </div>
@@ -1399,16 +1551,56 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {pendingIncomingFiles.length > 0 && section !== "devices" && (
+          <div className="mb-4 space-y-2">
+            {pendingIncomingFiles.map((xf) => (
+              <div
+                key={`banner-file-${xf.peer_host_id}-${xf.transfer_id}`}
+                className="rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 min-w-0 text-[12.5px]">
+                  <FileDown className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span className="font-semibold text-[var(--text-primary)] truncate">
+                    {hostMeta[xf.peer_host_id]?.name ?? xf.peer_host_id}
+                  </span>
+                  <span className="text-[var(--text-secondary)] truncate">
+                    {locale === "zh" ? "发来文件" : "sent"} “{xf.file_name}” (
+                    {xf.total_bytes >= 1024 * 1024
+                      ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`}
+                    )
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleRejectIncomingFile(xf.peer_host_id, xf.transfer_id)}
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-card)] border border-[var(--border-strong)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                  >
+                    {t.devices.rejectFileBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptIncomingFile(xf.peer_host_id, xf.transfer_id)}
+                    className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
+                  >
+                    {t.devices.acceptFileBtn}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="flex-1 min-h-0">
           {section === "displays" && (
             <DisplayCanvas
               locale={locale}
+              isDark={isDark}
               localHostId={snapshot.host_id}
               localHostName={snapshot.host_name}
               localOs={snapshot.os}
               pairCode={daemonOnline ? snapshot.pair_code ?? "" : ""}
-              daemonOnline={daemonOnline}
-              permissionsOk={permissionsOk}
               activeHostId={activeHostId}
               cursorLocked={snapshot.cursor_locked}
               peers={snapshot.peers}
@@ -1416,7 +1608,6 @@ export const App: React.FC = () => {
                 .filter((p) => p.disabled || p.presence === "paused")
                 .map((p) => p.host_id)}
               displays={[...snapshot.displays, ...(snapshot.offline_displays ?? [])]}
-              layoutRestored={Boolean(snapshot.layout_restored)}
               hostMeta={hostMeta}
               onCommitBatchOrigins={handleCommitBatchOrigins}
               onResetLayout={handleResetLayout}
@@ -1435,6 +1626,7 @@ export const App: React.FC = () => {
               onSavePairCode={handleSavePairCode}
               onToggleAwdl={handleToggleAwdl}
               onConnectPeer={handleConnectPeer}
+              onRemoveDirectAddr={handleRemoveDirectAddr}
               onApprovePeer={handleApprovePeer}
               onRejectPeer={handleRejectPeer}
               onRevokePeer={handleRevokePeer}
@@ -1446,10 +1638,7 @@ export const App: React.FC = () => {
               onSetPeerDirection={handleSetPeerDirection}
               onSetPeerDisabled={handleSetPeerDisabled}
               onSetPeerInputOverride={handleSetPeerInputOverride}
-              onPickFileSaveDir={handlePickFileSaveDir}
-              onResetFileSaveDir={handleResetFileSaveDir}
               onSetDeviceName={handleSetDeviceName}
-              onRefresh={refresh}
             />
           )}
 
@@ -1459,8 +1648,8 @@ export const App: React.FC = () => {
               snapshot={snapshot}
               highlightId={highlightId}
               onUpdateSafety={handleUpdateSafety}
-              onToggleLock={handleToggleLock}
-              onSetFileSharing={handleFileSharing}
+              onPickFileSaveDir={handlePickFileSaveDir}
+              onResetFileSaveDir={handleResetFileSaveDir}
               onGoToDevices={() => setSection("devices")}
             />
           )}
@@ -1484,18 +1673,6 @@ export const App: React.FC = () => {
             />
           )}
 
-          {section === "activity" && (
-            <ActivityLogsView
-              locale={locale}
-              snapshot={snapshot}
-              inTauri={inTauri}
-              onFetchLogs={handleFetchLogs}
-              onClearLogs={handleClearLogs}
-              onFetchInputActivity={handleFetchInputActivity}
-              onExportDiagnostics={handleExportDiagnostics}
-            />
-          )}
-
           {section === "general" && (
             <GeneralSafetyView
               autoCheck={autoCheck}
@@ -1504,17 +1681,23 @@ export const App: React.FC = () => {
                 setAutoCheck(enabled);
               }}
               locale={locale}
+              inTauri={inTauri}
               snapshot={snapshot}
               daemonOnline={daemonOnline}
+              autostartEnabled={autostartEnabled}
+              autostartBusy={autostartBusy}
               highlightId={highlightId}
               onUpdateSafety={handleUpdateSafety}
               onRequestAccessibility={handleRequestAccessibility}
               onOpenInputMonitoring={handleOpenInputMonitoring}
               onStartDaemon={handleStartDaemon}
               onStopDaemon={handleStopDaemon}
+              onToggleAutostart={handleToggleAutostart}
               onInstallAutostart={handleInstallAutostart}
-              onUninstallAutostart={handleUninstallAutostart}
               onExportDiagnostics={handleExportDiagnostics}
+              onFetchLogs={handleFetchLogs}
+              onClearLogs={handleClearLogs}
+              onFetchInputActivity={handleFetchInputActivity}
             />
           )}
         </div>

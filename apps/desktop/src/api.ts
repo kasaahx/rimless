@@ -214,20 +214,6 @@ export async function setCursorLock(locked?: boolean | null): Promise<CommandRep
   return invoke<CommandReply>("set_cursor_lock", { locked: locked ?? null });
 }
 
-export async function setDisplayOrigin(
-  hostId: string,
-  displayId: string,
-  x: number,
-  y: number
-): Promise<CommandReply> {
-  return invoke<CommandReply>("set_display_origin", {
-    hostId,
-    displayId,
-    x,
-    y,
-  });
-}
-
 export async function setDisplayOrigins(
   origins: Array<{ host_id: string; display_id: string; origin_mm: { x: number; y: number } }>
 ): Promise<CommandReply> {
@@ -236,10 +222,6 @@ export async function setDisplayOrigins(
 
 export async function resetLayout(): Promise<CommandReply> {
   return invoke<CommandReply>("reset_layout");
-}
-
-export async function setEdgePushPx(px: number): Promise<CommandReply> {
-  return invoke<CommandReply>("set_edge_push_px", { px });
 }
 
 export interface SafetyPatch {
@@ -355,6 +337,10 @@ export async function connectPeer(addr: string, pairCode?: string | null): Promi
   return invoke<CommandReply>("connect_peer", { addr, pairCode: pairCode ?? null });
 }
 
+export async function removeDirectAddr(addr: string): Promise<CommandReply> {
+  return invoke<CommandReply>("remove_direct_addr", { addr });
+}
+
 export async function approvePeer(hostId?: string | null): Promise<CommandReply> {
   return invoke<CommandReply>("approve_peer", { hostId: hostId ?? null });
 }
@@ -388,17 +374,14 @@ export async function rejectIncomingFile(
   return invoke<CommandReply>("reject_incoming_file", { peerHostId, transferId });
 }
 
-export async function sendFile(path: string, targetHostId?: string | null): Promise<CommandReply> {
-  return invoke<CommandReply>("send_file", {
-    targetHostId: targetHostId ?? null,
-    path,
-  });
-}
-
 export async function pickAndSendFile(targetHostId?: string | null): Promise<CommandReply> {
   return invoke<CommandReply>("pick_and_send_file", {
     targetHostId: targetHostId ?? null,
   });
+}
+
+export async function getAutostartStatus(): Promise<boolean> {
+  return invoke<boolean>("get_autostart_status");
 }
 
 export async function pickFileSaveDir(): Promise<CommandReply> {

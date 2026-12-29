@@ -9,18 +9,25 @@ import {
   RotateCcw,
   Sliders,
 } from "lucide-react";
+import { DEFAULT_HOTKEYS } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
   ChordRule,
   GestureMode,
   GestureRuleConfig,
-  HotkeyBinding,
   HotkeysConfig,
   KeyRuleConfig,
   KeymapPresetMode,
   OsKind,
   ScrollProfile,
 } from "../types";
+import {
+  browserCodeToKeyCode,
+  formatHotkey,
+  hotkeysEqual,
+  isValidGlobalHotkey,
+  MODIFIER_BROWSER_CODES,
+} from "../utils/keys";
 import {
   AppleSegmented,
   AppleSwitch,
@@ -47,22 +54,6 @@ interface KeyboardScrollViewProps {
   onGestureModeChange: (mode: GestureMode) => void;
   onUpdateGestureRules: (next: GestureRuleConfig) => void;
   onUpdateHotkeys: (patch: Partial<HotkeysConfig>) => void;
-}
-
-function browserCodeToKeyCode(code: string): string {
-  if (code === "MetaLeft") return "SuperLeft";
-  if (code === "MetaRight") return "SuperRight";
-  return code;
-}
-
-function formatHotkey(b: HotkeyBinding): string {
-  const parts: string[] = [];
-  if (b.ctrl) parts.push("⌃");
-  if (b.alt) parts.push("⌥");
-  if (b.shift) parts.push("⇧");
-  if (b.super_key) parts.push("⌘");
-  parts.push(b.key.replace(/^Key/, "").replace(/^Digit/, ""));
-  return parts.join(" ");
 }
 
 interface QuickRuleDef {
@@ -251,6 +242,9 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [mapDir, setMapDir] = useState<"m2w" | "w2m">("m2w");
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const [wheelSpeedDraft, setWheelSpeedDraft] = useState<number | null>(null);
+  const [trackpadSpeedDraft, setTrackpadSpeedDraft] = useState<number | null>(null);
 
   useEffect(() => {
     if (!recordingHotkey) return;
@@ -259,36 +253,48 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       e.stopPropagation();
       if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
         setRecordingHotkey(null);
+        setHotkeyError(null);
         return;
       }
-      if (
-        [
-          "ControlLeft",
-          "ControlRight",
-          "AltLeft",
-          "AltRight",
-          "ShiftLeft",
-          "ShiftRight",
-          "MetaLeft",
-          "MetaRight",
-        ].includes(e.code)
-      ) {
+      if (MODIFIER_BROWSER_CODES.has(e.code)) {
         return;
       }
-      onUpdateHotkeys({
-        [recordingHotkey]: {
-          ctrl: e.ctrlKey,
-          alt: e.altKey,
-          shift: e.shiftKey,
-          super_key: e.metaKey,
-          key: browserCodeToKeyCode(e.code),
-        },
-      });
+      const mapped = browserCodeToKeyCode(e.code);
+      if (!mapped) {
+        setHotkeyError(zh ? "暂不支持该按键作为全局热键" : "That key is not supported as a global hotkey");
+        return;
+      }
+      const candidate = {
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        super_key: e.metaKey,
+        key: mapped,
+      };
+      if (!isValidGlobalHotkey(candidate)) {
+        setHotkeyError(
+          zh
+            ? "全局热键至少需要包含一个修饰键（或使用 F1–F24 功能键）"
+            : "Global hotkeys must include a modifier key (or use F1–F24)"
+        );
+        return;
+      }
+      const otherKeys = (["switch_host", "cursor_lock", "pause"] as const).filter(
+        (k) => k !== recordingHotkey
+      );
+      if (otherKeys.some((k) => hotkeys[k] && hotkeysEqual(hotkeys[k], candidate))) {
+        setHotkeyError(
+          zh ? "该组合键已被其他全局热键占用" : "That shortcut is already assigned to another hotkey"
+        );
+        return;
+      }
+      setHotkeyError(null);
+      onUpdateHotkeys({ [recordingHotkey]: candidate });
       setRecordingHotkey(null);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingHotkey, onUpdateHotkeys]);
+  }, [recordingHotkey, onUpdateHotkeys, hotkeys, zh]);
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -660,14 +666,30 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 min={0.5}
                 max={3.0}
                 step={0.1}
-                value={mouseWheel.multiplier}
-                onChange={(e) =>
-                  onUpdateScroll({ ...mouseWheel, multiplier: Number(e.target.value) }, trackpad)
-                }
+                value={wheelSpeedDraft ?? mouseWheel.multiplier}
+                onChange={(e) => setWheelSpeedDraft(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (wheelSpeedDraft != null) {
+                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
+                    setWheelSpeedDraft(null);
+                  }
+                }}
+                onKeyUp={() => {
+                  if (wheelSpeedDraft != null) {
+                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
+                    setWheelSpeedDraft(null);
+                  }
+                }}
+                onBlur={() => {
+                  if (wheelSpeedDraft != null) {
+                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
+                    setWheelSpeedDraft(null);
+                  }
+                }}
                 className="apple-slider flex-1"
               />
               <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {mouseWheel.multiplier.toFixed(1)}×
+                {(wheelSpeedDraft ?? mouseWheel.multiplier).toFixed(1)}×
               </span>
             </div>
           </div>
@@ -697,14 +719,30 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 min={0.5}
                 max={3.0}
                 step={0.1}
-                value={trackpad.multiplier}
-                onChange={(e) =>
-                  onUpdateScroll(mouseWheel, { ...trackpad, multiplier: Number(e.target.value) })
-                }
+                value={trackpadSpeedDraft ?? trackpad.multiplier}
+                onChange={(e) => setTrackpadSpeedDraft(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (trackpadSpeedDraft != null) {
+                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
+                    setTrackpadSpeedDraft(null);
+                  }
+                }}
+                onKeyUp={() => {
+                  if (trackpadSpeedDraft != null) {
+                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
+                    setTrackpadSpeedDraft(null);
+                  }
+                }}
+                onBlur={() => {
+                  if (trackpadSpeedDraft != null) {
+                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
+                    setTrackpadSpeedDraft(null);
+                  }
+                }}
                 className="apple-slider flex-1"
               />
               <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {trackpad.multiplier.toFixed(1)}×
+                {(trackpadSpeedDraft ?? trackpad.multiplier).toFixed(1)}×
               </span>
             </div>
           </div>
@@ -752,6 +790,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                     <div className="bg-[var(--bg-card-subtle)] border-t border-[var(--border-hairline)]">
                       <GestureRulesEditor
                         locale={locale}
+                        localOs={localOs}
                         rules={gestureRules}
                         onChange={onUpdateGestureRules}
                       />
@@ -766,7 +805,28 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
       {/* 4. Global Hotkeys with Press-to-Record */}
       <div id="setting-shortcuts" className={hl("setting-shortcuts")}>
-        <SettingsGroup title={t.keyboard.shortcutsTitle}>
+        <SettingsGroup
+          title={t.keyboard.shortcutsTitle}
+          action={
+            <button
+              type="button"
+              onClick={() => {
+                setHotkeyError(null);
+                setRecordingHotkey(null);
+                onUpdateHotkeys(DEFAULT_HOTKEYS);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2 py-0.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {zh ? "恢复默认" : "Reset Defaults"}
+            </button>
+          }
+        >
+          {hotkeyError && (
+            <div className="px-4 py-2 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)]">
+              {hotkeyError}
+            </div>
+          )}
           {(
             [
               { key: "switch_host" as const, label: t.keyboard.scSwitch, binding: hotkeys.switch_host },
@@ -774,13 +834,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               {
                 key: "pause" as const,
                 label: t.keyboard.scPause,
-                binding: hotkeys.pause ?? {
-                  ctrl: true,
-                  alt: true,
-                  shift: false,
-                  super_key: false,
-                  key: "KeyP",
-                },
+                binding: hotkeys.pause ?? DEFAULT_HOTKEYS.pause,
               },
             ] as const
           ).map((item) => {
@@ -791,10 +845,13 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 title={item.label}
                 right={
                   <div className="flex items-center gap-2">
-                    <Kbd active={isRec}>{formatHotkey(item.binding)}</Kbd>
+                    <Kbd active={isRec}>{formatHotkey(item.binding, localOs)}</Kbd>
                     <button
                       type="button"
-                      onClick={() => setRecordingHotkey(isRec ? null : item.key)}
+                      onClick={() => {
+                        setHotkeyError(null);
+                        setRecordingHotkey(isRec ? null : item.key);
+                      }}
                       className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
                         isRec
                           ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
@@ -837,7 +894,12 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
         {advancedOpen && (
           <div className="p-4 bg-[var(--bg-card-subtle)]">
-            <KeymapPanel locale={locale} keyRules={keyRules} onUpdate={onUpdateKeyRules} />
+            <KeymapPanel
+              locale={locale}
+              localOs={localOs}
+              keyRules={keyRules}
+              onUpdate={onUpdateKeyRules}
+            />
           </div>
         )}
       </SettingsGroup>

@@ -18,18 +18,16 @@ import { PageHeader } from "./AppleControls";
 
 interface DisplayCanvasProps {
   locale: Locale;
+  isDark: boolean;
   localHostId: string;
   localHostName: string;
   localOs: OsKind;
   pairCode: string;
-  daemonOnline: boolean;
-  permissionsOk: boolean;
-  activeHostId: string;
+  activeHostId: string | null;
   cursorLocked: boolean;
   peers: RemotePeerSummary[];
   pausedHostIds?: string[];
   displays: DisplayNode[];
-  layoutRestored?: boolean;
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
   onCommitBatchOrigins: (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
@@ -108,6 +106,7 @@ function formatPairCode(code: string): string {
 
 export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   locale,
+  isDark,
   localHostId,
   localHostName,
   localOs,
@@ -134,6 +133,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     ptX: number;
     ptY: number;
     baseGroup: DisplayNode[];
+    lockedViewBox: { x: number; y: number; w: number; h: number };
   } | null>(null);
 
   // Unsaved draft overrides so users can preview positions & crossing seams BEFORE committing!
@@ -142,9 +142,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [zoomPad, setZoomPad] = useState<number>(125);
   const [copiedCode, setCopiedCode] = useState(false);
-
-  const isDark =
-    typeof document !== "undefined" && document.documentElement.classList.contains("dark");
 
   const hasDraft = Object.keys(draftPositions).length > 0;
 
@@ -167,7 +164,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     });
   }, [displays, draftPositions]);
 
-  const viewBox = useMemo(() => {
+  const computedViewBox = useMemo(() => {
     if (effectiveDisplays.length === 0) {
       return { x: -300, y: -200, w: 900, h: 600 };
     }
@@ -187,27 +184,36 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     return { x: minX - pad, y: minY - pad, w, h };
   }, [effectiveDisplays, zoomPad]);
 
+  // Freeze viewBox while actively dragging so moving outward never oscillates pointer coordinates.
+  const viewBox =
+    draggingHostId && dragStartRef.current ? dragStartRef.current.lockedViewBox : computedViewBox;
+
   const seams = useMemo(() => findCrossHostSeams(effectiveDisplays), [effectiveDisplays]);
 
-  const clientToMm = (clientX: number, clientY: number) => {
+  const clientToMm = (
+    clientX: number,
+    clientY: number,
+    box: { x: number; y: number; w: number; h: number } = viewBox
+  ) => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
-    const scale = Math.min(rect.width / viewBox.w, rect.height / viewBox.h);
-    const renderedW = viewBox.w * scale;
-    const renderedH = viewBox.h * scale;
+    const scale = Math.min(rect.width / box.w, rect.height / box.h);
+    const renderedW = box.w * scale;
+    const renderedH = box.h * scale;
     const offsetX = rect.left + (rect.width - renderedW) / 2;
     const offsetY = rect.top + (rect.height - renderedH) / 2;
     return {
-      x: viewBox.x + (clientX - offsetX) / scale,
-      y: viewBox.y + (clientY - offsetY) / scale,
+      x: box.x + (clientX - offsetX) / scale,
+      y: box.y + (clientY - offsetY) / scale,
     };
   };
 
   const handlePointerDown = (e: React.PointerEvent, node: DisplayNode) => {
     if (node.online === false) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const pt = clientToMm(e.clientX, e.clientY);
+    const lockedBox = computedViewBox;
+    const pt = clientToMm(e.clientX, e.clientY, lockedBox);
     const group = effectiveDisplays.filter(
       (d) => d.host_id === node.host_id && d.online !== false
     );
@@ -216,15 +222,18 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
       ptX: pt.x,
       ptY: pt.y,
       baseGroup: group,
+      lockedViewBox: lockedBox,
     };
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
     if (!draggingHostId || !dragStartRef.current) return;
-    const pt = clientToMm(e.clientX, e.clientY);
+    const pt = clientToMm(e.clientX, e.clientY, dragStartRef.current.lockedViewBox);
     const rawDx = pt.x - dragStartRef.current.ptX;
     const rawDy = pt.y - dragStartRef.current.ptY;
-    const otherHosts = effectiveDisplays.filter((d) => d.host_id !== draggingHostId);
+    const otherHosts = effectiveDisplays.filter(
+      (d) => d.host_id !== draggingHostId && d.online !== false
+    );
     const snapped = snapDisplayGroup(dragStartRef.current.baseGroup, rawDx, rawDy, otherHosts);
 
     setDraftPositions((prev) => {
@@ -249,8 +258,14 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   };
 
   const handleSaveDraft = async () => {
-    const entries = Object.entries(draftPositions);
-    if (entries.length === 0) return;
+    const liveKeys = new Set(
+      displays.filter((d) => d.online !== false).map((d) => `${d.host_id}:${d.display_id}`)
+    );
+    const entries = Object.entries(draftPositions).filter(([key]) => liveKeys.has(key));
+    if (entries.length === 0) {
+      setDraftPositions({});
+      return;
+    }
     setSaving(true);
     try {
       const updates = entries.map(([key, pos]) => {
@@ -264,9 +279,13 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
       });
       if (await onCommitBatchOrigins(updates)) {
         // Keep edits that arrived while this batch was in flight.
-        setDraftPositions((current) => Object.fromEntries(
-          Object.entries(current).filter(([key, pos]) => draftPositions[key] !== pos)
-        ));
+        setDraftPositions((current) =>
+          Object.fromEntries(
+            Object.entries(current).filter(
+              ([key, pos]) => liveKeys.has(key) && draftPositions[key] !== pos
+            )
+          )
+        );
       }
     } finally {
       setSaving(false);
@@ -745,12 +764,21 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
 
           {peers.map((peer) => {
             const active = activeHostId === peer.host_id;
+            const disabled = peer.direction === "incoming-only";
             return (
               <button
                 key={peer.host_id}
                 type="button"
+                disabled={disabled}
                 onClick={() => onSwitchHost(peer.host_id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer ${
+                title={
+                  disabled
+                    ? zh
+                      ? "该设备设为「仅它控制本机」，无法从本机主动切入"
+                      : "Receive-only peer cannot be controlled from this computer"
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   active
                     ? "bg-[var(--accent)] text-white"
                     : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:opacity-85"

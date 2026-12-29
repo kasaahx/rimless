@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { Radio } from "lucide-react";
 import type { Locale } from "../i18n";
-import type { ChordSpec, GestureAction, GestureRuleConfig, GestureTrigger } from "../types";
+import type { ChordSpec, GestureAction, GestureRuleConfig, GestureTrigger, OsKind } from "../types";
+import { browserCodeToKeyCode, formatChord, MODIFIER_BROWSER_CODES } from "../utils/keys";
 import { Kbd } from "./AppleControls";
 
 interface GestureRulesEditorProps {
   locale: Locale;
+  localOs?: OsKind;
   rules: GestureRuleConfig;
   onChange: (next: GestureRuleConfig) => void;
 }
@@ -28,29 +30,15 @@ const TRIGGERS: Array<{
   { id: "smart-magnify", zh: "双指轻点两下", en: "2-Finger Double-Tap", defaultZh: "智能缩放", defaultEn: "Smart Zoom" },
 ];
 
-function browserCodeToKeyCode(code: string): string {
-  if (code === "MetaLeft") return "SuperLeft";
-  if (code === "MetaRight") return "SuperRight";
-  return code;
-}
-
-function formatChord(chord: ChordSpec): string {
-  const parts: string[] = [];
-  if (chord.mods.ctrl) parts.push("⌃");
-  if (chord.mods.alt) parts.push("⌥");
-  if (chord.mods.shift) parts.push("⇧");
-  if (chord.mods.super_key) parts.push("⌘");
-  parts.push(chord.key.replace(/^Key/, "").replace(/^Digit/, ""));
-  return parts.join(" ");
-}
-
 export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
   locale,
+  localOs = "MacOS",
   rules,
   onChange,
 }) => {
   const zh = locale === "zh";
   const [recordingTrigger, setRecordingTrigger] = useState<GestureTrigger | null>(null);
+  const [pendingNewChordTrigger, setPendingNewChordTrigger] = useState<GestureTrigger | null>(null);
 
   useEffect(() => {
     if (!recordingTrigger) return;
@@ -59,22 +47,14 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
       e.stopPropagation();
       if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
         setRecordingTrigger(null);
+        setPendingNewChordTrigger(null);
         return;
       }
-      if (
-        [
-          "ControlLeft",
-          "ControlRight",
-          "AltLeft",
-          "AltRight",
-          "ShiftLeft",
-          "ShiftRight",
-          "MetaLeft",
-          "MetaRight",
-        ].includes(e.code)
-      ) {
+      if (MODIFIER_BROWSER_CODES.has(e.code)) {
         return;
       }
+      const key = browserCodeToKeyCode(e.code);
+      if (!key) return;
       const chord: ChordSpec = {
         mods: {
           ctrl: e.ctrlKey,
@@ -82,7 +62,7 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
           shift: e.shiftKey,
           super_key: e.metaKey,
         },
-        key: browserCodeToKeyCode(e.code),
+        key,
       };
       onChange({
         mappings: {
@@ -91,6 +71,7 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
         },
       });
       setRecordingTrigger(null);
+      setPendingNewChordTrigger(null);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -100,31 +81,31 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
     const next = { ...rules.mappings };
     if (mode === "default") {
       delete next[trigger];
+      setRecordingTrigger((cur) => (cur === trigger ? null : cur));
+      setPendingNewChordTrigger((cur) => (cur === trigger ? null : cur));
       onChange({ mappings: next });
       return;
     }
     if (mode === "disabled") {
       next[trigger] = { kind: "disabled" };
+      setRecordingTrigger((cur) => (cur === trigger ? null : cur));
+      setPendingNewChordTrigger((cur) => (cur === trigger ? null : cur));
       onChange({ mappings: next });
       return;
     }
     const existing = next[trigger];
     if (existing?.kind === "chord") return;
-    next[trigger] = {
-      kind: "chord",
-      chord: {
-        mods: { ctrl: true, alt: false, shift: false, super_key: false },
-        key: "Tab",
-      },
-    };
-    onChange({ mappings: next });
+    // Wait for actual key recording before persisting so Esc cleanly cancels without leaving a bogus chord.
+    setPendingNewChordTrigger(trigger);
     setRecordingTrigger(trigger);
   };
 
   return (
     <div className="divide-y divide-[var(--border-hairline)]">
       {TRIGGERS.map((item) => {
-        const action: GestureAction = rules.mappings[item.id] ?? { kind: "default" };
+        const storedAction: GestureAction = rules.mappings[item.id] ?? { kind: "default" };
+        const isPendingChord = pendingNewChordTrigger === item.id;
+        const selectValue = isPendingChord ? "chord" : storedAction.kind;
         const isRecording = recordingTrigger === item.id;
         return (
           <div
@@ -141,10 +122,17 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {action.kind === "chord" && (
+              {(storedAction.kind === "chord" || isPendingChord) && (
                 <button
                   type="button"
-                  onClick={() => setRecordingTrigger(isRecording ? null : item.id)}
+                  onClick={() => {
+                    if (isRecording) {
+                      setRecordingTrigger(null);
+                      setPendingNewChordTrigger(null);
+                    } else {
+                      setRecordingTrigger(item.id);
+                    }
+                  }}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium cursor-pointer transition ${
                     isRecording
                       ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
@@ -153,16 +141,16 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
                 >
                   <Radio className="w-3 h-3" />
                   {isRecording ? (
-                    <span>{zh ? "请按键…" : "Press…"}</span>
-                  ) : (
-                    <Kbd active>{formatChord(action.chord)}</Kbd>
-                  )}
+                    <span>{zh ? "请按键（Esc 取消）…" : "Press keys (Esc)…"}</span>
+                  ) : storedAction.kind === "chord" ? (
+                    <Kbd active>{formatChord(storedAction.chord, localOs)}</Kbd>
+                  ) : null}
                 </button>
               )}
 
               <select
                 aria-label={zh ? item.zh : item.en}
-                value={action.kind}
+                value={selectValue}
                 onChange={(e) =>
                   setMode(item.id, e.target.value as "default" | "disabled" | "chord")
                 }

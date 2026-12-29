@@ -7,12 +7,19 @@ import type {
   KeyRuleConfig,
   KeymapPresetMode,
   ModMask,
+  OsKind,
 } from "../types";
-import { DEFAULT_KEY_RULES } from "../api";
+import {
+  browserCodeToKeyCode,
+  formatChord,
+  MODIFIER_BROWSER_CODES,
+  QUICK_RULE_IDS,
+} from "../utils/keys";
 import { AppleSwitch, Kbd } from "./AppleControls";
 
 interface KeymapPanelProps {
   locale: Locale;
+  localOs?: OsKind;
   keyRules: KeyRuleConfig;
   showPresetSelector?: boolean;
   onUpdate: (next: KeyRuleConfig, toastMsg?: string) => void;
@@ -71,33 +78,6 @@ const CHORD_KEY_OPTIONS: Array<{ code: string; label: string }> = [
   { code: "Enter", label: "Enter" },
 ];
 
-const MODIFIER_CODES = new Set([
-  "ControlLeft",
-  "ControlRight",
-  "AltLeft",
-  "AltRight",
-  "ShiftLeft",
-  "ShiftRight",
-  "MetaLeft",
-  "MetaRight",
-]);
-
-function browserCodeToKeyCode(code: string): string {
-  if (code === "MetaLeft") return "SuperLeft";
-  if (code === "MetaRight") return "SuperRight";
-  return code;
-}
-
-function formatChord(spec: { mods: ModMask; key: string }): string {
-  const parts: string[] = [];
-  if (spec.mods.ctrl) parts.push("⌃");
-  if (spec.mods.alt) parts.push("⌥");
-  if (spec.mods.shift) parts.push("⇧");
-  if (spec.mods.super_key) parts.push("⌘");
-  parts.push(spec.key.replace(/^Key/, "").replace(/^Digit/, ""));
-  return parts.join(" ");
-}
-
 function inferPresetMode(keyRules: KeyRuleConfig): KeymapPresetMode {
   if (keyRules.preset_mode) return keyRules.preset_mode;
   const m2w = Object.keys(keyRules.mac_to_windows_remaps);
@@ -118,6 +98,7 @@ const EMPTY_MODS: ModMask = { ctrl: false, alt: false, shift: false, super_key: 
 
 export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   locale,
+  localOs = "MacOS",
   keyRules,
   showPresetSelector = false,
   onUpdate,
@@ -134,7 +115,6 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   const [targKey, setTargKey] = useState("Space");
   const [appFilterText, setAppFilterText] = useState("");
   const [recordingFor, setRecordingFor] = useState<"trigger" | "target" | null>(null);
-  const [newPreserveApp, setNewPreserveApp] = useState("");
 
   const activePreset = inferPresetMode(keyRules);
   const customM2W = keyRules.custom_mac_to_windows_remaps ?? {};
@@ -180,7 +160,11 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         setRecordingFor(null);
         return;
       }
-      if (MODIFIER_CODES.has(e.code)) {
+      if (MODIFIER_BROWSER_CODES.has(e.code)) {
+        return;
+      }
+      const mapped = browserCodeToKeyCode(e.code);
+      if (!mapped) {
         return;
       }
       const mods: ModMask = {
@@ -189,7 +173,6 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         shift: e.shiftKey,
         super_key: e.metaKey,
       };
-      const mapped = browserCodeToKeyCode(e.code);
       if (recordingFor === "trigger") {
         setTrigMods(mods);
         setTrigKey(mapped);
@@ -461,14 +444,22 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
               type="button"
               onClick={() =>
                 onUpdate(
-                  DEFAULT_KEY_RULES,
-                  zh ? "已恢复全部按键默认规则" : "Reset keymap to defaults"
+                  {
+                    ...keyRules,
+                    preset_mode: "by-name",
+                    mac_to_windows_remaps: {},
+                    windows_to_mac_remaps: {},
+                    custom_mac_to_windows_remaps: {},
+                    custom_windows_to_mac_remaps: {},
+                    swap_super_control_cross_os: false,
+                  },
+                  zh ? "已重置修饰键映射（已保留自定义组合键）" : "Reset modifier remaps (custom chords kept)"
                 )
               }
               className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
-              {zh ? "重置" : "Reset"}
+              {zh ? "重置修饰键" : "Reset Modifiers"}
             </button>
           </div>
         </div>
@@ -502,62 +493,6 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
           })}
         </div>
 
-        {/* Terminal / IDE Native Ctrl Allowlist */}
-        <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
-          <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-            {zh
-              ? "终端 / 编辑器保留原生 Ctrl 白名单："
-              : "Preserve native Ctrl in these terminals & IDEs:"}
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {keyRules.preserve_native_ctrl_apps.map((app) => (
-              <span
-                key={app}
-                className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-[var(--bg-input)] text-[var(--text-primary)]"
-              >
-                {app}
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdate({
-                      ...keyRules,
-                      preserve_native_ctrl_apps: keyRules.preserve_native_ctrl_apps.filter(
-                        (a) => a !== app
-                      ),
-                    })
-                  }
-                  className="text-[var(--text-tertiary)] hover:text-[var(--red)] cursor-pointer"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={newPreserveApp}
-              onChange={(e) => setNewPreserveApp(e.target.value)}
-              placeholder={zh ? "进程或应用名片段（如 tabby、idea64）" : "App name (e.g. tabby)"}
-              className="flex-1 rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                const v = newPreserveApp.trim().toLowerCase();
-                if (!v || keyRules.preserve_native_ctrl_apps.includes(v)) return;
-                onUpdate({
-                  ...keyRules,
-                  preserve_native_ctrl_apps: [...keyRules.preserve_native_ctrl_apps, v],
-                });
-                setNewPreserveApp("");
-              }}
-              className="px-3 py-1.5 rounded-lg bg-[var(--bg-input)] hover:opacity-80 text-[12px] font-medium text-[var(--text-primary)] cursor-pointer"
-            >
-              {zh ? "添加" : "Add"}
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* Custom Chord Rules with One-Shot Full Combo Recorder */}
@@ -566,27 +501,50 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
           <Languages className="w-4 h-4 text-[var(--accent)]" />
           <span className="text-[13px] font-semibold text-[var(--text-primary)]">
             {zh
-              ? `自定义组合键规则 (${keyRules.chord_rules.length})`
-              : `Custom Shortcut Chords (${keyRules.chord_rules.length})`}
+              ? `自定义组合键规则 (${
+                  (showPresetSelector
+                    ? keyRules.chord_rules
+                    : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
+                  ).length
+                })`
+              : `Custom Shortcut Chords (${
+                  (showPresetSelector
+                    ? keyRules.chord_rules
+                    : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
+                  ).length
+                })`}
           </span>
         </div>
 
-        {keyRules.chord_rules.length > 0 && (
+        {(showPresetSelector
+          ? keyRules.chord_rules
+          : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
+        ).length > 0 && (
           <div className="space-y-1.5 max-h-[180px] overflow-y-auto">
-            {keyRules.chord_rules.map((rule) => (
+            {(showPresetSelector
+              ? keyRules.chord_rules
+              : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
+            ).map((rule) => (
               <div
                 key={rule.id}
                 className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card-subtle)] px-3 py-2 flex items-center justify-between gap-2"
               >
                 <div className="min-w-0">
-                  <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
-                    {rule.name}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                      {rule.name}
+                    </span>
+                    {rule.app_filter.length > 0 && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                        {rule.app_filter.join(", ")}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] mt-0.5">
                     <span>{directionLabels[rule.direction]}</span>
-                    <Kbd>{formatChord(rule.trigger)}</Kbd>
+                    <Kbd>{formatChord(rule.trigger, localOs)}</Kbd>
                     <span>→</span>
-                    <Kbd active>{formatChord(rule.target)}</Kbd>
+                    <Kbd active>{formatChord(rule.target, localOs)}</Kbd>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
