@@ -104,9 +104,9 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
     <div className="divide-y divide-[var(--border-hairline)]">
       {TRIGGERS.map((item) => {
         const storedAction: GestureAction = rules.mappings[item.id] ?? { kind: "default" };
-        const isPendingChord = pendingNewChordTrigger === item.id;
-        const selectValue = isPendingChord ? "chord" : storedAction.kind;
         const isRecording = recordingTrigger === item.id;
+        const isPendingChord = pendingNewChordTrigger === item.id && isRecording;
+        const selectValue = isPendingChord ? "chord" : storedAction.kind;
         return (
           <div
             key={item.id}
@@ -130,6 +130,7 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
                       setRecordingTrigger(null);
                       setPendingNewChordTrigger(null);
                     } else {
+                      setPendingNewChordTrigger(null);
                       setRecordingTrigger(item.id);
                     }
                   }}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -251,6 +251,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
   const [overrideEditorOpen, setOverrideEditorOpen] = useState(false);
   const [overrideSpeedDraft, setOverrideSpeedDraft] = useState<Record<string, number>>({});
+  const overrideSpeedTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    return () => {
+      for (const id of Object.values(overrideSpeedTimersRef.current)) {
+        window.clearTimeout(id);
+      }
+    };
+  }, []);
 
   const peerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -276,14 +285,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const handleSubmitRemotePairCode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activePairPromptAddr || !remoteCodeInput.trim()) return;
+    const digits = remoteCodeInput.replace(/\D/g, "");
+    if (!activePairPromptAddr || digits.length !== 6) return;
     const addr = activePairPromptAddr;
-    const code = remoteCodeInput.trim();
     setRemoteCodeModalAddr(null);
     // Keep dismissedDialAddr clear so a mistyped code re-prompts cleanly when dial_issue updates.
     setDismissedDialAddr(null);
     setRemoteCodeInput("");
-    onConnectPeer(addr, code);
+    onConnectPeer(addr, digits);
   };
 
   const startRename = (target: "local" | string, currentName: string) => {
@@ -1089,7 +1098,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               {selectedPeer.state === "offline" && selectedPeer.known?.last_addr && (
                 <button
                   type="button"
-                  onClick={() => onConnectPeer(selectedPeer.known?.last_addr ?? "")}
+                  onClick={() => {
+                    setDismissedDialAddr(null);
+                    onConnectPeer(selectedPeer.known?.last_addr ?? "");
+                  }}
                   className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
                 >
                   {t.devices.connectKnownBtn}
@@ -1229,6 +1241,20 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      const prefix = `${selectedPeer.host_id}:`;
+                      for (const [k, tid] of Object.entries(overrideSpeedTimersRef.current)) {
+                        if (k.startsWith(prefix)) {
+                          window.clearTimeout(tid);
+                          delete overrideSpeedTimersRef.current[k];
+                        }
+                      }
+                      setOverrideSpeedDraft((prev) => {
+                        const next = { ...prev };
+                        for (const k of Object.keys(next)) {
+                          if (k.startsWith(prefix)) delete next[k];
+                        }
+                        return next;
+                      });
                       setOverrideEditorOpen(false);
                       onSetPeerInputOverride(selectedPeer.host_id, null);
                     }}
@@ -1283,8 +1309,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 ).map(({ field, label, profile }) => {
                   const draftKey = `${selectedPeer.host_id}:${field}`;
                   const displayedSpeed = overrideSpeedDraft[draftKey] ?? profile.multiplier;
-                  const commitSpeed = () => {
-                    const val = overrideSpeedDraft[draftKey];
+                  const commitSpeed = (valOverride?: number) => {
+                    if (overrideSpeedTimersRef.current[draftKey] != null) {
+                      window.clearTimeout(overrideSpeedTimersRef.current[draftKey]);
+                      delete overrideSpeedTimersRef.current[draftKey];
+                    }
+                    const val = valOverride ?? overrideSpeedDraft[draftKey];
                     if (val != null) {
                       updateSelectedOverride({
                         [field]: { ...profile, multiplier: val } as ScrollProfile,
@@ -1320,15 +1350,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                           max={3.0}
                           step={0.1}
                           value={displayedSpeed}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
                             setOverrideSpeedDraft((prev) => ({
                               ...prev,
-                              [draftKey]: Number(e.target.value),
-                            }))
-                          }
-                          onPointerUp={commitSpeed}
-                          onKeyUp={commitSpeed}
-                          onBlur={commitSpeed}
+                              [draftKey]: v,
+                            }));
+                            if (overrideSpeedTimersRef.current[draftKey] != null) {
+                              window.clearTimeout(overrideSpeedTimersRef.current[draftKey]);
+                            }
+                            overrideSpeedTimersRef.current[draftKey] = window.setTimeout(
+                              () => commitSpeed(v),
+                              240
+                            );
+                          }}
+                          onPointerUp={() => commitSpeed()}
+                          onKeyUp={() => commitSpeed()}
+                          onBlur={() => commitSpeed()}
                           className="apple-slider flex-1"
                         />
                         <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
@@ -1429,7 +1467,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             const badge = renderTransferStatus(xf);
             return (
               <SettingsRow
-                key={`${xf.direction}-${xf.transfer_id}`}
+                key={`${xf.peer_host_id}-${xf.direction}-${xf.transfer_id}`}
                 title={
                   <div className="flex items-center gap-2">
                     <span className="truncate max-w-[300px]">{xf.file_name}</span>
@@ -1484,10 +1522,11 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <form onSubmit={handleSubmitRemotePairCode} className="space-y-3">
               <input
                 type="text"
+                inputMode="numeric"
                 autoFocus
-                maxLength={12}
+                maxLength={7}
                 value={remoteCodeInput}
-                onChange={(e) => setRemoteCodeInput(e.target.value)}
+                onChange={(e) => setRemoteCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder={zh ? "输入 6 位数字配对码" : "Enter 6-digit pairing code"}
                 className="w-full rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] px-3 py-2 font-mono text-[18px] tracking-[0.2em] text-center text-[var(--text-primary)] focus:outline-none"
               />
@@ -1504,7 +1543,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={!remoteCodeInput.trim()}
+                  disabled={remoteCodeInput.replace(/\D/g, "").length !== 6}
                   className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-4 py-1.5 cursor-pointer"
                 >
                   {zh ? "使用此配对码连接" : "Connect with Code"}

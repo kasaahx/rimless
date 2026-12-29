@@ -233,18 +233,25 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
     }
   };
 
-  // Editing any individual left/right modifier automatically activates Custom mode AND persists to custom_*_remaps!
+  // Editing any individual left/right modifier forks from the currently displayed preset matrix
+  // and activates Custom mode so the other dropdowns never jump unexpectedly.
   const setDirectionalKey = (
     bucket: "mac_to_windows_remaps" | "windows_to_mac_remaps",
     sourceCode: string,
     targetCode: string
   ) => {
-    const baseM2W = {
-      ...(Object.keys(customM2W).length > 0 ? customM2W : keyRules.mac_to_windows_remaps),
-    };
-    const baseW2M = {
-      ...(Object.keys(customW2M).length > 0 ? customW2M : keyRules.windows_to_mac_remaps),
-    };
+    const baseM2W: Record<string, string> =
+      activePreset === "by-position"
+        ? { ...POSITION_M2W }
+        : activePreset === "by-name"
+        ? {}
+        : { ...(Object.keys(customM2W).length > 0 ? customM2W : keyRules.mac_to_windows_remaps) };
+    const baseW2M: Record<string, string> =
+      activePreset === "by-position"
+        ? { ...POSITION_W2M }
+        : activePreset === "by-name"
+        ? {}
+        : { ...(Object.keys(customW2M).length > 0 ? customW2M : keyRules.windows_to_mac_remaps) };
     const targetMap = bucket === "mac_to_windows_remaps" ? baseM2W : baseW2M;
     if (!targetCode) delete targetMap[sourceCode];
     else targetMap[sourceCode] = targetCode;

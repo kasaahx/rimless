@@ -143,7 +143,20 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   const [zoomPad, setZoomPad] = useState<number>(125);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  const hasDraft = Object.keys(draftPositions).length > 0;
+  const onlineKeys = useMemo(
+    () =>
+      new Set(
+        displays
+          .filter((d) => d.online !== false)
+          .map((d) => `${d.host_id}:${d.display_id}`)
+      ),
+    [displays]
+  );
+
+  const hasDraft = useMemo(
+    () => Object.keys(draftPositions).some((k) => onlineKeys.has(k)),
+    [draftPositions, onlineKeys]
+  );
 
   const handleCopyCode = async () => {
     try {
@@ -157,6 +170,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
 
   const effectiveDisplays = useMemo(() => {
     return displays.map((d) => {
+      if (d.online === false) return d;
       const key = `${d.host_id}:${d.display_id}`;
       const draft = draftPositions[key];
       if (!draft) return d;
@@ -227,18 +241,20 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
-    if (!draggingHostId || !dragStartRef.current) return;
-    const pt = clientToMm(e.clientX, e.clientY, dragStartRef.current.lockedViewBox);
-    const rawDx = pt.x - dragStartRef.current.ptX;
-    const rawDy = pt.y - dragStartRef.current.ptY;
+    const start = dragStartRef.current;
+    if (!draggingHostId || !start) return;
+    const pt = clientToMm(e.clientX, e.clientY, start.lockedViewBox);
+    const rawDx = pt.x - start.ptX;
+    const rawDy = pt.y - start.ptY;
     const otherHosts = effectiveDisplays.filter(
       (d) => d.host_id !== draggingHostId && d.online !== false
     );
-    const snapped = snapDisplayGroup(dragStartRef.current.baseGroup, rawDx, rawDy, otherHosts);
+    const baseGroup = start.baseGroup;
+    const snapped = snapDisplayGroup(baseGroup, rawDx, rawDy, otherHosts);
 
     setDraftPositions((prev) => {
       const next = { ...prev };
-      for (const n of dragStartRef.current!.baseGroup) {
+      for (const n of baseGroup) {
         const key = `${n.host_id}:${n.display_id}`;
         next[key] = {
           x: Math.round((n.canvas_origin_mm.x + snapped.dx) * 10) / 10,

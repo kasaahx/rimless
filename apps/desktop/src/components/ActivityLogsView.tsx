@@ -76,7 +76,7 @@ function formatTime(ms: number): string {
 
 function isPlainTypingKey(code: string | null | undefined): boolean {
   if (!code) return false;
-  return /^(Key[A-Z]|Digit[0-9])$/.test(code);
+  return /^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(code);
 }
 
 function shortKeyLabel(code: string): string {
@@ -436,6 +436,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const [logs, setLogs] = useState<LogEntrySummary[]>([]);
   const [activity, setActivity] = useState<InputActivitySummary[]>([]);
   const activitySeqRef = useRef<number>(0);
+  const clearGenRef = useRef<number>(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const autoScrollLockedRef = useRef<boolean>(true);
 
@@ -662,9 +663,10 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     const poll = async () => {
       if (cancelled || inFlight) return;
       inFlight = true;
+      const gen = clearGenRef.current;
       try {
         const batch = await onFetchInputActivity(activitySeqRef.current, true);
-        if (cancelled) return;
+        if (cancelled || gen !== clearGenRef.current) return;
         const replay = tab === "visualizer" && initialSyncDone;
         initialSyncDone = true;
         mergeBatch(batch, replay);
@@ -841,6 +843,8 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   );
 
   const handleClear = async () => {
+    clearGenRef.current += 1;
+    if (inTauri) await onClearLogs();
     setLogs([]);
     setActivity([]);
     setExpandedKey(null);
@@ -851,7 +855,6 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     setScrollImpulse(null);
     appliedBySeqRef.current.clear();
     activitySeqRef.current = 0;
-    if (inTauri) await onClearLogs();
   };
 
   const handleCopy = async () => {
@@ -936,7 +939,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const activeHeldList = Object.keys(heldKeys);
 
   return (
-    <div id="setting-activity" className="max-w-[1040px] mx-auto flex flex-col min-h-[460px] gap-3">
+    <div className="max-w-[1040px] mx-auto flex flex-col min-h-[460px] gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <AppleSegmented<"logs" | "visualizer">
           size="sm"

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -245,6 +245,15 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [wheelSpeedDraft, setWheelSpeedDraft] = useState<number | null>(null);
   const [trackpadSpeedDraft, setTrackpadSpeedDraft] = useState<number | null>(null);
+  const wheelTimerRef = useRef<number | null>(null);
+  const trackpadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (wheelTimerRef.current != null) window.clearTimeout(wheelTimerRef.current);
+      if (trackpadTimerRef.current != null) window.clearTimeout(trackpadTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!recordingHotkey) return;
@@ -667,20 +676,41 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 max={3.0}
                 step={0.1}
                 value={wheelSpeedDraft ?? mouseWheel.multiplier}
-                onChange={(e) => setWheelSpeedDraft(Number(e.target.value))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setWheelSpeedDraft(v);
+                  if (wheelTimerRef.current != null) window.clearTimeout(wheelTimerRef.current);
+                  wheelTimerRef.current = window.setTimeout(() => {
+                    wheelTimerRef.current = null;
+                    onUpdateScroll({ ...mouseWheel, multiplier: v }, trackpad);
+                    setWheelSpeedDraft(null);
+                  }, 240);
+                }}
                 onPointerUp={() => {
+                  if (wheelTimerRef.current != null) {
+                    window.clearTimeout(wheelTimerRef.current);
+                    wheelTimerRef.current = null;
+                  }
                   if (wheelSpeedDraft != null) {
                     onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
                     setWheelSpeedDraft(null);
                   }
                 }}
                 onKeyUp={() => {
+                  if (wheelTimerRef.current != null) {
+                    window.clearTimeout(wheelTimerRef.current);
+                    wheelTimerRef.current = null;
+                  }
                   if (wheelSpeedDraft != null) {
                     onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
                     setWheelSpeedDraft(null);
                   }
                 }}
                 onBlur={() => {
+                  if (wheelTimerRef.current != null) {
+                    window.clearTimeout(wheelTimerRef.current);
+                    wheelTimerRef.current = null;
+                  }
                   if (wheelSpeedDraft != null) {
                     onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
                     setWheelSpeedDraft(null);
@@ -720,20 +750,41 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 max={3.0}
                 step={0.1}
                 value={trackpadSpeedDraft ?? trackpad.multiplier}
-                onChange={(e) => setTrackpadSpeedDraft(Number(e.target.value))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setTrackpadSpeedDraft(v);
+                  if (trackpadTimerRef.current != null) window.clearTimeout(trackpadTimerRef.current);
+                  trackpadTimerRef.current = window.setTimeout(() => {
+                    trackpadTimerRef.current = null;
+                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: v });
+                    setTrackpadSpeedDraft(null);
+                  }, 240);
+                }}
                 onPointerUp={() => {
+                  if (trackpadTimerRef.current != null) {
+                    window.clearTimeout(trackpadTimerRef.current);
+                    trackpadTimerRef.current = null;
+                  }
                   if (trackpadSpeedDraft != null) {
                     onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
                     setTrackpadSpeedDraft(null);
                   }
                 }}
                 onKeyUp={() => {
+                  if (trackpadTimerRef.current != null) {
+                    window.clearTimeout(trackpadTimerRef.current);
+                    trackpadTimerRef.current = null;
+                  }
                   if (trackpadSpeedDraft != null) {
                     onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
                     setTrackpadSpeedDraft(null);
                   }
                 }}
                 onBlur={() => {
+                  if (trackpadTimerRef.current != null) {
+                    window.clearTimeout(trackpadTimerRef.current);
+                    trackpadTimerRef.current = null;
+                  }
                   if (trackpadSpeedDraft != null) {
                     onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
                     setTrackpadSpeedDraft(null);

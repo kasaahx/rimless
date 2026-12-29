@@ -402,6 +402,14 @@ async fn shutdown_at(path: &std::path::Path) -> Result<serde_json::Value, String
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
         )
     };
+    let transient_eof = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    };
     let mut reply = None;
     for _ in 0..40 {
         let request = if reply.is_some() {
@@ -411,6 +419,7 @@ async fn shutdown_at(path: &std::path::Path) -> Result<serde_json::Value, String
         };
         match send_ipc_request(path, &request).await {
             Err(e) if absent(&e) => return Ok(reply.unwrap_or(serde_json::Value::Null)),
+            Err(e) if reply.is_some() && transient_eof(&e) => {}
             #[cfg(windows)]
             Err(e) if e.raw_os_error() == Some(231) => {} // ERROR_PIPE_BUSY
             Err(e) => return Err(e.to_string()),
@@ -454,8 +463,12 @@ async fn start_daemon() -> Result<String, String> {
     let bin = resolve_daemon_binary();
     let mut cmd = daemon_command();
     cmd.arg("start");
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     if wait_for_daemon(Duration::from_secs(5), Duration::from_millis(50)).await {
         return Ok("Rimless started".into());
@@ -478,9 +491,14 @@ async fn request_accessibility() -> Result<String, String> {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open")
+        if let Ok(mut child) = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -516,11 +534,14 @@ fn open_releases() -> Result<(), String> {
     let mut browser = Command::new("/usr/bin/open");
     #[cfg(not(any(windows, target_os = "macos")))]
     let mut browser = Command::new("xdg-open");
-    browser
+    let mut child = browser
         .arg(RELEASES)
         .spawn()
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Opens macOS Privacy & Security -> Input Monitoring directly (no-op on Windows).
@@ -528,10 +549,19 @@ fn open_releases() -> Result<(), String> {
 async fn open_input_monitoring_settings() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = daemon_command().arg("prompt-accessibility").spawn();
-        let _ = Command::new("open")
+        if let Ok(mut child) = daemon_command().arg("prompt-accessibility").spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        if let Ok(mut child) = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         Ok("Opened macOS Input Monitoring settings".into())
     }
     #[cfg(not(target_os = "macos"))]
@@ -835,10 +865,30 @@ fn spawn_single_instance_listener(app: AppHandle) {
         if let Some(parent) = sock.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::remove_file(&sock);
         tauri::async_runtime::spawn(async move {
-            let Ok(listener) = tokio::net::UnixListener::bind(&sock) else {
-                return;
+            let listener = match tokio::net::UnixListener::bind(&sock) {
+                Ok(l) => l,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    // Only unlink stale socket files when no live listener accepts connections.
+                    match std::os::unix::net::UnixStream::connect(&sock) {
+                        Ok(_) => return,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            let _ = std::fs::remove_file(&sock);
+                            match tokio::net::UnixListener::bind(&sock) {
+                                Ok(l) => l,
+                                Err(_) => return,
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
             };
             while let Ok((_stream, _)) = listener.accept().await {
                 let handle = app.clone();
@@ -852,16 +902,24 @@ fn spawn_single_instance_listener(app: AppHandle) {
     {
         tauri::async_runtime::spawn(async move {
             use tokio::net::windows::named_pipe::ServerOptions;
+            let mut opts = ServerOptions::new();
+            opts.first_pipe_instance(true);
+            let Ok(mut server) = opts.create(r"\\.\pipe\rimless-desktop-ui") else {
+                return;
+            };
             loop {
-                let Ok(server) = ServerOptions::new().create(r"\\.\pipe\rimless-desktop-ui") else {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                };
                 if server.connect().await.is_ok() {
                     let handle = app.clone();
                     let _ = app.run_on_main_thread(move || {
                         open_or_focus_settings(&handle);
                     });
+                }
+                match ServerOptions::new().create(r"\\.\pipe\rimless-desktop-ui") {
+                    Ok(next) => server = next,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        break;
+                    }
                 }
             }
         });
@@ -872,6 +930,7 @@ fn spawn_single_instance_listener(app: AppHandle) {
 /// Closing the window completely destroys the WebView so only the lightweight Rust tray remains.
 fn open_or_focus_settings(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return;
@@ -1142,7 +1201,7 @@ fn tray_menu(
         };
         menu.append(&MenuItem::with_id(
             app,
-            "open",
+            "open_pending",
             alert_label,
             true,
             None::<&str>,
@@ -1226,19 +1285,29 @@ fn tray_menu(
 }
 
 struct TrayEnglish(std::sync::atomic::AtomicBool);
+struct TrayQuitFailed(std::sync::atomic::AtomicBool);
 
 async fn refresh_tray_now(app: &AppHandle) {
     let reply = get_status().await.unwrap_or_default();
     let snap = tokio::task::spawn_blocking(move || TraySnapshot::from_reply(&reply))
         .await
         .unwrap_or_default();
+    if snap.status == SharingStatus::Stopped {
+        app.state::<TrayQuitFailed>()
+            .0
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let changed = {
         let state = app.state::<std::sync::Mutex<TraySnapshot>>();
         let mut previous = state.lock().unwrap();
         std::mem::replace(&mut *previous, snap.clone()) != snap
     };
     if changed {
-        let _ = update_tray(app, false);
+        let failed = app
+            .state::<TrayQuitFailed>()
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let _ = update_tray(app, failed);
     }
 }
 
@@ -1252,6 +1321,9 @@ fn watch_tray_status(app: AppHandle) {
 }
 
 fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
+    app.state::<TrayQuitFailed>()
+        .0
+        .store(failed, std::sync::atomic::Ordering::Relaxed);
     let english = app
         .state::<TrayEnglish>()
         .0
@@ -1277,7 +1349,11 @@ fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
     app.state::<TrayEnglish>()
         .0
         .store(locale == "en", std::sync::atomic::Ordering::Relaxed);
-    update_tray(&app, false).map_err(|e| e.to_string())
+    let failed = app
+        .state::<TrayQuitFailed>()
+        .0
+        .load(std::sync::atomic::Ordering::Relaxed);
+    update_tray(&app, failed).map_err(|e| e.to_string())
 }
 
 // Tauri embeds the plist in dev builds. Keep the same AppKit menu name
@@ -1345,6 +1421,7 @@ fn main() {
         .setup(|app| {
             let english = sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en"));
             app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
+            app.manage(TrayQuitFailed(std::sync::atomic::AtomicBool::new(false)));
             let initial = TraySnapshot::default();
             app.manage(std::sync::Mutex::new(initial.clone()));
             let menu = tray_menu(app.handle(), english, false, &initial)?;
@@ -1387,7 +1464,7 @@ fn main() {
                         return;
                     }
                     match id {
-                        "open" => open_or_focus_settings(app),
+                        "open" | "open_pending" => open_or_focus_settings(app),
                         "copy_pair_code" => {
                             let code = app
                                 .state::<std::sync::Mutex<TraySnapshot>>()
@@ -1458,12 +1535,17 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Rimless desktop application");
 
-    app.run(|_app_handle, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event {
+    app.run(|_app_handle, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
             if code.is_none() {
                 api.prevent_exit();
             }
         }
+        RunEvent::Exit => {
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(single_instance_socket_path());
+        }
+        _ => {}
     });
 }
 

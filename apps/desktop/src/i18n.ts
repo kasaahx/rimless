@@ -196,7 +196,7 @@ export const COPY = {
       recordHotkey: "按键录制",
       recordingHotkey: "请按下组合键…",
       advancedTitle: "高级按键与组合键规则",
-      advancedDesc: "左右修饰键独立映射、终端原生 Ctrl 白名单与自定义组合键。",
+      advancedDesc: "左右修饰键独立映射与自定义组合键。",
     },
     activity: {
       title: "监视与日志",
@@ -439,7 +439,7 @@ export const COPY = {
       recordHotkey: "Record",
       recordingHotkey: "Press keys…",
       advancedTitle: "Advanced Keymap & Chord Rules",
-      advancedDesc: "Per-side modifier matrix, terminal Ctrl allowlist, and custom chords.",
+      advancedDesc: "Per-side modifier matrix and custom chords.",
     },
     activity: {
       title: "Activity & Logs",

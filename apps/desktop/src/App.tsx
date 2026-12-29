@@ -231,25 +231,56 @@ function detectInitialTheme(): ThemePref {
   return "auto";
 }
 
+function detectInitialOs(): OsKind {
+  if (typeof navigator !== "undefined" && /win/i.test(navigator.userAgent)) {
+    return "Windows";
+  }
+  return "MacOS";
+}
+
+function createEmptyTauriSnapshot(): DaemonStatusSnapshot {
+  const os = detectInitialOs();
+  return {
+    ...DEMO_SNAPSHOT,
+    host_id: "",
+    host_name: "",
+    os,
+    fingerprint: "",
+    pair_code: "",
+    connected: false,
+    capture_active: false,
+    accessibility_trusted: os !== "MacOS",
+    input_monitoring_trusted: os !== "MacOS",
+    secure_input_active: false,
+    gesture_mode: "off",
+    uptime_secs: 0,
+    udp_datagrams_sent: 0,
+    udp_datagrams_received: 0,
+    udp_replay_drops: 0,
+    udp_auth_failures: 0,
+    peers: [],
+    known_peers: [],
+    pending_peers: [],
+    displays: [],
+    peer_overrides: {},
+    peer_directions: {},
+    manual_peers: [],
+    auto_file_peers: [],
+    auto_accept_file_peers: [],
+    pending_incoming_files: [],
+    recent_transfers: [],
+    manual_dial_issue: null,
+    last_heartbeat_rtt_us: null,
+    active_target_host_id: null,
+    active_source_host_id: null,
+    control_state: "local",
+  };
+}
+
 export const App: React.FC = () => {
   const inTauri = useMemo(() => isTauriRuntime(), []);
   const [snapshot, setSnapshot] = useState<DaemonStatusSnapshot>(() =>
-    inTauri
-      ? {
-          ...DEMO_SNAPSHOT,
-          host_id: "",
-          host_name: "",
-          fingerprint: "",
-          pair_code: "",
-          connected: false,
-          capture_active: false,
-          peers: [],
-          known_peers: [],
-          displays: [],
-          peer_overrides: {},
-          peer_directions: {},
-        }
-      : DEMO_SNAPSHOT
+    inTauri ? createEmptyTauriSnapshot() : DEMO_SNAPSHOT
   );
   const [{ link: daemonLink }, setDaemonStatus] = useState<DaemonStatus>({
     link: inTauri ? "unknown" : "online", failures: 0,
@@ -400,13 +431,15 @@ export const App: React.FC = () => {
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    return SEARCH_INDEX.filter(
-      (item) =>
+    return SEARCH_INDEX.filter((item) => {
+      if (item.id === "setting-awdl" && snapshot.os !== "MacOS") return false;
+      return (
         item.zhLabel.toLowerCase().includes(q) ||
         item.enLabel.toLowerCase().includes(q) ||
         item.keywords.toLowerCase().includes(q)
-    ).slice(0, 7);
-  }, [searchQuery]);
+      );
+    }).slice(0, 7);
+  }, [searchQuery, snapshot.os]);
 
   const hostMeta = useMemo(() => {
     const map: Record<string, { name: string; os: OsKind; colorIndex: number }> = {
@@ -431,6 +464,7 @@ export const App: React.FC = () => {
   const handleCommitBatchOrigins = async (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
   ) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -455,11 +489,13 @@ export const App: React.FC = () => {
       return true;
     } catch (err) {
       showToast(String(err));
+      void refresh();
       return false;
     }
   };
 
   const handleResetLayout = async () => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot(DEMO_SNAPSHOT);
       showToast(t.displays.resetToast);
@@ -475,6 +511,7 @@ export const App: React.FC = () => {
   };
 
   const handlePause = async () => {
+    statusGeneration.current++;
     const paused = !snapshot.paused;
     if (!inTauri) return setSnapshot((prev) => ({ ...prev, paused }));
     try {
@@ -486,6 +523,7 @@ export const App: React.FC = () => {
   };
 
   const handleIncomingFileSharing = async (hostId: string, enabled: boolean) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => {
         const peers = new Set(prev.auto_accept_file_peers);
@@ -504,6 +542,7 @@ export const App: React.FC = () => {
   };
 
   const handleAcceptIncomingFile = async (peerHostId: string, transferId: number) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -522,6 +561,7 @@ export const App: React.FC = () => {
   };
 
   const handleRejectIncomingFile = async (peerHostId: string, transferId: number) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -540,6 +580,7 @@ export const App: React.FC = () => {
   };
 
   const handleFileSharing = async (hostId: string | null, enabled: boolean) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => {
         if (hostId === null) return { ...prev, auto_send_files: enabled };
@@ -580,6 +621,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetPeerDisabled = async (hostId: string, disabled: boolean) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -660,6 +702,7 @@ export const App: React.FC = () => {
     if (snapshot.paused) {
       return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
     }
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => {
         const nextTarget =
@@ -681,6 +724,7 @@ export const App: React.FC = () => {
   };
 
   const handleToggleLock = async () => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({ ...prev, cursor_locked: !prev.cursor_locked }));
       return;
@@ -693,7 +737,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleUpdateSafety = async (opts: SafetyPatch) => {
+  const handleUpdateSafety = async (opts: SafetyPatch): Promise<boolean> => {
     statusGeneration.current++;
     setSnapshot((prev) => ({
       ...prev,
@@ -721,14 +765,22 @@ export const App: React.FC = () => {
       sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
       sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
       start_minimized: opts.startMinimized ?? prev.start_minimized,
+      ...(opts.fileSaveDir !== undefined
+        ? {
+            file_save_dir: opts.fileSaveDir || prev.file_save_dir,
+            file_save_dir_custom: Boolean(opts.fileSaveDir),
+          }
+        : {}),
     }));
-    if (!inTauri) return;
+    if (!inTauri) return true;
     try {
       const res = await setSafety(opts);
       if (res.snapshot) setSnapshot(res.snapshot);
+      return true;
     } catch (err) {
       showToast(String(err));
       void refresh();
+      return false;
     }
   };
 
@@ -857,6 +909,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetDeviceName = async (hostId: string | null, displayName: string) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) =>
         hostId === null
@@ -884,6 +937,8 @@ export const App: React.FC = () => {
   };
 
   const handleConnectPeer = async (addr: string, pairCode?: string | null) => {
+    statusGeneration.current++;
+    setSnapshot((prev) => ({ ...prev, manual_dial_issue: null }));
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -925,15 +980,19 @@ export const App: React.FC = () => {
       setDaemonStatus({ link: "online", failures: 0 });
       return;
     }
+    const wasOnline = daemonOnline;
+    let stopped = false;
+    statusGeneration.current++;
     try {
-      if (daemonOnline) {
+      if (wasOnline) {
         await stopMeshDaemon();
+        stopped = true;
       }
       await startMeshDaemon();
       statusGeneration.current++;
       setDaemonStatus({ link: "online", failures: 0 });
       showToast(
-        daemonOnline
+        wasOnline
           ? locale === "zh"
             ? "后台服务已重启"
             : "Service restarted"
@@ -941,8 +1000,11 @@ export const App: React.FC = () => {
           ? "后台服务已启动"
           : "Service started"
       );
-      window.setTimeout(refresh, 1000);
+      void refresh();
     } catch (err) {
+      if (stopped) {
+        setDaemonStatus({ link: "offline", failures: 0 });
+      }
       showToast(String(err));
     }
   };
@@ -1024,6 +1086,7 @@ export const App: React.FC = () => {
   };
 
   const handleApprovePeer = async (hostId: string) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -1042,6 +1105,7 @@ export const App: React.FC = () => {
   };
 
   const handleRejectPeer = async (hostId: string) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -1060,6 +1124,7 @@ export const App: React.FC = () => {
   };
 
   const handleRevokePeer = async (hostId: string) => {
+    statusGeneration.current++;
     if (!inTauri) {
       setSnapshot((prev) => ({
         ...prev,
@@ -1096,6 +1161,7 @@ export const App: React.FC = () => {
   };
 
   const handlePickFileSaveDir = async () => {
+    statusGeneration.current++;
     if (!inTauri) {
       showToast(locale === "zh" ? "预览模式：将打开系统文件夹选择器" : "Preview: opens folder picker");
       return;
@@ -1111,8 +1177,10 @@ export const App: React.FC = () => {
   };
 
   const handleResetFileSaveDir = async () => {
-    await handleUpdateSafety({ fileSaveDir: "" });
-    showToast(locale === "zh" ? "已恢复默认下载目录" : "Reset to default Downloads folder");
+    const ok = await handleUpdateSafety({ fileSaveDir: "" });
+    if (ok) {
+      showToast(locale === "zh" ? "已恢复默认下载目录" : "Reset to default Downloads folder");
+    }
   };
 
   const handleFetchLogs = useCallback(

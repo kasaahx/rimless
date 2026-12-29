@@ -39,12 +39,12 @@ interface GeneralSafetyViewProps {
   onUpdateSafety: (opts: SafetyPatch) => void;
   onRequestAccessibility: () => void;
   onOpenInputMonitoring: () => void;
-  onStartDaemon: () => void;
-  onStopDaemon: () => void;
-  onToggleAutostart: (enabled: boolean) => void;
-  onInstallAutostart: () => void;
+  onStartDaemon: () => void | Promise<void>;
+  onStopDaemon: () => void | Promise<void>;
+  onToggleAutostart: (enabled: boolean) => void | Promise<void>;
+  onInstallAutostart: () => void | Promise<void>;
   onExportDiagnostics: () => Promise<void>;
-  onFetchLogs: () => Promise<LogEntrySummary[]>;
+  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[]>;
   onClearLogs: () => Promise<void>;
   onFetchInputActivity: (sinceSeq: number, enableCapture: boolean) => Promise<InputActivitySummary[]>;
 }

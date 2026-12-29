@@ -416,8 +416,8 @@ export async function startMeshDaemon(): Promise<string> {
   return invoke<string>("start_daemon");
 }
 
-export async function stopMeshDaemon(): Promise<CommandReply> {
-  return invoke<CommandReply>("stop_daemon");
+export async function stopMeshDaemon(): Promise<CommandReply | null> {
+  return invoke<CommandReply | null>("stop_daemon");
 }
 
 export async function requestAccessibility(): Promise<string> {
