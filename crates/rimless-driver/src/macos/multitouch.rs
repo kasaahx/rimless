@@ -450,16 +450,29 @@ impl ThreeFingerSwipeEngine {
         }
     }
 
-    pub fn set_output_mode(&mut self, mode: MultitouchOutputMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.active = false;
-            self.active_fingers = 0;
-            self.emitted_began = false;
-            self.fired_discrete = false;
-            self.axis = None;
-            self.miss_frames = 0;
+    pub fn set_output_mode(&mut self, mode: MultitouchOutputMode) -> Option<TrackpadGesture> {
+        if self.mode == mode {
+            return None;
         }
+        let cancelled =
+            if self.mode == MultitouchOutputMode::ContinuousDockSwipe && self.emitted_began {
+                self.axis.map(|axis| TrackpadGesture::DockSwipeProgress {
+                    axis,
+                    phase: GesturePhase::Cancelled,
+                    delta: 0.0,
+                    progress: 0.0,
+                })
+            } else {
+                None
+            };
+        self.mode = mode;
+        self.active = false;
+        self.active_fingers = 0;
+        self.emitted_began = false;
+        self.fired_discrete = false;
+        self.axis = None;
+        self.miss_frames = 0;
+        cancelled
     }
 
     /// Feeds one contact frame of hardware-identified `(finger_id, x, y)` tuples, sorting by
@@ -1058,7 +1071,12 @@ impl MultitouchHandle {
     pub fn set_output_mode(&self, mode: MultitouchOutputMode) {
         if let Ok(mut guard) = mt_state_cell().lock() {
             if let Some(state) = guard.as_mut() {
-                state.engine.set_output_mode(mode);
+                if let Some(cancelled) = state.engine.set_output_mode(mode) {
+                    let _ = state.tx.try_send(cancelled);
+                }
+                state
+                    .active_flag
+                    .store(state.engine.is_active(), Ordering::Release);
             }
         }
     }

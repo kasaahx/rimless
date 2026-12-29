@@ -286,10 +286,7 @@ pub fn hide_cursor_at(anchor: (i32, i32)) {
 /// Lightweight off-callback maintenance keeping the local cursor hidden & disassociated while swallowing.
 pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&CaptureSafety>) {
     #[cfg(target_os = "macos")]
-    {
-        let _ = safety;
-        macos::cursor::maintain_hidden_cursor(anchor);
-    }
+    macos::cursor::maintain_hidden_cursor(anchor, safety);
     #[cfg(target_os = "windows")]
     windows::cursor::maintain_hidden_cursor(anchor, safety);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

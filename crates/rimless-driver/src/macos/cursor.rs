@@ -186,9 +186,12 @@ pub fn hide_cursor() {
 /// Lightweight off-callback maintenance called periodically while swallowing to counter
 /// foreground apps or third-party mouse drivers (e.g. Logi Options+) that re-associate or
 /// un-hide the hardware cursor. Never called inside the HID `CGEventTap` callback.
-pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&crate::CaptureSafety>) {
     if unsafe { rimless_cursor_shield_is_running() } {
         let (ax, ay) = anchor.unwrap_or((0, 0));
+        if let Some(s) = safety {
+            s.mark_warp();
+        }
         unsafe {
             rimless_cursor_shield_maintain(ax as f64, ay as f64);
         }
@@ -207,6 +210,9 @@ pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
                 let _ = CGDisplayHideCursor(CGMainDisplayID());
             }
             if let Some((ax, ay)) = anchor {
+                if let Some(s) = safety {
+                    s.mark_warp();
+                }
                 warp_cursor_fast(ax as f64, ay as f64);
             }
         }

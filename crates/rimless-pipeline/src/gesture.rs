@@ -124,7 +124,13 @@ impl GestureRuleEngine {
 
     pub fn set_config(&mut self, config: GestureRuleConfig) {
         self.config = config;
-        self.reset_continuous_state();
+        // Preserve `Forwarding` state so any in-progress gesture can still deliver its
+        // terminal `Ended`/`Cancelled` frame cleanly without stranding macOS Dock.
+        for slot in &mut self.continuous_state {
+            if *slot != ContinuousAxisState::Forwarding {
+                *slot = ContinuousAxisState::Idle;
+            }
+        }
     }
 
     pub fn reset_continuous_state(&mut self) {
@@ -169,6 +175,24 @@ impl GestureRuleEngine {
             let idx = axis_index(axis);
 
             if neg_disabled && pos_disabled {
+                let prev = self.continuous_state[idx];
+                if prev == ContinuousAxisState::Forwarding {
+                    if matches!(
+                        phase,
+                        rimless_proto::GesturePhase::Ended | rimless_proto::GesturePhase::Cancelled
+                    ) {
+                        self.continuous_state[idx] = ContinuousAxisState::Idle;
+                        return GestureTranslation::PassThrough(
+                            TrackpadGesture::DockSwipeProgress {
+                                axis,
+                                phase: rimless_proto::GesturePhase::Cancelled,
+                                delta: 0.0,
+                                progress: 0.0,
+                            },
+                        );
+                    }
+                    return GestureTranslation::Drop;
+                }
                 self.continuous_state[idx] = ContinuousAxisState::Idle;
                 return GestureTranslation::Drop;
             }
@@ -206,19 +230,49 @@ impl GestureRuleEngine {
                             self.continuous_state[idx] = ContinuousAxisState::Suppressed;
                             return GestureTranslation::Drop;
                         }
+                        let was_pending =
+                            self.continuous_state[idx] == ContinuousAxisState::Pending;
                         self.continuous_state[idx] = ContinuousAxisState::Forwarding;
-                        return GestureTranslation::PassThrough(gesture);
+                        let out = if was_pending {
+                            TrackpadGesture::DockSwipeProgress {
+                                axis,
+                                phase: rimless_proto::GesturePhase::Began,
+                                delta,
+                                progress,
+                            }
+                        } else {
+                            gesture
+                        };
+                        return GestureTranslation::PassThrough(out);
                     }
                 },
                 rimless_proto::GesturePhase::Ended | rimless_proto::GesturePhase::Cancelled => {
                     let prev = std::mem::take(&mut self.continuous_state[idx]);
                     return match prev {
-                        ContinuousAxisState::Forwarding => GestureTranslation::PassThrough(gesture),
+                        ContinuousAxisState::Forwarding => {
+                            // If a forwarded gesture reversed past zero into a disabled direction,
+                            // cancel cleanly instead of committing the disabled action.
+                            if phase == rimless_proto::GesturePhase::Ended
+                                && dir != 0.0
+                                && dir_disabled
+                            {
+                                GestureTranslation::PassThrough(
+                                    TrackpadGesture::DockSwipeProgress {
+                                        axis,
+                                        phase: rimless_proto::GesturePhase::Cancelled,
+                                        delta: 0.0,
+                                        progress: 0.0,
+                                    },
+                                )
+                            } else {
+                                GestureTranslation::PassThrough(gesture)
+                            }
+                        }
                         ContinuousAxisState::Suppressed | ContinuousAxisState::Pending => {
                             GestureTranslation::Drop
                         }
                         ContinuousAxisState::Idle => {
-                            if dir_disabled {
+                            if dir_disabled || (dir == 0.0 && pos_disabled) {
                                 GestureTranslation::Drop
                             } else {
                                 GestureTranslation::PassThrough(gesture)
@@ -383,6 +437,62 @@ mod tests {
         assert_eq!(
             eng.translate(ended_right),
             GestureTranslation::PassThrough(ended_right)
+        );
+    }
+
+    #[test]
+    fn pending_began_rewrites_first_enabled_frame_and_reversed_end_cancels() {
+        // Disable SwipeLeft (+progress), keep SwipeRight (-progress) enabled.
+        let mut cfg = GestureRuleConfig::default();
+        cfg.mappings
+            .insert(GestureTrigger::SwipeLeft, GestureAction::Disabled);
+        let mut eng = GestureRuleEngine::new(cfg.clone());
+
+        // Zero-delta Began stays Pending (dropped).
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: 0.0,
+                progress: 0.0,
+            }),
+            GestureTranslation::Drop
+        );
+
+        // First non-zero Changed in the enabled direction (-progress) must be promoted to Began.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Changed,
+                delta: -0.12,
+                progress: -0.12,
+            }),
+            GestureTranslation::PassThrough(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: -0.12,
+                progress: -0.12,
+            })
+        );
+
+        // Live config reload mid-gesture keeps the active Forwarding lifecycle intact.
+        eng.set_config(cfg);
+
+        // Reversing all the way into the disabled (+progress) side on Ended must emit Cancelled
+        // so the remote Dock cleanly aborts without triggering the disabled SwipeLeft action.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.25,
+                progress: 0.25,
+            }),
+            GestureTranslation::PassThrough(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Cancelled,
+                delta: 0.0,
+                progress: 0.0,
+            })
         );
     }
 }

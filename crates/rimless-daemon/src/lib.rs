@@ -1729,6 +1729,10 @@ fn run_install_service(
 
     #[cfg(target_os = "windows")]
     {
+        if transport == CliTransport::Awdl {
+            eprintln!("Error: --transport awdl is only supported on macOS.");
+            std::process::exit(1);
+        }
         let _ = (
             transport_args,
             plist,

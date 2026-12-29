@@ -50,6 +50,8 @@ struct UipiFallbackTracker {
     fallback_remaining: u8,
     in_fallback: bool,
     probing_recovery: bool,
+    probe_origin: Option<(i32, i32)>,
+    last_observed_cur: (i32, i32),
     native_moves: u64,
     fallback_moves: u64,
 }
@@ -60,6 +62,7 @@ impl UipiFallbackTracker {
         self.fallback_remaining = 0;
         self.in_fallback = false;
         self.probing_recovery = false;
+        self.probe_origin = None;
     }
 
     fn observe_cursor_position(
@@ -69,6 +72,7 @@ impl UipiFallbackTracker {
         last_sent_x: i32,
         last_sent_y: i32,
     ) {
+        self.last_observed_cur = (cur_x, cur_y);
         let diverges = (cur_x - last_sent_x).abs() > 2 || (cur_y - last_sent_y).abs() > 2;
         if diverges {
             self.stall_count = self.stall_count.saturating_add(1);
@@ -78,26 +82,34 @@ impl UipiFallbackTracker {
     }
 
     /// Returns `(use_fallback, entered_fallback, recovered_native)`.
-    /// When `fallback_remaining` hits 0, sends one native-only probe move first and only reports
-    /// `recovered_native = true` after the next `observe_cursor_position` confirms zero divergence.
+    /// When `fallback_remaining` hits 0, sends native-only probe moves until the cursor actually
+    /// displaces > 2px natively without divergence (preventing false recovery on 1-2px micro-moves).
     fn decide_fallback(&mut self, send_input_ok: bool) -> (bool, bool, bool) {
         let mut entered_fallback = false;
         let mut recovered_native = false;
 
         if self.probing_recovery {
-            self.probing_recovery = false;
-            if send_input_ok && self.stall_count == 0 {
+            if !send_input_ok || self.stall_count > 0 {
+                // Still blocked by UIPI over an elevated window — stay in fallback without
+                // logging a spurious recovery/re-entry cycle.
+                self.probing_recovery = false;
+                self.probe_origin = None;
+                self.fallback_remaining = 32;
+                self.stall_count = 0;
+                self.fallback_moves += 1;
+                return (true, false, false);
+            }
+            let origin = *self.probe_origin.get_or_insert(self.last_observed_cur);
+            let moved_natively = (self.last_observed_cur.0 - origin.0).abs() > 2
+                || (self.last_observed_cur.1 - origin.1).abs() > 2;
+            if moved_natively {
+                self.probing_recovery = false;
+                self.probe_origin = None;
                 self.in_fallback = false;
                 recovered_native = true;
-                self.native_moves += 1;
-                return (false, false, recovered_native);
             }
-            // Still blocked by UIPI over an elevated window — stay in fallback without
-            // logging a spurious recovery/re-entry cycle.
-            self.fallback_remaining = 32;
-            self.stall_count = 0;
-            self.fallback_moves += 1;
-            return (true, false, false);
+            self.native_moves += 1;
+            return (false, false, recovered_native);
         }
 
         if !send_input_ok || self.stall_count >= 2 || self.fallback_remaining > 0 {
@@ -115,8 +127,9 @@ impl UipiFallbackTracker {
             (true, entered_fallback, recovered_native)
         } else {
             if self.in_fallback {
-                // Probe one native-only move before claiming recovery.
+                // Probe native-only moves until > 2px actual displacement confirms recovery.
                 self.probing_recovery = true;
+                self.probe_origin = Some(self.last_observed_cur);
             }
             self.native_moves += 1;
             (false, entered_fallback, recovered_native)
@@ -846,5 +859,34 @@ mod tests {
         tracker.reset();
         tracker.observe_cursor_position(500, 500, 500, 500);
         assert_eq!(tracker.decide_fallback(true), (false, false, false));
+    }
+
+    #[test]
+    fn uipi_probe_ignores_micro_moves_until_verified_native_displacement() {
+        let mut tracker = UipiFallbackTracker::default();
+        // Engage fallback via two stalled moves.
+        tracker.observe_cursor_position(1000, 1000, 1010, 1000);
+        let _ = tracker.decide_fallback(true);
+        tracker.observe_cursor_position(1000, 1000, 1020, 1000);
+        assert_eq!(tracker.decide_fallback(true), (true, true, false));
+
+        // Exhaust fallback countdown (32 moves).
+        for _ in 0..32 {
+            tracker.observe_cursor_position(1050, 1050, 1050, 1050);
+            assert!(tracker.decide_fallback(true).0);
+        }
+
+        // Probe starts at (1050, 1050).
+        tracker.observe_cursor_position(1050, 1050, 1050, 1050);
+        assert_eq!(tracker.decide_fallback(true), (false, false, false));
+
+        // 1px micro-move over an elevated window where cursor stayed at (1050, 1050) must NOT
+        // falsely claim recovery even though |target - cur| <= 2.
+        tracker.observe_cursor_position(1050, 1050, 1051, 1050);
+        assert_eq!(tracker.decide_fallback(true), (false, false, false));
+
+        // Real displacement > 2px tracked by native SendInput confirms recovery.
+        tracker.observe_cursor_position(1055, 1050, 1055, 1050);
+        assert_eq!(tracker.decide_fallback(true), (false, false, true));
     }
 }

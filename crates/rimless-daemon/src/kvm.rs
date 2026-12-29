@@ -604,10 +604,7 @@ impl KvmEngine {
         self.paused = paused;
         self.local_return_edge = None;
         self.last_transition_ms = now_ms;
-        self.edge_push_accum = 0.0;
-        self.edge_push_edge = None;
-        self.edge_dwell_start_ms = None;
-        self.double_tap_armed_ms = None;
+        self.clear_crossing_gates();
         let mut actions = Vec::new();
         if let ControlState::Receiving {
             source_host_id,
@@ -1131,7 +1128,29 @@ impl KvmEngine {
                 let warp = self.last_exit_pos.or_else(|| self.local_center_fallback());
                 self.finish_sending_to_local(now_ms, warp, &mut actions);
             }
-            ControlState::Receiving { .. } => {}
+            ControlState::Receiving {
+                source_host_id,
+                epoch,
+                local_display_id,
+            } => {
+                let source = source_host_id.clone();
+                let ev_epoch = *epoch;
+                let disp = local_display_id.clone();
+                self.release_received_inputs(&source, &mut actions);
+                self.state = ControlState::Local;
+                self.last_transition_ms = now_ms;
+                self.inactive_cursor_hidden = false;
+                actions.push(KvmAction::EnsureLocalCursorVisible);
+                actions.push(KvmAction::SendControl {
+                    target_host_id: source,
+                    frame: ControlFrame::Leave {
+                        epoch: ev_epoch,
+                        source_display_id: disp,
+                        edge: Edge::Left,
+                        offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                    },
+                });
+            }
         }
         actions
     }

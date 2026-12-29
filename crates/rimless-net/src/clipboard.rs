@@ -64,15 +64,18 @@ impl ClipboardSync {
     }
 
     pub fn with_max_image_bytes(mut self, max_image_bytes: usize) -> Self {
-        self.max_image_bytes = max_image_bytes;
+        let img_cap = max_image_bytes.max(1024);
+        self.max_image_bytes = img_cap;
+        self.max_html_bytes = DEFAULT_MAX_CLIPBOARD_HTML_BYTES.min(img_cap);
         self
     }
 
-    /// Live-updates both text/HTML and image byte size caps without clearing echo-suppression digests.
+    /// Live-updates text, HTML, and image byte size caps without clearing echo-suppression digests.
     pub fn set_limits(&mut self, max_bytes: usize, max_image_bytes: usize) {
+        let img_cap = max_image_bytes.max(1024);
         self.max_bytes = max_bytes.max(1024);
-        self.max_html_bytes = max_bytes.max(1024);
-        self.max_image_bytes = max_image_bytes.max(1024);
+        self.max_html_bytes = DEFAULT_MAX_CLIPBOARD_HTML_BYTES.min(img_cap);
+        self.max_image_bytes = img_cap;
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -492,6 +495,20 @@ mod tests {
         host_b.clear_html_digest();
         host_b.clear_text_digest();
         assert!(host_b.on_remote_html(html, Some(plain)).is_some());
+    }
+
+    #[test]
+    fn set_limits_preserves_default_html_budget_when_image_limit_changes() {
+        let mut sync = ClipboardSync::default();
+        assert_eq!(sync.max_html_bytes, DEFAULT_MAX_CLIPBOARD_HTML_BYTES);
+
+        // Raising/changing the image budget must NOT shrink HTML budget down to max_text_bytes.
+        sync.set_limits(DEFAULT_MAX_CLIPBOARD_BYTES, 16 * 1024 * 1024);
+        assert_eq!(sync.max_html_bytes, DEFAULT_MAX_CLIPBOARD_HTML_BYTES);
+
+        // Shrinking the image cap below DEFAULT_MAX_CLIPBOARD_HTML_BYTES caps HTML accordingly.
+        sync.set_limits(DEFAULT_MAX_CLIPBOARD_BYTES, 1024 * 1024);
+        assert_eq!(sync.max_html_bytes, 1024 * 1024);
     }
 }
 

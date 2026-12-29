@@ -919,12 +919,21 @@ impl DaemonConfig {
         }
     }
 
-    /// Removes a manually saved peer IP address from `transport.direct_addrs`.
+    /// Removes a manually saved peer IP address from `transport.direct_addrs` and any
+    /// matching remembered `last_addrs` so live reconnect lists do not resurrect it.
     pub fn remove_direct_addr(&mut self, addr: &str) -> bool {
         let trimmed = addr.trim();
         let before = self.transport.direct_addrs.len();
         self.transport.direct_addrs.retain(|a| a != trimmed);
-        self.transport.direct_addrs.len() != before
+        let mut removed = self.transport.direct_addrs.len() != before;
+        for peer in self.trusted_peers.values_mut() {
+            let p_before = peer.last_addrs.len();
+            peer.last_addrs.retain(|a| a != trimmed);
+            if peer.last_addrs.len() != p_before {
+                removed = true;
+            }
+        }
+        removed
     }
 }
 

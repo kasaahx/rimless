@@ -232,24 +232,30 @@ async fn negotiate_session(
         Ok(Ok(_))
     );
 
-    tcp_writer
+    let send_res = tcp_writer
         .send(&ControlFrame::Pong(u64::from(udp_rx_ready)))
-        .await?;
+        .await;
+    if let Err(e) = send_res {
+        punch_task.abort();
+        return Err(e);
+    }
 
-    let udp_tx_ready =
-        match tokio::time::timeout(Duration::from_millis(1_500), tcp_reader.recv()).await {
-            Ok(Ok(Some(ControlFrame::Pong(flag)))) => flag != 0,
-            Ok(Ok(Some(_))) => false,
-            Ok(Ok(None)) => {
-                punch_task.abort();
-                return Err(NetError::UnexpectedEof("peer UDP probe Pong"));
-            }
-            Ok(Err(e)) => {
-                punch_task.abort();
-                return Err(e);
-            }
-            Err(_) => false,
-        };
+    // Wait for peer's UDP reachability verdict; propagate EOF, I/O errors, or timeout
+    // cleanly so we never reuse a cancelled/desynchronized `TcpControlReader`.
+    let udp_tx_ready = match recv_control_with_timeout(
+        &mut tcp_reader,
+        Duration::from_millis(1_500),
+        "peer UDP probe Pong",
+    )
+    .await
+    {
+        Ok(ControlFrame::Pong(flag)) => flag != 0,
+        Ok(_) => false,
+        Err(e) => {
+            punch_task.abort();
+            return Err(e);
+        }
+    };
     punch_task.abort();
 
     Ok(PeerSession {
@@ -271,6 +277,19 @@ async fn negotiate_session(
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: None,
     })
+}
+
+async fn recv_control_with_timeout(
+    tcp_reader: &mut TcpControlReader,
+    timeout: Duration,
+    label: &'static str,
+) -> Result<ControlFrame> {
+    match tokio::time::timeout(timeout, tcp_reader.recv()).await {
+        Ok(Ok(Some(frame))) => Ok(frame),
+        Ok(Ok(None)) => Err(NetError::UnexpectedEof(label)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(NetError::HandshakeTimeout),
+    }
 }
 
 async fn recv_remote_hello(
@@ -476,11 +495,16 @@ where
 
     // Receive initiator's Phase 1 bidirectional UDP verdict (`Ping(1)` = forward flow OK both ways;
     // `Ping(0)` = return ACK blocked, enter Phase 2 automatic reverse UDP probe).
-    let phase1_ok =
-        match tokio::time::timeout(Duration::from_millis(1_000), tcp_reader.recv()).await {
-            Ok(Ok(Some(ControlFrame::Ping(flag)))) => flag != 0,
-            _ => false,
-        };
+    let phase1_ok = match recv_control_with_timeout(
+        &mut tcp_reader,
+        Duration::from_millis(1_500),
+        "AWDL Phase 1 UDP verdict",
+    )
+    .await?
+    {
+        ControlFrame::Ping(flag) => flag != 0,
+        _ => false,
+    };
 
     if phase1_ok {
         return Ok(PeerSession {
@@ -506,13 +530,14 @@ where
     // Phase 2: Forward `A -> B` UDP already succeeded, only `B -> A` return ACK was blocked.
     // Probe reverse direction (`B` dials `A`'s temporary `AwdlUdpListener`) to recover full
     // bidirectional UDP (either via the reverse flow or split dual-flow) before falling back to TCP.
-    let rev_port = match tokio::time::timeout(Duration::from_millis(1_000), tcp_reader.recv()).await
+    let rev_port = match recv_control_with_timeout(
+        &mut tcp_reader,
+        Duration::from_millis(1_500),
+        "AWDL Phase 2 reverse UdpEndpoint",
+    )
+    .await?
     {
-        Ok(Ok(Some(ControlFrame::UdpEndpoint { port, session_id })))
-            if session_id == noise.session_id() =>
-        {
-            port
-        }
+        ControlFrame::UdpEndpoint { port, session_id } if session_id == noise.session_id() => port,
         _ => 0,
     };
 
@@ -547,11 +572,14 @@ where
                             }
                         }
                     });
-                    let rev_confirmed = matches!(
-                        tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await,
-                        Ok(Ok(Some(ControlFrame::Pong(flag)))) if flag != 0
-                    );
+                    let rev_res = recv_control_with_timeout(
+                        &mut tcp_reader,
+                        Duration::from_millis(1_800),
+                        "AWDL Phase 2 reverse Pong",
+                    )
+                    .await;
                     punch_task.abort();
+                    let rev_confirmed = matches!(rev_res?, ControlFrame::Pong(flag) if flag != 0);
 
                     if rev_confirmed {
                         // Reverse `B -> A` UDP succeeded! Check if reverse return (`A -> B`) also works.
@@ -565,7 +593,7 @@ where
                         );
                         udp_tx_ready = true;
                         if rev_both_ways {
-                            let _ = tcp_writer.send(&ControlFrame::Ping(2)).await;
+                            tcp_writer.send(&ControlFrame::Ping(2)).await?;
                             udp_sender = rev_sender;
                             udp_receiver = rev_receiver;
                             peer_udp_addr = rev_peer;
@@ -574,7 +602,7 @@ where
                             kept_listener = None;
                         } else {
                             // Split dual-flow: `B -> A` uses `rev_sender`, `A -> B` keeps `fwd_receiver`.
-                            let _ = tcp_writer.send(&ControlFrame::Ping(3)).await;
+                            tcp_writer.send(&ControlFrame::Ping(3)).await?;
                             udp_sender = rev_sender;
                             peer_udp_addr = rev_peer;
                         }
@@ -582,12 +610,21 @@ where
                 }
                 Err(err) => {
                     tracing::debug!(%err, "reverse AWDL UDP connect failed; draining peer verdict");
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await;
+                    let _ = recv_control_with_timeout(
+                        &mut tcp_reader,
+                        Duration::from_millis(1_800),
+                        "AWDL Phase 2 reverse Pong drain",
+                    )
+                    .await?;
                 }
             }
         } else {
-            let _ = tokio::time::timeout(Duration::from_millis(1_800), tcp_reader.recv()).await;
+            let _ = recv_control_with_timeout(
+                &mut tcp_reader,
+                Duration::from_millis(1_800),
+                "AWDL Phase 2 reverse Pong drain",
+            )
+            .await?;
         }
     }
 
@@ -908,13 +945,16 @@ async fn connect_awdl_established(
                 Ok(rev) => {
                     // Responder punched through to us! Wait for responder's flow mode verdict:
                     // `Ping(2)` = full reverse flow; `Ping(3)` = split dual-flow.
-                    let mode =
-                        match tokio::time::timeout(Duration::from_millis(800), tcp_reader.recv())
-                            .await
-                        {
-                            Ok(Ok(Some(ControlFrame::Ping(m)))) => m,
-                            _ => 3,
-                        };
+                    let mode = match recv_control_with_timeout(
+                        &mut tcp_reader,
+                        Duration::from_millis(1_500),
+                        "AWDL Phase 2 flow verdict",
+                    )
+                    .await?
+                    {
+                        ControlFrame::Ping(m) => m,
+                        _ => 3,
+                    };
                     udp_rx_ready = true;
                     kept_listener = Some(rev_listener);
                     if mode == 2 {

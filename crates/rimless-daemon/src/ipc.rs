@@ -47,6 +47,9 @@ pub struct DiscoveredPeerRecord {
     /// mDNS fullname or AWDL service name used to match later removal events.
     #[serde(default)]
     pub fullname: String,
+    /// Active macOS AWDL Bonjour service name when also discovered over P2P AWDL.
+    #[serde(default, skip_serializing)]
+    pub awdl_service: Option<String>,
 }
 
 /// Returns `true` when a discovery-removal `fullname` refers to this cached peer.

@@ -228,9 +228,11 @@ async fn spawn_awdl_mesh_workers(
     dial_ctx: &ManualDialContext,
     connected_ids: &Arc<Mutex<HashSet<String>>>,
     discovered_peers: &Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
-    in_flight_dials: &Arc<Mutex<HashSet<String>>>,
 ) -> Vec<JoinHandle<()>> {
     let mut workers = Vec::new();
+    // Per-generation AWDL in-flight dial set so toggling AWDL off/on can never leak or
+    // interfere with LAN `in_flight_dials` or a newer AWDL worker generation.
+    let awdl_dials: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let initial_auth = read_live_auth(&dial_ctx.auth);
     let svc_name = format!("rimless-{}", local_info.host_id);
     match AwdlControlListener::bind(
@@ -262,15 +264,7 @@ async fn spawn_awdl_mesh_workers(
                     .await
                     {
                         Ok(sess) => {
-                            if tx
-                                .send(IncomingSession {
-                                    session: sess,
-                                    initiated_locally: false,
-                                    is_manual_dial: false,
-                                })
-                                .await
-                                .is_err()
-                            {
+                            if tx.send(IncomingSession::inbound(sess)).await.is_err() {
                                 break;
                             }
                         }
@@ -297,7 +291,7 @@ async fn spawn_awdl_mesh_workers(
         let awdl_gen = Arc::clone(&dial_ctx.awdl_generation);
         let expected_gen = awdl_gen.load(Ordering::Acquire);
         let conn_ids = Arc::clone(connected_ids);
-        let dials = Arc::clone(in_flight_dials);
+        let dials = Arc::clone(&awdl_dials);
         let known_awdl_b = Arc::clone(&known_awdl);
         let discovered_awdl = Arc::clone(discovered_peers);
         workers.push(tokio::spawn(async move {
@@ -312,13 +306,13 @@ async fn spawn_awdl_mesh_workers(
                     AwdlDiscoveryEvent::Removed { service_name } => {
                         let rid = extract_awdl_host_id(None, &service_name);
                         known_awdl_b.lock().await.remove(&rid);
-                        // Preserve LAN-discovered record if non-empty LAN addresses exist.
+                        // Clear AWDL presence; preserve LAN-discovered record if non-empty addresses exist.
                         let mut guard = discovered_awdl.lock().await;
-                        if guard
-                            .get(&rid)
-                            .is_some_and(|rec| rec.addresses.is_empty())
-                        {
-                            guard.remove(&rid);
+                        if let Some(rec) = guard.get_mut(&rid) {
+                            rec.awdl_service = None;
+                            if rec.addresses.is_empty() {
+                                guard.remove(&rid);
+                            }
                         }
                         continue;
                     }
@@ -336,6 +330,7 @@ async fn spawn_awdl_mesh_workers(
                     // Merge without clobbering existing LAN mDNS addresses/port for dual-discovered peers.
                     let mut guard = discovered_awdl.lock().await;
                     if let Some(existing) = guard.get_mut(&remote_id) {
+                        existing.awdl_service = Some(peer.service_name.clone());
                         if existing.addresses.is_empty() {
                             existing.protocol_version = peer.protocol_version;
                             if let Some(name) = peer.host_name.clone() {
@@ -360,6 +355,7 @@ async fn spawn_awdl_mesh_workers(
                                 addresses: Vec::new(),
                                 tcp_port: 0,
                                 fullname: peer.service_name.clone(),
+                                awdl_service: Some(peer.service_name.clone()),
                             },
                         );
                     }
@@ -395,9 +391,7 @@ async fn spawn_awdl_mesh_workers(
                     if !primary_dialer {
                         tokio::time::sleep(Duration::from_millis(2_500)).await;
                         if !still_active() || conn_ids2.lock().await.contains(&remote_id) {
-                            if awdl_gen2.load(Ordering::Acquire) == expected_gen {
-                                dials2.lock().await.remove(&remote_id);
-                            }
+                            dials2.lock().await.remove(&remote_id);
                             return;
                         }
                     }
@@ -418,13 +412,7 @@ async fn spawn_awdl_mesh_workers(
                         {
                             Ok(sess) => {
                                 if still_active() && !conn_ids2.lock().await.contains(&remote_id) {
-                                    let _ = tx2
-                                        .send(IncomingSession {
-                                            session: sess,
-                                            initiated_locally: true,
-                                            is_manual_dial: false,
-                                        })
-                                        .await;
+                                    let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
                                     // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
                                     tokio::time::sleep(Duration::from_secs(2)).await;
                                 }
@@ -438,9 +426,7 @@ async fn spawn_awdl_mesh_workers(
                             }
                         }
                     }
-                    if awdl_gen2.load(Ordering::Acquire) == expected_gen {
-                        dials2.lock().await.remove(&remote_id);
-                    }
+                    dials2.lock().await.remove(&remote_id);
                 });
             }
         }));
@@ -455,7 +441,7 @@ async fn spawn_awdl_mesh_workers(
         let awdl_gen = Arc::clone(&dial_ctx.awdl_generation);
         let expected_gen = awdl_gen.load(Ordering::Acquire);
         let conn_ids = Arc::clone(connected_ids);
-        let dials = Arc::clone(in_flight_dials);
+        let dials = Arc::clone(&awdl_dials);
         workers.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
             loop {
@@ -499,9 +485,7 @@ async fn spawn_awdl_mesh_workers(
                         if !primary_dialer {
                             tokio::time::sleep(Duration::from_millis(2_500)).await;
                             if !still_active() || conn_ids2.lock().await.contains(&remote_id) {
-                                if awdl_gen2.load(Ordering::Acquire) == expected_gen {
-                                    dials2.lock().await.remove(&remote_id);
-                                }
+                                dials2.lock().await.remove(&remote_id);
                                 return;
                             }
                         }
@@ -521,13 +505,8 @@ async fn spawn_awdl_mesh_workers(
                                     if still_active()
                                         && !conn_ids2.lock().await.contains(&remote_id)
                                     {
-                                        let _ = tx2
-                                            .send(IncomingSession {
-                                                session: sess,
-                                                initiated_locally: true,
-                                                is_manual_dial: false,
-                                            })
-                                            .await;
+                                        let _ =
+                                            tx2.send(IncomingSession::auto_outbound(sess)).await;
                                         tokio::time::sleep(Duration::from_secs(2)).await;
                                     }
                                 }
@@ -540,9 +519,7 @@ async fn spawn_awdl_mesh_workers(
                                 }
                             }
                         }
-                        if awdl_gen2.load(Ordering::Acquire) == expected_gen {
-                            dials2.lock().await.remove(&remote_id);
-                        }
+                        dials2.lock().await.remove(&remote_id);
                     });
                 }
             }
@@ -608,6 +585,44 @@ pub struct IncomingSession {
     pub session: PeerSession,
     pub initiated_locally: bool,
     pub is_manual_dial: bool,
+    pub expected_pair_code: Option<String>,
+    pub dial_target_addr: Option<String>,
+}
+
+impl IncomingSession {
+    pub fn inbound(session: PeerSession) -> Self {
+        Self {
+            session,
+            initiated_locally: false,
+            is_manual_dial: false,
+            expected_pair_code: None,
+            dial_target_addr: None,
+        }
+    }
+
+    pub fn auto_outbound(session: PeerSession) -> Self {
+        Self {
+            session,
+            initiated_locally: true,
+            is_manual_dial: false,
+            expected_pair_code: None,
+            dial_target_addr: None,
+        }
+    }
+
+    pub fn manual_outbound(
+        session: PeerSession,
+        expected_pair_code: Option<String>,
+        dial_target_addr: String,
+    ) -> Self {
+        Self {
+            session,
+            initiated_locally: true,
+            is_manual_dial: true,
+            expected_pair_code,
+            dial_target_addr: Some(dial_target_addr),
+        }
+    }
 }
 
 /// Runtime options for the unified multi-peer [`run_peer_hub`] daemon loop.
@@ -641,7 +656,24 @@ enum TcpReaderSource {
     },
 }
 
+struct PendingReaderGuard(Option<JoinHandle<()>>);
+
+impl PendingReaderGuard {
+    fn take_handle(&mut self) -> JoinHandle<()> {
+        self.0.take().expect("PendingReaderGuard handle present")
+    }
+}
+
+impl Drop for PendingReaderGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 struct PendingSessionParts {
+    token: u64,
     remote_info: PeerInfo,
     transport: TransportKind,
     interface_name: Option<String>,
@@ -655,37 +687,52 @@ struct PendingSessionParts {
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
     tcp_rx: mpsc::Receiver<rimless_net::Result<Option<ControlFrame>>>,
-    tcp_reader_task: JoinHandle<()>,
-    buffered_first_frame: Option<ControlFrame>,
+    tcp_reader_task: PendingReaderGuard,
 }
 
 impl PendingSessionParts {
-    fn from_session(session: PeerSession, dead_tx: mpsc::Sender<String>) -> Self {
+    fn from_session(
+        session: PeerSession,
+        token: u64,
+        dead_tx: mpsc::Sender<(String, u64)>,
+    ) -> Self {
         let host_id = session.remote_info.host_id.clone();
         let mut reader = session.tcp_reader;
         let (tx, rx) = mpsc::channel::<rimless_net::Result<Option<ControlFrame>>>(32);
         let task = tokio::spawn(async move {
             loop {
                 match reader.recv().await {
-                    Ok(Some(frame)) => {
-                        if tx.send(Ok(Some(frame))).await.is_err() {
-                            break;
+                    Ok(Some(frame)) => match tx.try_send(Ok(Some(frame))) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(res)) => {
+                            if !matches!(res, Ok(Some(ControlFrame::Ping(_)))) {
+                                tokio::select! {
+                                    r = tx.send(res) => {
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tx.closed() => break,
+                                }
+                            }
                         }
-                    }
+                    },
                     Ok(None) => {
-                        let _ = tx.send(Ok(None)).await;
-                        let _ = dead_tx.send(host_id).await;
+                        let _ = dead_tx.try_send((host_id, token));
+                        let _ = tx.try_send(Ok(None));
                         break;
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        let _ = dead_tx.send(host_id).await;
+                        let _ = dead_tx.try_send((host_id, token));
+                        let _ = tx.try_send(Err(err));
                         break;
                     }
                 }
             }
         });
         Self {
+            token,
             remote_info: session.remote_info,
             transport: session.transport,
             interface_name: session.interface_name,
@@ -699,12 +746,12 @@ impl PendingSessionParts {
             #[cfg(target_os = "macos")]
             _awdl_udp_listener: session._awdl_udp_listener,
             tcp_rx: rx,
-            tcp_reader_task: task,
-            buffered_first_frame: None,
+            tcp_reader_task: PendingReaderGuard(Some(task)),
         }
     }
 
-    fn into_admit_parts(self) -> AdmitSessionParts {
+    fn into_admit_parts(mut self) -> AdmitSessionParts {
+        let task = self.tcp_reader_task.take_handle();
         AdmitSessionParts {
             remote_info: self.remote_info,
             transport: self.transport,
@@ -719,9 +766,9 @@ impl PendingSessionParts {
             #[cfg(target_os = "macos")]
             _awdl_udp_listener: self._awdl_udp_listener,
             tcp_reader: TcpReaderSource::Buffered {
-                first: self.buffered_first_frame,
+                first: None,
                 rx: self.tcp_rx,
-                task: self.tcp_reader_task,
+                task,
             },
         }
     }
@@ -773,27 +820,23 @@ impl AdmitSessionParts {
 }
 
 struct PendingPeer {
-    parts: Option<PendingSessionParts>,
+    parts: PendingSessionParts,
     initiated_locally: bool,
     received_at: Instant,
     key_changed: bool,
 }
 
-impl Drop for PendingPeer {
-    fn drop(&mut self) {
-        if let Some(parts) = self.parts.take() {
-            parts.tcp_reader_task.abort();
-        }
-    }
-}
-
 impl PendingPeer {
     fn parts_ref(&self) -> &PendingSessionParts {
-        self.parts.as_ref().expect("PendingPeer parts present")
+        &self.parts
     }
 
-    fn into_parts(mut self) -> PendingSessionParts {
-        self.parts.take().expect("PendingPeer parts present")
+    fn into_parts(self) -> PendingSessionParts {
+        self.parts
+    }
+
+    fn token(&self) -> u64 {
+        self.parts.token
     }
 
     fn fingerprint_short(&self) -> String {
@@ -1040,15 +1083,7 @@ pub async fn spawn_symmetric_mesh_workers(
                         {
                             Ok(sess) => {
                                 consecutive_failures = 0;
-                                if tx
-                                    .send(IncomingSession {
-                                        session: sess,
-                                        initiated_locally: false,
-                                        is_manual_dial: false,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
+                                if tx.send(IncomingSession::inbound(sess)).await.is_err() {
                                     break;
                                 }
                             }
@@ -1098,9 +1133,26 @@ pub async fn spawn_symmetric_mesh_workers(
                 while let Some(ev) = browser.next_event().await {
                     match ev {
                         DiscoveryEvent::Removed { fullname } => {
-                            discovered_b.lock().await.retain(|_, peer| {
-                                !discovery_removal_matches(&peer.fullname, &peer.host_id, &fullname)
-                            });
+                            let mut guard = discovered_b.lock().await;
+                            let mut to_remove = Vec::new();
+                            for (host_id, peer) in guard.iter_mut() {
+                                if discovery_removal_matches(
+                                    &peer.fullname,
+                                    &peer.host_id,
+                                    &fullname,
+                                ) {
+                                    peer.addresses.clear();
+                                    peer.tcp_port = 0;
+                                    if let Some(ref svc) = peer.awdl_service {
+                                        peer.fullname = svc.clone();
+                                    } else {
+                                        to_remove.push(host_id.clone());
+                                    }
+                                }
+                            }
+                            for id in to_remove {
+                                guard.remove(&id);
+                            }
                             known_lan_b
                                 .lock()
                                 .await
@@ -1127,18 +1179,25 @@ pub async fn spawn_symmetric_mesh_workers(
                             peer.fullname.clone(),
                         ),
                     );
-                    discovered_b.lock().await.insert(
-                        peer.host_id.clone(),
-                        DiscoveredPeerRecord {
-                            protocol_version: Some(peer.protocol_version),
-                            host_id: peer.host_id.clone(),
-                            host_name: peer.host_name.clone(),
-                            os: peer.os,
-                            addresses: peer.addresses.iter().map(ToString::to_string).collect(),
-                            tcp_port: peer.tcp_port,
-                            fullname: peer.fullname.clone(),
-                        },
-                    );
+                    {
+                        let mut guard = discovered_b.lock().await;
+                        let existing_awdl = guard
+                            .get(&peer.host_id)
+                            .and_then(|r| r.awdl_service.clone());
+                        guard.insert(
+                            peer.host_id.clone(),
+                            DiscoveredPeerRecord {
+                                protocol_version: Some(peer.protocol_version),
+                                host_id: peer.host_id.clone(),
+                                host_name: peer.host_name.clone(),
+                                os: peer.os,
+                                addresses: peer.addresses.iter().map(ToString::to_string).collect(),
+                                tcp_port: peer.tcp_port,
+                                fullname: peer.fullname.clone(),
+                                awdl_service: existing_awdl,
+                            },
+                        );
+                    }
                     if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
                         known_lan_b.lock().await.remove(&peer.host_id);
                         continue;
@@ -1200,13 +1259,7 @@ pub async fn spawn_symmetric_mesh_workers(
                             if let Ok(sess) =
                                 connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone()).await
                             {
-                                let _ = tx2
-                                    .send(IncomingSession {
-                                        session: sess,
-                                        initiated_locally: true,
-                                        is_manual_dial: false,
-                                    })
-                                    .await;
+                                let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
                                 tokio::time::sleep(Duration::from_secs(2)).await;
                                 break;
                             }
@@ -1288,13 +1341,7 @@ pub async fn spawn_symmetric_mesh_workers(
                                     connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone())
                                         .await
                                 {
-                                    let _ = tx2
-                                        .send(IncomingSession {
-                                            session: sess,
-                                            initiated_locally: true,
-                                            is_manual_dial: false,
-                                        })
-                                        .await;
+                                    let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
                                     tokio::time::sleep(Duration::from_secs(2)).await;
                                     break;
                                 }
@@ -1359,13 +1406,7 @@ pub async fn spawn_symmetric_mesh_workers(
                         let remote_id = sess.remote_info.host_id.clone();
                         addr_to_host.insert(addr.clone(), remote_id.clone());
                         if !conn_ids.lock().await.contains(&remote_id) {
-                            let _ = tx
-                                .send(IncomingSession {
-                                    session: sess,
-                                    initiated_locally: true,
-                                    is_manual_dial: false,
-                                })
-                                .await;
+                            let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
                         }
                     }
                 }
@@ -1656,14 +1697,7 @@ pub async fn run_peer_hub(
     #[cfg(target_os = "macos")]
     let mut awdl_workers: Vec<JoinHandle<()>> = if let Some(ref ctx) = dial_ctx {
         if ctx.awdl_enabled.load(Ordering::Relaxed) {
-            spawn_awdl_mesh_workers(
-                &local_info,
-                ctx,
-                &connected_ids,
-                &discovered_peers,
-                &in_flight_dials,
-            )
-            .await
+            spawn_awdl_mesh_workers(&local_info, ctx, &connected_ids, &discovered_peers).await
         } else {
             Vec::new()
         }
@@ -1766,10 +1800,11 @@ pub async fn run_peer_hub(
 
     let mut peers: HashMap<String, ActivePeer> = HashMap::new();
     let mut pending_peers: HashMap<String, PendingPeer> = HashMap::new();
-    let (pending_ready_tx, mut pending_ready_rx) = mpsc::channel::<(PendingSessionParts, bool)>(16);
-    let (pending_dead_tx, mut pending_dead_rx) = mpsc::channel::<String>(32);
+    let (pending_dead_tx, mut pending_dead_rx) = mpsc::channel::<(String, u64)>(32);
+    let mut next_pending_token: u64 = 0;
     let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
-    let mut pair_proof_failures: HashMap<std::net::IpAddr, (u32, Instant)> = HashMap::new();
+    let mut pair_proof_failures: HashMap<(std::net::IpAddr, String), (u32, Instant)> =
+        HashMap::new();
     let mut last_foreground_app: Option<String> = None;
     // Seed disabled peer IDs into `connected_ids` so outbound mDNS/AWDL/IP dialers skip them.
     {
@@ -2120,7 +2155,8 @@ pub async fn run_peer_hub(
 
     // Event-driven foreground app & fullscreen Game Mode monitor using native OS notifications
     // (macOS NSWorkspace / Windows SetWinEventHook) with a low-frequency fallback only when needed.
-    let (fg_broadcast_tx, mut fg_broadcast_rx) = mpsc::channel::<(Option<String>, bool)>(32);
+    let (fg_broadcast_tx, mut fg_broadcast_rx) =
+        mpsc::channel::<(Option<Option<String>>, bool)>(32);
     let fg_task = if opts.enable_kvm {
         let fg_peers_online = Arc::clone(&has_connected_peers);
         Some(tokio::spawn(async move {
@@ -2162,7 +2198,7 @@ pub async fn run_peer_hub(
                 if cur_app != last_app || cur_fs != last_fs {
                     let app_changed = if cur_app != last_app {
                         last_app = cur_app.clone();
-                        cur_app
+                        Some(cur_app)
                     } else {
                         None
                     };
@@ -2287,7 +2323,13 @@ pub async fn run_peer_hub(
                 break HubOutcome::UserShutdown;
             }
             maybe_session = new_session_rx.recv(), if session_channel_open => {
-                let Some(IncomingSession { mut session, initiated_locally, is_manual_dial }) = maybe_session else {
+                let Some(IncomingSession {
+                    session,
+                    initiated_locally,
+                    is_manual_dial,
+                    expected_pair_code,
+                    dial_target_addr,
+                }) = maybe_session else {
                     session_channel_open = false;
                     continue;
                 };
@@ -2311,42 +2353,51 @@ pub async fn run_peer_hub(
 
                 let is_trusted = cfg.is_peer_trusted(&remote_id, session.noise.remote_static_key());
                 if !is_trusted {
-                    // Decoupled v5 mesh pairing:
+                    // Symmetric v5 mutual pairing-code authentication:
                     // - Trusted peers bypass this branch via their pinned X25519 static key.
-                    // - Untrusted inbound peers MUST ALWAYS present a valid one-time `pair_proof`
-                    //   matching our current pairing code (even when `--auto-approve` is enabled);
-                    //   missing or wrong proofs are rejected with per-IP progressive backoff.
+                    // - Every untrusted peer (BOTH inbound AND outbound!) MUST present a valid
+                    //   one-time `pair_proof` matching `expected_code` (`cfg.pair_code` by default,
+                    //   or the explicit remote code entered in manual `ConnectPeer`). This defeats
+                    //   rogue LAN mDNS/AWDL spoofers even with `--auto-approve`, with zero 180ms peek.
+                    let fail_key = (session.peer_tcp_addr.ip(), remote_id.clone());
                     if !initiated_locally {
-                        let peer_ip = session.peer_tcp_addr.ip();
-                        if let Some(&(fails, last_at)) = pair_proof_failures.get(&peer_ip) {
+                        if let Some(&(fails, last_at)) = pair_proof_failures.get(&fail_key) {
                             let backoff = accept_failure_backoff(fails);
                             if fails >= 3 && last_at.elapsed() < backoff {
                                 tracing::warn!(
                                     peer = %remote_id,
-                                    ip = %peer_ip,
+                                    ip = %fail_key.0,
                                     failures = fails,
                                     "throttling repeated untrusted pairing attempts"
                                 );
-                                let _ = session
-                                    .tcp_writer
-                                    .send(&ControlFrame::PairingCodeRequired)
-                                    .await;
                                 continue;
                             }
                         }
-                        let proof_valid = session.remote_pair_proof.is_some_and(|proof| {
-                            verify_pair_proof(session.noise.handshake_hash(), &cfg.pair_code, &proof)
-                        });
-                        if !proof_valid {
+                    }
+
+                    let expected_code = expected_pair_code
+                        .as_deref()
+                        .unwrap_or(&cfg.pair_code);
+                    let proof_valid = session.remote_pair_proof.is_some_and(|proof| {
+                        verify_pair_proof(session.noise.handshake_hash(), expected_code, &proof)
+                    });
+                    if !proof_valid {
+                        if !initiated_locally {
+                            if pair_proof_failures.len() >= 256
+                                && !pair_proof_failures.contains_key(&fail_key)
+                            {
+                                pair_proof_failures
+                                    .retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(60));
+                            }
                             let entry = pair_proof_failures
-                                .entry(peer_ip)
+                                .entry(fail_key.clone())
                                 .or_insert((0, Instant::now()));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 = Instant::now();
                             if entry.0 == 5 {
                                 tracing::warn!(
                                     peer = %remote_id,
-                                    ip = %peer_ip,
+                                    ip = %fail_key.0,
                                     failures = entry.0,
                                     "repeated invalid pair_proof attempts; engaging anti-brute-force backoff"
                                 );
@@ -2357,69 +2408,59 @@ pub async fn run_peer_hub(
                                     "untrusted peer missing or mismatched pair_proof; requesting pairing code"
                                 );
                             }
-                            let _ = session
-                                .tcp_writer
-                                .send(&ControlFrame::PairingCodeRequired)
+                            // Send `PairingCodeRequired` off the hub loop with a short timeout so
+                            // a stalled peer can never block KVM forwarding, IPC, or heartbeats.
+                            let mut writer = session.tcp_writer;
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    writer.send(&ControlFrame::PairingCodeRequired),
+                                )
                                 .await;
-                            continue;
-                        }
-                        pair_proof_failures.remove(&peer_ip);
-                        if !opts.auto_approve {
-                            let parts =
-                                PendingSessionParts::from_session(session, pending_dead_tx.clone());
-                            enqueue_pending_peer(
-                                &cfg,
-                                parts,
-                                initiated_locally,
-                                &mut pending_peers,
-                                &connected_ids,
-                            )
-                            .await;
-                            continue;
-                        }
-                    } else {
-                        // Outbound dial to an untrusted peer: move the TCP reader into a persistent
-                        // cancel-safe background task so the 180ms `PairingCodeRequired` peek never
-                        // cancels `TcpControlReader::recv()` or drops live frames.
-                        let mut parts =
-                            PendingSessionParts::from_session(session, pending_dead_tx.clone());
-                        let ptx = pending_ready_tx.clone();
-                        let issue_tx = if is_manual_dial {
-                            dial_ctx.as_ref().map(|c| c.dial_issue.clone())
+                            });
+                        } else if is_manual_dial {
+                            if let Some(ref ctx) = dial_ctx {
+                                let addr = dial_target_addr
+                                    .unwrap_or_else(|| session.peer_tcp_addr.to_string());
+                                ctx.dial_issue.send_replace(Some(crate::ipc::ManualDialIssue {
+                                    address: addr,
+                                    remote_version: Some(rimless_proto::PROTOCOL_VERSION),
+                                    needs_pair_code: true,
+                                }));
+                            }
                         } else {
-                            None
-                        };
-                        tokio::spawn(async move {
-                            match tokio::time::timeout(
-                                Duration::from_millis(180),
-                                parts.tcp_rx.recv(),
-                            )
-                            .await
-                            {
-                                Ok(Some(Ok(Some(ControlFrame::PairingCodeRequired)))) => {
-                                    if let Some(tx) = issue_tx {
-                                        tx.send_replace(Some(crate::ipc::ManualDialIssue {
-                                            address: parts.peer_tcp_addr.to_string(),
-                                            remote_version: Some(rimless_proto::PROTOCOL_VERSION),
-                                            needs_pair_code: true,
-                                        }));
-                                    }
-                                    parts.tcp_reader_task.abort();
-                                    return;
-                                }
-                                Ok(Some(Ok(None))) | Ok(Some(Err(_))) | Ok(None) => {
-                                    parts.tcp_reader_task.abort();
-                                    return;
-                                }
-                                Ok(Some(Ok(Some(frame)))) => {
-                                    parts.buffered_first_frame = Some(frame);
-                                }
-                                Err(_) => {}
-                            }
-                            if ptx.send((parts, true)).await.is_err() {
-                                // Channel closed; reader task will terminate on rx drop.
-                            }
-                        });
+                            tracing::debug!(
+                                peer = %remote_id,
+                                "outbound dial peer did not match local pairing code; dropping"
+                            );
+                        }
+                        continue;
+                    }
+
+                    pair_proof_failures.remove(&fail_key);
+                    if !opts.auto_approve {
+                        if peers.contains_key(&remote_id) {
+                            tracing::debug!(
+                                peer = %remote_id,
+                                "untrusted session collided with already-connected peer; ignoring"
+                            );
+                            continue;
+                        }
+                        next_pending_token = next_pending_token.wrapping_add(1);
+                        let parts = PendingSessionParts::from_session(
+                            session,
+                            next_pending_token,
+                            pending_dead_tx.clone(),
+                        );
+                        enqueue_pending_peer(
+                            &cfg,
+                            parts,
+                            initiated_locally,
+                            &mut pending_peers,
+                            &peers,
+                            &connected_ids,
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -2434,6 +2475,7 @@ pub async fn run_peer_hub(
                     &mut peers,
                     &mut file_transfers,
                     &connected_ids,
+                    dial_ctx.as_ref(),
                     &safety,
                     &mut injector,
                     &clip_generation,
@@ -2451,65 +2493,15 @@ pub async fn run_peer_hub(
                     tracing::warn!(%err, "failed to save config after admitting peer");
                 }
             }
-            Some((parts, initiated_locally)) = pending_ready_rx.recv() => {
-                let remote_id = parts.remote_info.host_id.clone();
-                if cfg.is_peer_disabled(&remote_id)
-                    || peers.contains_key(&remote_id)
-                    || pending_peers.contains_key(&remote_id)
+            Some((dead_pending_id, dead_token)) = pending_dead_rx.recv() => {
+                if pending_peers
+                    .get(&dead_pending_id)
+                    .is_some_and(|p| p.token() == dead_token)
                 {
-                    parts.tcp_reader_task.abort();
-                    continue;
-                }
-                if let Some(&rejected_at) = rejected_cooldowns.get(&remote_id) {
-                    if rejected_at.elapsed() < REJECT_COOLDOWN {
-                        parts.tcp_reader_task.abort();
-                        continue;
+                    pending_peers.remove(&dead_pending_id);
+                    if !peers.contains_key(&dead_pending_id) {
+                        connected_ids.lock().await.remove(&dead_pending_id);
                     }
-                    rejected_cooldowns.remove(&remote_id);
-                }
-                if opts.auto_approve
-                    || cfg.is_peer_trusted(&remote_id, parts.noise.remote_static_key())
-                {
-                    if let Err(err) = admit_peer(
-                        parts.into_admit_parts(),
-                        initiated_locally,
-                        &local_info,
-                        &opts,
-                        &mut cfg,
-                        &mut engine,
-                        &mut peers,
-                        &mut file_transfers,
-                        &connected_ids,
-                        &safety,
-                        &mut injector,
-                        &clip_generation,
-                        &clip_recv_flag,
-                        &clip_apply_tx,
-                        &mut next_conn_gen,
-                        &swallowing,
-                        &hb_notify,
-                        &inbound_tx,
-                        last_foreground_app.as_deref(),
-                    )
-                    .await
-                    {
-                        config_save_retry = Some(Instant::now());
-                        tracing::warn!(%err, "failed to save config after admitting peer");
-                    }
-                    continue;
-                }
-                enqueue_pending_peer(
-                    &cfg,
-                    parts,
-                    initiated_locally,
-                    &mut pending_peers,
-                    &connected_ids,
-                )
-                .await;
-            }
-            Some(dead_pending_id) = pending_dead_rx.recv() => {
-                if pending_peers.remove(&dead_pending_id).is_some() {
-                    connected_ids.lock().await.remove(&dead_pending_id);
                     tracing::debug!(peer = %dead_pending_id, "removed disconnected pending peer");
                 }
             }
@@ -2894,12 +2886,13 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::Error { message: "Sharing is paused".into() });
                         }
                         IpcRequest::SwitchHost { target_host_id } => {
+                            let sender_os = engine.active_receiving_os();
                             let actions = engine.trigger_instant_switch(
                                 None,
                                 target_host_id.as_deref(),
                                 now,
                             );
-                            let sender_os = engine.active_receiving_os();
+                            let sender_os = sender_os.or_else(|| engine.active_receiving_os());
                             execute_hub_actions_with_sender(
                                 actions,
                                 &peers,
@@ -3044,6 +3037,7 @@ pub async fn run_peer_hub(
                             if opts.enable_kvm {
                                 // Respect active per-device gesture overrides even when global is Off.
                                 _multitouch_handle = None;
+                                last_applied_mt_mode = None;
                                 _multitouch_handle = spawn_multitouch_for_mode(
                                     effective_multitouch_mode(&cfg, mode),
                                     &safety,
@@ -3101,8 +3095,9 @@ pub async fn run_peer_hub(
                             if let Some(active) = peers.get_mut(&host_id) {
                                 active.direction = direction;
                             }
-                            let actions = engine.set_peer_direction(&host_id, direction, now);
                             let sender_os = engine.active_receiving_os();
+                            let actions = engine.set_peer_direction(&host_id, direction, now);
+                            let sender_os = sender_os.or_else(|| engine.active_receiving_os());
                             execute_hub_actions_with_sender(
                                 actions,
                                 &peers,
@@ -3165,6 +3160,7 @@ pub async fn run_peer_hub(
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
+                                last_applied_mt_mode = None;
                                 _multitouch_handle =
                                     spawn_multitouch_for_mode(needed_mode, &safety, &mt_async_tx);
                             }
@@ -3363,11 +3359,7 @@ pub async fn run_peer_hub(
                                                 if !conn_ids.lock().await.contains(&rid) {
                                                     let _ = ctx
                                                         .session_tx
-                                                        .send(IncomingSession {
-                                                            session: sess,
-                                                            initiated_locally: true,
-                                                            is_manual_dial: false,
-                                                        })
+                                                        .send(IncomingSession::auto_outbound(sess))
                                                         .await;
                                                 }
                                                 break;
@@ -3380,6 +3372,7 @@ pub async fn run_peer_hub(
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
+                                last_applied_mt_mode = None;
                                 _multitouch_handle =
                                     spawn_multitouch_for_mode(needed_mode, &safety, &mt_async_tx);
                             }
@@ -3644,14 +3637,14 @@ pub async fn run_peer_hub(
                                             ctx,
                                             &connected_ids,
                                             &discovered_peers,
-                                            &in_flight_dials,
                                         )
                                         .await;
                                     } else {
-                                        discovered_peers
-                                            .lock()
-                                            .await
-                                            .retain(|_, rec| !rec.addresses.is_empty());
+                                        let mut guard = discovered_peers.lock().await;
+                                        for rec in guard.values_mut() {
+                                            rec.awdl_service = None;
+                                        }
+                                        guard.retain(|_, rec| !rec.addresses.is_empty());
                                     }
                                 }
                                 let snap = make_snapshot(
@@ -3703,7 +3696,7 @@ pub async fn run_peer_hub(
                                     .map(|s| s.chars().filter(char::is_ascii_digit).collect::<String>())
                                     .filter(|s| !s.is_empty());
                                 tokio::spawn(async move {
-                                    let auth = match explicit_code {
+                                    let auth = match explicit_code.as_deref() {
                                         Some(code) => PairingAuth::mesh_code(code),
                                         None => ctx
                                             .auth
@@ -3723,11 +3716,11 @@ pub async fn run_peer_hub(
                                             if !conn_ids.lock().await.contains(&rid) {
                                                 let _ = ctx
                                                     .session_tx
-                                                    .send(IncomingSession {
-                                                        session: sess,
-                                                        initiated_locally: true,
-                                                        is_manual_dial: true,
-                                                    })
+                                                    .send(IncomingSession::manual_outbound(
+                                                        sess,
+                                                        explicit_code,
+                                                        target,
+                                                    ))
                                                     .await;
                                             }
                                         }
@@ -3814,6 +3807,7 @@ pub async fn run_peer_hub(
                                 &mut peers,
                                 &mut file_transfers,
                                 &connected_ids,
+                                dial_ctx.as_ref(),
                                 &safety,
                                 &mut injector,
                                 &clip_generation,
@@ -3845,7 +3839,9 @@ pub async fn run_peer_hub(
                             if let Some(pending) = pending_peers.remove(&host_id) {
                                 let name = pending.parts_ref().remote_info.host_name.clone();
                                 drop(pending);
-                                connected_ids.lock().await.remove(&host_id);
+                                if !peers.contains_key(&host_id) {
+                                    connected_ids.lock().await.remove(&host_id);
+                                }
                                 rejected_cooldowns.insert(host_id.clone(), Instant::now());
                                 println!("[Security] Rejected pairing request from '{name}' [{host_id}]");
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -3870,6 +3866,7 @@ pub async fn run_peer_hub(
                                 if opts.enable_kvm {
                                     let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                     _multitouch_handle = None;
+                                    last_applied_mt_mode = None;
                                     _multitouch_handle =
                                         spawn_multitouch_for_mode(needed_mode, &safety, &mt_async_tx);
                                 }
@@ -4115,7 +4112,9 @@ pub async fn run_peer_hub(
                         .collect();
                     for expired_id in expired_pending {
                         pending_peers.remove(&expired_id);
-                        connected_ids.lock().await.remove(&expired_id);
+                        if !peers.contains_key(&expired_id) {
+                            connected_ids.lock().await.remove(&expired_id);
+                        }
                         println!("[Security] Pending pairing request from '{expired_id}' timed out");
                     }
                     rejected_cooldowns.retain(|_, ts| ts.elapsed() < REJECT_COOLDOWN);
@@ -4232,15 +4231,19 @@ pub async fn run_peer_hub(
                 }
             }
             maybe_fg = fg_broadcast_rx.recv(), if opts.enable_kvm => {
-                if let Some((maybe_app_id, is_fs)) = maybe_fg {
+                if let Some((app_changed, is_fs)) = maybe_fg {
                     engine.set_fullscreen_active(is_fs);
-                    if let Some(app_id) = maybe_app_id {
-                        last_foreground_app = Some(app_id.clone());
+                    if let Some(maybe_app_id) = app_changed {
+                        last_foreground_app = maybe_app_id.clone();
                         if !engine.paused() {
-                            for peer in peers.values() {
-                                let _ = peer.tcp_tx.try_send(ControlFrame::ForegroundAppChanged {
-                                    app_id: app_id.clone(),
-                                });
+                            if let Some(app_id) = maybe_app_id {
+                                for peer in peers.values() {
+                                    let _ = peer.tcp_tx.try_send(
+                                        ControlFrame::ForegroundAppChanged {
+                                            app_id: app_id.clone(),
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -4682,8 +4685,8 @@ pub async fn run_peer_hub(
                             println!("[Mesh] Peer left: {host_id} ({reason})");
                             persist_graph_origins(&mut cfg, &engine);
                             let _ = cfg.save(&opts.config_path);
-                            let actions = engine.remove_peer(&host_id, now);
                             let sender_os = engine.active_receiving_os();
+                            let actions = engine.remove_peer(&host_id, now);
                             execute_hub_actions_with_sender(
                                 actions,
                                 &peers,
@@ -4755,6 +4758,7 @@ async fn admit_peer(
     peers: &mut HashMap<String, ActivePeer>,
     file_transfers: &mut FileTransferManager,
     connected_ids: &Arc<Mutex<HashSet<String>>>,
+    dial_ctx: Option<&ManualDialContext>,
     safety: &CaptureSafety,
     injector: &mut Option<InputInjector>,
     generation: &AtomicU64,
@@ -4850,6 +4854,11 @@ async fn admit_peer(
         && !session.peer_tcp_addr.ip().is_loopback()
     {
         cfg.remember_peer_addr(&remote_id, session.peer_tcp_addr.to_string());
+        if let Some(ctx) = dial_ctx {
+            if let Ok(mut guard) = ctx.direct_addrs.write() {
+                *guard = rebuild_live_direct_addrs(cfg, &ctx.cli_direct_addrs);
+            }
+        }
     }
 
     let iface_label = session
@@ -5244,6 +5253,7 @@ async fn enqueue_pending_peer(
     parts: PendingSessionParts,
     initiated_locally: bool,
     pending_peers: &mut HashMap<String, PendingPeer>,
+    active_peers: &HashMap<String, ActivePeer>,
     connected_ids: &Arc<Mutex<HashSet<String>>>,
 ) {
     let remote_id = parts.remote_info.host_id.clone();
@@ -5255,11 +5265,13 @@ async fn enqueue_pending_peer(
             .map(|(id, _)| id.clone())
         {
             pending_peers.remove(&oldest_id);
-            connected_ids.lock().await.remove(&oldest_id);
+            if !active_peers.contains_key(&oldest_id) {
+                connected_ids.lock().await.remove(&oldest_id);
+            }
         }
     }
     let pending = PendingPeer {
-        parts: Some(parts),
+        parts,
         initiated_locally,
         received_at: Instant::now(),
         key_changed,
@@ -5808,6 +5820,7 @@ mod tests {
                 addresses: vec![],
                 tcp_port: 24820,
                 fullname: String::new(),
+                awdl_service: None,
             },
         )]);
         for (version, expected) in [
@@ -5921,11 +5934,7 @@ mod tests {
 
                 // 1. Untrusted session arrives -> must land in `pending_peers`, NOT `peers`!
                 session_tx
-                    .send(IncomingSession {
-                        session: sess_a,
-                        initiated_locally: false,
-                        is_manual_dial: false,
-                    })
+                    .send(IncomingSession::inbound(sess_a))
                     .await
                     .unwrap();
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -6569,6 +6578,13 @@ async fn auto_approve_still_rejects_missing_or_wrong_pair_proof_for_untrusted_in
     )
     .unwrap();
 
+    // Case 3: Rogue outbound auto-dial (untrusted peer spoofing mDNS/AWDL with wrong code).
+    let (sess_rogue_out, _sess_rogue_srv) = tokio::try_join!(
+        connect_peer(addr, &kp_b, &wrong_auth, &tcp_cfg, info_b.clone()),
+        rimless_net::accept_peer_with_auth(&listener, info_a.clone(), &wrong_auth),
+    )
+    .unwrap();
+
     let (session_tx, session_rx) = mpsc::channel::<IncomingSession>(8);
     let (ipc_tx, mut ipc_rx) = mpsc::channel::<IpcCommand>(16);
     let hub_opts = HubOptions {
@@ -6607,11 +6623,7 @@ async fn auto_approve_still_rejects_missing_or_wrong_pair_proof_for_untrusted_in
             });
 
             session_tx
-                .send(IncomingSession {
-                    session: sess_none_a,
-                    initiated_locally: false,
-                    is_manual_dial: false,
-                })
+                .send(IncomingSession::inbound(sess_none_a))
                 .await
                 .unwrap();
             let frame1 =
@@ -6622,11 +6634,7 @@ async fn auto_approve_still_rejects_missing_or_wrong_pair_proof_for_untrusted_in
             assert_eq!(frame1, Some(ControlFrame::PairingCodeRequired));
 
             session_tx
-                .send(IncomingSession {
-                    session: sess_wrong_a,
-                    initiated_locally: false,
-                    is_manual_dial: false,
-                })
+                .send(IncomingSession::inbound(sess_wrong_a))
                 .await
                 .unwrap();
             let frame2 =
@@ -6635,6 +6643,12 @@ async fn auto_approve_still_rejects_missing_or_wrong_pair_proof_for_untrusted_in
                     .unwrap()
                     .unwrap();
             assert_eq!(frame2, Some(ControlFrame::PairingCodeRequired));
+
+            session_tx
+                .send(IncomingSession::auto_outbound(sess_rogue_out))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Confirm zero peers were admitted or queued!
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();

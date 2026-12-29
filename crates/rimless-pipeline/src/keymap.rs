@@ -340,18 +340,10 @@ impl KeyRuleEngine {
             },
             Some(KeymapPresetMode::Custom) => match (self.source_os, self.target_os) {
                 (OsKind::MacOS, OsKind::Windows) => {
-                    if !self.config.custom_mac_to_windows_remaps.is_empty() {
-                        self.config.custom_mac_to_windows_remaps.get(&code).copied()
-                    } else {
-                        self.config.mac_to_windows_remaps.get(&code).copied()
-                    }
+                    self.config.custom_mac_to_windows_remaps.get(&code).copied()
                 }
                 (OsKind::Windows, OsKind::MacOS) => {
-                    if !self.config.custom_windows_to_mac_remaps.is_empty() {
-                        self.config.custom_windows_to_mac_remaps.get(&code).copied()
-                    } else {
-                        self.config.windows_to_mac_remaps.get(&code).copied()
-                    }
+                    self.config.custom_windows_to_mac_remaps.get(&code).copied()
                 }
                 _ => None,
             },
