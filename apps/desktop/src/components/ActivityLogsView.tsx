@@ -667,12 +667,19 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       return;
     }
 
+    let inFlight = false;
     const poll = async () => {
-      const batch = await onFetchInputActivity(activitySeqRef.current, true);
-      if (cancelled) return;
-      const replay = tab === "visualizer" && initialSyncDone;
-      initialSyncDone = true;
-      mergeBatch(batch, replay);
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const batch = await onFetchInputActivity(activitySeqRef.current, true);
+        if (cancelled) return;
+        const replay = tab === "visualizer" && initialSyncDone;
+        initialSyncDone = true;
+        mergeBatch(batch, replay);
+      } finally {
+        inFlight = false;
+      }
     };
     poll();
     const intervalMs = tab === "visualizer" ? 120 : 800;
@@ -691,6 +698,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       const { x, y } = cursorPosRef.current;
       if ((x !== 0 || y !== 0) && now - lastMoveTsRef.current > 900) {
         cursorPosRef.current = { x: 0, y: 0 };
+        lastMoveTsRef.current = now;
         setTrail([{ x: 0, y: 0 }]);
         setVelocity({ dx: 0, dy: 0, events: 0 });
       }

@@ -73,6 +73,7 @@ import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
 import { GeneralSafetyView } from "./components/GeneralSafetyView";
 import { KeyboardScrollView } from "./components/KeyboardScrollView";
+import { failedPoll, type DaemonStatus } from "./daemonLink";
 import { COPY, detectInitialLocale, type Locale } from "./i18n";
 import type {
   DaemonStatusSnapshot,
@@ -232,7 +233,13 @@ export const App: React.FC = () => {
         }
       : DEMO_SNAPSHOT
   );
-  const [daemonOnline, setDaemonOnline] = useState<boolean>(!inTauri);
+  const [{ link: daemonLink }, setDaemonStatus] = useState<DaemonStatus>({
+    link: inTauri ? "unknown" : "online", failures: 0,
+  });
+  const daemonOnline = daemonLink === "online";
+  const daemonOffline = daemonLink === "offline";
+  const statusGeneration = useRef(0);
+  const statusRefreshInFlightRef = useRef(false);
   const [section, setSection] = useState<NavSection>("displays");
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
@@ -268,23 +275,50 @@ export const App: React.FC = () => {
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!inTauri) return;
+    if (!inTauri || statusRefreshInFlightRef.current) return;
+    statusRefreshInFlightRef.current = true;
+    const generation = statusGeneration.current;
     try {
-      const reply = await fetchStatus();
-      if (reply.snapshot) {
-        setSnapshot(reply.snapshot);
-        setDaemonOnline(true);
+      let snapshot: DaemonStatusSnapshot | null = null;
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const reply = await fetchStatus();
+          if (reply.snapshot) {
+            snapshot = reply.snapshot;
+            lastError = null;
+            break;
+          }
+          lastError = new Error("status reply missing snapshot");
+        } catch (err) {
+          lastError = err;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 120));
+        }
       }
-    } catch {
-      setDaemonOnline(false);
+      if (generation !== statusGeneration.current) return;
+      if (!snapshot) {
+        console.warn("Rimless status poll failed", lastError);
+        setDaemonStatus(failedPoll);
+        return;
+      }
+      setSnapshot(snapshot);
+      setDaemonStatus({ link: "online", failures: 0 });
+    } finally {
+      statusRefreshInFlightRef.current = false;
     }
   }, [inTauri]);
 
   useEffect(() => {
     refresh();
     if (!inTauri) return;
+    const retry = window.setTimeout(refresh, 250);
     const timer = window.setInterval(refresh, 1500);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearTimeout(retry);
+      window.clearInterval(timer);
+    };
   }, [inTauri, refresh]);
 
   const jumpToSetting = (targetSection: NavSection, elementId: string) => {
@@ -760,12 +794,14 @@ export const App: React.FC = () => {
 
   const handleStartDaemon = async () => {
     if (!inTauri) {
-      setDaemonOnline(true);
+      setDaemonStatus({ link: "online", failures: 0 });
       return;
     }
     try {
       if (daemonOnline) await stopMeshDaemon().catch(() => {});
       await startMeshDaemon();
+      statusGeneration.current++;
+      setDaemonStatus({ link: "online", failures: 0 });
       showToast(locale === "zh" ? "后台服务已启动" : "Service started");
       window.setTimeout(refresh, 1000);
     } catch (err) {
@@ -775,12 +811,13 @@ export const App: React.FC = () => {
 
   const handleStopDaemon = async () => {
     if (!inTauri) {
-      setDaemonOnline(false);
+      setDaemonStatus({ link: "offline", failures: 0 });
       return;
     }
     try {
       await stopMeshDaemon();
-      setDaemonOnline(false);
+      statusGeneration.current++;
+      setDaemonStatus({ link: "offline", failures: 0 });
       showToast(locale === "zh" ? "后台服务已停止" : "Service stopped");
     } catch (err) {
       showToast(String(err));
@@ -1014,7 +1051,7 @@ export const App: React.FC = () => {
     setTheme((prev) => (prev === "auto" ? "light" : prev === "light" ? "dark" : "auto"));
   };
 
-  const statusDotClass = !daemonOnline
+  const statusDotClass = daemonOffline
     ? "bg-[var(--red)]"
     : snapshot.paused
     ? "bg-[var(--amber)]"
@@ -1024,8 +1061,10 @@ export const App: React.FC = () => {
 
   const statusLabel = !inTauri
     ? t.status.preview
-    : !daemonOnline
+    : daemonOffline
     ? t.status.offline
+    : daemonLink === "unknown"
+    ? t.status.waiting
     : snapshot.paused
     ? locale === "zh"
       ? "已暂停"
@@ -1202,7 +1241,7 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-y-auto px-6 py-5">
-        {inTauri && !daemonOnline && (
+        {inTauri && daemonOffline && (
           <div className="mb-4 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-[var(--amber)] shrink-0" />
