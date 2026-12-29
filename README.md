@@ -1,8 +1,14 @@
 # Rimless
 
-Rimless is an open-source software KVM for macOS and Windows. Use one keyboard and mouse across computers, move control in either direction, and share clipboard contents and files. Each computer keeps its own screen. Rimless does not stream video or require a cloud account.
+English · [简体中文](README.zh-CN.md)
 
-**0.2.0-beta.3 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+**Use one keyboard and mouse across macOS and Windows.** Move your pointer to the edge of one screen to control the next computer. Copy text, images and files between them over your local network. Each computer keeps its own screen. No video streaming or cloud account required.
+
+**Download [v0.2.0-beta.3](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.3)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
+
+These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.3 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+
+![Illustration of moving the pointer, copying text and sending a file between Mac and Windows](docs/images/sharing.gif)
 
 ## Connect two computers
 
@@ -16,6 +22,8 @@ Press **Ctrl+Alt+P** (Control+Option+P on Mac) or use the sidebar or tray menu t
 Closing settings keeps sharing active. Click the tray or menu bar icon to reopen settings. Right-click it to switch directly to a connected device, copy your pairing code, lock the cursor, stop sharing, or choose **Quit Rimless and stop sharing** to close both processes.
 
 ## Find a setting
+
+![Desk Layout preview with three computers. Orange edges show where the pointer can cross.](docs/images/desk-layout.png)
 
 | Page | What you can change |
 | --- | --- |
