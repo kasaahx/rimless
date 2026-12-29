@@ -11,7 +11,9 @@ use windows::Win32::System::Power::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, ShowCursor};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+use crate::CaptureSafety;
 
 const WIN_MAGIC_TAG: usize = (RIMLESS_MAGIC_TAG as u32) as usize;
 
@@ -52,34 +54,16 @@ pub fn wake_display() {
     }
 }
 
-fn hide_show_cursor_until(hidden: bool) {
-    // Deskflow loops `ShowCursor` until the display counter crosses the visibility threshold.
-    for _ in 0..10 {
-        let counter = unsafe { ShowCursor(!hidden) };
-        if hidden {
-            if counter < 0 {
-                return;
-            }
-        } else if counter >= 0 {
-            return;
-        }
-    }
-}
-
 /// Hides the cursor safely using the Deskflow-style 1x1 blank-cursor topmost overlay window
-/// plus `ShowCursor` without mutating global Windows system cursors (`SetSystemCursor`), so
-/// an unexpected process crash or Task Manager termination can never leave Windows cursors
-/// permanently invisible.
+/// (whose dedicated window thread handles `WM_SETCURSOR`) without mutating global Windows
+/// system cursors (`SetSystemCursor`), so an unexpected crash or Task Manager kill can never
+/// leave Windows cursors permanently invisible.
 pub fn hide_cursor_at(anchor: Option<(i32, i32)>) {
-    let (x, y) = crate::windows::injector::cursor_position()
-        .or(anchor)
+    let (x, y) = anchor
+        .or_else(crate::windows::injector::cursor_position)
         .unwrap_or((0, 0));
     CURSOR_DESIRED_HIDDEN.store(true, Ordering::SeqCst);
     crate::windows::cursor_hider::show_at(x, y);
-    hide_show_cursor_until(true);
-    if let Some((px, py)) = anchor {
-        crate::windows::cursor_hider::show_at(px, py);
-    }
 }
 
 /// Hides the local Windows cursor while control is routed to a remote host.
@@ -96,7 +80,6 @@ pub fn hide_inactive_cursor_at(anchor: Option<(i32, i32)>) {
 pub fn show_cursor() {
     CURSOR_DESIRED_HIDDEN.store(false, Ordering::SeqCst);
     crate::windows::cursor_hider::hide();
-    hide_show_cursor_until(false);
 }
 
 /// Ensures the Windows hardware cursor is visible when receiving remote input.
@@ -106,7 +89,9 @@ pub fn ensure_cursor_visible() {
 
 /// Re-parks the hidden Windows cursor if it drifted back onto a shell hover target
 /// (most commonly the bottom taskbar) while control is routed to a remote host.
-pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+/// Calls `safety.mark_warp()` prior to `SetCursorPos` so the synthetic re-park move is
+/// never mistaken for real pointer motion in `WH_MOUSE_LL`.
+pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&CaptureSafety>) {
     if !CURSOR_DESIRED_HIDDEN.load(Ordering::Acquire) {
         return;
     }
@@ -116,6 +101,9 @@ pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
     let mut pt = POINT::default();
     crate::windows::cursor_hider::show_at(ax, ay);
     if unsafe { GetCursorPos(&mut pt) }.is_ok() && (pt.x != ax || pt.y != ay) {
+        if let Some(s) = safety {
+            s.mark_warp();
+        }
         crate::windows::injector::warp_cursor(ax, ay);
     }
 }

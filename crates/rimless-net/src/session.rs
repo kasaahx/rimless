@@ -128,7 +128,32 @@ pub async fn accept_peer_with_auth(
     local_info: PeerInfo,
     auth: &PairingAuth,
 ) -> Result<PeerSession> {
-    let conn = listener.accept().await?;
+    let conn = listener.accept_with_auth(auth).await?;
+    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
+}
+
+/// Accepts one incoming peer on `listener`, sampling live `local_info` and `PairingAuth`
+/// *after* the TCP connection arrives so hot-reloaded device names, display topologies, and
+/// pairing codes immediately apply to the very next incoming connection.
+pub async fn accept_peer_live<FI, FA>(
+    listener: &TcpControlListener,
+    local_info_fn: FI,
+    auth_fn: FA,
+) -> Result<PeerSession>
+where
+    FI: FnOnce() -> PeerInfo,
+    FA: FnOnce() -> PairingAuth,
+{
+    let mut resolved_auth: Option<PairingAuth> = None;
+    let conn = listener
+        .accept_with_live_auth(|| {
+            let a = auth_fn();
+            resolved_auth = Some(a.clone());
+            a
+        })
+        .await?;
+    let auth = resolved_auth.unwrap_or_else(|| listener.auth().clone());
+    let local_info = local_info_fn();
     negotiate_session(conn, local_info, auth.mesh_pair_code()).await
 }
 
@@ -211,10 +236,20 @@ async fn negotiate_session(
         .send(&ControlFrame::Pong(u64::from(udp_rx_ready)))
         .await?;
 
-    let udp_tx_ready = matches!(
-        tokio::time::timeout(Duration::from_millis(1_500), tcp_reader.recv()).await,
-        Ok(Ok(Some(ControlFrame::Pong(flag)))) if flag != 0
-    );
+    let udp_tx_ready =
+        match tokio::time::timeout(Duration::from_millis(1_500), tcp_reader.recv()).await {
+            Ok(Ok(Some(ControlFrame::Pong(flag)))) => flag != 0,
+            Ok(Ok(Some(_))) => false,
+            Ok(Ok(None)) => {
+                punch_task.abort();
+                return Err(NetError::UnexpectedEof("peer UDP probe Pong"));
+            }
+            Ok(Err(e)) => {
+                punch_task.abort();
+                return Err(e);
+            }
+            Err(_) => false,
+        };
     punch_task.abort();
 
     Ok(PeerSession {
@@ -371,15 +406,34 @@ pub async fn accept_peer_awdl_with_auth(
     local_info: PeerInfo,
     auth: &PairingAuth,
 ) -> Result<PeerSession> {
+    let auth = auth.clone();
+    accept_peer_awdl_live(listener, move || local_info, move || auth).await
+}
+
+/// Accepts one incoming macOS AWDL P2P peer, sampling live `local_info` and `PairingAuth`
+/// *after* the AWDL connection arrives so hot-reloaded device names, display topologies, and
+/// pairing codes immediately apply to the very next incoming connection.
+#[cfg(target_os = "macos")]
+pub async fn accept_peer_awdl_live<FI, FA>(
+    listener: &AwdlControlListener,
+    local_info_fn: FI,
+    auth_fn: FA,
+) -> Result<PeerSession>
+where
+    FI: FnOnce() -> PeerInfo,
+    FA: FnOnce() -> PairingAuth,
+{
     let tcp_conn = listener
         .listener
         .accept(listener.config.handshake_timeout)
         .await?;
+    let local_info = local_info_fn();
+    let auth = auth_fn();
     let tcp_path = tcp_conn.path_info();
     let interface_name = tcp_path.interface_name.clone();
     let tcp_remote_sa = tcp_path.remote_sockaddr.clone();
     let conn =
-        accept_awdl_control(tcp_conn, &listener.local_keypair, auth, &listener.config).await?;
+        accept_awdl_control(tcp_conn, &listener.local_keypair, &auth, &listener.config).await?;
 
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();

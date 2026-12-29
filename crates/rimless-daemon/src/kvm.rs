@@ -203,6 +203,11 @@ pub enum KvmAction {
         from: (i32, i32),
         to: (i32, i32),
     },
+    /// Emitted when already swallowing and switching active remote target (3-host Handoff or
+    /// peer-to-peer hotkey jump) so runtime updates watchdog timeout, lock keys, and gesture mode.
+    SwitchSendingTarget {
+        target_host_id: String,
+    },
     ExitRemoteSwallowing {
         warp_to: Option<(i32, i32)>,
     },
@@ -686,9 +691,28 @@ impl KvmEngine {
     }
 
     /// Sets or toggles Cursor Lock (used by both `Ctrl+Option+L` and IPC `SetCursorLock`).
+    fn clear_crossing_gates(&mut self) {
+        self.edge_push_accum = 0.0;
+        self.edge_push_edge = None;
+        self.edge_dwell_start_ms = None;
+        self.edge_dwell_edge = None;
+        self.double_tap_armed_ms = None;
+        self.double_tap_edge = None;
+        self.double_tap_seen_gap = false;
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn effective_gesture_mode_for(&self, host_id: &str) -> GestureMode {
+        self.peers
+            .get(host_id)
+            .and_then(|ctx| ctx.input_override.as_ref())
+            .and_then(|ov| ov.gesture_mode)
+            .unwrap_or(self.gesture_mode)
+    }
+
     pub fn set_cursor_lock(&mut self, locked: Option<bool>) -> Vec<KvmAction> {
         self.cursor_locked = locked.unwrap_or(!self.cursor_locked);
-        self.edge_push_accum = 0.0;
+        self.clear_crossing_gates();
         vec![KvmAction::NotifyCursorLockChanged(self.cursor_locked)]
     }
 
@@ -770,8 +794,7 @@ impl KvmEngine {
     pub fn set_fullscreen_active(&mut self, active: bool) {
         self.fullscreen_active = active;
         if active && self.prevent_fullscreen_crossing {
-            self.edge_push_accum = 0.0;
-            self.edge_push_edge = None;
+            self.clear_crossing_gates();
         }
     }
 
@@ -1055,9 +1078,32 @@ impl KvmEngine {
 
         if let Some(explicit) = target_host_id {
             if explicit == self.local_host_id {
-                if self.is_sending() {
-                    let warp = self.last_exit_pos.or_else(|| self.local_center_fallback());
-                    self.finish_sending_to_local(now_ms, warp, &mut actions);
+                match self.state.clone() {
+                    ControlState::Sending { .. } => {
+                        let warp = self.last_exit_pos.or_else(|| self.local_center_fallback());
+                        self.finish_sending_to_local(now_ms, warp, &mut actions);
+                    }
+                    ControlState::Receiving {
+                        source_host_id,
+                        epoch,
+                        local_display_id,
+                    } => {
+                        self.release_received_inputs(&source_host_id, &mut actions);
+                        self.state = ControlState::Local;
+                        self.last_transition_ms = now_ms;
+                        self.inactive_cursor_hidden = false;
+                        actions.push(KvmAction::EnsureLocalCursorVisible);
+                        actions.push(KvmAction::SendControl {
+                            target_host_id: source_host_id,
+                            frame: ControlFrame::Leave {
+                                epoch,
+                                source_display_id: local_display_id,
+                                edge: Edge::Left,
+                                offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                            },
+                        });
+                    }
+                    ControlState::Local => {}
                 }
                 return actions;
             }
@@ -1102,28 +1148,48 @@ impl KvmEngine {
         };
 
         // If already sending to another peer, release held inputs on the previous peer cleanly.
-        if let ControlState::Sending {
-            target_host_id: prev_target,
-            ..
-        } = &self.state
-        {
-            if prev_target == target_host_id {
-                return;
-            }
-            let prev = prev_target.clone();
-            if let Some(ctx) = self.peers.get_mut(&prev) {
-                for rel in ctx.sent_guard.release_all() {
-                    actions.push(KvmAction::SendInput {
-                        target_host_id: prev.clone(),
-                        event: rel,
-                    });
+        // If currently receiving from another peer, release injected inputs and send Leave so
+        // the previous sender immediately exits Sending.
+        match self.state.clone() {
+            ControlState::Sending {
+                target_host_id: prev_target,
+                ..
+            } => {
+                if prev_target == target_host_id {
+                    return;
                 }
-                ctx.key_engine.clear_in_flight();
+                if let Some(ctx) = self.peers.get_mut(&prev_target) {
+                    for rel in ctx.sent_guard.release_all() {
+                        actions.push(KvmAction::SendInput {
+                            target_host_id: prev_target.clone(),
+                            event: rel,
+                        });
+                    }
+                    ctx.key_engine.clear_in_flight();
+                    ctx.gesture_engine.reset_continuous_state();
+                }
+                actions.push(KvmAction::SendControl {
+                    target_host_id: prev_target,
+                    frame: ControlFrame::ReleaseAllKeys,
+                });
             }
-            actions.push(KvmAction::SendControl {
-                target_host_id: prev,
-                frame: ControlFrame::ReleaseAllKeys,
-            });
+            ControlState::Receiving {
+                source_host_id,
+                epoch: prev_epoch,
+                local_display_id,
+            } => {
+                self.release_received_inputs(&source_host_id, actions);
+                actions.push(KvmAction::SendControl {
+                    target_host_id: source_host_id,
+                    frame: ControlFrame::Leave {
+                        epoch: prev_epoch,
+                        source_display_id: local_display_id,
+                        edge: Edge::Left,
+                        offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                    },
+                });
+            }
+            ControlState::Local => {}
         }
 
         let already_swallowing = self.is_sending();
@@ -1166,11 +1232,16 @@ impl KvmEngine {
                 from,
                 to: (rx, ry),
             });
+        } else {
+            actions.push(KvmAction::SwitchSendingTarget {
+                target_host_id: target_host_id.to_owned(),
+            });
         }
         self.shake_detector.reset();
         if let Some(ctx) = self.peers.get_mut(target_host_id) {
             ctx.key_engine.clear_in_flight();
             ctx.scroll_pipeline.reset_remainder();
+            ctx.gesture_engine.reset_continuous_state();
         }
         actions.push(KvmAction::SendControl {
             target_host_id: target_host_id.to_owned(),
@@ -1264,8 +1335,7 @@ impl KvmEngine {
                 if self.cursor_locked
                     || (self.prevent_fullscreen_crossing && self.fullscreen_active)
                 {
-                    self.edge_push_accum = 0.0;
-                    self.edge_push_edge = None;
+                    self.clear_crossing_gates();
                     return actions;
                 }
                 let InputEvent::MouseMoveRel { dx, dy } = captured.event else {
@@ -1409,6 +1479,7 @@ impl KvmEngine {
                 if let Some(ctx) = self.peers.get_mut(&target_host_id) {
                     ctx.key_engine.clear_in_flight();
                     ctx.scroll_pipeline.reset_remainder();
+                    ctx.gesture_engine.reset_continuous_state();
                 }
 
                 let anchor = self
@@ -1676,7 +1747,7 @@ impl KvmEngine {
                 x,
                 y,
             } => {
-                self.next_epoch = self.next_epoch.max(epoch + 1);
+                self.next_epoch = self.next_epoch.max(epoch.saturating_add(1));
                 let allows_in = self
                     .peers
                     .get(from_host_id)
@@ -1703,6 +1774,19 @@ impl KvmEngine {
                     let remote_wins = epoch > my_epoch
                         || (epoch == my_epoch && from_host_id > self.local_host_id.as_str());
                     if !remote_wins {
+                        // In a 3-host mesh, a 3rd peer `from_host_id` that lost the tie never
+                        // received an `Enter` from us — reply `Leave` so it exits `Sending`.
+                        if prev_target != from_host_id {
+                            actions.push(KvmAction::SendControl {
+                                target_host_id: from_host_id.to_owned(),
+                                frame: ControlFrame::Leave {
+                                    epoch,
+                                    source_display_id: target_display_id,
+                                    edge: Edge::Left,
+                                    offset_mm: NON_EDGE_LEAVE_OFFSET_MM,
+                                },
+                            });
+                        }
                         return actions;
                     }
                     if let Some(ctx) = self.peers.get_mut(&prev_target) {
@@ -1713,6 +1797,13 @@ impl KvmEngine {
                             });
                         }
                         ctx.key_engine.clear_in_flight();
+                        ctx.gesture_engine.reset_continuous_state();
+                    }
+                    if prev_target != from_host_id {
+                        actions.push(KvmAction::SendControl {
+                            target_host_id: prev_target,
+                            frame: ControlFrame::ReleaseAllKeys,
+                        });
                     }
                     actions.push(KvmAction::ExitRemoteSwallowing { warp_to: None });
                 } else if let ControlState::Receiving {
@@ -1737,13 +1828,9 @@ impl KvmEngine {
                     }
                 }
 
-                if let Some(ctx) = self.peers.get_mut(from_host_id) {
-                    ctx.scroll_pipeline.reset_remainder();
-                }
                 self.inactive_cursor_hidden = false;
                 self.local_return_edge = None;
-                self.edge_push_accum = 0.0;
-                self.edge_push_edge = None;
+                self.clear_crossing_gates();
                 // A hotkey switch lands in the center and gets no seam reversal edge.
                 self.last_entry_edge = self
                     .graph
@@ -1765,7 +1852,7 @@ impl KvmEngine {
                 edge,
                 offset_mm,
             } => {
-                self.next_epoch = self.next_epoch.max(epoch + 1);
+                self.next_epoch = self.next_epoch.max(epoch.saturating_add(1));
                 if let ControlState::Sending {
                     target_host_id,
                     epoch: my_epoch,
@@ -1798,7 +1885,7 @@ impl KvmEngine {
                 x,
                 y,
             } => {
-                self.next_epoch = self.next_epoch.max(epoch + 1);
+                self.next_epoch = self.next_epoch.max(epoch.saturating_add(1));
                 if let ControlState::Sending {
                     target_host_id: cur_target,
                     epoch: my_epoch,
@@ -1820,6 +1907,7 @@ impl KvmEngine {
                                     });
                                 }
                                 ctx.key_engine.clear_in_flight();
+                                ctx.gesture_engine.reset_continuous_state();
                             }
                             actions.push(KvmAction::SendControl {
                                 target_host_id: cur_target,
@@ -1841,12 +1929,21 @@ impl KvmEngine {
                             } else {
                                 1.0
                             };
+                            self.shake_detector.reset();
+                            if let Some(ctx) = self.peers.get_mut(&next_host_id) {
+                                ctx.key_engine.clear_in_flight();
+                                ctx.scroll_pipeline.reset_remainder();
+                                ctx.gesture_engine.reset_continuous_state();
+                            }
                             self.state = ControlState::Sending {
                                 target_host_id: next_host_id.clone(),
                                 epoch: next_epoch,
                                 remote_display_id: target_display_id.clone(),
                             };
                             self.last_transition_ms = now_ms;
+                            actions.push(KvmAction::SwitchSendingTarget {
+                                target_host_id: next_host_id.clone(),
+                            });
                             if let Some(ctx) = self.peers.get_mut(&next_host_id) {
                                 ctx.key_engine.clear_in_flight();
                             }
@@ -2068,11 +2165,11 @@ impl KvmEngine {
     /// Routes a 3-finger / 2-finger gesture detected by `MultitouchSupport.framework` to the
     /// active remote peer while `Sending` (leaving `Local` 100% native to macOS), applying
     /// per-peer gesture mode and discrete gesture rule overrides.
-    pub fn on_multitouch_gesture(&self, gesture: TrackpadGesture) -> Vec<KvmAction> {
-        let ControlState::Sending { target_host_id, .. } = &self.state else {
+    pub fn on_multitouch_gesture(&mut self, gesture: TrackpadGesture) -> Vec<KvmAction> {
+        let ControlState::Sending { target_host_id, .. } = self.state.clone() else {
             return Vec::new();
         };
-        let Some(ctx) = self.peers.get(target_host_id) else {
+        let Some(ctx) = self.peers.get_mut(&target_host_id) else {
             return Vec::new();
         };
         let effective_mode = ctx
@@ -2087,12 +2184,12 @@ impl KvmEngine {
             GestureTranslation::PassThrough(g) => {
                 logbuf::record_gesture(
                     "outgoing",
-                    Some(target_host_id),
+                    Some(&target_host_id),
                     format_gesture_label(g),
                     None,
                 );
                 vec![KvmAction::SendInput {
-                    target_host_id: target_host_id.clone(),
+                    target_host_id,
                     event: InputEvent::TrackpadGesture(g),
                 }]
             }
@@ -2105,7 +2202,7 @@ impl KvmEngine {
                         .collect();
                     logbuf::record_gesture(
                         "outgoing",
-                        Some(target_host_id),
+                        Some(&target_host_id),
                         format!("{} → {}", format_gesture_label(gesture), labels.join("+")),
                         Some("gesture-chord".into()),
                     );
@@ -2120,7 +2217,7 @@ impl KvmEngine {
             GestureTranslation::Drop => {
                 logbuf::record_gesture(
                     "outgoing",
-                    Some(target_host_id),
+                    Some(&target_host_id),
                     format!("{} (disabled)", format_gesture_label(gesture)),
                     Some("gesture-disabled".into()),
                 );
@@ -3985,5 +4082,90 @@ mod tests {
             1_160,
         );
         assert!(!eng.cursor_locked());
+    }
+
+    #[test]
+    fn three_host_sending_preemption_notifies_both_losing_and_evicted_third_hosts() {
+        let mut eng = make_engine(
+            "host-b",
+            "host-c",
+            Edge::Right,
+            PeerDirection::Bidirectional,
+        );
+        eng.add_peer(
+            "host-a".into(),
+            OsKind::MacOS,
+            &[make_display("d3", 2000, 1000, 600.0, 300.0)],
+            PeerDirection::Bidirectional,
+            Edge::Left,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+
+        // host-b starts sending to host-c at epoch 10 (bump next_epoch via a high Leave first).
+        let _ = eng.on_remote_control(
+            "host-c",
+            ControlFrame::Leave {
+                epoch: 9,
+                source_display_id: "d2".into(),
+                edge: Edge::Left,
+                offset_mm: -1.0,
+            },
+            900,
+        );
+        let _ = eng.trigger_instant_switch(Some((500, 500)), Some("host-c"), 1_000);
+        assert_eq!(eng.active_target_host_id(), Some("host-c"));
+
+        // 1. 3rd host-a sends lower epoch (2) -> host-b stays Sending to host-c AND replies Leave to host-a!
+        let rejected = eng.on_remote_control(
+            "host-a",
+            ControlFrame::Enter {
+                epoch: 2,
+                target_display_id: "d1".into(),
+                x: 200,
+                y: 500,
+            },
+            1_100,
+        );
+        assert_eq!(eng.active_target_host_id(), Some("host-c"));
+        assert!(rejected.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::Leave { epoch: 2, .. },
+            } if target_host_id == "host-a"
+        )));
+
+        // 2. 3rd host-a sends higher epoch (20) -> host-b transitions to Receiving from host-a
+        //    AND notifies evicted prev_target host-c with ReleaseAllKeys!
+        let preempted = eng.on_remote_control(
+            "host-a",
+            ControlFrame::Enter {
+                epoch: 20,
+                target_display_id: "d1".into(),
+                x: 200,
+                y: 500,
+            },
+            1_200,
+        );
+        assert_eq!(eng.active_source_host_id(), Some("host-a"));
+        assert!(preempted.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::ReleaseAllKeys,
+            } if target_host_id == "host-c"
+        )));
+
+        // 3. Explicit switch to local while Receiving sends Leave to host-a and returns to Local.
+        let reclaimed = eng.trigger_instant_switch(None, Some("host-b"), 1_300);
+        assert_eq!(eng.active_source_host_id(), None);
+        assert!(reclaimed.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                target_host_id,
+                frame: ControlFrame::Leave { epoch: 20, .. },
+            } if target_host_id == "host-a"
+        )));
     }
 }

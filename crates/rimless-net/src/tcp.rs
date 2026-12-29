@@ -127,15 +127,31 @@ impl TcpControlListener {
 
     /// Accepts one incoming TCP client and completes the versioned `Noise_XX` handshake.
     pub async fn accept(&self) -> Result<TcpControlConnection> {
+        self.accept_with_live_auth(|| self.auth.clone()).await
+    }
+
+    /// Accepts one incoming TCP client using an explicit [`PairingAuth`].
+    pub async fn accept_with_auth(&self, auth: &PairingAuth) -> Result<TcpControlConnection> {
+        let auth = auth.clone();
+        self.accept_with_live_auth(move || auth.clone()).await
+    }
+
+    /// Accepts one incoming TCP client and resolves the live [`PairingAuth`] *after* a socket
+    /// connects (so hot-reloaded pairing codes take effect immediately for the very next peer).
+    pub async fn accept_with_live_auth<F>(&self, auth_fn: F) -> Result<TcpControlConnection>
+    where
+        F: FnOnce() -> PairingAuth,
+    {
         let (stream, peer_addr) = self.listener.accept().await?;
         stream.set_nodelay(true)?;
+        let auth = auth_fn();
         let (read_half, write_half) = stream.into_split();
         accept_stream(
             ControlStreamRead::Ip(read_half),
             ControlStreamWrite::Ip(write_half),
             peer_addr,
             &self.local_keypair,
-            &self.auth,
+            &auth,
             &self.config,
         )
         .await

@@ -33,12 +33,13 @@ pub use discovery::{
 };
 pub use error::{NetError, Result};
 pub use session::{
-    accept_peer, accept_peer_with_auth, connect_peer, PeerInfo, PeerSession, TransportKind,
+    accept_peer, accept_peer_live, accept_peer_with_auth, connect_peer, PeerInfo, PeerSession,
+    TransportKind,
 };
 #[cfg(target_os = "macos")]
 pub use session::{
-    accept_peer_awdl, accept_peer_awdl_with_auth, connect_peer_awdl_addr, connect_peer_awdl_auto,
-    connect_peer_awdl_service, AwdlControlListener,
+    accept_peer_awdl, accept_peer_awdl_live, accept_peer_awdl_with_auth, connect_peer_awdl_addr,
+    connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener,
 };
 pub use tcp::{
     connect_control, TcpControlConfig, TcpControlConnection, TcpControlListener, TcpControlReader,

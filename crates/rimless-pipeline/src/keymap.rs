@@ -339,18 +339,20 @@ impl KeyRuleEngine {
                 _ => None,
             },
             Some(KeymapPresetMode::Custom) => match (self.source_os, self.target_os) {
-                (OsKind::MacOS, OsKind::Windows) => self
-                    .config
-                    .custom_mac_to_windows_remaps
-                    .get(&code)
-                    .or_else(|| self.config.mac_to_windows_remaps.get(&code))
-                    .copied(),
-                (OsKind::Windows, OsKind::MacOS) => self
-                    .config
-                    .custom_windows_to_mac_remaps
-                    .get(&code)
-                    .or_else(|| self.config.windows_to_mac_remaps.get(&code))
-                    .copied(),
+                (OsKind::MacOS, OsKind::Windows) => {
+                    if !self.config.custom_mac_to_windows_remaps.is_empty() {
+                        self.config.custom_mac_to_windows_remaps.get(&code).copied()
+                    } else {
+                        self.config.mac_to_windows_remaps.get(&code).copied()
+                    }
+                }
+                (OsKind::Windows, OsKind::MacOS) => {
+                    if !self.config.custom_windows_to_mac_remaps.is_empty() {
+                        self.config.custom_windows_to_mac_remaps.get(&code).copied()
+                    } else {
+                        self.config.windows_to_mac_remaps.get(&code).copied()
+                    }
+                }
                 _ => None,
             },
             None => match (self.source_os, self.target_os) {
@@ -381,11 +383,15 @@ impl KeyRuleEngine {
         }
 
         // Stage 3: cross-OS semantic Super <-> Control mapping with terminal/IDE awareness.
-        // Skipped when an explicit `ByName` preset is selected so `ByName` stays identity-mapped.
+        // Skipped when an explicit `ByName` or `ByPosition` preset is selected so neither
+        // preset silently mutates Control into Super when legacy `swap_super_control_cross_os` is set.
         let cross_os = self.source_os != self.target_os;
         if cross_os
             && self.config.swap_super_control_cross_os
-            && !matches!(self.config.preset_mode, Some(KeymapPresetMode::ByName))
+            && !matches!(
+                self.config.preset_mode,
+                Some(KeymapPresetMode::ByName | KeymapPresetMode::ByPosition)
+            )
         {
             if !self.is_ctrl_preserved_app() {
                 code = match code {
@@ -928,6 +934,28 @@ mod tests {
         assert_eq!(
             eng.translate(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
             PhysicalKey::Code(KeyCode::Escape)
+        );
+    }
+
+    #[test]
+    fn by_position_preset_ignores_legacy_swap_super_control_flag() {
+        let cfg = KeyRuleConfig {
+            preset_mode: Some(KeymapPresetMode::ByPosition),
+            swap_super_control_cross_os: true,
+            ..Default::default()
+        };
+        let mut eng = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::ControlLeft)
+        );
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::SuperLeft)
+        );
+        assert_eq!(
+            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            PhysicalKey::Code(KeyCode::AltLeft)
         );
     }
 }

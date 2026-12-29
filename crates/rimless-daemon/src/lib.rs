@@ -314,11 +314,11 @@ enum Commands {
     PromptAccessibility,
     /// Generate (or install & activate with `--apply`) OS auto-start & firewall rules (macOS launchd / Windows Task Scheduler + Firewall).
     InstallService {
-        /// Daemon role (`start`, `serve`, or `connect`).
+        /// Daemon role (`start`).
         #[arg(long, value_enum, default_value_t = ServiceRole::Start)]
         role: ServiceRole,
         /// Transport backend (`auto`, `ip`, or `awdl`).
-        #[arg(long, value_enum, default_value_t = CliTransport::Awdl)]
+        #[arg(long, value_enum, default_value_t = CliTransport::Auto)]
         transport: CliTransport,
         /// 6-digit pairing code (defaults to `pair_code` saved in `config.json`).
         #[arg(long)]
@@ -355,7 +355,7 @@ enum Commands {
         #[arg(long)]
         advertise: bool,
         /// TCP port to advertise when `--advertise` is set (IP transport).
-        #[arg(long, default_value_t = 24800)]
+        #[arg(long, default_value_t = 24820)]
         port: u16,
         /// Override local advertised host name.
         #[arg(long)]
@@ -1030,7 +1030,7 @@ async fn run_start(
     socket_path: &Path,
     pair_code_override: Option<&str>,
     bind: &str,
-    mut direct_peers: Vec<String>,
+    direct_peers: Vec<String>,
     explicit_awdl: bool,
     no_awdl: bool,
     enable_lan: bool,
@@ -1058,10 +1058,11 @@ async fn run_start(
     let effective_pair_code = cfg.pair_code.clone();
     // Normalize CLI `--peer` arguments (`192.168.1.5` -> `192.168.1.5:24820`) and merge
     // persisted manual peers + remembered peer IP endpoints so restarts reconnect seamlessly.
-    direct_peers = direct_peers
+    let cli_direct_addrs: Vec<String> = direct_peers
         .into_iter()
         .filter_map(|p| normalize_peer_addr(&p))
         .collect();
+    let mut direct_peers = cli_direct_addrs.clone();
     for addr in cfg
         .transport
         .direct_addrs
@@ -1122,14 +1123,17 @@ async fn run_start(
     let dial_issue = tokio::sync::watch::Sender::new(None);
     let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
+    let awdl_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let dial_ctx = ManualDialContext {
         dial_issue,
         keypair: keypair.clone(),
         auth: Arc::clone(&shared_auth),
         local_info: Arc::clone(&shared_local_info),
         direct_addrs: Arc::clone(&shared_direct_addrs),
+        cli_direct_addrs,
         session_tx: session_tx.clone(),
         awdl_enabled: Arc::clone(&awdl_enabled),
+        awdl_generation,
     };
     let workers = spawn_symmetric_mesh_workers(
         shared_local_info,
@@ -1640,7 +1644,7 @@ fn xml_escape(s: &str) -> String {
 
 fn run_install_service(
     role: ServiceRole,
-    _transport: CliTransport,
+    transport: CliTransport,
     side: CliSide,
     align: CliAlign,
     gesture_mode: Option<CliGestureMode>,
@@ -1655,7 +1659,11 @@ fn run_install_service(
     let role_str = match role {
         ServiceRole::Start => "start",
     };
-    let transport_args = String::new();
+    let transport_args = match transport {
+        CliTransport::Awdl => "        <string>--awdl</string>\n".to_owned(),
+        CliTransport::Ip => "        <string>--no-awdl</string>\n".to_owned(),
+        CliTransport::Auto => String::new(),
+    };
     let side_str = match side {
         CliSide::Left => "left",
         CliSide::Right => "right",

@@ -284,13 +284,16 @@ pub fn hide_cursor_at(anchor: (i32, i32)) {
 }
 
 /// Lightweight off-callback maintenance keeping the local cursor hidden & disassociated while swallowing.
-pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>) {
+pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&CaptureSafety>) {
     #[cfg(target_os = "macos")]
-    macos::cursor::maintain_hidden_cursor(anchor);
+    {
+        let _ = safety;
+        macos::cursor::maintain_hidden_cursor(anchor);
+    }
     #[cfg(target_os = "windows")]
-    windows::cursor::maintain_hidden_cursor(anchor);
+    windows::cursor::maintain_hidden_cursor(anchor, safety);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = anchor;
+    let _ = (anchor, safety);
 }
 
 /// Declares local user activity to wake a sleeping display when remote control enters this host.

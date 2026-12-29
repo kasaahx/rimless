@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use rimless_proto::{InputEvent, KeyState, MouseButton, PhysicalKey};
+use rimless_proto::{InputEvent, KeyCode, KeyState, MouseButton, PhysicalKey};
 
 /// Deterministic guard that tracks every pressed key and mouse button forwarded
 /// to a remote host so any disconnect, screen leave, sleep, or recall releases
@@ -18,14 +18,23 @@ impl StuckKeyGuard {
 
     pub fn observe(&mut self, event: &InputEvent) {
         match *event {
-            InputEvent::Key { key, state } => match state {
-                KeyState::Pressed => {
-                    self.pressed_keys.insert(key);
+            InputEvent::Key { key, state } => {
+                // CapsLock is a latching lock state (on macOS `Pressed` means ON with no
+                // matching `Released` until toggled off), not a momentary held key.
+                // Tracking it here would emit a synthetic `Released` on Leave/Handoff/Disconnect
+                // and forcibly turn CapsLock OFF on the remote host.
+                if key == PhysicalKey::Code(KeyCode::CapsLock) {
+                    return;
                 }
-                KeyState::Released => {
-                    self.pressed_keys.remove(&key);
+                match state {
+                    KeyState::Pressed => {
+                        self.pressed_keys.insert(key);
+                    }
+                    KeyState::Released => {
+                        self.pressed_keys.remove(&key);
+                    }
                 }
-            },
+            }
             InputEvent::MouseButton { button, state } => match state {
                 KeyState::Pressed => {
                     self.pressed_buttons.insert(button);
@@ -184,6 +193,17 @@ mod tests {
             state: KeyState::Released,
         }));
         assert!(!guard.has_held_inputs());
+    }
+
+    #[test]
+    fn stuck_key_guard_ignores_capslock_toggle_state() {
+        let mut guard = StuckKeyGuard::new();
+        guard.observe(&InputEvent::Key {
+            key: PhysicalKey::Code(KeyCode::CapsLock),
+            state: KeyState::Pressed,
+        });
+        assert!(!guard.has_held_inputs());
+        assert!(guard.release_all().is_empty());
     }
 
     #[test]

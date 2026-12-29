@@ -87,30 +87,69 @@ pub enum GestureTranslation {
     Drop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ContinuousAxisState {
+    #[default]
+    Idle,
+    /// `Began` arrived with zero direction while one direction on this axis is disabled.
+    Pending,
+    /// Active gesture has been forwarded to the remote host; terminal `Ended`/`Cancelled` must pass.
+    Forwarding,
+    /// Gesture direction is disabled; suppress all frames including terminal `Ended`/`Cancelled`.
+    Suppressed,
+}
+
+fn axis_index(axis: rimless_proto::SwipeAxis) -> usize {
+    match axis {
+        rimless_proto::SwipeAxis::Horizontal => 0,
+        rimless_proto::SwipeAxis::Vertical => 1,
+        rimless_proto::SwipeAxis::Pinch => 2,
+    }
+}
+
 /// Pure OS-free gesture translation engine.
 #[derive(Debug, Clone, Default)]
 pub struct GestureRuleEngine {
     config: GestureRuleConfig,
+    continuous_state: [ContinuousAxisState; 3],
 }
 
 impl GestureRuleEngine {
     pub fn new(config: GestureRuleConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            continuous_state: [ContinuousAxisState::Idle; 3],
+        }
     }
 
     pub fn set_config(&mut self, config: GestureRuleConfig) {
         self.config = config;
+        self.reset_continuous_state();
+    }
+
+    pub fn reset_continuous_state(&mut self) {
+        self.continuous_state = [ContinuousAxisState::Idle; 3];
     }
 
     pub fn config(&self) -> &GestureRuleConfig {
         &self.config
     }
 
-    pub fn translate(&self, gesture: TrackpadGesture) -> GestureTranslation {
-        if let TrackpadGesture::DockSwipeProgress { axis, delta, .. } = gesture {
+    pub fn translate(&mut self, gesture: TrackpadGesture) -> GestureTranslation {
+        if let TrackpadGesture::DockSwipeProgress {
+            axis,
+            phase,
+            delta,
+            progress,
+        } = gesture
+        {
+            // Sign conventions match `multitouch.rs` and `windows/injector.rs`:
+            // - Horizontal: Left swipe -> positive delta/progress, Right swipe -> negative.
+            // - Vertical: Up swipe -> positive delta/progress, Down swipe -> negative.
+            // - Pinch: ShowDesktop (spread) -> positive, Launchpad (pinch in) -> negative.
             let (neg_trigger, pos_trigger) = match axis {
                 rimless_proto::SwipeAxis::Horizontal => {
-                    (GestureTrigger::SwipeLeft, GestureTrigger::SwipeRight)
+                    (GestureTrigger::SwipeRight, GestureTrigger::SwipeLeft)
                 }
                 rimless_proto::SwipeAxis::Vertical => {
                     (GestureTrigger::SwipeDown, GestureTrigger::SwipeUp)
@@ -127,13 +166,67 @@ impl GestureRuleEngine {
                 self.config.mappings.get(&pos_trigger),
                 Some(GestureAction::Disabled)
             );
-            if (neg_disabled && pos_disabled)
-                || (delta < 0.0 && neg_disabled)
-                || (delta > 0.0 && pos_disabled)
-            {
+            let idx = axis_index(axis);
+
+            if neg_disabled && pos_disabled {
+                self.continuous_state[idx] = ContinuousAxisState::Idle;
                 return GestureTranslation::Drop;
             }
-            return GestureTranslation::PassThrough(gesture);
+
+            let dir = if progress != 0.0 { progress } else { delta };
+            let dir_disabled = (dir < 0.0 && neg_disabled) || (dir > 0.0 && pos_disabled);
+
+            match phase {
+                rimless_proto::GesturePhase::Began => {
+                    if !neg_disabled && !pos_disabled {
+                        self.continuous_state[idx] = ContinuousAxisState::Forwarding;
+                        return GestureTranslation::PassThrough(gesture);
+                    }
+                    if dir == 0.0 {
+                        self.continuous_state[idx] = ContinuousAxisState::Pending;
+                        return GestureTranslation::Drop;
+                    }
+                    if dir_disabled {
+                        self.continuous_state[idx] = ContinuousAxisState::Suppressed;
+                        return GestureTranslation::Drop;
+                    }
+                    self.continuous_state[idx] = ContinuousAxisState::Forwarding;
+                    return GestureTranslation::PassThrough(gesture);
+                }
+                rimless_proto::GesturePhase::Changed => match self.continuous_state[idx] {
+                    ContinuousAxisState::Suppressed => return GestureTranslation::Drop,
+                    ContinuousAxisState::Forwarding => {
+                        return GestureTranslation::PassThrough(gesture);
+                    }
+                    ContinuousAxisState::Pending | ContinuousAxisState::Idle => {
+                        if dir == 0.0 {
+                            return GestureTranslation::Drop;
+                        }
+                        if dir_disabled {
+                            self.continuous_state[idx] = ContinuousAxisState::Suppressed;
+                            return GestureTranslation::Drop;
+                        }
+                        self.continuous_state[idx] = ContinuousAxisState::Forwarding;
+                        return GestureTranslation::PassThrough(gesture);
+                    }
+                },
+                rimless_proto::GesturePhase::Ended | rimless_proto::GesturePhase::Cancelled => {
+                    let prev = std::mem::take(&mut self.continuous_state[idx]);
+                    return match prev {
+                        ContinuousAxisState::Forwarding => GestureTranslation::PassThrough(gesture),
+                        ContinuousAxisState::Suppressed | ContinuousAxisState::Pending => {
+                            GestureTranslation::Drop
+                        }
+                        ContinuousAxisState::Idle => {
+                            if dir_disabled {
+                                GestureTranslation::Drop
+                            } else {
+                                GestureTranslation::PassThrough(gesture)
+                            }
+                        }
+                    };
+                }
+            }
         }
 
         let Some(trigger) = GestureTrigger::from_gesture(gesture) else {
@@ -168,7 +261,7 @@ mod tests {
 
     #[test]
     fn default_rules_pass_through_all_gestures() {
-        let eng = GestureRuleEngine::default();
+        let mut eng = GestureRuleEngine::default();
         let g = TrackpadGesture::DockSwipe {
             direction: SwipeDirection::Left,
         };
@@ -192,7 +285,7 @@ mod tests {
                 },
             },
         );
-        let eng = GestureRuleEngine::new(cfg);
+        let mut eng = GestureRuleEngine::new(cfg);
 
         assert_eq!(
             eng.translate(TrackpadGesture::LookUp),
@@ -223,44 +316,73 @@ mod tests {
     }
 
     #[test]
-    fn disabled_rules_filter_continuous_dock_swipe_progress() {
+    fn disabled_rules_filter_continuous_dock_swipe_progress_with_lifecycle() {
+        // Disable ONLY SwipeLeft (which uses positive delta/progress in multitouch.rs).
         let mut cfg = GestureRuleConfig::default();
         cfg.mappings
             .insert(GestureTrigger::SwipeLeft, GestureAction::Disabled);
-        cfg.mappings
-            .insert(GestureTrigger::SwipeRight, GestureAction::Disabled);
-        cfg.mappings
-            .insert(GestureTrigger::ShowDesktop, GestureAction::Disabled);
-        let eng = GestureRuleEngine::new(cfg);
+        let mut eng = GestureRuleEngine::new(cfg);
 
-        // Both horizontal triggers disabled -> continuous Horizontal progress is dropped.
+        // Leftward swipe (+progress): Began, Changed, and Ended (even with delta == 0.0!) are all dropped.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: 0.12,
+                progress: 0.12,
+            }),
+            GestureTranslation::Drop
+        );
         assert_eq!(
             eng.translate(TrackpadGesture::DockSwipeProgress {
                 axis: SwipeAxis::Horizontal,
                 phase: GesturePhase::Changed,
-                delta: 0.2,
-                progress: 0.5,
+                delta: 0.18,
+                progress: 0.30,
             }),
             GestureTranslation::Drop
         );
-        // Vertical is still enabled -> passes through.
-        let vertical = TrackpadGesture::DockSwipeProgress {
-            axis: SwipeAxis::Vertical,
-            phase: GesturePhase::Changed,
-            delta: 0.2,
-            progress: 0.5,
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.0,
+                progress: 0.30,
+            }),
+            GestureTranslation::Drop
+        );
+
+        // Rightward swipe (-progress) is enabled: Began passes through, slight backward jitter
+        // during Changed stays forwarded, and Ended ALWAYS passes through so Dock never sticks.
+        let began_right = TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Horizontal,
+            phase: GesturePhase::Began,
+            delta: -0.15,
+            progress: -0.15,
         };
         assert_eq!(
-            eng.translate(vertical),
-            GestureTranslation::PassThrough(vertical)
+            eng.translate(began_right),
+            GestureTranslation::PassThrough(began_right)
         );
-        // Pinch with one trigger disabled (ShowDesktop) still passes through because Launchpad is enabled.
-        let pinch = TrackpadGesture::DockSwipeProgress {
-            axis: SwipeAxis::Pinch,
+        let jitter_back = TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Horizontal,
             phase: GesturePhase::Changed,
-            delta: -0.1,
-            progress: 0.2,
+            delta: 0.02,
+            progress: -0.13,
         };
-        assert_eq!(eng.translate(pinch), GestureTranslation::PassThrough(pinch));
+        assert_eq!(
+            eng.translate(jitter_back),
+            GestureTranslation::PassThrough(jitter_back)
+        );
+        let ended_right = TrackpadGesture::DockSwipeProgress {
+            axis: SwipeAxis::Horizontal,
+            phase: GesturePhase::Ended,
+            delta: 0.01,
+            progress: -0.12,
+        };
+        assert_eq!(
+            eng.translate(ended_right),
+            GestureTranslation::PassThrough(ended_right)
+        );
     }
 }

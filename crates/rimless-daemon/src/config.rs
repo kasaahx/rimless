@@ -63,7 +63,7 @@ pub enum TransportMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportPreference {
-    /// Wired Ethernet / USB4 / Thunderbolt IP bridge (uses preferred interface when configured).
+    /// Wired Ethernet / USB4 / Thunderbolt IP bridge.
     Wired,
     /// Standard LAN IP discovery (mDNS `_rimless._tcp.local.`).
     Lan,
@@ -607,7 +607,13 @@ impl DaemonConfig {
                     format!("failed to parse {}: {e}", path.display()),
                 ))
             })?;
-            if value.get("pair_code").and_then(|v| v.as_str()).is_none() {
+            if value
+                .get("pair_code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
                 cfg.pair_code = generate_random_pair_code()?;
                 cfg.save(path)?;
             }

@@ -49,6 +49,7 @@ struct UipiFallbackTracker {
     stall_count: u8,
     fallback_remaining: u8,
     in_fallback: bool,
+    probing_recovery: bool,
     native_moves: u64,
     fallback_moves: u64,
 }
@@ -58,6 +59,7 @@ impl UipiFallbackTracker {
         self.stall_count = 0;
         self.fallback_remaining = 0;
         self.in_fallback = false;
+        self.probing_recovery = false;
     }
 
     fn observe_cursor_position(
@@ -75,10 +77,28 @@ impl UipiFallbackTracker {
         }
     }
 
-    /// Returns `true` if `SetCursorPos` fallback should assist this move after `SendInput`.
+    /// Returns `(use_fallback, entered_fallback, recovered_native)`.
+    /// When `fallback_remaining` hits 0, sends one native-only probe move first and only reports
+    /// `recovered_native = true` after the next `observe_cursor_position` confirms zero divergence.
     fn decide_fallback(&mut self, send_input_ok: bool) -> (bool, bool, bool) {
         let mut entered_fallback = false;
         let mut recovered_native = false;
+
+        if self.probing_recovery {
+            self.probing_recovery = false;
+            if send_input_ok && self.stall_count == 0 {
+                self.in_fallback = false;
+                recovered_native = true;
+                self.native_moves += 1;
+                return (false, false, recovered_native);
+            }
+            // Still blocked by UIPI over an elevated window — stay in fallback without
+            // logging a spurious recovery/re-entry cycle.
+            self.fallback_remaining = 32;
+            self.stall_count = 0;
+            self.fallback_moves += 1;
+            return (true, false, false);
+        }
 
         if !send_input_ok || self.stall_count >= 2 || self.fallback_remaining > 0 {
             if self.stall_count >= 2 || !send_input_ok {
@@ -95,8 +115,8 @@ impl UipiFallbackTracker {
             (true, entered_fallback, recovered_native)
         } else {
             if self.in_fallback {
-                self.in_fallback = false;
-                recovered_native = true;
+                // Probe one native-only move before claiming recovery.
+                self.probing_recovery = true;
             }
             self.native_moves += 1;
             (false, entered_fallback, recovered_native)
@@ -784,8 +804,12 @@ mod tests {
             assert!(use_fb && !entered && !recovered);
         }
 
-        // Next move on unlocked desktop: cursor tracks native SendInput -> recovers cleanly!
+        // Next move probes native SendInput (does not claim recovery yet).
         tracker.observe_cursor_position(2010, 1990, 2010, 1990);
+        assert_eq!(tracker.decide_fallback(true), (false, false, false));
+
+        // Following move confirms native SendInput tracked without divergence -> recovers cleanly!
+        tracker.observe_cursor_position(2015, 1985, 2015, 1985);
         assert_eq!(tracker.decide_fallback(true), (false, false, true));
 
         // Subsequent moves stay strictly on native SendInput

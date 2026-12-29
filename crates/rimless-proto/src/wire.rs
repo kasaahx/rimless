@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::event::InputEvent;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {

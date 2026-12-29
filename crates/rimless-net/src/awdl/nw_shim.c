@@ -49,6 +49,7 @@ typedef struct RimlessNwConn {
     dispatch_queue_t queue;
     bool is_udp;
     atomic_bool closed;
+    atomic_bool failed;
     atomic_bool recv_started;
     atomic_int refcount;
     void *ctx;
@@ -89,6 +90,7 @@ static void conn_schedule_recv(RimlessNwConn *c);
 static void conn_handle_recv_completion(
     RimlessNwConn *c,
     dispatch_data_t content,
+    nw_content_context_t context,
     bool is_complete,
     nw_error_t error
 ) {
@@ -119,8 +121,9 @@ static void conn_handle_recv_completion(
 
     if (is_complete) {
         if (c->is_udp) {
-            /* For UDP, each receive_message completion has is_complete == true for that datagram. */
-            if (content == NULL) {
+            /* For UDP, a 0-byte datagram delivers content == NULL with !is_final; only treat
+             * content == NULL as EOF when Network.framework marks the context as final. */
+            if (content == NULL && context != NULL && nw_content_context_get_is_final(context)) {
                 if (c->recv_cb) {
                     c->recv_cb(c->ctx, 1, NULL, 0, 0);
                 }
@@ -154,8 +157,7 @@ static void conn_schedule_recv(RimlessNwConn *c) {
         nw_connection_receive_message(
             c->nw,
             ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
-                (void)context;
-                conn_handle_recv_completion(c, content, is_complete, error);
+                conn_handle_recv_completion(c, content, context, is_complete, error);
             }
         );
     } else {
@@ -164,8 +166,7 @@ static void conn_schedule_recv(RimlessNwConn *c) {
             1,
             65536,
             ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
-                (void)context;
-                conn_handle_recv_completion(c, content, is_complete, error);
+                conn_handle_recv_completion(c, content, context, is_complete, error);
             }
         );
     }
@@ -222,6 +223,7 @@ static RimlessNwConn *conn_start_internal(
     c->queue = dispatch_queue_create("io.github.kasaahx.rimless.nw.conn", DISPATCH_QUEUE_SERIAL);
     c->is_udp = is_udp;
     atomic_init(&c->closed, false);
+    atomic_init(&c->failed, false);
     atomic_init(&c->recv_started, false);
     /* 1 for Rust handle + 1 for state_cancelled release. */
     atomic_init(&c->refcount, 2);
@@ -239,6 +241,10 @@ static RimlessNwConn *conn_start_internal(
             if (atomic_compare_exchange_strong(&c->recv_started, &expected, true)) {
                 conn_schedule_recv(c);
             }
+        }
+
+        if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
+            atomic_store_explicit(&c->failed, true, memory_order_release);
         }
 
         if (!atomic_load_explicit(&c->closed, memory_order_acquire) && c->state_cb) {
@@ -384,6 +390,9 @@ int32_t rimless_nw_conn_send_udp_fast(
 ) {
     if (!c || atomic_load_explicit(&c->closed, memory_order_acquire)) {
         return ECANCELED;
+    }
+    if (atomic_load_explicit(&c->failed, memory_order_acquire)) {
+        return ENOTCONN;
     }
 
     dispatch_data_t content = NULL;

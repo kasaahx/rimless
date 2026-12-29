@@ -450,6 +450,18 @@ impl ThreeFingerSwipeEngine {
         }
     }
 
+    pub fn set_output_mode(&mut self, mode: MultitouchOutputMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.active = false;
+            self.active_fingers = 0;
+            self.emitted_began = false;
+            self.fired_discrete = false;
+            self.axis = None;
+            self.miss_frames = 0;
+        }
+    }
+
     /// Feeds one contact frame of hardware-identified `(finger_id, x, y)` tuples, sorting by
     /// stable finger ID first (matching the live `MultitouchSupport` callback path) before
     /// delegating to [`Self::feed_frame`].
@@ -1039,6 +1051,16 @@ impl MultitouchHandle {
             count = self.devices.len(),
             "rebound MultitouchSupport trackpad devices"
         );
+    }
+
+    /// Switches between discrete shortcut detection and continuous DockSwipe streaming
+    /// live without detaching Apple Multitouch hardware callbacks.
+    pub fn set_output_mode(&self, mode: MultitouchOutputMode) {
+        if let Ok(mut guard) = mt_state_cell().lock() {
+            if let Some(state) = guard.as_mut() {
+                state.engine.set_output_mode(mode);
+            }
+        }
     }
 
     fn unregister_all(&mut self, api: &MtApi) {

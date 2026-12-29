@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::OnceLock;
 
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use rimless_proto::{DisplayDescriptor, LogicalRect, PhysicalSizeMm};
@@ -589,24 +590,32 @@ pub fn is_screen_locked() -> bool {
 /// Locks the macOS screen immediately using `login.framework`'s `SACLockScreenImmediate`,
 /// falling back to `pmset displaysleepnow` (reaped on a helper thread so no zombie remains).
 pub fn lock_screen() -> Result<()> {
-    extern "C" {
-        fn dlopen(filename: *const std::ffi::c_char, flag: std::ffi::c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-    }
-    const RTLD_LAZY: std::ffi::c_int = 0x1;
-    unsafe {
-        let handle = dlopen(
-            c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(),
-            RTLD_LAZY,
-        );
-        if !handle.is_null() {
-            let sym = dlsym(handle, c"SACLockScreenImmediate".as_ptr());
-            if !sym.is_null() {
-                let lock_fn: extern "C" fn() = std::mem::transmute(sym);
-                lock_fn();
-                return Ok(());
-            }
+    static LOCK_FN: OnceLock<Option<extern "C" fn()>> = OnceLock::new();
+    let lock_fn = *LOCK_FN.get_or_init(|| {
+        extern "C" {
+            fn dlopen(filename: *const std::ffi::c_char, flag: std::ffi::c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
         }
+        const RTLD_LAZY: std::ffi::c_int = 0x1;
+        unsafe {
+            let handle = dlopen(
+                c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+                    .as_ptr(),
+                RTLD_LAZY,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let sym = dlsym(handle, c"SACLockScreenImmediate".as_ptr());
+            if sym.is_null() {
+                return None;
+            }
+            Some(std::mem::transmute::<*mut c_void, extern "C" fn()>(sym))
+        }
+    });
+    if let Some(f) = lock_fn {
+        f();
+        return Ok(());
     }
     std::thread::Builder::new()
         .name("rimless-macos-lock".into())

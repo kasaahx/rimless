@@ -523,6 +523,12 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 .unwrap_or(0);
             session_tap_port_ptr.store(session_tap_port_raw, Ordering::Release);
             unsafe {
+                // Retain both CFMachPortRefs for `CaptureHandle` so `ensure_tap_enabled` and
+                // `stop_capture_handle` can never dereference freed ports if the tap thread exits.
+                CFRetain(mach_port_raw as *const c_void);
+                if session_tap_port_raw != 0 {
+                    CFRetain(session_tap_port_raw as *const c_void);
+                }
                 CGEventTapEnable(mach_port_raw as *const c_void, true);
                 if session_tap_port_raw != 0 {
                     CGEventTapEnable(session_tap_port_raw as *const c_void, true);
@@ -590,6 +596,12 @@ pub(crate) fn stop_capture_handle(
         if run_loop_raw != 0 {
             CFRunLoopStop(run_loop_raw as CFRunLoopRef);
             CFRelease(run_loop_raw as *const c_void);
+        }
+        if tap_port_raw != 0 {
+            CFRelease(tap_port_raw as *const c_void);
+        }
+        if session_tap_port_raw != 0 {
+            CFRelease(session_tap_port_raw as *const c_void);
         }
     }
 }
