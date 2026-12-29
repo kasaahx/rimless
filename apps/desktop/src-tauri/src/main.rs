@@ -458,6 +458,17 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
         .map_err(|_| "Timed out stopping Rimless".to_string())?
 }
 
+// Bound the entire wait, including any pipe retries and slow status replies.
+async fn wait_for_daemon(budget: Duration, interval: Duration) -> bool {
+    tokio::time::timeout(budget, async {
+        while get_status().await.is_err() {
+            tokio::time::sleep(interval).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// Read the saved pairing code in the child. Never expose it via the process list.
 #[tauri::command]
 async fn start_daemon() -> Result<String, String> {
@@ -471,11 +482,8 @@ async fn start_daemon() -> Result<String, String> {
     cmd.spawn()
         .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
 
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if get_status().await.is_ok() {
-            return Ok("Rimless started".into());
-        }
+    if wait_for_daemon(Duration::from_secs(2), Duration::from_millis(50)).await {
+        return Ok("Rimless started".into());
     }
     Err("Timed out starting Rimless".into())
 }
@@ -636,14 +644,12 @@ fn should_restart_daemon_on_launch() -> bool {
 fn ensure_daemon_running(login: bool) {
     let restart = !login && should_restart_daemon_on_launch();
     tauri::async_runtime::spawn(async move {
-        if cfg!(windows) && login {
-            // Let the elevated logon task claim the pipe first.
-            for _ in 0..40 {
-                if get_status().await.is_ok() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(125)).await;
-            }
+        // Give the elevated logon task up to five seconds to claim the pipe.
+        if cfg!(windows)
+            && login
+            && wait_for_daemon(Duration::from_secs(5), Duration::from_millis(125)).await
+        {
+            return;
         }
         if restart {
             if let Err(err) = stop_daemon().await {

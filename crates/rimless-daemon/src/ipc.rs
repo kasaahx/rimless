@@ -833,15 +833,38 @@ pub async fn send_ipc_request(
 }
 
 #[cfg(windows)]
+fn is_retryable_pipe_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(2 | 231)) // ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY
+}
+
+#[cfg(windows)]
+async fn open_ipc_pipe(
+    pipe_name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    // Only bridge short gaps between pipe instances. Startup has its own deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(client) => return Ok(client),
+            Err(err) if is_retryable_pipe_error(&err) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub async fn send_ipc_request(
     socket_path: &Path,
     req: &IpcRequest,
 ) -> std::io::Result<IpcResponse> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::windows::named_pipe::ClientOptions;
 
     let pipe_name = socket_path.to_string_lossy().into_owned();
-    let client = ClientOptions::new().open(&pipe_name)?;
+    let client = open_ipc_pipe(&pipe_name).await?;
     let (read_half, mut write_half) = tokio::io::split(client);
 
     let mut encoded = serde_json::to_string(req)
@@ -973,5 +996,29 @@ mod discovery_match_tests {
             "host-win-01",
             "rimless-host-win-010._rimless._tcp.local."
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pipe_open_retries_only_transient_errors_and_stops() {
+        for code in [2, 231] {
+            assert!(is_retryable_pipe_error(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        assert!(!is_retryable_pipe_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        let name = format!(r"\\.\pipe\rimless-missing-{}", std::process::id());
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(1), open_ipc_pipe(&name))
+            .await
+            .expect("pipe retry exceeded budget");
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(2));
+        assert!(start.elapsed() >= Duration::from_millis(100));
     }
 }
