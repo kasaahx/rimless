@@ -1,0 +1,68 @@
+name: Platform checks
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check isolated peers, diagnostics, approvals and recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rimless-daemon
+          binary=target/debug/rimless
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          python scripts/test-reconnect.py "$binary"
+
+  desktop:
+    name: Desktop UI & Tauri (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install & build React/TypeScript frontend
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile && pnpm build
+      - name: Test desktop status and update checks
+        working-directory: apps/desktop
+        run: node --experimental-strip-types --test tests/status-updates.mjs
+      - name: Clippy & test Tauri Rust tray host
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets --features custom-protocol -- -D warnings
+          cargo test --locked --features custom-protocol

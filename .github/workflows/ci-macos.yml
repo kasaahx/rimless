@@ -1,0 +1,16 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      runner: macos-latest
