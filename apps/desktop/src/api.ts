@@ -57,6 +57,10 @@ export function setTrayLocale(locale: "zh" | "en"): Promise<void> {
   return invoke("set_tray_locale", { locale });
 }
 
+export function releasePlatform(): Promise<string | null> {
+  return invoke("release_platform");
+}
+
 export async function openReleases(): Promise<void> {
   if (isTauriRuntime()) return invoke("open_releases");
   window.open("https://github.com/kasaahx/rimless/releases", "_blank", "noopener,noreferrer");

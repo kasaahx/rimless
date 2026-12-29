@@ -10,13 +10,27 @@ function parseVersion(value: string) {
   return parts;
 }
 
-export function newerRelease(current: string, entries: unknown): string | null {
+function hasInstaller(entry: { tag_name: string; assets?: unknown }, platform: string) {
+  const base = "Rimless_" + entry.tag_name.replace(/^v/, "");
+  const suffixes: Record<string, string[]> = {
+    "mac-arm64": ["_arm64.dmg"],
+    "mac-x64": ["_x86_64.dmg"],
+    "windows-x64": ["_x64-setup.exe", "_x64_en-US.msi"],
+  };
+  return Array.isArray(entry.assets) && entry.assets.some((asset) =>
+    asset?.state === "uploaded" && asset.size > 0 &&
+    suffixes[platform]?.some((suffix) => asset.name === base + suffix)
+  );
+}
+
+export function newerRelease(current: string, entries: unknown, platform: string): string | null {
   const installed = parseVersion(current);
   if (!installed || !Array.isArray(entries)) return null;
   let best = installed;
   let tag = null;
   for (const entry of entries) {
     if (!entry || entry.draft || typeof entry.tag_name !== "string") continue;
+    if (!hasInstaller(entry, platform)) continue;
     const candidate = parseVersion(entry.tag_name);
     if (!candidate || (installed[3] === Infinity && (entry.prerelease || candidate[3] !== Infinity))) continue;
     const first = candidate.findIndex((part, i) => part !== best[i]);
@@ -30,9 +44,9 @@ export function newerRelease(current: string, entries: unknown): string | null {
 
 let pending: Promise<string | null> | undefined;
 
-export function checkUpdates(current: string): Promise<string | null> {
+export function checkUpdates(current: string, platform: string): Promise<string | null> {
   if (pending) return pending;
-  const key = "rimless-update-" + current;
+  const key = "rimless-update-" + platform + "-" + current;
   const last = Number(localStorage.getItem(key));
   const age = Date.now() - last;
   if (age >= 0 && age < day) {
@@ -45,7 +59,7 @@ export function checkUpdates(current: string): Promise<string | null> {
     credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: controller.signal,
   }).then(async (response) => {
     if (!response.ok) throw new Error("Release lookup failed");
-    const tag = newerRelease(current, await response.json());
+    const tag = newerRelease(current, await response.json(), platform);
     if (tag) localStorage.setItem(key + "-tag", tag);
     else localStorage.removeItem(key + "-tag");
     return tag;

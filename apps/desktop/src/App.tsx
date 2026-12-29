@@ -35,6 +35,7 @@ import {
   installAutostart,
   isTauriRuntime,
   openReleases,
+  releasePlatform,
   openInputMonitoringSettings,
   pickAndSendFile,
   pickFileSaveDir,
@@ -247,9 +248,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!inTauri || !autoCheck) return;
     let active = true;
-    const check = () => void checkUpdates(appVersion).then((tag) => {
-      if (active) setNewRelease(tag);
-    });
+    const check = async () => {
+      try {
+        const platform = await releasePlatform();
+        if (!active || !platform) return;
+        const tag = await checkUpdates(appVersion, platform);
+        if (active) setNewRelease(tag);
+      } catch {
+        // A failed optional check must not interrupt settings or daemon polling.
+      }
+    };
     check();
     const timer = window.setInterval(check, 24 * 60 * 60 * 1000);
     return () => {

@@ -512,6 +512,16 @@ async fn request_accessibility() -> Result<String, String> {
     })
 }
 
+#[tauri::command]
+fn release_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("mac-arm64"),
+        ("macos", "x86_64") => Some("mac-x64"),
+        ("windows", "x86_64") => Some("windows-x64"),
+        _ => None,
+    }
+}
+
 /// User-triggered only. Never pass a URL supplied by a discovered peer to the OS.
 #[tauri::command]
 fn open_releases() -> Result<(), String> {
@@ -1254,6 +1264,7 @@ fn main() {
             get_input_activity,
             export_diagnostics,
             open_releases,
+            release_platform,
             reset_layout,
             start_daemon,
             stop_daemon,
