@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
@@ -114,15 +114,68 @@ struct ActiveIncoming {
     peer_host_id: String,
     file_name: String,
     total_bytes: u64,
-    expected_sha256: [u8; 32],
     received_bytes: u64,
-    file: NamedTempFile,
-    hasher: Sha256,
+    last_activity: Instant,
+    chunks: mpsc::Sender<DiskJob>,
+    result: oneshot::Receiver<Result<PathBuf, String>>,
+    finishing: bool,
+}
+
+enum DiskJob {
+    Data(Vec<u8>),
+    Finish,
+}
+const MAX_RECEIVERS: usize = 8;
+type DiskResult = (String, u64, Result<PathBuf, String>);
+
+// Each file has a private bounded FIFO and completion channel. Dropping the
+// receiver invalidates a cancelled session even if a transfer ID is reused.
+fn receive_file(
+    dir: PathBuf,
+    name: String,
+    total: u64,
+    digest: [u8; 32],
+    mut rx: mpsc::Receiver<DiskJob>,
+    reply: &oneshot::Sender<Result<PathBuf, String>>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut file = NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    while let Some(job) = rx.blocking_recv() {
+        if reply.is_closed() {
+            return Err("cancelled".into());
+        }
+        match job {
+            DiskJob::Data(data) => {
+                file.write_all(&data).map_err(|e| e.to_string())?;
+                hasher.update(&data);
+                written += data.len() as u64;
+            }
+            DiskJob::Finish => {
+                if written != total {
+                    return Err("received file size mismatch".into());
+                }
+                if <[u8; 32]>::from(hasher.finalize()) != digest {
+                    return Err("SHA-256 verification failed".into());
+                }
+                file.flush().map_err(|e| e.to_string())?;
+                let path = unique_dest_path(&dir, &name);
+                if reply.is_closed() {
+                    return Err("cancelled".into());
+                }
+                file.persist_noclobber(&path).map_err(|e| e.to_string())?;
+                return Ok(path);
+            }
+        }
+    }
+    Err("transfer cancelled".into())
 }
 
 /// Incoming file offer waiting for local approval. No payload is written until accepted.
 #[derive(Debug, Clone)]
 struct PendingOffer {
+    created: Instant,
     peer_host_id: String,
     transfer_id: u64,
     file_name: String,
@@ -229,6 +282,7 @@ impl SendJob {
 
 /// Manages in-flight incoming encrypted file transfers and recent transfer history for UI status.
 pub struct FileTransferManager {
+    workers: std::sync::Arc<tokio::sync::Semaphore>,
     dest_dir: PathBuf,
     outgoing: HashMap<u64, Outgoing>,
     incoming: HashMap<(String, u64), ActiveIncoming>,
@@ -240,6 +294,7 @@ pub struct FileTransferManager {
 impl FileTransferManager {
     pub fn new(dest_dir: PathBuf) -> Self {
         Self {
+            workers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_RECEIVERS)),
             dest_dir,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
@@ -287,6 +342,9 @@ impl FileTransferManager {
         sha256: [u8; 32],
     ) -> std::result::Result<FileTransferSummary, String> {
         let key = (peer_host_id.to_owned(), transfer_id);
+        if self.pending.len() + self.incoming.len() >= 32 {
+            return Err("too many incoming offers".into());
+        }
         if self.incoming.contains_key(&key) || self.pending.contains_key(&key) {
             return Err("duplicate incoming transfer".into());
         }
@@ -297,6 +355,7 @@ impl FileTransferManager {
         }
         let safe_name = sanitize_file_name(file_name);
         let offer = PendingOffer {
+            created: Instant::now(),
             peer_host_id: peer_host_id.to_owned(),
             transfer_id,
             file_name: safe_name.clone(),
@@ -375,6 +434,9 @@ impl FileTransferManager {
         sha256: [u8; 32],
     ) -> std::result::Result<(), String> {
         let key = (peer_host_id.to_owned(), transfer_id);
+        if self.pending.len() + self.incoming.len() >= 32 {
+            return Err("too many incoming offers".into());
+        }
         if self.incoming.contains_key(&key) || self.pending.contains_key(&key) {
             return Err("duplicate incoming transfer".into());
         }
@@ -383,21 +445,32 @@ impl FileTransferManager {
                 "file too large ({total_bytes} bytes > {MAX_FILE_TRANSFER_BYTES})"
             ));
         }
-        fs::create_dir_all(&self.dest_dir)
-            .map_err(|e| format!("failed to create {}: {e}", self.dest_dir.display()))?;
+        let permit = self
+            .workers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "too many active downloads")?;
         let safe_name = sanitize_file_name(file_name);
-        let file = NamedTempFile::new_in(&self.dest_dir)
-            .map_err(|e| format!("failed to create temp file: {e}"))?;
+        let dir = self.dest_dir.clone();
+        let name = safe_name.clone();
+        let (chunks, rx) = mpsc::channel(128);
+        let (reply, result) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let saved = receive_file(dir, name, total_bytes, sha256, rx, &reply);
+            let _ = reply.send(saved);
+        });
         self.incoming.insert(
             (peer_host_id.to_owned(), transfer_id),
             ActiveIncoming {
                 peer_host_id: peer_host_id.to_owned(),
                 file_name: safe_name.clone(),
                 total_bytes,
-                expected_sha256: sha256,
+                last_activity: Instant::now(),
                 received_bytes: 0,
-                file,
-                hasher: Sha256::new(),
+                chunks,
+                result,
+                finishing: false,
             },
         );
         self.record_summary(FileTransferSummary {
@@ -434,11 +507,14 @@ impl FileTransferManager {
         if next_total > active.total_bytes {
             return Err("chunk exceeds declared total_bytes".into());
         }
+        if active.finishing || data.len() > FILE_CHUNK_BYTES || data.is_empty() {
+            return Err("invalid file chunk".into());
+        }
         active
-            .file
-            .write_all(data)
-            .map_err(|e| format!("disk write error: {e}"))?;
-        active.hasher.update(data);
+            .chunks
+            .try_send(DiskJob::Data(data.to_vec()))
+            .map_err(|_| "file writer busy or stopped")?;
+        active.last_activity = Instant::now();
         active.received_bytes = next_total;
 
         let summary = FileTransferSummary {
@@ -455,50 +531,66 @@ impl FileTransferManager {
         Ok(())
     }
 
-    /// Finalizes a transfer, verifies exact size and SHA-256 digest, atomically moves the file
-    /// into `~/Downloads/Rimless`, and returns its final local path.
-    pub fn on_complete(
-        &mut self,
-        peer_host_id: &str,
-        transfer_id: u64,
-    ) -> std::result::Result<PathBuf, String> {
-        let key = (peer_host_id.to_owned(), transfer_id);
-        let Some(mut active) = self.incoming.remove(&key) else {
-            return Err(format!("unknown transfer_id {transfer_id}"));
-        };
-        let result = (|| {
-            active
-                .file
-                .flush()
-                .map_err(|e| format!("flush failed: {e}"))?;
-            if active.received_bytes != active.total_bytes {
-                return Err("received file size mismatch".to_owned());
-            }
-            let actual: [u8; 32] = active.hasher.finalize().into();
-            if actual != active.expected_sha256 {
-                return Err("SHA-256 verification failed".to_owned());
-            }
-            let path = unique_dest_path(&self.dest_dir, &active.file_name);
-            active
-                .file
-                .persist_noclobber(&path)
-                .map_err(|e| format!("save failed: {e}"))?;
-            Ok(path)
-        })();
-        self.record_summary(FileTransferSummary {
-            transfer_id,
-            peer_host_id: active.peer_host_id,
-            file_name: active.file_name,
-            direction: "receive".into(),
-            transferred_bytes: active.received_bytes,
-            total_bytes: active.total_bytes,
-            status: match &result {
-                Ok(_) => "completed".into(),
-                Err(err) => format!("failed: {err}"),
-            },
-            saved_path: result.as_ref().ok().map(|path| path.display().to_string()),
-        });
-        result
+    pub fn on_complete(&mut self, peer: &str, id: u64) -> Result<(), String> {
+        let active = self
+            .incoming
+            .get_mut(&(peer.to_owned(), id))
+            .ok_or("unknown transfer")?;
+        if active.finishing {
+            return Err("already finishing".into());
+        }
+        active
+            .chunks
+            .try_send(DiskJob::Finish)
+            .map_err(|_| "file writer busy or stopped")?;
+        active.finishing = true;
+        active.last_activity = Instant::now();
+        Ok(())
+    }
+
+    pub fn poll_receivers(&mut self, now: Instant) -> Vec<DiskResult> {
+        let mut done = Vec::new();
+        for ((host, id), active) in &mut self.incoming {
+            let result = match active.result.try_recv() {
+                Ok(result) => result,
+                Err(oneshot::error::TryRecvError::Closed) => Err("file writer stopped".into()),
+                Err(_) if now.saturating_duration_since(active.last_activity) >= REPLY_TIMEOUT => {
+                    Err("receive timed out".into())
+                }
+                Err(_) => continue,
+            };
+            done.push((host.clone(), *id, result));
+        }
+        for (host, id, result) in &done {
+            let transfer_id = *id;
+            let Some(active) = self.incoming.remove(&(host.clone(), *id)) else {
+                continue;
+            };
+            self.record_summary(FileTransferSummary {
+                transfer_id,
+                peer_host_id: active.peer_host_id,
+                file_name: active.file_name,
+                direction: "receive".into(),
+                transferred_bytes: active.received_bytes,
+                total_bytes: active.total_bytes,
+                status: match result {
+                    Ok(_) => "completed".into(),
+                    Err(err) => format!("failed: {err}"),
+                },
+                saved_path: result.as_ref().ok().map(|path| path.display().to_string()),
+            });
+        }
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, o)| now.saturating_duration_since(o.created) >= REPLY_TIMEOUT)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (host, id) in expired {
+            self.reject_pending(&host, id, "approval expired");
+            done.push((host, id, Err("approval expired".into())));
+        }
+        done
     }
 
     /// Drop both directions before admitting another session for the same host.
@@ -546,7 +638,6 @@ impl FileTransferManager {
         }
         let key = (peer_host_id.to_owned(), transfer_id);
         if let Some(active) = self.incoming.remove(&key) {
-            drop(active.file);
             self.record_summary(FileTransferSummary {
                 transfer_id,
                 peer_host_id: active.peer_host_id,
@@ -666,8 +757,8 @@ mod tests {
         assert_eq!(sanitize_file_name("..."), "rimless-file");
     }
 
-    #[test]
-    fn file_transfer_manager_verifies_sha256_and_rejects_corruption() {
+    #[tokio::test]
+    async fn file_transfer_manager_verifies_sha256_and_rejects_corruption() {
         let dir = std::env::temp_dir().join(format!("rimless-xfer-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut mgr = FileTransferManager::new(dir.clone());
@@ -679,14 +770,25 @@ mod tests {
             .unwrap();
         mgr.on_chunk("peer-1", 1, 0, &payload[..20]).unwrap();
         mgr.on_chunk("peer-1", 1, 20, &payload[20..]).unwrap();
-        let saved = mgr.on_complete("peer-1", 1).unwrap();
+        async fn wait(mgr: &mut FileTransferManager) -> Result<PathBuf, String> {
+            for _ in 0..500 {
+                if let Some((_, _, result)) = mgr.poll_receivers(Instant::now()).pop() {
+                    return result;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("file writer timed out")
+        }
+        mgr.on_complete("peer-1", 1).unwrap();
+        let saved = wait(&mut mgr).await.unwrap();
         assert_eq!(saved.file_name().unwrap(), "hello.txt");
         assert_eq!(fs::read(&saved).unwrap(), payload);
 
         // Tampered payload MUST fail SHA-256 verification and clean up temp file!
         mgr.on_start("peer-1", 2, "bad.bin", 4, [0xFF; 32]).unwrap();
         mgr.on_chunk("peer-1", 2, 0, b"1234").unwrap();
-        assert!(mgr.on_complete("peer-1", 2).is_err());
+        mgr.on_complete("peer-1", 2).unwrap();
+        assert!(wait(&mut mgr).await.is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -781,4 +883,42 @@ mod tests {
         }
         assert!(completed);
     }
+}
+
+#[tokio::test]
+async fn expired_receives_release_pending_and_active_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = FileTransferManager::new(dir.path().to_owned());
+    m.offer_incoming("a", 1, "x", 3, [0; 32]).unwrap();
+    m.on_start("b", 1, "y", 3, [0; 32]).unwrap();
+    m.on_chunk("b", 1, 0, b"a").unwrap();
+    let done = m.poll_receivers(Instant::now() + REPLY_TIMEOUT);
+    assert_eq!(done.len(), 2);
+    assert!(done.iter().all(|d| d.2.is_err()));
+    assert!(m.incoming.is_empty() && m.pending.is_empty());
+    assert!(m.on_complete("b", 1).is_err());
+}
+
+#[tokio::test]
+async fn cancelled_writer_cannot_deliver_a_result_to_reused_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = FileTransferManager::new(dir.path().to_owned());
+    m.on_start("a", 7, "old.txt", 1, [0; 32]).unwrap();
+    m.on_chunk("a", 7, 0, b"a").unwrap();
+    m.cancel(Some("a"), "replaced");
+    m.on_start("a", 7, "new.txt", 1, Sha256::digest(b"b").into())
+        .unwrap();
+    m.on_chunk("a", 7, 0, b"b").unwrap();
+    m.on_complete("a", 7).unwrap();
+    let _all = tokio::time::timeout(
+        Duration::from_secs(3),
+        m.workers.clone().acquire_many_owned(MAX_RECEIVERS as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let done = m.poll_receivers(Instant::now());
+    assert_eq!(done.len(), 1);
+    assert_eq!(fs::read(done[0].2.as_ref().unwrap()).unwrap(), b"b");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

@@ -50,6 +50,22 @@ pub struct CaptureSafety {
 }
 
 impl CaptureSafety {
+    /// Leave room for releases under pointer floods. If even the reserve is
+    /// exhausted, recall control instead of silently losing a key/button edge.
+    pub fn forward_capture(&self, tx: &Sender<crate::CapturedEvent>, ev: crate::CapturedEvent) {
+        use rimless_proto::InputEvent;
+        let critical = matches!(
+            ev.event,
+            InputEvent::Key { .. } | InputEvent::MouseButton { .. }
+        );
+        if !critical && tx.capacity().is_some_and(|n| n > 32 && tx.len() >= n - 32) {
+            return;
+        }
+        if tx.try_send(ev).is_err() && critical && self.swallowing.load(Ordering::Acquire) {
+            self.emergency_disengage();
+        }
+    }
+
     pub fn new(swallowing: Arc<AtomicBool>) -> Self {
         Self {
             swallowing,
@@ -444,4 +460,35 @@ mod tests {
         assert_eq!(safety.capture_epoch(), next);
         assert!(!swallowing.load(Ordering::Acquire));
     }
+}
+
+#[test]
+fn pointer_flood_reserves_key_releases_and_overflow_recalls() {
+    use crate::CapturedEvent;
+    use rimless_proto::InputEvent;
+    let (tx, rx) = crossbeam_channel::bounded(64);
+    let safety = CaptureSafety::new(Arc::new(AtomicBool::new(true)));
+    for _ in 0..100 {
+        safety.forward_capture(
+            &tx,
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 1., dy: 0. }, None),
+        );
+    }
+    assert_eq!(rx.len(), 32);
+    let release = || {
+        CapturedEvent::new(
+            InputEvent::Key {
+                key: PhysicalKey::Code(KeyCode::ShiftLeft),
+                state: KeyState::Released,
+            },
+            None,
+        )
+    };
+    for _ in 0..32 {
+        safety.forward_capture(&tx, release());
+    }
+    assert!(safety.swallowing.load(Ordering::Acquire));
+    safety.forward_capture(&tx, release());
+    assert!(safety.take_emergency_triggered());
+    assert!(!safety.swallowing.load(Ordering::Acquire));
 }

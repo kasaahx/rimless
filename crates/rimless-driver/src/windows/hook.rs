@@ -290,11 +290,10 @@ unsafe extern "system" fn raw_input_wnd_proc(
 
             if let Some((dx, dy)) = maybe_delta {
                 let epoch = state.safety.capture_epoch();
-                let _ = state.tx.try_send(CapturedEvent::with_epoch(
-                    InputEvent::MouseMoveRel { dx, dy },
-                    None,
-                    epoch,
-                ));
+                state.safety.forward_capture(
+                    &state.tx,
+                    CapturedEvent::with_epoch(InputEvent::MouseMoveRel { dx, dy }, None, epoch),
+                );
             }
             LRESULT(0)
         }
@@ -406,11 +405,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return LRESULT(1);
         }
         let event = InputEvent::Key { key, state: ks };
-        let _ = state.tx.try_send(CapturedEvent::with_epoch(
-            event,
-            None,
-            state.safety.capture_epoch(),
-        ));
+        state.safety.forward_capture(
+            &state.tx,
+            CapturedEvent::with_epoch(event, None, state.safety.capture_epoch()),
+        );
     }
 
     if state.safety.swallowing.load(Ordering::Acquire) {
@@ -610,11 +608,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     };
 
     if let Some(ev) = event {
-        let _ = state.tx.try_send(CapturedEvent::with_epoch(
-            ev,
-            Some((mouse.pt.x, mouse.pt.y)),
-            state.safety.capture_epoch(),
-        ));
+        state.safety.forward_capture(
+            &state.tx,
+            CapturedEvent::with_epoch(
+                ev,
+                Some((mouse.pt.x, mouse.pt.y)),
+                state.safety.capture_epoch(),
+            ),
+        );
     }
 
     if swallowing_now {

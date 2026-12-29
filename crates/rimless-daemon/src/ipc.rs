@@ -537,6 +537,7 @@ impl IpcResponse {
 
 /// In-process command envelope forwarded from [`IpcServer`] into the daemon session loop.
 pub struct IpcCommand {
+    pub deadline: tokio::time::Instant,
     pub request: IpcRequest,
     pub reply: oneshot::Sender<IpcResponse>,
 }
@@ -586,29 +587,61 @@ impl Drop for IpcServer {
     }
 }
 
+const IPC_BUDGET_MS: u64 = 1800;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+// Include time spent waiting in the OS socket/pipe backlog. Older clients
+// without a deadline still get a bounded budget upon receipt.
+fn encode_request(req: &IpcRequest) -> std::io::Result<String> {
+    let mut value = serde_json::to_value(req).map_err(std::io::Error::other)?;
+    value["deadline_ms"] = serde_json::Value::from(unix_ms() + IPC_BUDGET_MS);
+    Ok(value.to_string())
+}
+
 async fn handle_ipc_line(line: &str, tx: &mpsc::Sender<IpcCommand>) -> IpcResponse {
-    match serde_json::from_str::<IpcRequest>(line.trim()) {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return IpcResponse::Error {
+            message: "invalid IPC request JSON".into(),
+        };
+    };
+    let budget = value
+        .as_object_mut()
+        .and_then(|map| map.remove("deadline_ms"))
+        .and_then(|d| d.as_u64())
+        .map_or(IPC_BUDGET_MS, |d| {
+            d.saturating_sub(unix_ms()).min(IPC_BUDGET_MS)
+        });
+    if budget == 0 {
+        return IpcResponse::Error {
+            message: "expired IPC request".into(),
+        };
+    }
+    match serde_json::from_value::<IpcRequest>(value) {
         Ok(request) => {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(IpcCommand {
-                    request,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                IpcResponse::Error {
-                    message: "daemon event loop unavailable".into(),
-                }
-            } else {
-                tokio::time::timeout(Duration::from_secs(2), reply_rx)
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(budget);
+            let command = IpcCommand {
+                request,
+                reply: reply_tx,
+                deadline,
+            };
+            match tokio::time::timeout_at(deadline, tx.send(command)).await {
+                Ok(Ok(())) => tokio::time::timeout_at(deadline, reply_rx)
                     .await
                     .ok()
-                    .and_then(std::result::Result::ok)
+                    .and_then(Result::ok)
                     .unwrap_or_else(|| IpcResponse::Error {
-                        message: "daemon reply timed out".into(),
-                    })
+                        message: "daemon reply timed out; check state before retrying".into(),
+                    }),
+                _ => IpcResponse::Error {
+                    message: "daemon queue unavailable".into(),
+                },
             }
         }
         Err(err) => IpcResponse::Error {
@@ -665,7 +698,8 @@ impl IpcServer {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2),reader.read_line(&mut line)).await,Ok(Ok(n)) if n>0)
+                    {
                         return;
                     }
                     let response = handle_ipc_line(&line, &tx).await;
@@ -776,7 +810,8 @@ impl IpcServer {
                     let (read_half, mut write_half) = tokio::io::split(connected);
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2),reader.read_line(&mut line)).await,Ok(Ok(n)) if n>0)
+                    {
                         return;
                     }
                     let response = handle_ipc_line(&line, &tx).await;
@@ -809,11 +844,14 @@ pub async fn send_ipc_request(
         })??;
 
     let (read_half, mut write_half) = stream.into_split();
-    let mut encoded = serde_json::to_string(req)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut encoded = encode_request(req)?;
     encoded.push('\n');
-    write_half.write_all(encoded.as_bytes()).await?;
-    write_half.flush().await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        write_half.write_all(encoded.as_bytes()).await?;
+        write_half.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out"))??;
 
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -867,11 +905,14 @@ pub async fn send_ipc_request(
     let client = open_ipc_pipe(&pipe_name).await?;
     let (read_half, mut write_half) = tokio::io::split(client);
 
-    let mut encoded = serde_json::to_string(req)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut encoded = encode_request(req)?;
     encoded.push('\n');
-    write_half.write_all(encoded.as_bytes()).await?;
-    write_half.flush().await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        write_half.write_all(encoded.as_bytes()).await?;
+        write_half.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out"))??;
 
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -1021,4 +1062,32 @@ mod pipe_tests {
         assert_eq!(result.unwrap_err().raw_os_error(), Some(2));
         assert!(start.elapsed() >= Duration::from_millis(100));
     }
+}
+
+impl IpcCommand {
+    pub fn expired(&self) -> bool {
+        self.reply.is_closed() || tokio::time::Instant::now() >= self.deadline
+    }
+}
+#[test]
+fn expired_or_cancelled_ipc_never_starts() {
+    let (reply, rx) = oneshot::channel();
+    let mut cmd = IpcCommand {
+        reply,
+        request: IpcRequest::Shutdown,
+        deadline: tokio::time::Instant::now(),
+    };
+    assert!(cmd.expired());
+    cmd.deadline += Duration::from_secs(5);
+    assert!(!cmd.expired());
+    drop(rx);
+    assert!(cmd.expired());
+}
+
+#[tokio::test]
+async fn expired_ipc_in_socket_backlog_is_not_enqueued() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let reply = handle_ipc_line(r#"{"method":"shutdown","deadline_ms":1}"#, &tx).await;
+    assert!(matches!(reply, IpcResponse::Error { .. }));
+    assert!(rx.try_recv().is_err());
 }

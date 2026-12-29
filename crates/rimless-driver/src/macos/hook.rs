@@ -355,11 +355,14 @@ unsafe extern "C" fn raw_event_tap_callback(
         if ev_type == CG_EVENT_TYPE_DOCK_CONTROL {
             if let Ok(mut det) = ctx.swipe_detector.lock() {
                 if let Some(gesture) = det.on_cg_gesture(raw_event) {
-                    let _ = ctx.tx.try_send(CapturedEvent::with_epoch(
-                        InputEvent::TrackpadGesture(gesture),
-                        None,
-                        ctx.safety.capture_epoch(),
-                    ));
+                    ctx.safety.forward_capture(
+                        &ctx.tx,
+                        CapturedEvent::with_epoch(
+                            InputEvent::TrackpadGesture(gesture),
+                            None,
+                            ctx.safety.capture_epoch(),
+                        ),
+                    );
                 }
             }
         }
@@ -400,7 +403,7 @@ unsafe extern "C" fn raw_event_tap_callback(
         }
 
         // Strictly non-blocking send to keep EventTap callback < 10us.
-        let _ = ctx.tx.try_send(captured);
+        ctx.safety.forward_capture(&ctx.tx, captured);
     }
 
     if ctx.safety.swallowing.load(Ordering::Acquire) {

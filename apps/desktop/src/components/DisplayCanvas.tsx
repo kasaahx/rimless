@@ -33,7 +33,7 @@ interface DisplayCanvasProps {
   hostMeta: Record<string, { name: string; os: OsKind; colorIndex: number }>;
   onCommitBatchOrigins: (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onResetLayout: () => void;
   onSwitchHost: (targetHostId?: string | null) => void;
   onToggleLock: () => void;
@@ -262,8 +262,12 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
           yMm: pos.y,
         };
       });
-      await onCommitBatchOrigins(updates);
-      setDraftPositions({});
+      if (await onCommitBatchOrigins(updates)) {
+        // Keep edits that arrived while this batch was in flight.
+        setDraftPositions((current) => Object.fromEntries(
+          Object.entries(current).filter(([key, pos]) => draftPositions[key] !== pos)
+        ));
+      }
     } finally {
       setSaving(false);
     }

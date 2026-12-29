@@ -390,16 +390,16 @@ export const App: React.FC = () => {
   const handleCommitBatchOrigins = async (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
   ) => {
-    setSnapshot((prev) => ({
-      ...prev,
-      displays: prev.displays.map((d) => {
-        const hit = updates.find((u) => u.hostId === d.host_id && u.displayId === d.display_id);
-        return hit ? { ...d, canvas_origin_mm: { x: hit.xMm, y: hit.yMm } } : d;
-      }),
-    }));
     if (!inTauri) {
+      setSnapshot((prev) => ({
+        ...prev,
+        displays: prev.displays.map((d) => {
+          const hit = updates.find((u) => u.hostId === d.host_id && u.displayId === d.display_id);
+          return hit ? { ...d, canvas_origin_mm: { x: hit.xMm, y: hit.yMm } } : d;
+        }),
+      }));
       showToast(t.displays.savedToast);
-      return;
+      return true;
     }
     try {
       const res = await setDisplayOrigins(
@@ -411,8 +411,10 @@ export const App: React.FC = () => {
       );
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(t.displays.savedToast);
+      return true;
     } catch (err) {
       showToast(String(err));
+      return false;
     }
   };
 

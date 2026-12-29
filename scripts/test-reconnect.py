@@ -231,6 +231,26 @@ def exercise(binary, root):
             print("PASS: stale peer evicted and reconnected after suspension")
         assert not rpc(a, "set_file_sharing", host_id=peer, enabled=False)["auto_file_peers"]
         assert len(list(received.parent.iterdir())) == 1
+        rpc(a, "set_display_origins", expect_error=True, origins=[
+            dict(host_id=peer, display_id="unplugged", origin_mm=dict(x=0, y=0))
+        ])
+        if not WINDOWS:
+            config = a / "rimless/config.json"
+            original = config.read_bytes()
+            config.chmod(0o400)
+            try:
+                rpc(a, "revoke_peer", host_id=peer, expect_error=True)
+                assert config.read_bytes() == original
+                assert not rpc(a)["connected"]
+            finally:
+                config.chmod(0o600)
+            for _ in range(100):
+                if peer not in json.loads(config.read_text())["trusted_peers"]:
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("revocation was not persisted after write access returned")
+            print("PASS: stale layout rejected and read-only revocation retried")
         print("PASS: restart, trust, settings, manual file, pause and reconnect")
     finally:
         for child in children:

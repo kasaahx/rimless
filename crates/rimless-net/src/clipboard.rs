@@ -12,6 +12,7 @@ pub const CLIPBOARD_IMAGE_CHUNK_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone)]
 struct PendingImageTransfer {
+    source: (u64, u64),
     transfer_id: u32,
     total_chunks: u32,
     next_chunk: u32,
@@ -258,6 +259,27 @@ impl ClipboardSync {
         mime: &str,
         data: &[u8],
     ) -> Option<Vec<u8>> {
+        self.on_image_from((0, 0), transfer_id, chunk_index, total_chunks, mime, data)
+    }
+
+    /// Keep only the newest image. Older sessions cannot append to or reset its buffer.
+    pub fn on_image_from(
+        &mut self,
+        source: (u64, u64),
+        transfer_id: u32,
+        chunk_index: u32,
+        total_chunks: u32,
+        mime: &str,
+        data: &[u8],
+    ) -> Option<Vec<u8>> {
+        if chunk_index != 0
+            && self
+                .pending_image
+                .as_ref()
+                .is_none_or(|p| p.source != source || p.transfer_id != transfer_id)
+        {
+            return None;
+        }
         if mime != "image/png" || total_chunks == 0 || chunk_index >= total_chunks {
             self.pending_image = None;
             return None;
@@ -274,6 +296,7 @@ impl ClipboardSync {
             );
             buffer.extend_from_slice(data);
             self.pending_image = Some(PendingImageTransfer {
+                source,
                 transfer_id,
                 total_chunks,
                 next_chunk: 1,
@@ -432,4 +455,15 @@ mod tests {
         host_b.clear_text_digest();
         assert!(host_b.on_remote_html(html, Some(plain)).is_some());
     }
+}
+
+#[test]
+fn interleaved_images_only_complete_the_newest_source() {
+    let mut c = ClipboardSync::default();
+    let mut send = |src, i, data: &[u8]| c.on_image_from(src, 1, i, 2, "image/png", data);
+    assert_eq!(send((1, 1), 0, b"A0"), None);
+    assert_eq!(send((1, 2), 0, b"B0"), None);
+    assert_eq!(send((1, 1), 1, b"A1"), None);
+    assert_eq!(send((2, 2), 1, b"C1"), None);
+    assert_eq!(send((1, 2), 1, b"B1"), Some(b"B0B1".to_vec()));
 }

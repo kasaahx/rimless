@@ -2303,6 +2303,30 @@ mod tests {
     }
 
     #[test]
+    fn replacing_receiving_peer_releases_keys_and_buttons_once() {
+        let mut eng = make_engine("a", "b", Edge::Right, PeerDirection::Bidirectional);
+        eng.state = ControlState::Receiving {
+            source_host_id: "b".into(),
+            epoch: 1,
+            local_display_id: "d1".into(),
+        };
+        let button = |state| InputEvent::MouseButton {
+            button: rimless_proto::MouseButton::Left,
+            state,
+        };
+        let guard = &mut eng.peers.get_mut("b").unwrap().received_guard;
+        guard.observe(&test_key(KeyCode::ShiftLeft, KeyState::Pressed).event);
+        guard.observe(&button(KeyState::Pressed));
+        let actions = eng.remove_peer("b", 100);
+        assert!(actions.contains(&KvmAction::InjectLocalInput(button(KeyState::Released))));
+        assert!(actions.contains(&KvmAction::InjectLocalInput(
+            test_key(KeyCode::ShiftLeft, KeyState::Released).event
+        )));
+        assert_eq!(eng.state(), &ControlState::Local);
+        assert!(eng.remove_peer("b", 101).is_empty());
+    }
+
+    #[test]
     fn repeated_crossings_release_held_inputs_on_return_pause_and_crash() {
         let mut eng = make_engine("a", "b", Edge::Right, PeerDirection::Bidirectional);
         for round in 1..=100 {

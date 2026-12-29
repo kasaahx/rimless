@@ -1513,7 +1513,8 @@ pub async fn run_peer_hub(
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
                 match tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await {
                     Ok(Ok(Some(png))) => {
-                        if let Some(frames) = clip_state.lock().await.on_local_image_png(&png) {
+                        let prepared = clip_state.lock().await.on_local_image_png(&png);
+                        if let Some(frames) = prepared {
                             tracing::debug!(
                                 bytes = png.len(),
                                 chunks = frames.len(),
@@ -1539,11 +1540,11 @@ pub async fn run_peer_hub(
                             .ok()
                             .and_then(|r| r.ok())
                             .flatten();
-                        if let Some(frame) = clip_state
+                        let prepared = clip_state
                             .lock()
                             .await
-                            .on_local_html(&html, plain.as_deref())
-                        {
+                            .on_local_html(&html, plain.as_deref());
+                        if let Some(frame) = prepared {
                             tracing::debug!(
                                 html_bytes = html.len(),
                                 has_plain = plain.is_some(),
@@ -1562,7 +1563,8 @@ pub async fn run_peer_hub(
                 }
                 match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
                     Ok(Ok(Some(text))) => {
-                        if let Some(frame) = clip_state.lock().await.on_local_change(&text) {
+                        let prepared = clip_state.lock().await.on_local_change(&text);
+                        if let Some(frame) = prepared {
                             tracing::debug!(bytes = text.len(), "sending local clipboard text");
                             if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
                                 break;
@@ -1584,35 +1586,17 @@ pub async fn run_peer_hub(
 
     // Dedicated FIFO worker for applying incoming remote clipboard updates off the main KVM loop
     // so OS clipboard lock contention or locked-screen retries never stall mouse/keyboard/heartbeats.
-    enum ClipboardApplyJob {
-        Text {
-            host_id: String,
-            text: String,
-        },
-        Html {
-            host_id: String,
-            html: String,
-            plain_text: Option<String>,
-        },
-        ImagePng {
-            host_id: String,
-            png: Vec<u8>,
-        },
-        Files {
-            host_id: String,
-            paths: Vec<PathBuf>,
-        },
-    }
-    let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<ClipboardApplyJob>(32);
+    let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<(u64, ClipboardApplyJob)>(32);
     let clip_apply_task = if opts.enable_clipboard {
+        let generation = clip_generation.clone();
         let clip_on = Arc::clone(&clip_recv_flag);
         let clip_state = Arc::clone(&clipboard_sync);
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         Some(tokio::spawn(async move {
-            while let Some(job) = clip_apply_rx.recv().await {
-                if !clip_on.load(Ordering::Acquire) {
-                    continue;
-                }
+            while let Some((epoch, job)) =
+                next_clipboard_job(&mut clip_apply_rx, &generation, &clip_on).await
+            {
+                let current = generation.clone();
                 match job {
                     ClipboardApplyJob::Files { host_id, paths } => {
                         if let Some(first) = paths.first() {
@@ -1620,6 +1604,9 @@ pub async fn run_peer_hub(
                         }
                         let count = paths.len();
                         match tokio::task::spawn_blocking(move || {
+                            if epoch != current.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             rimless_driver::set_clipboard_files(&paths)
                         })
                         .await
@@ -1640,6 +1627,9 @@ pub async fn run_peer_hub(
                     ClipboardApplyJob::Text { host_id, text } => {
                         let len = text.len();
                         match tokio::task::spawn_blocking(move || {
+                            if epoch != current.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             rimless_driver::set_clipboard_text(&text)
                         })
                         .await
@@ -1663,6 +1653,9 @@ pub async fn run_peer_hub(
                     } => {
                         let len = html.len();
                         match tokio::task::spawn_blocking(move || {
+                            if epoch != current.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             rimless_driver::set_clipboard_html(&html, plain_text.as_deref())
                         })
                         .await
@@ -1687,6 +1680,9 @@ pub async fn run_peer_hub(
                         let bytes = png.len();
                         let kb = bytes.div_ceil(1024);
                         match tokio::task::spawn_blocking(move || {
+                            if epoch != current.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
                             rimless_driver::set_clipboard_image_png(&png)
                         })
                         .await
@@ -1805,6 +1801,9 @@ pub async fn run_peer_hub(
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
+    let mut file_tick = tokio::time::interval(Duration::from_millis(50));
+    file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut revoke_retry = None::<Instant>;
     let outcome = loop {
         has_connected_peers.store(!peers.is_empty(), Ordering::Release);
         if local_info.host_name != cfg.host_name {
@@ -1969,15 +1968,44 @@ pub async fn run_peer_hub(
                     &mut peers,
                     &mut file_transfers,
                     &connected_ids,
-                    &mut next_conn_gen,
+                    &safety, &mut injector, &clip_generation, &mut next_conn_gen,
                     &swallowing,
                     &hb_notify,
                     &inbound_tx,
                 )
                 .await;
             }
+            _ = file_tick.tick() => {
+                for (host_id, transfer_id, result) in file_transfers.poll_receivers(Instant::now()) {
+                    let Some(peer) = peers.get(&host_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(path) => {
+                            peer.output
+                                .send_control(ControlFrame::FileTransferSaved { transfer_id });
+                            if clip_recv_flag.load(Ordering::Acquire) {
+                                let _ = clip_apply_tx.try_send((
+                                    clip_generation.load(Ordering::Acquire),
+                                    ClipboardApplyJob::Files {
+                                        host_id,
+                                        paths: vec![path],
+                                    },
+                                ));
+                            }
+                        }
+                        Err(reason) => {
+                            peer.output.send_control(ControlFrame::FileTransferReject {
+                                transfer_id,
+                                reason,
+                            });
+                        }
+                    }
+                }
+            }
             maybe_ipc = ipc_rx.recv() => {
                 if let Some(cmd) = maybe_ipc {
+                    if cmd.expired() { continue; }
                     let now = monotonic_now_ms();
                     let capture_active = _capture_handle.is_some();
                     let make_snapshot = |eng: &KvmEngine,
@@ -2135,7 +2163,7 @@ pub async fn run_peer_hub(
                             let paused = paused.unwrap_or(!engine.paused());
                             let actions = engine.set_paused(paused, now);
                             execute_hub_actions(actions, &peers, &safety, &hb_notify, &opts,
-                                &mut injector, &mut cap_async_rx).await;
+                                &mut injector).await;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("paused={paused}"))));
                         }
@@ -2171,7 +2199,7 @@ pub async fn run_peer_hub(
                                 sha256,
                             ) {
                                 if let Some(p) = peers.get(&peer_host_id) {
-                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                    p.output.send_control(ControlFrame::FileTransferReject {
                                         transfer_id,
                                         reason: err.clone(),
                                     });
@@ -2180,7 +2208,7 @@ pub async fn run_peer_hub(
                                 continue;
                             }
                             if let Some(p) = peers.get(&peer_host_id) {
-                                let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAccept { transfer_id });
+                                p.output.send_control(ControlFrame::FileTransferAccept { transfer_id });
                             }
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(
@@ -2196,7 +2224,7 @@ pub async fn run_peer_hub(
                                 continue;
                             }
                             if let Some(p) = peers.get(&peer_host_id) {
-                                let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                p.output.send_control(ControlFrame::FileTransferReject {
                                     transfer_id,
                                     reason: "declined".into(),
                                 });
@@ -2244,7 +2272,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -2259,92 +2286,90 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("cursor_locked={}", engine.cursor_locked()))));
                         }
-                        IpcRequest::SetDisplayOrigin { host_id, display_id, origin_mm } => {
-                            if engine.update_display_origin(&host_id, &display_id, origin_mm) {
-                                if host_id == local_info.host_id {
-                                    cfg.local_display_origins_mm
-                                        .insert(display_id.clone(), origin_mm);
-                                    let _ = cfg.save(&opts.config_path);
-                                } else if let Some(peer_cfg) = cfg.trusted_peers.get_mut(&host_id) {
-                                    peer_cfg
-                                        .display_origins_mm
-                                        .insert(display_id.clone(), origin_mm);
-                                    let _ = cfg.save(&opts.config_path);
+                        request @ (IpcRequest::SetDisplayOrigin { .. } | IpcRequest::SetDisplayOrigins { .. } | IpcRequest::ResetLayout) => {
+                            let origins = match request {
+                                IpcRequest::SetDisplayOrigin {
+                                    host_id,
+                                    display_id,
+                                    origin_mm,
+                                } => Some(vec![crate::ipc::DisplayOriginUpdate {
+                                    host_id,
+                                    display_id,
+                                    origin_mm,
+                                }]),
+                                IpcRequest::SetDisplayOrigins { origins } => Some(origins),
+                                _ => None,
+                            };
+                            let mut next = cfg.clone();
+                            if let Some(entries) = &origins {
+                                let current = engine.exported_display_origins();
+                                let mut seen = HashSet::new();
+                                if entries.is_empty()
+                                    || entries.iter().any(|e| {
+                                        !e.origin_mm.x.is_finite()
+                                            || !e.origin_mm.y.is_finite()
+                                            || !seen.insert((&e.host_id, &e.display_id))
+                                            || !current
+                                                .iter()
+                                                .any(|d| d.host_id == e.host_id && d.display_id == e.display_id)
+                                            || (e.host_id != local_info.host_id
+                                                && !next.trusted_peers.contains_key(&e.host_id))
+                                    })
+                                {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: "Invalid or stale display layout; refresh and retry".into(),
+                                    });
+                                    continue;
                                 }
-                                let sync_frame = ControlFrame::TopologySync {
-                                    origins: engine.exported_display_origins(),
-                                };
-                                for peer in peers.values() {
-                                    let _ = peer.tcp_tx.try_send(sync_frame.clone());
-                                }
-                                let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
-                                let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("updated {host_id}/{display_id}"))));
-                            } else {
-                                let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: format!("display {host_id}/{display_id} not found"),
-                                });
-                            }
-                        }
-                        IpcRequest::SetDisplayOrigins { origins } => {
-                            let mut updated = 0usize;
-                            for entry in origins {
-                                if engine.update_display_origin(
-                                    &entry.host_id,
-                                    &entry.display_id,
-                                    entry.origin_mm,
-                                ) {
-                                    if entry.host_id == local_info.host_id {
-                                        cfg.local_display_origins_mm
-                                            .insert(entry.display_id, entry.origin_mm);
-                                    } else if let Some(peer_cfg) =
-                                        cfg.trusted_peers.get_mut(&entry.host_id)
-                                    {
-                                        peer_cfg
-                                            .display_origins_mm
-                                            .insert(entry.display_id, entry.origin_mm);
+                                for e in entries {
+                                    if e.host_id == local_info.host_id {
+                                        next.local_display_origins_mm
+                                            .insert(e.display_id.clone(), e.origin_mm);
+                                    } else if let Some(peer) = next.trusted_peers.get_mut(&e.host_id) {
+                                        peer.display_origins_mm
+                                            .insert(e.display_id.clone(), e.origin_mm);
                                     }
-                                    updated += 1;
                                 }
+                            } else {
+                                next.clear_display_origins();
                             }
-                            if updated > 0 {
-                                let _ = cfg.save(&opts.config_path);
-                                let sync_frame = ControlFrame::TopologySync {
-                                    origins: engine.exported_display_origins(),
-                                };
-                                for peer in peers.values() {
-                                    let _ = peer.tcp_tx.try_send(sync_frame.clone());
+                            if let Err(e) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: e.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            if let Some(entries) = origins {
+                                for e in entries {
+                                    engine.update_display_origin(&e.host_id, &e.display_id, e.origin_mm);
                                 }
+                            } else {
+                                engine.reset_layout();
                             }
-                            let snap = make_snapshot(
-                                &engine,
-                                &peers,
-                                &pending_peers,
-                                &file_transfers,
-                                &cfg,
-                            );
-                            let _ = cmd.reply.send(IpcResponse::ok(
-                                Some(Box::new(snap)),
-                                Some(format!("updated {updated} display origin(s)")),
-                            ));
-                        }
-                        IpcRequest::ResetLayout => {
-                            engine.reset_layout();
-                            cfg.clear_display_origins();
-                            let _ = cfg.save(&opts.config_path);
-                            let sync_frame = ControlFrame::TopologySync {
+                            let frame = ControlFrame::TopologySync {
                                 origins: engine.exported_display_origins(),
                             };
-                            for peer in peers.values() {
-                                let _ = peer.tcp_tx.try_send(sync_frame.clone());
+                            let missed = peers
+                                .values()
+                                .filter(|p| p.tcp_tx.try_send(frame.clone()).is_err())
+                                .count();
+                            if missed > 0 {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("Saved locally; delivery failed for {missed} peer(s)"),
+                                });
+                                continue;
                             }
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
-                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("reset display layout".into())));
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some("saved layout".into()),
+                            ));
                         }
                         IpcRequest::SetEdgePushPx { px } => {
                             engine.set_edge_push_px(px);
@@ -2414,7 +2439,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                             logbuf::push_log_with_meta(
@@ -2569,6 +2593,7 @@ pub async fn run_peer_hub(
                                     "paused",
                                 );
                                 if let Some(mut old) = peers.remove(&host_id) {
+                                    clip_generation.fetch_add(1, Ordering::AcqRel);
                                     old.abort_tasks();
                                     let actions = engine.remove_peer(&host_id, now);
                                     execute_hub_actions(
@@ -2578,7 +2603,6 @@ pub async fn run_peer_hub(
                                         &hb_notify,
                                         &opts,
                                         &mut injector,
-                                        &mut cap_async_rx,
                                     )
                                     .await;
                                 }
@@ -2965,7 +2989,7 @@ pub async fn run_peer_hub(
                                             &mut peers,
                                             &mut file_transfers,
                                             &connected_ids,
-                                            &mut next_conn_gen,
+                                            &safety, &mut injector, &clip_generation, &mut next_conn_gen,
                                             &swallowing,
                                             &hb_notify,
                                             &inbound_tx,
@@ -3010,9 +3034,7 @@ pub async fn run_peer_hub(
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
                                 files_enabled.store(opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg), Ordering::Release);
                             }
-                            if removed_trust {
-                                let _ = cfg.save(&opts.config_path);
-                            }
+
                             cancel_peer_transfers(
                                 &peers,
                                 &mut file_transfers,
@@ -3021,6 +3043,7 @@ pub async fn run_peer_hub(
                             );
                             let mut disconnected = false;
                             if let Some(mut old) = peers.remove(&host_id) {
+                                clip_generation.fetch_add(1, Ordering::AcqRel);
                                 old.abort_tasks();
                                 connected_ids.lock().await.remove(&host_id);
                                 let actions = engine.remove_peer(&host_id, now);
@@ -3031,7 +3054,6 @@ pub async fn run_peer_hub(
                                     &hb_notify,
                                     &opts,
                                     &mut injector,
-                                    &mut cap_async_rx,
                                 )
                                 .await;
                                 disconnected = true;
@@ -3043,6 +3065,15 @@ pub async fn run_peer_hub(
                             if removed_trust || disconnected {
                                 connected_ids.lock().await.remove(&host_id);
                                 rejected_cooldowns.insert(host_id.clone(), Instant::now());
+                                if let Err(err) = cfg.save(&opts.config_path) {
+                                    revoke_retry = Some(Instant::now());
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: format!(
+                                            "Revoked in memory only; trust could return on restart. Retrying save: {err}"
+                                        ),
+                                    });
+                                    continue;
+                                }
                                 println!("[Security] Revoked trust for peer '{host_id}'");
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("revoked trust for {host_id}"))));
@@ -3093,6 +3124,7 @@ pub async fn run_peer_hub(
                                         "rimless::transfer",
                                         format!("Offering '{file_name}' ({total_bytes} B) to {peer_id}"),
                                     );
+                                    if cmd.reply.is_closed() || tokio::time::Instant::now() >= cmd.deadline { continue; }
                                     file_transfers.start_send(
                                         &peer_id,
                                         conn_gen,
@@ -3169,6 +3201,9 @@ pub async fn run_peer_hub(
             _ = safety_ticker.tick() => {
                 let now = monotonic_now_ms();
                 safety_ticks = safety_ticks.wrapping_add(1);
+                if revoke_retry.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    revoke_retry = cfg.save(&opts.config_path).err().map(|_| Instant::now());
+                }
                 let fired = safety.enforce_deadlines_at(now) || safety.take_emergency_triggered();
                 if fired && engine.is_sending() {
                     println!("Safety guard disengaged remote control; restored local cursor.");
@@ -3180,7 +3215,6 @@ pub async fn run_peer_hub(
                         &hb_notify,
                         &opts,
                         &mut injector,
-                        &mut cap_async_rx,
                     )
                     .await;
                 }
@@ -3269,6 +3303,7 @@ pub async fn run_peer_hub(
                             "disconnected",
                         );
                         if let Some(mut old) = peers.remove(&stale_id) {
+                            clip_generation.fetch_add(1, Ordering::AcqRel);
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&stale_id);
                             println!(
@@ -3282,7 +3317,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                             if opts.exit_on_last_disconnect && peers.is_empty() {
@@ -3387,7 +3421,6 @@ pub async fn run_peer_hub(
                         &hb_notify,
                         &opts,
                         &mut injector,
-                        &mut cap_async_rx,
                     )
                     .await;
                 }
@@ -3412,7 +3445,6 @@ pub async fn run_peer_hub(
                         &hb_notify,
                         &opts,
                         &mut injector,
-                        &mut cap_async_rx,
                     )
                     .await;
                     continue;
@@ -3425,7 +3457,6 @@ pub async fn run_peer_hub(
                     &hb_notify,
                     &opts,
                     &mut injector,
-                    &mut cap_async_rx,
                 )
                 .await;
             }
@@ -3443,7 +3474,7 @@ pub async fn run_peer_hub(
                         peer.last_rx_ms = now;
                         match frame {
                         ControlFrame::FileTransferStart { transfer_id, .. } if engine.paused() => {
-                            let _ = peer.tcp_tx.try_send(ControlFrame::FileTransferReject { transfer_id, reason: "paused".into() });
+                            peer.output.send_control(ControlFrame::FileTransferReject { transfer_id, reason: "paused".into() });
                         }
                         ControlFrame::FileTransferChunk { .. } | ControlFrame::FileTransferComplete { .. }
                         | ControlFrame::ScreenLock { .. } | ControlFrame::LockKeyState { .. }
@@ -3486,69 +3517,9 @@ pub async fn run_peer_hub(
                                 p.last_rtt_us = Some(rtt_us);
                             }
                         }
-                        ControlFrame::ClipboardText(text) => {
-                            if clip_recv_flag.load(Ordering::Acquire) {
-                                if let Some(to_apply) = clipboard_sync.lock().await.on_remote_text(&text) {
-                                    if clip_apply_tx
-                                        .try_send(ClipboardApplyJob::Text {
-                                            host_id: host_id.clone(),
-                                            text: to_apply,
-                                        })
-                                        .is_err()
-                                    {
-                                        clipboard_sync.lock().await.clear_text_digest();
-                                    }
-                                }
-                            }
-                        }
-                        ControlFrame::ClipboardImageChunk {
-                            transfer_id,
-                            chunk_index,
-                            total_chunks,
-                            mime,
-                            data,
-                        } => {
-                            if clip_recv_flag.load(Ordering::Acquire) {
-                                if let Some(png) = clipboard_sync.lock().await.on_remote_image_chunk(
-                                    transfer_id,
-                                    chunk_index,
-                                    total_chunks,
-                                    &mime,
-                                    &data,
-                                ) {
-                                    if clip_apply_tx
-                                        .try_send(ClipboardApplyJob::ImagePng {
-                                            host_id: host_id.clone(),
-                                            png,
-                                        })
-                                        .is_err()
-                                    {
-                                        clipboard_sync.lock().await.clear_image_digest();
-                                    }
-                                }
-                            }
-                        }
-                        ControlFrame::ClipboardHtml { html, plain_text } => {
-                            if clip_recv_flag.load(Ordering::Acquire) {
-                                if let Some((to_html, to_plain)) = clipboard_sync
-                                    .lock()
-                                    .await
-                                    .on_remote_html(&html, plain_text.as_deref())
-                                {
-                                    if clip_apply_tx
-                                        .try_send(ClipboardApplyJob::Html {
-                                            host_id: host_id.clone(),
-                                            html: to_html,
-                                            plain_text: to_plain,
-                                        })
-                                        .is_err()
-                                    {
-                                        let mut guard = clipboard_sync.lock().await;
-                                        guard.clear_html_digest();
-                                        guard.clear_text_digest();
-                                    }
-                                }
-                            }
+                        frame @ (ControlFrame::ClipboardText(_) | ControlFrame::ClipboardImageChunk { .. } | ControlFrame::ClipboardHtml { .. }) => {
+                            if !clip_recv_flag.load(Ordering::Acquire) { continue; }
+                            enqueue_clipboard(&clip_apply_tx, &clipboard_sync, clip_generation.load(Ordering::Acquire), conn_gen, host_id, frame).await;
                         }
                         ControlFrame::LockKeyState {
                             caps_lock,
@@ -3592,14 +3563,14 @@ pub async fn run_peer_hub(
                                 ) {
                                     tracing::warn!(peer = %host_id, transfer_id, %err, "rejected incoming file transfer");
                                     if let Some(p) = peers.get(&host_id) {
-                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                        p.output.send_control(ControlFrame::FileTransferReject {
                                             transfer_id,
                                             reason: err,
                                         });
                                     }
                                 } else {
                                     if let Some(p) = peers.get(&host_id) {
-                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferAccept { transfer_id });
+                                        p.output.send_control(ControlFrame::FileTransferAccept { transfer_id });
                                     }
                                     logbuf::push_log(
                                         "INFO",
@@ -3615,7 +3586,7 @@ pub async fn run_peer_hub(
                                 sha256,
                             ) {
                                 if let Some(p) = peers.get(&host_id) {
-                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                    p.output.send_control(ControlFrame::FileTransferReject {
                                         transfer_id,
                                         reason: err,
                                     });
@@ -3654,7 +3625,7 @@ pub async fn run_peer_hub(
                             {
                                 file_transfers.on_abort(&host_id, transfer_id, &err);
                                 if let Some(p) = peers.get(&host_id) {
-                                    let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
+                                    p.output.send_control(ControlFrame::FileTransferReject {
                                         transfer_id,
                                         reason: err,
                                     });
@@ -3662,42 +3633,12 @@ pub async fn run_peer_hub(
                             }
                         }
                         ControlFrame::FileTransferComplete { transfer_id } => {
-                            match file_transfers.on_complete(&host_id, transfer_id) {
-                                Ok(saved_path) => {
-                                    println!(
-                                        "[Mesh] Received file from '{}' -> {}",
-                                        host_id,
-                                        saved_path.display()
-                                    );
-                                    logbuf::push_log(
-                                        "INFO",
-                                        "rimless::transfer",
-                                        format!(
-                                            "Saved file from {host_id} to {}",
-                                            saved_path.display()
-                                        ),
-                                    );
-                                    if let Some(p) = peers.get(&host_id) {
-                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferSaved {
-                                            transfer_id,
-                                        });
-                                    }
-                                    if clip_recv_flag.load(Ordering::Acquire) {
-                                        let _ = clip_apply_tx.try_send(ClipboardApplyJob::Files {
-                                            host_id: host_id.clone(),
-                                            paths: vec![saved_path],
-                                        });
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(peer = %host_id, transfer_id, %err, "file transfer completion failed");
-                                    if let Some(p) = peers.get(&host_id) {
-                                        let _ = p.tcp_tx.try_send(ControlFrame::FileTransferReject {
-                                            transfer_id,
-                                            reason: err,
-                                        });
-                                    }
-                                }
+                            if let Err(reason) = file_transfers.on_complete(&host_id, transfer_id) {
+                                file_transfers.on_abort(&host_id, transfer_id, &reason);
+                                peer.output.send_control(ControlFrame::FileTransferReject {
+                                    transfer_id,
+                                    reason,
+                                });
                             }
                         }
                         ControlFrame::FileTransferAbort {
@@ -3751,7 +3692,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                         }
@@ -3801,7 +3741,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
 
@@ -3815,7 +3754,6 @@ pub async fn run_peer_hub(
                                     &hb_notify,
                                     &opts,
                                     &mut injector,
-                                    &mut cap_async_rx,
                                 )
                                 .await;
                             }
@@ -3832,6 +3770,7 @@ pub async fn run_peer_hub(
                             "disconnected",
                         );
                         if let Some(mut old) = peers.remove(&host_id) {
+                            clip_generation.fetch_add(1, Ordering::AcqRel);
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&host_id);
                             println!("[Mesh] Peer left: {host_id} ({reason})");
@@ -3845,7 +3784,6 @@ pub async fn run_peer_hub(
                                 &hb_notify,
                                 &opts,
                                 &mut injector,
-                                &mut cap_async_rx,
                             )
                             .await;
                             if opts.exit_on_last_disconnect && peers.is_empty() {
@@ -3861,16 +3799,7 @@ pub async fn run_peer_hub(
     cancel_peer_transfers(&peers, &mut file_transfers, None, "shutdown");
     // Guaranteed clean teardown within <150ms.
     let cleanup = engine.on_emergency_or_disconnect(monotonic_now_ms());
-    execute_hub_actions(
-        cleanup,
-        &peers,
-        &safety,
-        &hb_notify,
-        &opts,
-        &mut injector,
-        &mut cap_async_rx,
-    )
-    .await;
+    execute_hub_actions(cleanup, &peers, &safety, &hb_notify, &opts, &mut injector).await;
     safety.swallowing.store(false, Ordering::SeqCst);
     safety.close_gesture_channel();
     if opts.enable_kvm {
@@ -3912,6 +3841,9 @@ async fn admit_peer(
     peers: &mut HashMap<String, ActivePeer>,
     file_transfers: &mut FileTransferManager,
     connected_ids: &Arc<Mutex<HashSet<String>>>,
+    safety: &CaptureSafety,
+    injector: &mut Option<InputInjector>,
+    generation: &AtomicU64,
     next_conn_gen: &mut u64,
     swallowing: &Arc<AtomicBool>,
     hb_notify: &Arc<Notify>,
@@ -3932,10 +3864,13 @@ async fn admit_peer(
             );
             return;
         }
+        generation.fetch_add(1, Ordering::AcqRel);
         cancel_peer_transfers(peers, file_transfers, Some(&remote_id), "reconnected");
         if let Some(mut old) = peers.remove(&remote_id) {
             old.abort_tasks();
         }
+        let cleanup = engine.remove_peer(&remote_id, monotonic_now_ms());
+        execute_hub_actions(cleanup, peers, safety, hb_notify, opts, injector).await;
     }
 
     // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
@@ -4325,7 +4260,6 @@ async fn execute_hub_actions(
     hb_notify: &Notify,
     opts: &HubOptions,
     injector: &mut Option<InputInjector>,
-    cap_async_rx: &mut mpsc::Receiver<CapturedEvent>,
 ) {
     for action in actions {
         // Headless links still exchange control frames for state/reconnect testing.
@@ -4357,7 +4291,7 @@ async fn execute_hub_actions(
                 rimless_driver::hide_cursor_at(anchor);
                 safety.begin_swallowing();
                 hb_notify.notify_waiters();
-                while cap_async_rx.try_recv().is_ok() {}
+                // Filter stale motion by epoch at consumption. Never drain key-up events.
                 // Sync source hardware lock-key state (Caps/Num/Scroll Lock) to the newly entered peer.
                 if let Some(peer) = peers.get(&target_host_id) {
                     let lk = rimless_driver::get_lock_key_state();
@@ -4892,6 +4826,7 @@ mod tests {
                     async move {
                         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                         tx.send(IpcCommand {
+                            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
                             request: req,
                             reply: reply_tx,
                         })
@@ -4964,4 +4899,136 @@ mod tests {
             })
             .await;
     }
+}
+
+enum ClipboardApplyJob {
+    Text {
+        host_id: String,
+        text: String,
+    },
+    Html {
+        host_id: String,
+        html: String,
+        plain_text: Option<String>,
+    },
+    ImagePng {
+        host_id: String,
+        png: Vec<u8>,
+    },
+    Files {
+        host_id: String,
+        paths: Vec<PathBuf>,
+    },
+}
+
+async fn enqueue_clipboard(
+    tx: &mpsc::Sender<(u64, ClipboardApplyJob)>,
+    clipboard: &Mutex<ClipboardSync>,
+    epoch: u64,
+    conn_gen: u64,
+    host_id: String,
+    frame: ControlFrame,
+) {
+    // Reserve first: a saturated worker must never advance dedup state.
+    let Ok(slot) = tx.try_reserve() else {
+        return;
+    };
+    let mut sync = clipboard.lock().await;
+    let job = match frame {
+        ControlFrame::ClipboardText(text) => sync
+            .on_remote_text(&text)
+            .map(|text| ClipboardApplyJob::Text { host_id, text }),
+        ControlFrame::ClipboardImageChunk {
+            transfer_id,
+            chunk_index,
+            total_chunks,
+            mime,
+            data,
+        } => sync
+            .on_image_from(
+                (epoch, conn_gen),
+                transfer_id,
+                chunk_index,
+                total_chunks,
+                &mime,
+                &data,
+            )
+            .map(|png| ClipboardApplyJob::ImagePng { host_id, png }),
+        ControlFrame::ClipboardHtml { html, plain_text } => sync
+            .on_remote_html(&html, plain_text.as_deref())
+            .map(|(html, plain_text)| ClipboardApplyJob::Html {
+                host_id,
+                html,
+                plain_text,
+            }),
+        _ => return,
+    };
+    if let Some(job) = job {
+        slot.send((epoch, job));
+    }
+}
+#[tokio::test]
+async fn full_clipboard_queue_does_not_lock_or_suppress_retry() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let sync = Mutex::new(ClipboardSync::default());
+    let enqueue = |s: &str| {
+        enqueue_clipboard(
+            &tx,
+            &sync,
+            1,
+            2,
+            "peer".into(),
+            ControlFrame::ClipboardText(s.into()),
+        )
+    };
+    enqueue("first").await;
+    tokio::time::timeout(Duration::from_millis(100), enqueue("retry"))
+        .await
+        .unwrap();
+    rx.recv().await.unwrap();
+    enqueue("retry").await;
+    assert!(matches!(rx.try_recv(),Ok((1,ClipboardApplyJob::Text{text,..})) if text=="retry"));
+    drop(rx);
+    enqueue("closed").await;
+    assert!(sync.try_lock().is_ok());
+}
+
+async fn next_clipboard_job(
+    rx: &mut mpsc::Receiver<(u64, ClipboardApplyJob)>,
+    generation: &AtomicU64,
+    enabled: &AtomicBool,
+) -> Option<(u64, ClipboardApplyJob)> {
+    while let Some((epoch, job)) = rx.recv().await {
+        if epoch == generation.load(Ordering::Acquire) && enabled.load(Ordering::Acquire) {
+            return Some((epoch, job));
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn paused_then_resumed_discards_queued_clipboard() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let generation = AtomicU64::new(0);
+    let enabled = AtomicBool::new(true);
+    for epoch in [0, 2] {
+        tx.send((
+            epoch,
+            ClipboardApplyJob::Text {
+                host_id: "a".into(),
+                text: epoch.to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    generation.store(2, Ordering::Release);
+    let (epoch, _) = next_clipboard_job(&mut rx, &generation, &enabled)
+        .await
+        .unwrap();
+    assert_eq!(epoch, 2);
+    assert!(next_clipboard_job(&mut rx, &generation, &enabled)
+        .await
+        .is_none());
 }

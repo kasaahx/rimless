@@ -540,7 +540,7 @@ impl DaemonConfig {
             })?;
             if value.get("pair_code").and_then(|v| v.as_str()).is_none() {
                 cfg.pair_code = generate_random_pair_code()?;
-                let _ = cfg.save(path);
+                cfg.save(path)?;
             }
             if let Some(name) = host_name_override {
                 cfg.host_name = name.to_owned();
@@ -552,7 +552,7 @@ impl DaemonConfig {
                     let detected = default_host_name();
                     if detected != cfg.host_name {
                         cfg.host_name = detected;
-                        let _ = cfg.save(path);
+                        cfg.save(path)?;
                     }
                 }
             }
@@ -584,37 +584,40 @@ impl DaemonConfig {
             last_local_displays: Vec::new(),
             trusted_peers: HashMap::new(),
         };
-        let _ = cfg.save(path);
+        cfg.save(path)?;
         Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        use std::io::Write;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !dir.exists() {
+            fs::create_dir_all(dir)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
         }
-        let body = serde_json::to_string_pretty(self)
-            .map_err(|e| NetError::Io(std::io::Error::other(format!("serialize config: {e}"))))?;
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(body.as_bytes())?;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        // Atomic replacement must not silently bypass a read-only config.
+        if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only configuration",
+            )
+            .into());
         }
-        #[cfg(not(unix))]
-        {
-            fs::write(path, body)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut tmp, self).map_err(std::io::Error::other)?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(%e,"config replaced but directory sync failed");
         }
         Ok(())
     }
@@ -1355,4 +1358,27 @@ mod tests {
         assert_eq!(reloaded.host_id, cfg.host_id);
         let _ = fs::remove_file(&tmp);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_save_preserves_previous_file_and_restricts_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut cfg = DaemonConfig::load_or_create(&path, None).unwrap();
+    let original = fs::read(&path).unwrap();
+    let old = fs::File::open(&path).unwrap();
+    cfg.host_name = "changed".to_string();
+    cfg.save(&path).unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    assert_ne!(old.metadata().unwrap().ino(), meta.ino());
+    assert_eq!(meta.mode() & 0o077, 0);
+    assert_eq!(std::io::read_to_string(old).unwrap().as_bytes(), original);
+    let previous = fs::read(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    cfg.host_name = "not saved".to_string();
+    assert!(cfg.save(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), previous);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
