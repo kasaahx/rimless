@@ -294,11 +294,13 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         };
       });
       if (await onCommitBatchOrigins(updates)) {
-        // Keep edits that arrived while this batch was in flight.
+        // Remove only the exact submitted draft entries so concurrent drags (including
+        // newly-online displays) are preserved cleanly.
+        const submitted = new Map(entries);
         setDraftPositions((current) =>
           Object.fromEntries(
             Object.entries(current).filter(
-              ([key, pos]) => liveKeys.has(key) && draftPositions[key] !== pos
+              ([key, pos]) => submitted.get(key) !== pos
             )
           )
         );
@@ -360,7 +362,11 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={onResetLayout}
+                onClick={() => {
+                  setDraftPositions({});
+                  setGuides([]);
+                  onResetLayout();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-[var(--text-secondary)]" />

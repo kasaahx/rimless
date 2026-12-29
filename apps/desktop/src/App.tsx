@@ -289,6 +289,7 @@ export const App: React.FC = () => {
   const daemonOffline = daemonLink === "offline";
   const statusGeneration = useRef(0);
   const statusRefreshInFlightRef = useRef(false);
+  const statusRefreshQueuedRef = useRef(false);
   const [autoCheck, setAutoCheck] = useState(() => localStorage.getItem("rimless-auto-check") === "1");
   const [newRelease, setNewRelease] = useState<string | null>(null);
   useEffect(() => {
@@ -369,8 +370,14 @@ export const App: React.FC = () => {
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!inTauri || statusRefreshInFlightRef.current) return;
+    if (!inTauri) return;
+    if (statusRefreshInFlightRef.current) {
+      // Queue one immediate follow-up refresh so rollback/post-restart sync is never dropped.
+      statusRefreshQueuedRef.current = true;
+      return;
+    }
     statusRefreshInFlightRef.current = true;
+    statusRefreshQueuedRef.current = false;
     const generation = statusGeneration.current;
     try {
       let snapshot: DaemonStatusSnapshot | null = null;
@@ -401,6 +408,12 @@ export const App: React.FC = () => {
       setDaemonStatus({ link: "online", failures: 0 });
     } finally {
       statusRefreshInFlightRef.current = false;
+      if (statusRefreshQueuedRef.current) {
+        statusRefreshQueuedRef.current = false;
+        window.setTimeout(() => {
+          void refresh();
+        }, 0);
+      }
     }
   }, [inTauri]);
 
@@ -765,7 +778,7 @@ export const App: React.FC = () => {
       sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
       sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
       start_minimized: opts.startMinimized ?? prev.start_minimized,
-      ...(opts.fileSaveDir !== undefined
+      ...(opts.fileSaveDir != null
         ? {
             file_save_dir: opts.fileSaveDir || prev.file_save_dir,
             file_save_dir_custom: Boolean(opts.fileSaveDir),
@@ -1153,6 +1166,7 @@ export const App: React.FC = () => {
     try {
       const res = await pickAndSendFile(targetHostId);
       if (res.cancelled) return;
+      statusGeneration.current++;
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(res.message || t.devices.fileSentToast);
     } catch (err) {
@@ -1169,6 +1183,7 @@ export const App: React.FC = () => {
     try {
       const res = await pickFileSaveDir();
       if (res.cancelled) return;
+      statusGeneration.current++;
       if (res.snapshot) setSnapshot(res.snapshot);
       showToast(locale === "zh" ? "已更新文件保存目录" : "Updated download folder");
     } catch (err) {
@@ -1196,12 +1211,14 @@ export const App: React.FC = () => {
     [inTauri]
   );
 
-  const handleClearLogs = useCallback(async () => {
-    if (!inTauri) return;
+  const handleClearLogs = useCallback(async (): Promise<boolean> => {
+    if (!inTauri) return true;
     try {
       await clearLogs();
+      return true;
     } catch (err) {
       showToast(String(err));
+      return false;
     }
   }, [inTauri, showToast]);
 

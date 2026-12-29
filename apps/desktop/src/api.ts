@@ -73,7 +73,7 @@ export function isTauriRuntime(): boolean {
 /** Realistic Mac + Windows desk preview used only when viewing the UI outside Tauri (`pnpm dev`). */
 export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   version,
-  protocol_version: 4,
+  protocol_version: 5,
   host_id: "laptop-00000001",
   host_name: "MacBook Pro",
   os: "MacOS",

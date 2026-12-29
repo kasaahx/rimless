@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -43,6 +43,7 @@ import type {
 import {
   AppleSegmented,
   AppleSwitch,
+  DebouncedSlider,
   PageHeader,
   SettingsGroup,
   SettingsRow,
@@ -250,16 +251,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
   const [overrideEditorOpen, setOverrideEditorOpen] = useState(false);
-  const [overrideSpeedDraft, setOverrideSpeedDraft] = useState<Record<string, number>>({});
-  const overrideSpeedTimersRef = useRef<Record<string, number>>({});
-
-  useEffect(() => {
-    return () => {
-      for (const id of Object.values(overrideSpeedTimersRef.current)) {
-        window.clearTimeout(id);
-      }
-    };
-  }, []);
+  const [overrideSpeedPreview, setOverrideSpeedPreview] = useState<Record<string, number>>({});
+  const [overrideSliderCancelToken, setOverrideSliderCancelToken] = useState(0);
 
   const peerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -535,7 +528,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   inputMode="numeric"
                   value={draftCode}
                   onChange={(e) => setDraftCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  maxLength={6}
+                  maxLength={7}
                   autoFocus
                   placeholder="6 digits"
                   onKeyDown={(e) => {
@@ -1131,6 +1124,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setOverrideSliderCancelToken((c) => c + 1);
+                      setOverrideSpeedPreview({});
                       setConfirmRevokeId(null);
                       onRevokePeer(selectedPeer.host_id);
                     }}
@@ -1241,20 +1236,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const prefix = `${selectedPeer.host_id}:`;
-                      for (const [k, tid] of Object.entries(overrideSpeedTimersRef.current)) {
-                        if (k.startsWith(prefix)) {
-                          window.clearTimeout(tid);
-                          delete overrideSpeedTimersRef.current[k];
-                        }
-                      }
-                      setOverrideSpeedDraft((prev) => {
-                        const next = { ...prev };
-                        for (const k of Object.keys(next)) {
-                          if (k.startsWith(prefix)) delete next[k];
-                        }
-                        return next;
-                      });
+                      setOverrideSliderCancelToken((c) => c + 1);
+                      setOverrideSpeedPreview({});
                       setOverrideEditorOpen(false);
                       onSetPeerInputOverride(selectedPeer.host_id, null);
                     }}
@@ -1308,24 +1291,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   ] as const
                 ).map(({ field, label, profile }) => {
                   const draftKey = `${selectedPeer.host_id}:${field}`;
-                  const displayedSpeed = overrideSpeedDraft[draftKey] ?? profile.multiplier;
-                  const commitSpeed = (valOverride?: number) => {
-                    if (overrideSpeedTimersRef.current[draftKey] != null) {
-                      window.clearTimeout(overrideSpeedTimersRef.current[draftKey]);
-                      delete overrideSpeedTimersRef.current[draftKey];
-                    }
-                    const val = valOverride ?? overrideSpeedDraft[draftKey];
-                    if (val != null) {
-                      updateSelectedOverride({
-                        [field]: { ...profile, multiplier: val } as ScrollProfile,
-                      });
-                      setOverrideSpeedDraft((prev) => {
-                        const next = { ...prev };
-                        delete next[draftKey];
-                        return next;
-                      });
-                    }
-                  };
+                  const displayedSpeed = overrideSpeedPreview[draftKey] ?? profile.multiplier;
                   return (
                     <div
                       key={field}
@@ -1344,29 +1310,27 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         />
                       </label>
                       <div className="flex items-center gap-2 flex-1 min-w-[140px]">
-                        <input
-                          type="range"
+                        <DebouncedSlider
+                          key={draftKey}
                           min={0.5}
                           max={3.0}
                           step={0.1}
-                          value={displayedSpeed}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            setOverrideSpeedDraft((prev) => ({
-                              ...prev,
-                              [draftKey]: v,
-                            }));
-                            if (overrideSpeedTimersRef.current[draftKey] != null) {
-                              window.clearTimeout(overrideSpeedTimersRef.current[draftKey]);
-                            }
-                            overrideSpeedTimersRef.current[draftKey] = window.setTimeout(
-                              () => commitSpeed(v),
-                              240
-                            );
-                          }}
-                          onPointerUp={() => commitSpeed()}
-                          onKeyUp={() => commitSpeed()}
-                          onBlur={() => commitSpeed()}
+                          value={profile.multiplier}
+                          cancelToken={`${selectedPeer.host_id}:${overrideSliderCancelToken}`}
+                          flushOnUnmount={false}
+                          onDraftChange={(v) =>
+                            setOverrideSpeedPreview((prev) => {
+                              const next = { ...prev };
+                              if (v == null) delete next[draftKey];
+                              else next[draftKey] = v;
+                              return next;
+                            })
+                          }
+                          onCommit={(v) =>
+                            updateSelectedOverride({
+                              [field]: { ...profile, multiplier: v } as ScrollProfile,
+                            })
+                          }
                           className="apple-slider flex-1"
                         />
                         <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
@@ -1398,6 +1362,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </div>
                   {(selectedOverride.gesture_mode ?? snapshot.gesture_mode) !== "off" && (
                     <GestureRulesEditor
+                      key={selectedPeer.host_id}
                       locale={locale}
                       localOs={snapshot.os}
                       rules={
@@ -1415,6 +1380,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
               {/* Per-peer Keymap & Chords (unified 3-mode selector + custom matrix) */}
               <KeymapPanel
+                key={selectedPeer.host_id}
                 locale={locale}
                 localOs={snapshot.os}
                 showPresetSelector
@@ -1511,6 +1477,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 type="button"
                 onClick={() => {
                   setRemoteCodeModalAddr(null);
+                  setRemoteCodeInput("");
                   setDismissedDialAddr(activePairPromptAddr);
                 }}
                 className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -1535,6 +1502,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   type="button"
                   onClick={() => {
                     setRemoteCodeModalAddr(null);
+                    setRemoteCodeInput("");
                     setDismissedDialAddr(activePairPromptAddr);
                   }}
                   className="rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] text-[12px] font-medium px-3.5 py-1.5 cursor-pointer"

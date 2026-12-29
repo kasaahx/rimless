@@ -28,7 +28,7 @@ interface ActivityLogsViewProps {
   snapshot: DaemonStatusSnapshot;
   inTauri: boolean;
   onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[]>;
-  onClearLogs: () => Promise<void>;
+  onClearLogs: () => Promise<boolean>;
   onFetchInputActivity: (
     sinceSeq: number,
     enableCapture: boolean
@@ -481,47 +481,55 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   useEffect(() => {
     if (paused || tab !== "logs") return;
     let cancelled = false;
+    let inFlight = false;
     const load = async () => {
-      if (!inTauri) {
-        const now = Date.now();
-        setLogs([
-          {
-            seq: 1,
-            timestamp_ms: now - 48_000,
-            level: "INFO",
-            target: "rimless::mesh",
-            category: "network",
-            peer_id: "desktop-00000002",
-            repeat_count: 1,
-            message:
-              "Peer 'Windows Workstation' connected via IP (en0) (direction=Bidirectional)",
-          },
-          {
-            seq: 2,
-            timestamp_ms: now - 22_000,
-            level: "INFO",
-            target: "rimless::crossing",
-            category: "crossing",
-            peer_id: "desktop-00000002",
-            repeat_count: 1,
-            message: "Crossed Top edge -> desktop-00000002 (win-0)",
-          },
-          {
-            seq: 3,
-            timestamp_ms: now - 8_000,
-            level: "INFO",
-            target: "rimless::clipboard",
-            category: "clipboard",
-            peer_id: "desktop-00000002",
-            repeat_count: 2,
-            last_timestamp_ms: now - 6_500,
-            message: "Synchronized text clipboard (412 B)",
-          },
-        ]);
-        return;
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const gen = clearGenRef.current;
+      try {
+        if (!inTauri) {
+          const now = Date.now();
+          setLogs([
+            {
+              seq: 1,
+              timestamp_ms: now - 48_000,
+              level: "INFO",
+              target: "rimless::mesh",
+              category: "network",
+              peer_id: "desktop-00000002",
+              repeat_count: 1,
+              message:
+                "Peer 'Windows Workstation' connected via IP (en0) (direction=Bidirectional)",
+            },
+            {
+              seq: 2,
+              timestamp_ms: now - 22_000,
+              level: "INFO",
+              target: "rimless::crossing",
+              category: "crossing",
+              peer_id: "desktop-00000002",
+              repeat_count: 1,
+              message: "Crossed Top edge -> desktop-00000002 (win-0)",
+            },
+            {
+              seq: 3,
+              timestamp_ms: now - 8_000,
+              level: "INFO",
+              target: "rimless::clipboard",
+              category: "clipboard",
+              peer_id: "desktop-00000002",
+              repeat_count: 2,
+              last_timestamp_ms: now - 6_500,
+              message: "Synchronized text clipboard (412 B)",
+            },
+          ]);
+          return;
+        }
+        const entries = await onFetchLogs(0);
+        if (!cancelled && gen === clearGenRef.current) setLogs(entries);
+      } finally {
+        inFlight = false;
       }
-      const entries = await onFetchLogs(0);
-      if (!cancelled) setLogs(entries);
     };
     load();
     const id = window.setInterval(load, 1100);
@@ -844,7 +852,13 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
 
   const handleClear = async () => {
     clearGenRef.current += 1;
-    if (inTauri) await onClearLogs();
+    if (inTauri) {
+      const ok = await onClearLogs();
+      if (!ok) return;
+    }
+    // Bump generation again after the daemon confirms clear so any poll started during
+    // `await onClearLogs()` cannot resurrect pre-clear logs or telemetry.
+    clearGenRef.current += 1;
     setLogs([]);
     setActivity([]);
     setExpandedKey(null);

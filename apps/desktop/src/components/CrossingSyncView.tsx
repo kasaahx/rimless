@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useState } from "react";
 import {
   Check,
   ClipboardCopy,
@@ -16,6 +16,7 @@ import type { ClipboardMode, CrossingModifier, DaemonStatusSnapshot } from "../t
 import {
   AppleSegmented,
   AppleSwitch,
+  DebouncedSlider,
   PageHeader,
   SettingsGroup,
   SettingsRow,
@@ -45,18 +46,10 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const t = COPY[locale];
   const zh = locale === "zh";
 
-  const [edgePushDraft, setEdgePushDraft] = useState<number | null>(null);
-  const [maxMbDraft, setMaxMbDraft] = useState<number | null>(null);
+  const [edgePushPreview, setEdgePushPreview] = useState<number | null>(null);
+  const [edgePushCancelToken, setEdgePushCancelToken] = useState(0);
+  const [maxMbPreview, setMaxMbPreview] = useState<number | null>(null);
   const [pickingDir, setPickingDir] = useState(false);
-  const edgePushTimerRef = useRef<number | null>(null);
-  const maxMbTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (edgePushTimerRef.current != null) window.clearTimeout(edgePushTimerRef.current);
-      if (maxMbTimerRef.current != null) window.clearTimeout(maxMbTimerRef.current);
-    };
-  }, []);
 
   const crossingMod: CrossingModifier = snapshot.crossing_modifier ?? "none";
   const triggerMode: CrossingTriggerMode =
@@ -67,7 +60,8 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
       : "push";
 
   const selectTriggerMode = (mode: CrossingTriggerMode) => {
-    setEdgePushDraft(null);
+    setEdgePushCancelToken((c) => c + 1);
+    setEdgePushPreview(null);
     if (mode === "push") {
       onUpdateSafety({
         doubleTapToSwitch: false,
@@ -100,33 +94,8 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
 
   const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
-  const displayedEdgePush = edgePushDraft ?? Math.round(snapshot.edge_push_px);
-  const displayedMaxMb = maxMbDraft ?? (snapshot.clipboard_max_mb ?? 16);
-
-  const commitEdgePush = (valOverride?: number) => {
-    if (edgePushTimerRef.current != null) {
-      window.clearTimeout(edgePushTimerRef.current);
-      edgePushTimerRef.current = null;
-    }
-    const next = valOverride ?? edgePushDraft;
-    if (next != null) {
-      // Explicitly zero any legacy `switch_delay_ms` so Edge Push always takes effect.
-      onUpdateSafety({ edgePushPx: next, switchDelayMs: 0 });
-      setEdgePushDraft(null);
-    }
-  };
-
-  const commitMaxMb = (valOverride?: number) => {
-    if (maxMbTimerRef.current != null) {
-      window.clearTimeout(maxMbTimerRef.current);
-      maxMbTimerRef.current = null;
-    }
-    const next = valOverride ?? maxMbDraft;
-    if (next != null) {
-      onUpdateSafety({ clipboardMaxMb: next });
-      setMaxMbDraft(null);
-    }
-  };
+  const displayedEdgePush = edgePushPreview ?? Math.round(snapshot.edge_push_px);
+  const displayedMaxMb = maxMbPreview ?? (snapshot.clipboard_max_mb ?? 16);
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -216,21 +185,15 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <input
-                  type="range"
+                <DebouncedSlider
                   min={0}
                   max={24}
                   step={1}
-                  value={displayedEdgePush}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setEdgePushDraft(v);
-                    if (edgePushTimerRef.current != null) window.clearTimeout(edgePushTimerRef.current);
-                    edgePushTimerRef.current = window.setTimeout(() => commitEdgePush(v), 240);
-                  }}
-                  onPointerUp={() => commitEdgePush()}
-                  onKeyUp={() => commitEdgePush()}
-                  onBlur={() => commitEdgePush()}
+                  value={Math.round(snapshot.edge_push_px)}
+                  cancelToken={edgePushCancelToken}
+                  flushOnUnmount={false}
+                  onDraftChange={setEdgePushPreview}
+                  onCommit={(v) => onUpdateSafety({ edgePushPx: v, switchDelayMs: 0 })}
                   className="apple-slider flex-1 min-w-[160px]"
                 />
                 <div className="flex items-center gap-1">
@@ -243,11 +206,8 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                       key={preset.px}
                       type="button"
                       onClick={() => {
-                        if (edgePushTimerRef.current != null) {
-                          window.clearTimeout(edgePushTimerRef.current);
-                          edgePushTimerRef.current = null;
-                        }
-                        setEdgePushDraft(null);
+                        setEdgePushCancelToken((c) => c + 1);
+                        setEdgePushPreview(null);
                         onUpdateSafety({ edgePushPx: preset.px, switchDelayMs: 0 });
                       }}
                       className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
@@ -399,21 +359,13 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   {displayedMaxMb} MiB
                 </span>
               </div>
-              <input
-                type="range"
+              <DebouncedSlider
                 min={1}
                 max={64}
                 step={1}
-                value={displayedMaxMb}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setMaxMbDraft(v);
-                  if (maxMbTimerRef.current != null) window.clearTimeout(maxMbTimerRef.current);
-                  maxMbTimerRef.current = window.setTimeout(() => commitMaxMb(v), 240);
-                }}
-                onPointerUp={() => commitMaxMb()}
-                onKeyUp={() => commitMaxMb()}
-                onBlur={() => commitMaxMb()}
+                value={snapshot.clipboard_max_mb ?? 16}
+                onDraftChange={setMaxMbPreview}
+                onCommit={(v) => onUpdateSafety({ clipboardMaxMb: v })}
                 className="apple-slider w-full"
               />
               <p className="text-[11px] text-[var(--text-tertiary)]">

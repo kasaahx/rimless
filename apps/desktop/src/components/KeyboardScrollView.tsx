@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -31,6 +31,7 @@ import {
 import {
   AppleSegmented,
   AppleSwitch,
+  DebouncedSlider,
   Kbd,
   PageHeader,
   SettingsGroup,
@@ -243,17 +244,8 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const [mapDir, setMapDir] = useState<"m2w" | "w2m">("m2w");
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
-  const [wheelSpeedDraft, setWheelSpeedDraft] = useState<number | null>(null);
-  const [trackpadSpeedDraft, setTrackpadSpeedDraft] = useState<number | null>(null);
-  const wheelTimerRef = useRef<number | null>(null);
-  const trackpadTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (wheelTimerRef.current != null) window.clearTimeout(wheelTimerRef.current);
-      if (trackpadTimerRef.current != null) window.clearTimeout(trackpadTimerRef.current);
-    };
-  }, []);
+  const [wheelSpeedPreview, setWheelSpeedPreview] = useState<number | null>(null);
+  const [trackpadSpeedPreview, setTrackpadSpeedPreview] = useState<number | null>(null);
 
   useEffect(() => {
     if (!recordingHotkey) return;
@@ -670,56 +662,17 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               <span className="text-[11.5px] text-[var(--text-secondary)] w-12">
                 {t.keyboard.scrollSpeed}
               </span>
-              <input
-                type="range"
+              <DebouncedSlider
                 min={0.5}
                 max={3.0}
                 step={0.1}
-                value={wheelSpeedDraft ?? mouseWheel.multiplier}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setWheelSpeedDraft(v);
-                  if (wheelTimerRef.current != null) window.clearTimeout(wheelTimerRef.current);
-                  wheelTimerRef.current = window.setTimeout(() => {
-                    wheelTimerRef.current = null;
-                    onUpdateScroll({ ...mouseWheel, multiplier: v }, trackpad);
-                    setWheelSpeedDraft(null);
-                  }, 240);
-                }}
-                onPointerUp={() => {
-                  if (wheelTimerRef.current != null) {
-                    window.clearTimeout(wheelTimerRef.current);
-                    wheelTimerRef.current = null;
-                  }
-                  if (wheelSpeedDraft != null) {
-                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
-                    setWheelSpeedDraft(null);
-                  }
-                }}
-                onKeyUp={() => {
-                  if (wheelTimerRef.current != null) {
-                    window.clearTimeout(wheelTimerRef.current);
-                    wheelTimerRef.current = null;
-                  }
-                  if (wheelSpeedDraft != null) {
-                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
-                    setWheelSpeedDraft(null);
-                  }
-                }}
-                onBlur={() => {
-                  if (wheelTimerRef.current != null) {
-                    window.clearTimeout(wheelTimerRef.current);
-                    wheelTimerRef.current = null;
-                  }
-                  if (wheelSpeedDraft != null) {
-                    onUpdateScroll({ ...mouseWheel, multiplier: wheelSpeedDraft }, trackpad);
-                    setWheelSpeedDraft(null);
-                  }
-                }}
+                value={mouseWheel.multiplier}
+                onDraftChange={setWheelSpeedPreview}
+                onCommit={(v) => onUpdateScroll({ ...mouseWheel, multiplier: v }, trackpad)}
                 className="apple-slider flex-1"
               />
               <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {(wheelSpeedDraft ?? mouseWheel.multiplier).toFixed(1)}×
+                {(wheelSpeedPreview ?? mouseWheel.multiplier).toFixed(1)}×
               </span>
             </div>
           </div>
@@ -744,56 +697,17 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               <span className="text-[11.5px] text-[var(--text-secondary)] w-12">
                 {t.keyboard.scrollSpeed}
               </span>
-              <input
-                type="range"
+              <DebouncedSlider
                 min={0.5}
                 max={3.0}
                 step={0.1}
-                value={trackpadSpeedDraft ?? trackpad.multiplier}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setTrackpadSpeedDraft(v);
-                  if (trackpadTimerRef.current != null) window.clearTimeout(trackpadTimerRef.current);
-                  trackpadTimerRef.current = window.setTimeout(() => {
-                    trackpadTimerRef.current = null;
-                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: v });
-                    setTrackpadSpeedDraft(null);
-                  }, 240);
-                }}
-                onPointerUp={() => {
-                  if (trackpadTimerRef.current != null) {
-                    window.clearTimeout(trackpadTimerRef.current);
-                    trackpadTimerRef.current = null;
-                  }
-                  if (trackpadSpeedDraft != null) {
-                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
-                    setTrackpadSpeedDraft(null);
-                  }
-                }}
-                onKeyUp={() => {
-                  if (trackpadTimerRef.current != null) {
-                    window.clearTimeout(trackpadTimerRef.current);
-                    trackpadTimerRef.current = null;
-                  }
-                  if (trackpadSpeedDraft != null) {
-                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
-                    setTrackpadSpeedDraft(null);
-                  }
-                }}
-                onBlur={() => {
-                  if (trackpadTimerRef.current != null) {
-                    window.clearTimeout(trackpadTimerRef.current);
-                    trackpadTimerRef.current = null;
-                  }
-                  if (trackpadSpeedDraft != null) {
-                    onUpdateScroll(mouseWheel, { ...trackpad, multiplier: trackpadSpeedDraft });
-                    setTrackpadSpeedDraft(null);
-                  }
-                }}
+                value={trackpad.multiplier}
+                onDraftChange={setTrackpadSpeedPreview}
+                onCommit={(v) => onUpdateScroll(mouseWheel, { ...trackpad, multiplier: v })}
                 className="apple-slider flex-1"
               />
               <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {(trackpadSpeedDraft ?? trackpad.multiplier).toFixed(1)}×
+                {(trackpadSpeedPreview ?? trackpad.multiplier).toFixed(1)}×
               </span>
             </div>
           </div>

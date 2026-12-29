@@ -419,10 +419,19 @@ async fn shutdown_at(path: &std::path::Path) -> Result<serde_json::Value, String
         };
         match send_ipc_request(path, &request).await {
             Err(e) if absent(&e) => return Ok(reply.unwrap_or(serde_json::Value::Null)),
-            Err(e) if reply.is_some() && transient_eof(&e) => {}
+            Err(e) if transient_eof(&e) => {
+                // Daemon may close the socket mid-shutdown before flushing a reply.
+                if reply.is_none() {
+                    reply = Some(serde_json::Value::Null);
+                }
+            }
             #[cfg(windows)]
             Err(e) if e.raw_os_error() == Some(231) => {} // ERROR_PIPE_BUSY
             Err(e) => return Err(e.to_string()),
+            Ok(IpcResponse::Error { .. }) if reply.is_some() => {
+                // After Shutdown is acknowledged, the daemon drops its command queue before
+                // unlinking the socket; keep polling until the socket disappears.
+            }
             Ok(IpcResponse::Error { message }) => return Err(message),
             Ok(IpcResponse::Ok { message, .. }) if reply.is_none() => {
                 reply = Some(serde_json::json!({ "message": message }));
@@ -820,11 +829,37 @@ fn should_start_minimized() -> bool {
 }
 
 #[cfg(unix)]
+static OWNED_UI_SOCKET_INODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
 fn single_instance_socket_path() -> PathBuf {
     default_ipc_path()
         .parent()
         .map(|p| p.join("desktop-ui.sock"))
         .unwrap_or_else(|| PathBuf::from("desktop-ui.sock"))
+}
+
+#[cfg(unix)]
+fn remove_owned_single_instance_socket() {
+    use std::os::unix::fs::MetadataExt;
+    let owned_ino = OWNED_UI_SOCKET_INODE.load(std::sync::atomic::Ordering::Acquire);
+    if owned_ino == 0 {
+        return;
+    }
+    let sock = single_instance_socket_path();
+    if std::fs::metadata(&sock).is_ok_and(|m| m.ino() == owned_ino) {
+        let _ = std::fs::remove_file(&sock);
+    }
+}
+
+#[cfg(windows)]
+fn single_instance_pipe_name() -> String {
+    let user = std::env::var("USERNAME")
+        .unwrap_or_else(|_| "user".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>();
+    format!(r"\\.\pipe\rimless-desktop-ui-{user}")
 }
 
 /// Checks if another `rimless-desktop` instance is already running; if so, signals it to focus
@@ -845,12 +880,19 @@ fn notify_existing_instance_if_running() -> bool {
     {
         use std::fs::OpenOptions;
         use std::io::Write;
-        if let Ok(mut pipe) = OpenOptions::new()
-            .write(true)
-            .open(r"\\.\pipe\rimless-desktop-ui")
-        {
-            let _ = pipe.write_all(b"FOCUS\n");
-            return true;
+        let pipe_name = single_instance_pipe_name();
+        for _ in 0..8 {
+            match OpenOptions::new().write(true).open(&pipe_name) {
+                Ok(mut pipe) => {
+                    let _ = pipe.write_all(b"FOCUS\n");
+                    return true;
+                }
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    // ERROR_PIPE_BUSY: wait briefly for the running instance to re-arm.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => return false,
+            }
         }
         false
     }
@@ -861,6 +903,7 @@ fn notify_existing_instance_if_running() -> bool {
 fn spawn_single_instance_listener(app: AppHandle) {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         let sock = single_instance_socket_path();
         if let Some(parent) = sock.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -871,7 +914,12 @@ fn spawn_single_instance_listener(app: AppHandle) {
                 Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                     // Only unlink stale socket files when no live listener accepts connections.
                     match std::os::unix::net::UnixStream::connect(&sock) {
-                        Ok(_) => return,
+                        Ok(mut stream) => {
+                            use std::io::Write;
+                            let _ = stream.write_all(b"FOCUS\n");
+                            app.exit(0);
+                            return;
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),
@@ -890,6 +938,9 @@ fn spawn_single_instance_listener(app: AppHandle) {
                 }
                 Err(_) => return,
             };
+            if let Ok(meta) = std::fs::metadata(&sock) {
+                OWNED_UI_SOCKET_INODE.store(meta.ino(), std::sync::atomic::Ordering::Release);
+            }
             while let Ok((_stream, _)) = listener.accept().await {
                 let handle = app.clone();
                 let _ = app.run_on_main_thread(move || {
@@ -902,10 +953,17 @@ fn spawn_single_instance_listener(app: AppHandle) {
     {
         tauri::async_runtime::spawn(async move {
             use tokio::net::windows::named_pipe::ServerOptions;
+            let pipe_name = single_instance_pipe_name();
             let mut opts = ServerOptions::new();
             opts.first_pipe_instance(true);
-            let Ok(mut server) = opts.create(r"\\.\pipe\rimless-desktop-ui") else {
-                return;
+            let mut server = match opts.create(&pipe_name) {
+                Ok(s) => s,
+                Err(_) => {
+                    if notify_existing_instance_if_running() {
+                        app.exit(0);
+                    }
+                    return;
+                }
             };
             loop {
                 if server.connect().await.is_ok() {
@@ -914,11 +972,15 @@ fn spawn_single_instance_listener(app: AppHandle) {
                         open_or_focus_settings(&handle);
                     });
                 }
-                match ServerOptions::new().create(r"\\.\pipe\rimless-desktop-ui") {
-                    Ok(next) => server = next,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        break;
+                loop {
+                    match ServerOptions::new().create(&pipe_name) {
+                        Ok(next) => {
+                            server = next;
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
                     }
                 }
             }
@@ -1292,17 +1354,17 @@ async fn refresh_tray_now(app: &AppHandle) {
     let snap = tokio::task::spawn_blocking(move || TraySnapshot::from_reply(&reply))
         .await
         .unwrap_or_default();
-    if snap.status == SharingStatus::Stopped {
-        app.state::<TrayQuitFailed>()
+    let cleared_failure = snap.status == SharingStatus::Stopped
+        && app
+            .state::<TrayQuitFailed>()
             .0
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
     let changed = {
         let state = app.state::<std::sync::Mutex<TraySnapshot>>();
         let mut previous = state.lock().unwrap();
         std::mem::replace(&mut *previous, snap.clone()) != snap
     };
-    if changed {
+    if changed || cleared_failure {
         let failed = app
             .state::<TrayQuitFailed>()
             .0
@@ -1504,7 +1566,7 @@ fn main() {
                                 match stop_daemon().await {
                                     Ok(_) => {
                                         #[cfg(unix)]
-                                        let _ = std::fs::remove_file(single_instance_socket_path());
+                                        remove_owned_single_instance_socket();
                                         app.exit(0);
                                     }
                                     Err(err) => {
@@ -1543,7 +1605,7 @@ fn main() {
         }
         RunEvent::Exit => {
             #[cfg(unix)]
-            let _ = std::fs::remove_file(single_instance_socket_path());
+            remove_owned_single_instance_socket();
         }
         _ => {}
     });
@@ -1574,6 +1636,42 @@ mod tests {
         server.await.unwrap();
         shutdown_at(&path).await.unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_accepts_teardown_eof_and_queue_unavailable_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path =
+            std::env::temp_dir().join(format!("rimless-quit-teardown-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Initial shutdown closes the socket mid-reply (daemon exited before flushing OK).
+            {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                drop(stream);
+            }
+            // 2. Subsequent status poll gets a teardown IpcResponse::Error while hub drains.
+            {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                stream
+                    .write_all(b"{\"status\":\"error\",\"message\":\"daemon queue unavailable\"}\n")
+                    .await
+                    .unwrap();
+            }
+            // 3. Listener drops so the next poll observes ConnectionRefused -> shutdown confirmed.
+            drop(listener);
+        });
+        shutdown_at(&path).await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

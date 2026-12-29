@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 export const AppleSwitch: React.FC<{
   checked: boolean;
@@ -146,3 +146,122 @@ export const Kbd: React.FC<{ children: React.ReactNode; active?: boolean }> = ({
     {children}
   </kbd>
 );
+
+/**
+ * Range slider that previews live values smoothly while committing via a ref-backed callback:
+ * - Never suffers from stale closures (always invokes the latest `onCommit`).
+ * - Deduplicates `pointerup` / `keyup` / `blur` / timer commits via a synchronous `draftRef`.
+ * - Listens to `window` `pointerup` while dragging so releasing outside the track always commits.
+ * - Cancels pending drafts cleanly when `cancelToken` increments (e.g. mode switch or peer reset).
+ */
+export const DebouncedSlider: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onCommit: (next: number) => void;
+  onDraftChange?: (draft: number | null) => void;
+  delayMs?: number;
+  cancelToken?: number | string;
+  flushOnUnmount?: boolean;
+  className?: string;
+}> = ({
+  value,
+  min,
+  max,
+  step,
+  onCommit,
+  onDraftChange,
+  delayMs = 220,
+  cancelToken,
+  flushOnUnmount = true,
+  className = "apple-slider flex-1",
+}) => {
+  const [draft, setDraft] = useState<number | null>(null);
+  const draftRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const flushOnUnmountRef = useRef(flushOnUnmount);
+  flushOnUnmountRef.current = flushOnUnmount;
+  const draggingRef = useRef(false);
+
+  const clearTimer = () => {
+    if (timerRef.current != null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const cancel = () => {
+    clearTimer();
+    draggingRef.current = false;
+    draftRef.current = null;
+    setDraft(null);
+    onDraftChangeRef.current?.(null);
+  };
+
+  const flush = () => {
+    clearTimer();
+    draggingRef.current = false;
+    const pending = draftRef.current;
+    if (pending == null) return;
+    draftRef.current = null;
+    setDraft(null);
+    onDraftChangeRef.current?.(null);
+    onCommitRef.current(pending);
+  };
+
+  // Cancel any in-flight draft whenever the parent explicitly resets/switches mode or entity.
+  const prevCancelTokenRef = useRef(cancelToken);
+  useEffect(() => {
+    if (prevCancelTokenRef.current !== cancelToken) {
+      prevCancelTokenRef.current = cancelToken;
+      cancel();
+    }
+  }, [cancelToken]);
+
+  useEffect(() => {
+    const onWinUp = () => {
+      if (draggingRef.current) flush();
+    };
+    window.addEventListener("pointerup", onWinUp);
+    window.addEventListener("pointercancel", onWinUp);
+    return () => {
+      window.removeEventListener("pointerup", onWinUp);
+      window.removeEventListener("pointercancel", onWinUp);
+      if (flushOnUnmountRef.current) {
+        flush();
+      } else {
+        clearTimer();
+      }
+    };
+  }, []);
+
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? value}
+      onPointerDown={() => {
+        draggingRef.current = true;
+      }}
+      onChange={(e) => {
+        const next = Number(e.target.value);
+        draftRef.current = next;
+        setDraft(next);
+        onDraftChangeRef.current?.(next);
+        clearTimer();
+        timerRef.current = window.setTimeout(flush, delayMs);
+      }}
+      onPointerUp={flush}
+      onKeyUp={flush}
+      onBlur={flush}
+      className={className}
+    />
+  );
+};
