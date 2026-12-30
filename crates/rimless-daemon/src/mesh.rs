@@ -944,6 +944,7 @@ struct ActivePeer {
     last_rtt_us: Option<u64>,
     last_rx_ms: u64,
     admitted_at: Instant,
+    first_time_pairing: bool,
     received_any_frame: bool,
     last_gesture_seq: u64,
     #[cfg(target_os = "macos")]
@@ -4263,9 +4264,12 @@ pub async fn run_peer_hub(
                     let stale_ids: Vec<String> = peers
                         .iter()
                         .filter(|(_, p)| {
-                            // Give newly admitted peers a grace period exceeding `PENDING_PEER_TTL`
-                            // (120s) during mutual first-time pairing before enforcing the 8s idle timeout.
-                            if !p.received_any_frame
+                            // Give newly paired (previously untrusted) peers a grace period
+                            // exceeding `PENDING_PEER_TTL` (120s) while waiting for the remote
+                            // user to click Approve; already-trusted reconnects enforce the 8s
+                            // stale-link timeout immediately.
+                            if p.first_time_pairing
+                                && !p.received_any_frame
                                 && p.admitted_at.elapsed() < Duration::from_secs(130)
                             {
                                 return false;
@@ -4947,6 +4951,7 @@ async fn admit_peer(
 
     // Resolve side/align/direction from trusted_peers config or pick an unoccupied side
     // so newly discovered 3rd/4th devices don't overlap on the 2D millimeter canvas.
+    let first_time_pairing = !cfg.is_peer_trusted(&remote_id, session.noise.remote_static_key());
     let saved = cfg.trusted_peers.get(&remote_id).cloned();
     let side = saved.as_ref().and_then(|p| p.side).unwrap_or_else(|| {
         let used: HashSet<Edge> = cfg
@@ -5060,6 +5065,7 @@ async fn admit_peer(
     let active_peer = spawn_peer_io(
         *next_conn_gen,
         initiated_locally,
+        first_time_pairing,
         session,
         peer_dir,
         watchdog_ms,
@@ -5085,6 +5091,7 @@ async fn admit_peer(
 fn spawn_peer_io(
     conn_gen: u64,
     initiated_locally: bool,
+    first_time_pairing: bool,
     session: AdmitSessionParts,
     direction: PeerDirection,
     watchdog_ms: u64,
@@ -5377,6 +5384,7 @@ fn spawn_peer_io(
         last_rtt_us: None,
         last_rx_ms: monotonic_now_ms(),
         admitted_at: Instant::now(),
+        first_time_pairing,
         received_any_frame: false,
         last_gesture_seq: 0,
         #[cfg(target_os = "macos")]
