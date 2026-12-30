@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { failedPoll } from "../src/daemonLink.ts";
+import { normalizePairCode, formatPairCode } from "../src/utils/format.ts";
+import { failedPoll, orderedWrites } from "../src/daemonLink.ts";
 import { newerRelease, checkUpdates } from "../src/updates.ts";
 
 test("a repeated React updater call does not double count a failed poll", () => {
@@ -61,4 +62,35 @@ test("parallel checks and reopen share one GitHub request", async () => {
   await Promise.all([checkUpdates("0.2.0", "mac-arm64"), checkUpdates("0.2.0", "mac-arm64")]);
   assert.equal(await checkUpdates("0.2.0", "mac-arm64"), "v0.3.0");
   assert.equal(calls, 1);
+});
+
+
+test("pair codes keep mixed case and leading zeros without silent truncation", () => {
+  for (const code of ["001234", "aB12Cd"]) {
+    assert.equal(normalizePairCode(formatPairCode(code)), code);
+  }
+  assert.equal(normalizePairCode(" aB-12 Cd "), "aB12Cd");
+  for (const bad of ["", "12345", "1234567", "1234!56", "１２３４５６"]) {
+    assert.equal(normalizePairCode(bad), null);
+  }
+});
+
+test("settings writes preserve order and a failed write does not block the next", async () => {
+  const send = orderedWrites();
+  const events = [];
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  const first = send(async () => {
+    events.push("start");
+    await wait;
+    events.push("failed");
+    throw new Error("read-only");
+  });
+  const second = send(async () => events.push("saved"));
+  await Promise.resolve();
+  assert.deepEqual(events, ["start"]);
+  release();
+  await assert.rejects(first, /read-only/);
+  await second;
+  assert.deepEqual(events, ["start", "failed", "saved"]);
 });

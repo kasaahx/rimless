@@ -1,4 +1,5 @@
 import { version } from "../package.json";
+import { orderedWrites } from "./daemonLink";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ClipboardMode,
@@ -186,11 +187,14 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   ],
 };
 
+const enqueueSetting = orderedWrites();
+
 function daemonRpc(
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<CommandReply> {
-  return invoke<CommandReply>("daemon_rpc", { request: { method, ...params } });
+  const send = () => invoke<CommandReply>("daemon_rpc", { request: { method, ...params } });
+  return method.startsWith("set_") || method === "reset_layout" ? enqueueSetting(send) : send();
 }
 
 export function fetchStatus(): Promise<CommandReply> {

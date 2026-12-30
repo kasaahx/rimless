@@ -1,5 +1,10 @@
 import type { DaemonStatusSnapshot } from "../types";
 
+export function normalizePairCode(raw: string): string | null {
+  const code = raw.replace(/[\s-]/g, "");
+  return /^[A-Za-z0-9]{6}$/.test(code) ? code : null;
+}
+
 export function formatPairCode(code: string): string {
   const digits = code.replace(/\s+/g, "");
   if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;

@@ -47,7 +47,7 @@ import {
   SettingsGroup,
   SettingsRow,
 } from "./AppleControls";
-import { buildHostNameMap, formatBytes, formatPairCode } from "../utils/format";
+import { buildHostNameMap, formatBytes, formatPairCode, normalizePairCode } from "../utils/format";
 import { GestureRulesEditor } from "./GestureRulesEditor";
 import { KeymapPanel } from "./KeymapPanel";
 import { ScrollProfilesSection } from "./ScrollProfilesSection";
@@ -57,9 +57,9 @@ interface DevicesViewProps {
   snapshot: DaemonStatusSnapshot;
   highlightId: string | null;
   onSwitchHost: (targetHostId: string) => void;
-  onSavePairCode: (code: string) => void;
+  onSavePairCode: (code: string) => Promise<boolean>;
   onToggleAwdl: (enabled: boolean) => void;
-  onConnectPeer: (addr: string, pairCode?: string | null) => void;
+  onConnectPeer: (addr: string, pairCode?: string | null) => Promise<boolean>;
   onRemoveDirectAddr: (addr: string) => void;
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
@@ -268,14 +268,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const handleSubmitRemotePairCode = (e: React.FormEvent) => {
     e.preventDefault();
-    const digits = remoteCodeInput.replace(/\D/g, "");
-    if (!activePairPromptAddr || digits.length !== 6) return;
+    const code = normalizePairCode(remoteCodeInput);
+    if (!activePairPromptAddr || !code) return;
     const addr = activePairPromptAddr;
     setRemoteCodeModalAddr(null);
     // Keep dismissedDialAddr clear so a mistyped code re-prompts cleanly when dial_issue updates.
     setDismissedDialAddr(null);
     setRemoteCodeInput("");
-    onConnectPeer(addr, digits);
+    void onConnectPeer(addr, code);
   };
 
   const startRename = (target: "local" | string, currentName: string) => {
@@ -301,20 +301,17 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     }
   };
 
-  const handleSaveCode = () => {
-    const digits = draftCode.replace(/\D/g, "");
-    if (digits.length !== 6) return;
-    onSavePairCode(digits);
-    setEditingCode(false);
+  const handleSaveCode = async () => {
+    const code = normalizePairCode(draftCode);
+    if (code && await onSavePairCode(code)) setEditingCode(false);
   };
 
-  const handleConnectSubmit = (e: React.FormEvent) => {
+  const handleConnectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = manualIp.trim();
     if (!trimmed) return;
     setDismissedDialAddr(null);
-    onConnectPeer(trimmed);
-    setManualIp("");
+    if (await onConnectPeer(trimmed)) setManualIp((value) => value.trim() === trimmed ? "" : value);
   };
 
   const selectedOverride: PeerInputOverride | null =
@@ -515,21 +512,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <div className="flex items-center gap-1.5 shrink-0">
                 <input
                   type="text"
-                  inputMode="numeric"
+                  autoCapitalize="none" autoCorrect="off" spellCheck={false}
                   value={draftCode}
-                  onChange={(e) => setDraftCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  maxLength={7}
+                  onChange={(e) => setDraftCode(e.target.value)}
+                  maxLength={32}
                   autoFocus
-                  placeholder="6 digits"
+                  placeholder="ABC123"
                   onKeyDown={(e) => {
                     if (e.key === "Enter") handleSaveCode();
                     if (e.key === "Escape") setEditingCode(false);
                   }}
-                  className="w-24 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2.5 py-1 font-mono text-[14px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
+                  className="w-32 rounded-md bg-[var(--bg-input)] border border-[var(--accent)] px-2.5 py-1 font-mono text-[14px] font-semibold tracking-widest text-[var(--text-primary)] focus:outline-none"
                 />
                 <button
                   type="button"
-                  disabled={draftCode.replace(/\D/g, "").length !== 6}
+                  disabled={!normalizePairCode(draftCode)}
                   onClick={handleSaveCode}
                   className="rounded-md bg-[var(--accent)] disabled:opacity-40 text-white text-[11.5px] font-medium px-2.5 py-1.5 cursor-pointer"
                 >
@@ -1400,7 +1397,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <p className="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed">
                   {zh
                     ? `目标设备 ${activePairPromptAddr} 与本机配对码不一致。请输入对方电脑上显示的 6 位配对码完成一次性信任，之后将通过密钥自动重连。`
-                    : `${activePairPromptAddr} uses a different pairing code. Enter the 6-digit code shown on that computer once to establish trusted key pairing.`}
+                    : `${activePairPromptAddr} uses a different pairing code. Enter the 6-character code shown on that computer once to establish trusted key pairing.`}
                 </p>
               </div>
               <button
@@ -1419,12 +1416,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <form onSubmit={handleSubmitRemotePairCode} className="space-y-3">
               <input
                 type="text"
-                inputMode="numeric"
+                autoCapitalize="none" autoCorrect="off" spellCheck={false}
                 autoFocus
-                maxLength={7}
+                maxLength={32}
                 value={remoteCodeInput}
-                onChange={(e) => setRemoteCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                placeholder={zh ? "输入 6 位数字配对码" : "Enter 6-digit pairing code"}
+                onChange={(e) => setRemoteCodeInput(e.target.value)}
+                placeholder={zh ? "输入 6 位字母或数字，区分大小写" : "6 letters or digits, case-sensitive"}
                 className="w-full rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] px-3 py-2 font-mono text-[18px] tracking-[0.2em] text-center text-[var(--text-primary)] focus:outline-none"
               />
               <div className="flex items-center justify-end gap-2">
@@ -1441,7 +1438,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={remoteCodeInput.replace(/\D/g, "").length !== 6}
+                  disabled={!normalizePairCode(remoteCodeInput)}
                   className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-4 py-1.5 cursor-pointer"
                 >
                   {zh ? "使用此配对码连接" : "Connect with Code"}

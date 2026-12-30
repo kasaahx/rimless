@@ -88,6 +88,10 @@ async fn daemon_rpc(request: IpcRequest) -> Result<IpcResponse, String> {
         IpcRequest::SendFile { .. } | IpcRequest::Shutdown => {
             Err("Use the dedicated desktop command".into())
         }
+        IpcRequest::SetSafety {
+            file_save_dir: Some(path),
+            ..
+        } if !path.is_empty() => Err("Select the download folder using the native picker".into()),
         IpcRequest::ExportDiagnostics => {
             let reply = call_daemon(request).await?;
             if !matches!(&reply, IpcResponse::Ok { diagnostics: Some(report), .. }
@@ -934,7 +938,7 @@ fn copy_text_to_clipboard(text: &str) {
 
 fn format_pair_code_display(code: &str) -> String {
     let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    if digits.len() == 6 {
+    if digits.is_ascii() && digits.len() == 6 {
         format!("{} {}", &digits[..3], &digits[3..])
     } else {
         code.to_owned()
@@ -1076,6 +1080,9 @@ struct TrayEnglish(std::sync::atomic::AtomicBool);
 struct TrayQuitFailed(std::sync::atomic::AtomicBool);
 
 async fn refresh_tray_now(app: &AppHandle) {
+    // Menu actions and the timer can overlap. Keep fetch, event and menu in the same order.
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH.lock().await;
     let daemon_snap = fetch_daemon_snapshot().await;
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.emit("daemon-status", daemon_snap.as_deref());
@@ -1372,6 +1379,12 @@ mod tests {
         shutdown_at(&path).await.unwrap();
         server.await.unwrap();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn tray_formats_pair_codes_without_slicing_legacy_unicode() {
+        assert_eq!(format_pair_code_display("Ab12Cd"), "Ab1 2Cd");
+        assert_eq!(format_pair_code_display("ééé"), "ééé");
     }
 
     #[test]

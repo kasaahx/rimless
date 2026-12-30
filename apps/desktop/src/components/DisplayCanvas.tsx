@@ -1,3 +1,4 @@
+import { formatPairCode } from "../utils/format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -97,12 +98,6 @@ const HOST_THEMES = [
     darkSub: "#fcd34d",
   },
 ];
-
-function formatPairCode(code: string): string {
-  const digits = code.replace(/\s+/g, "");
-  if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
-  return code || "------";
-}
 
 export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
   locale,

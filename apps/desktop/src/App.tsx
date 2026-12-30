@@ -117,7 +117,7 @@ const SEARCH_INDEX: SearchableSetting[] = [
     id: "setting-pair-code",
     section: "devices",
     zhLabel: "6 位配对码",
-    enLabel: "6-Digit Pairing Code",
+    enLabel: "6-Character Pairing Code",
     keywords: "配对码 pair code pin 连接",
   },
   {
@@ -292,6 +292,7 @@ export const App: React.FC = () => {
   const daemonOffline = daemonLink === "offline";
   const statusGeneration = useRef(0);
   const inFlightMutationsRef = useRef(0);
+  const reconcileMutations = useRef(false);
   const statusRefreshInFlightRef = useRef(false);
   const statusRefreshQueuedRef = useRef(false);
   const [autoCheck, setAutoCheck] = useState(() => localStorage.getItem("rimless-auto-check") === "1");
@@ -375,6 +376,10 @@ export const App: React.FC = () => {
 
   const refresh = useCallback(async () => {
     if (!inTauri) return;
+    if (inFlightMutationsRef.current > 0) {
+      reconcileMutations.current = true;
+      return;
+    }
     if (statusRefreshInFlightRef.current) {
       // Queue one immediate follow-up refresh so rollback/post-restart sync is never dropped.
       statusRefreshQueuedRef.current = true;
@@ -428,7 +433,7 @@ export const App: React.FC = () => {
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     void listen<DaemonStatusSnapshot | null>("daemon-status", (event) => {
-      if (cancelled || inFlightMutationsRef.current > 0) return;
+      if (cancelled || inFlightMutationsRef.current > 0 || statusRefreshInFlightRef.current) return;
       if (event.payload) {
         setSnapshot(event.payload);
         setDaemonStatus({ link: "online", failures: 0 });
@@ -512,6 +517,7 @@ export const App: React.FC = () => {
         if (msg) showToast(msg);
         return true;
       }
+      if (inFlightMutationsRef.current > 0) reconcileMutations.current = true;
       inFlightMutationsRef.current++;
       try {
         if (opts?.ensureDaemon && !daemonOnline) {
@@ -521,7 +527,7 @@ export const App: React.FC = () => {
         const res = await rpc();
         if (res.cancelled) return false;
         statusGeneration.current++;
-        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.snapshot && !reconcileMutations.current) setSnapshot(res.snapshot);
         const msg = typeof opts?.toast === "function" ? opts.toast(res) : opts?.toast;
         if (msg) showToast(msg);
         if (opts?.refreshAfterMs) window.setTimeout(() => void refresh(), opts.refreshAfterMs);
@@ -532,6 +538,10 @@ export const App: React.FC = () => {
         return false;
       } finally {
         inFlightMutationsRef.current--;
+        if (inFlightMutationsRef.current === 0 && reconcileMutations.current) {
+          reconcileMutations.current = false;
+          void refresh();
+        }
       }
     },
     [inTauri, daemonOnline, refresh, showToast]
