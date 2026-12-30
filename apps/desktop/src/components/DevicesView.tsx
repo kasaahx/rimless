@@ -719,7 +719,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </div>
           ) : (
             <div className="p-4 bg-[var(--bg-card-subtle)]">
-              <div className="flex flex-col md:flex-row items-stretch md:items-center gap-4">
+              <div className="flex flex-col md:flex-row items-stretch md:items-center gap-3 md:gap-0">
                 {/* Local Host Hub Card (Hostname first, clean) */}
                 <div
                   className={`md:w-[196px] shrink-0 rounded-xl border p-3.5 space-y-1.5 ${
@@ -788,9 +788,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </div>
                 </div>
 
-                {/* All Peer Nodes (Connected, Active, Pending, Nearby, Offline) */}
-                <div className="flex-1 space-y-2.5 min-w-0">
-                  {unifiedDevices.map((dev) => {
+                {/* Stem leaving the exact vertical midpoint of the Local Host Card */}
+                <div className="hidden md:block w-5 h-[1px] bg-[var(--border-strong)] shrink-0" />
+
+                {/* All Peer Nodes connected via orthogonal rounded tree branches */}
+                <div className="flex-1 min-w-0">
+                  {unifiedDevices.map((dev, idx) => {
+                    const isFirst = idx === 0;
+                    const isLast = idx === unifiedDevices.length - 1;
+                    const hasMultiple = unifiedDevices.length > 1;
                     const selected = dev.selectable && dev.host_id === effectiveSelectedId;
                     const rttMs =
                       dev.remote?.last_heartbeat_rtt_us != null
@@ -834,57 +840,80 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     const isOnline = dev.state === "active" || dev.state === "connected";
 
                     return (
-                      <div key={dev.host_id} className="flex items-center gap-2">
-                        {/* Link Pill: ONLY place showing direction arrow + transport + latency */}
-                        <div className="hidden sm:flex items-center gap-1.5 shrink-0 w-[156px]">
-                          <div
-                            className={`h-[1px] flex-1 ${
-                              isOnline
-                                ? "bg-[var(--border-strong)]"
-                                : "border-t border-dashed border-[var(--border-strong)]"
-                            }`}
-                          />
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-mono ${
-                              isOnline
-                                ? "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)]"
-                                : "border-[var(--border-hairline)] bg-[var(--bg-input)] text-[var(--text-secondary)]"
-                            }`}
-                          >
-                            {isOnline && directionArrow(dev.direction)}
-                            <span>{linkLabel}</span>
-                            {rttMs != null && (
-                              <span className="text-[var(--text-tertiary)]">
-                                {rttMs < 1 ? "<1ms" : `${rttMs.toFixed(1)}ms`}
-                              </span>
+                      <div key={dev.host_id} className="flex items-stretch">
+                        {/* Orthogonal rounded branch connecting the local trunk to this peer row */}
+                        {hasMultiple && (
+                          <div className="hidden md:block relative w-5 shrink-0">
+                            {isFirst && (
+                              <div className="absolute left-0 top-1/2 bottom-0 right-0 border-l border-t border-[var(--border-strong)] rounded-tl-lg" />
                             )}
-                          </span>
-                          <div
-                            className={`h-[1px] flex-1 ${
-                              isOnline
-                                ? "bg-[var(--border-strong)]"
-                                : "border-t border-dashed border-[var(--border-strong)]"
-                            }`}
-                          />
-                        </div>
+                            {isLast && (
+                              <div className="absolute left-0 top-0 bottom-1/2 right-0 border-l border-b border-[var(--border-strong)] rounded-bl-lg" />
+                            )}
+                            {!isFirst && !isLast && (
+                              <>
+                                <div className="absolute left-0 top-0 bottom-0 border-l border-[var(--border-strong)]" />
+                                <div className="absolute left-0 top-1/2 right-0 border-t border-[var(--border-strong)]" />
+                              </>
+                            )}
+                          </div>
+                        )}
 
-                        {/* Clean Peer Card (no redundant direction, no long IP!) */}
                         <div
-                          role={dev.selectable ? "button" : undefined}
-                          tabIndex={dev.selectable ? 0 : undefined}
-                          onClick={() => {
-                            if (dev.selectable) setSelectedHostId(dev.host_id);
-                          }}
-                          onKeyDown={(e) => {
-                            if (dev.selectable && (e.key === "Enter" || e.key === " ")) {
-                              e.preventDefault();
-                              setSelectedHostId(dev.host_id);
-                            }
-                          }}
-                          className={`flex-1 min-w-0 rounded-xl border px-3.5 py-2.5 transition flex items-center justify-between gap-3 ${
-                            dev.selectable ? "cursor-pointer" : ""
-                          } ${cardSurfaceForState(dev.state, selected)}`}
+                          className={`flex-1 min-w-0 flex items-center gap-0 ${
+                            hasMultiple ? "py-1.5" : ""
+                          }`}
                         >
+                          {/* Link Pill: ONLY place showing direction arrow + transport + latency */}
+                          <div className="hidden sm:flex items-center shrink-0 w-[144px]">
+                            <div
+                              className={`h-[1px] flex-1 ${
+                                isOnline
+                                  ? "bg-[var(--border-strong)]"
+                                  : "border-t border-dashed border-[var(--border-strong)]"
+                              }`}
+                            />
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-mono mx-1 ${
+                                isOnline
+                                  ? "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)]"
+                                  : "border-[var(--border-hairline)] bg-[var(--bg-input)] text-[var(--text-secondary)]"
+                              }`}
+                            >
+                              {isOnline && directionArrow(dev.direction)}
+                              <span>{linkLabel}</span>
+                              {rttMs != null && (
+                                <span className="text-[var(--text-tertiary)]">
+                                  {rttMs < 1 ? "<1ms" : `${rttMs.toFixed(1)}ms`}
+                                </span>
+                              )}
+                            </span>
+                            <div
+                              className={`h-[1px] flex-1 ${
+                                isOnline
+                                  ? "bg-[var(--border-strong)]"
+                                  : "border-t border-dashed border-[var(--border-strong)]"
+                              }`}
+                            />
+                          </div>
+
+                          {/* Clean Peer Card (no redundant direction, no long IP!) */}
+                          <div
+                            role={dev.selectable ? "button" : undefined}
+                            tabIndex={dev.selectable ? 0 : undefined}
+                            onClick={() => {
+                              if (dev.selectable) setSelectedHostId(dev.host_id);
+                            }}
+                            onKeyDown={(e) => {
+                              if (dev.selectable && (e.key === "Enter" || e.key === " ")) {
+                                e.preventDefault();
+                                setSelectedHostId(dev.host_id);
+                              }
+                            }}
+                            className={`flex-1 min-w-0 rounded-xl border px-3.5 py-2.5 transition flex items-center justify-between gap-3 ${
+                              dev.selectable ? "cursor-pointer" : ""
+                            } ${cardSurfaceForState(dev.state, selected)}`}
+                          >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="w-8 h-8 rounded-lg bg-[var(--bg-card)]/80 border border-[var(--border-hairline)] flex items-center justify-center text-[var(--text-primary)] shrink-0">
                               {dev.state === "pending" ? (
@@ -1007,11 +1036,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                   {t.devices.connectKnownBtn}
                                 </button>
                               )}
-                            {dev.selectable && (
-                              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                                {selected ? (zh ? "已选中" : "Selected") : zh ? "详情" : "Details"}
-                              </span>
-                            )}
+                              {dev.selectable && (
+                                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                  {selected ? (zh ? "已选中" : "Selected") : zh ? "详情" : "Details"}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1022,59 +1052,57 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </div>
           )}
 
-          {/* Selected Device Link Telemetry Strip — attached directly beneath the topology */}
+          {/* Selected Device Link Telemetry Strip — concise 3-column summary */}
           {selectedPeer && (
-            <div className="px-4 py-2.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-[11.5px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)]">
+            <div className="px-4 py-2.5 grid grid-cols-3 gap-3 text-[11.5px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)]">
               <div>
                 <div className="text-[var(--text-tertiary)]">
                   {selectedPeer.host_name} · {zh ? "通信方式" : "Transport"}
                 </div>
                 <div className="font-mono text-[var(--text-primary)] mt-0.5 flex items-center gap-1">
                   <Wifi className="w-3 h-3 text-[var(--text-secondary)]" />
-                  {selectedPeer.remote
-                    ? `${selectedPeer.remote.transport.toUpperCase()}${
-                        selectedPeer.remote.interface_name
-                          ? ` (${selectedPeer.remote.interface_name})`
-                          : ""
-                      }`
+                  {selectedPeer.state === "remote_paused"
+                    ? zh
+                      ? "对方已暂停"
+                      : "Paused by Peer"
+                    : selectedPeer.state === "paused"
+                    ? zh
+                      ? "已暂停"
+                      : "Paused"
+                    : selectedPeer.remote
+                    ? selectedPeer.remote.transport.toLowerCase().includes("awdl")
+                      ? zh
+                        ? "AWDL 直连"
+                        : "AWDL P2P"
+                      : zh
+                      ? "局域网"
+                      : "LAN"
                     : zh
                     ? "离线"
                     : "Offline"}
                 </div>
               </div>
               <div>
-                <div className="text-[var(--text-tertiary)]">{zh ? "网络地址" : "Address"}</div>
-                <div
-                  className="font-mono text-[var(--text-primary)] mt-0.5 truncate"
-                  title={selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? ""}
-                >
-                  {selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? "—"}
-                </div>
-              </div>
-              <div>
-                <div className="text-[var(--text-tertiary)]">{zh ? "安全核对码" : "SAS Code"}</div>
+                <div className="text-[var(--text-tertiary)]">{zh ? "往返延迟" : "Latency"}</div>
                 <div className="font-mono text-[var(--text-primary)] mt-0.5">
-                  {selectedPeer.remote ? formatPairCode(selectedPeer.remote.sas_code) : "—"}
-                </div>
-              </div>
-              <div>
-                <div className="text-[var(--text-tertiary)]">{zh ? "延迟 / UDP" : "RTT / UDP"}</div>
-                <div className="font-mono text-[var(--text-primary)] mt-0.5">
-                  {selectedPeer.remote
-                    ? `${
-                        selectedPeer.remote.last_heartbeat_rtt_us != null
-                          ? `${(selectedPeer.remote.last_heartbeat_rtt_us / 1000).toFixed(1)}ms`
-                          : "—"
-                      } · ${selectedPeer.remote.udp_datagrams_sent}/${
-                        selectedPeer.remote.udp_datagrams_received
-                      }`
+                  {selectedPeer.remote?.last_heartbeat_rtt_us != null
+                    ? selectedPeer.remote.last_heartbeat_rtt_us < 1000
+                      ? "<1 ms"
+                      : `${(selectedPeer.remote.last_heartbeat_rtt_us / 1000).toFixed(1)} ms`
                     : "—"}
                 </div>
               </div>
               <div>
-                <div className="text-[var(--text-tertiary)]">{zh ? "节点 ID" : "Host ID"}</div>
-                <div className="font-mono text-[var(--text-secondary)] mt-0.5 truncate">
-                  {selectedPeer.host_id}
+                <div className="text-[var(--text-tertiary)]">{zh ? "连接地址" : "Address"}</div>
+                <div
+                  className="font-mono text-[var(--text-primary)] mt-0.5 truncate"
+                  title={selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? ""}
+                >
+                  {selectedPeer.remote?.transport.toLowerCase().includes("awdl")
+                    ? zh
+                      ? "点对点直连"
+                      : "Direct P2P"
+                    : selectedPeer.remote?.remote_addr ?? selectedPeer.known?.last_addr ?? "—"}
                 </div>
               </div>
             </div>

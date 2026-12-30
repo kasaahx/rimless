@@ -214,7 +214,7 @@ extern "C" {
     fn mach_task_self() -> u32;
     fn rimless_post_sysdefined(key_type: i32, is_down: bool, magic_tag: i64) -> bool;
     fn rimless_caps_lock_switches_input_source() -> bool;
-    fn rimless_toggle_input_source_roman() -> bool;
+    fn rimless_switch_macos_input_source(magic_tag: i64) -> bool;
 }
 
 fn keycode_to_nx_keytype(code: KeyCode) -> Option<i32> {
@@ -629,7 +629,9 @@ impl MacInjector {
                     }
                     if code == KeyCode::InputSourceSwitch {
                         if state.is_pressed() {
-                            let switched = unsafe { rimless_toggle_input_source_roman() };
+                            let switched = unsafe {
+                                rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
+                            };
                             if !switched {
                                 let _ = toggle_macos_caps_lock();
                             }
@@ -654,7 +656,7 @@ impl MacInjector {
                         if self.held_keys.insert(key) {
                             let switched = unsafe {
                                 rimless_caps_lock_switches_input_source()
-                                    && rimless_toggle_input_source_roman()
+                                    && rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
                             };
                             if !switched {
                                 let _ = toggle_macos_caps_lock();

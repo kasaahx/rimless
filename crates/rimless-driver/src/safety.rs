@@ -102,6 +102,8 @@ impl CaptureSafety {
     pub fn begin_swallowing(&self) -> u64 {
         let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.swallowing.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        crate::macos::hook::set_caps_lock_remap(true);
         next
     }
 
@@ -114,6 +116,8 @@ impl CaptureSafety {
     pub fn end_swallowing(&self) -> u64 {
         let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.swallowing.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        crate::macos::hook::set_caps_lock_remap(false);
         next
     }
 

@@ -107,6 +107,31 @@ extern "C" {
         out_key_type: *mut i32,
         out_is_down: *mut bool,
     ) -> bool;
+    fn rimless_set_caps_lock_remap_sync(enabled: bool) -> bool;
+    fn rimless_set_caps_lock_remap_async(enabled: bool);
+    fn rimless_caps_lock_remap_is_active() -> bool;
+    fn rimless_caps_lock_switches_input_source() -> bool;
+}
+
+static CAPTURE_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables temporary IOHID CapsLock -> F19 remapping while swallowing remote input.
+/// Only arms when a live macOS capture tap is active; always permits disarming.
+pub(crate) fn set_caps_lock_remap(enabled: bool) {
+    if enabled && !CAPTURE_LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        rimless_set_caps_lock_remap_async(enabled);
+    }
+}
+
+/// Synchronously strips Rimless's temporary CapsLock -> F19 mapping (used on startup self-heal,
+/// clean shutdown, and panic recovery).
+pub(crate) fn restore_caps_lock_remap_sync() {
+    unsafe {
+        let _ = rimless_set_caps_lock_remap_sync(false);
+    }
 }
 
 fn nx_keytype_to_keycode(key_type: i32) -> Option<KeyCode> {
@@ -133,6 +158,7 @@ struct TapContext {
     last_caps_alpha: AtomicBool,
     caps_short_down: AtomicBool,
     caps_short_ms: AtomicU64,
+    caps_f19_down_ms: AtomicU64,
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -407,6 +433,62 @@ unsafe extern "C" fn raw_event_tap_callback(
         return raw_event;
     }
 
+    // While swallowing remote input, IOHID remaps physical CapsLock -> F19 (`0x50`) so macOS
+    // HIToolbox never consumes CapsLock locally. Translate F19 press/release back into a clean
+    // short-tap `InputSourceSwitch` (< 350ms when CapsLock-IME is enabled) or long-press `CapsLock`.
+    if swallowing_now
+        && matches!(ev_type, EV_KEY_DOWN | EV_KEY_UP)
+        && rimless_caps_lock_remap_is_active()
+    {
+        let sc = CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
+        if sc == 0x50 {
+            if ev_type == EV_KEY_DOWN {
+                let is_repeat =
+                    CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_AUTOREPEAT)
+                        != 0;
+                if !is_repeat {
+                    ctx.caps_f19_down_ms.store(now_ms, Ordering::Release);
+                }
+            } else {
+                let down_ms = ctx.caps_f19_down_ms.swap(0, Ordering::AcqRel);
+                if down_ms > 0 {
+                    let held_ms = now_ms.saturating_sub(down_ms);
+                    let epoch = ctx.safety.capture_epoch();
+                    if held_ms < 350 && rimless_caps_lock_switches_input_source() {
+                        for state in [KeyState::Pressed, KeyState::Released] {
+                            let mut captured = CapturedEvent::new(
+                                InputEvent::Key {
+                                    key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
+                                    state,
+                                },
+                                None,
+                            );
+                            captured.capture_epoch = epoch;
+                            ctx.safety.forward_capture(&ctx.tx, captured);
+                        }
+                    } else {
+                        let next_on = !ctx.last_caps_alpha.load(Ordering::Acquire);
+                        ctx.last_caps_alpha.store(next_on, Ordering::Release);
+                        let mut captured = CapturedEvent::new(
+                            InputEvent::Key {
+                                key: PhysicalKey::Code(KeyCode::CapsLock),
+                                state: if next_on {
+                                    KeyState::Pressed
+                                } else {
+                                    KeyState::Released
+                                },
+                            },
+                            None,
+                        );
+                        captured.capture_epoch = epoch;
+                        ctx.safety.forward_capture(&ctx.tx, captured);
+                    }
+                }
+            }
+            return std::ptr::null_mut();
+        }
+    }
+
     // macOS CapsLock short-press with "Use Caps Lock to switch ABC/IME" leaves `AlphaShift`
     // unset on `FlagsChanged (0x39)`. Detect that tap and emit `InputSourceSwitch` instead of
     // dropping it as a duplicate `CapsLock::Released`.
@@ -548,6 +630,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 ),
                 caps_short_down: AtomicBool::new(false),
                 caps_short_ms: AtomicU64::new(0),
+                caps_f19_down_ms: AtomicU64::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);
 
@@ -634,9 +717,14 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 }
             }
             debug!("macOS CGEventTap active (HID input + Session DockControl 29/30)");
+            // Self-heal if a prior process crash left our temporary CapsLock -> F19 mapping behind.
+            restore_caps_lock_remap_sync();
+            CAPTURE_LIVE.store(true, Ordering::Release);
             let _ = ready_tx.send(Ok((run_loop_raw, mach_port_raw, session_tap_port_raw)));
 
             CFRunLoop::run_current();
+            CAPTURE_LIVE.store(false, Ordering::Release);
+            restore_caps_lock_remap_sync();
             unsafe {
                 CGEventTapEnable(mach_port_raw as *const c_void, false);
                 if let Some(ref sp) = session_mach_port {
@@ -701,6 +789,20 @@ pub(crate) fn stop_capture_handle(
         }
         if session_tap_port_raw != 0 {
             CFRelease(session_tap_port_raw as *const c_void);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_lock_hid_remap_roundtrip_restores_clean_state() {
+        unsafe {
+            let _ = rimless_set_caps_lock_remap_sync(true);
+            assert!(rimless_set_caps_lock_remap_sync(false));
+            assert!(!rimless_caps_lock_remap_is_active());
         }
     }
 }

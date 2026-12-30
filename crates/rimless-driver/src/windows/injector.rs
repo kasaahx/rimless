@@ -340,6 +340,13 @@ impl WinInjector {
         // CapsLock parity:
         // - macOS sends Pressed when CapsLock turns ON and Released when OFF: mirror directly.
         // - Windows sends momentary Pressed + Released per physical tap: toggle once on Pressed.
+        if key == PhysicalKey::Code(KeyCode::InputSourceSwitch) {
+            if pressed {
+                let _ = Self::send_vk(VK_CAPITAL, true);
+                let _ = Self::send_vk(VK_CAPITAL, false);
+            }
+            return Ok(());
+        }
         if key == PhysicalKey::Code(KeyCode::CapsLock) {
             if matches!(sender_os, Some(OsKind::Windows)) {
                 if pressed {

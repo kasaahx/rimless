@@ -1,10 +1,26 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#include <IOKit/hidsystem/IOHIDShared.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+// Private but stable IOKit HIDEventSystem client APIs used by `/usr/bin/hidutil`.
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+
+extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
+extern CFArrayRef IOHIDEventSystemClientCopyServices(IOHIDEventSystemClientRef client);
+extern CFTypeRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef service, CFStringRef key);
+extern Boolean IOHIDServiceClientSetProperty(IOHIDServiceClientRef service, CFStringRef key, CFTypeRef property);
+
+static const uint64_t kRimlessHidCapsLock = 0x700000039ULL;
+// Unused macOS virtual F19 key (`kVK_F19 = 0x50`), remapped only while Rimless is swallowing
+// remote input so macOS HIToolbox never consumes CapsLock locally before CGEventTap sees it.
+static const uint64_t kRimlessHidF19      = 0x70000006EULL;
+
 static NSString *g_last_non_ascii_source_id = nil;
 static NSObject *g_ime_lock = nil;
+static _Atomic bool g_caps_remap_active = false;
 
 static NSObject *ime_lock(void) {
     static dispatch_once_t once;
@@ -12,6 +28,140 @@ static NSObject *ime_lock(void) {
         g_ime_lock = [NSObject new];
     });
     return g_ime_lock;
+}
+
+static dispatch_queue_t remap_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("io.github.kasaahx.rimless.hidremap", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static bool is_rimless_caps_entry(id item) {
+    if (![item isKindOfClass:[NSDictionary class]]) return false;
+    NSDictionary *dict = (NSDictionary *)item;
+    NSNumber *src = dict[@"HIDKeyboardModifierMappingSrc"];
+    NSNumber *dst = dict[@"HIDKeyboardModifierMappingDst"];
+    return src && dst && src.unsignedLongLongValue == kRimlessHidCapsLock &&
+           dst.unsignedLongLongValue == kRimlessHidF19;
+}
+
+static bool has_any_caps_src_entry(NSArray *arr) {
+    for (id item in arr) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *src = ((NSDictionary *)item)[@"HIDKeyboardModifierMappingSrc"];
+        if (src && src.unsignedLongLongValue == kRimlessHidCapsLock) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Dynamically remaps hardware CapsLock -> F19 across IOHID keyboard services while swallowing,
+// preserving any pre-existing user `UserKeyMapping` entries (including custom CapsLock remaps).
+static bool apply_caps_lock_remap_locked(bool enabled) {
+    @autoreleasepool {
+        IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+        if (!client) {
+            g_caps_remap_active = false;
+            return false;
+        }
+        CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
+        bool any_applied = false;
+        if (services) {
+            CFIndex count = CFArrayGetCount(services);
+            NSDictionary *rimlessEntry = @{
+                @"HIDKeyboardModifierMappingSrc": @(kRimlessHidCapsLock),
+                @"HIDKeyboardModifierMappingDst": @(kRimlessHidF19),
+            };
+            for (CFIndex i = 0; i < count; ++i) {
+                IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+                if (!svc) continue;
+                // Only touch services that expose `UserKeyMapping` or keyboard usage page (0x01/0x06).
+                CFTypeRef usagePage = IOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsagePage"));
+                CFTypeRef usage = IOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsage"));
+                bool isKeyboard = false;
+                if (usagePage && usage &&
+                    CFGetTypeID(usagePage) == CFNumberGetTypeID() &&
+                    CFGetTypeID(usage) == CFNumberGetTypeID()) {
+                    int up = 0, u = 0;
+                    CFNumberGetValue((CFNumberRef)usagePage, kCFNumberIntType, &up);
+                    CFNumberGetValue((CFNumberRef)usage, kCFNumberIntType, &u);
+                    isKeyboard = (up == 1 && u == 6);
+                }
+                if (usagePage) CFRelease(usagePage);
+                if (usage) CFRelease(usage);
+                if (!isKeyboard) continue;
+
+                CFTypeRef raw = IOHIDServiceClientCopyProperty(svc, CFSTR("UserKeyMapping"));
+                NSArray *existing = nil;
+                if (raw && CFGetTypeID(raw) == CFArrayGetTypeID()) {
+                    existing = (__bridge NSArray *)raw;
+                }
+
+                if (enabled) {
+                    if (existing && has_any_caps_src_entry(existing)) {
+                        // Respect user's own CapsLock remap (or already remapped by us).
+                        for (id item in existing) {
+                            if (is_rimless_caps_entry(item)) {
+                                any_applied = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        NSMutableArray *next = existing ? [existing mutableCopy] : [NSMutableArray array];
+                        [next addObject:rimlessEntry];
+                        if (IOHIDServiceClientSetProperty(svc, CFSTR("UserKeyMapping"), (__bridge CFTypeRef)next)) {
+                            any_applied = true;
+                        }
+                    }
+                } else {
+                    if (existing && existing.count > 0) {
+                        NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:existing.count];
+                        bool removed = false;
+                        for (id item in existing) {
+                            if (is_rimless_caps_entry(item)) {
+                                removed = true;
+                            } else {
+                                [filtered addObject:item];
+                            }
+                        }
+                        if (removed) {
+                            IOHIDServiceClientSetProperty(svc, CFSTR("UserKeyMapping"), (__bridge CFTypeRef)filtered);
+                        }
+                    }
+                }
+                if (raw) CFRelease(raw);
+            }
+            CFRelease(services);
+        }
+        CFRelease(client);
+        g_caps_remap_active = enabled ? any_applied : false;
+        return enabled ? any_applied : true;
+    }
+}
+
+bool rimless_set_caps_lock_remap_sync(bool enabled) {
+    __block bool ok = false;
+    dispatch_sync(remap_queue(), ^{
+        ok = apply_caps_lock_remap_locked(enabled);
+    });
+    return ok;
+}
+
+void rimless_set_caps_lock_remap_async(bool enabled) {
+    if (!enabled) {
+        g_caps_remap_active = false;
+    }
+    dispatch_async(remap_queue(), ^{
+        apply_caps_lock_remap_locked(enabled);
+    });
+}
+
+bool rimless_caps_lock_remap_is_active(void) {
+    return g_caps_remap_active;
 }
 
 // Parses a macOS `NSEventTypeSystemDefined` (CGEventType = 14) media/brightness key event.
@@ -105,7 +255,7 @@ bool rimless_caps_lock_switches_input_source(void) {
 }
 
 // Toggles between an ASCII-capable layout (e.g. ABC / US) and the user's last non-ASCII
-// input source (e.g. Pinyin / Shuangpin / WeType), matching native macOS CapsLock IME switching.
+// input source (e.g. Pinyin / Shuangpin / WeType).
 bool rimless_toggle_input_source_roman(void) {
     @autoreleasepool {
         TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
@@ -130,7 +280,6 @@ bool rimless_toggle_input_source_roman(void) {
                 if (cur_id.length) {
                     g_last_non_ascii_source_id = [cur_id copy];
                 }
-                // Switch to ABC/US or the first ASCII-capable keyboard layout.
                 TISInputSourceRef fallback_ascii = NULL;
                 for (CFIndex i = 0; i < count; ++i) {
                     TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
@@ -145,7 +294,6 @@ bool rimless_toggle_input_source_roman(void) {
                 }
                 if (!target) target = fallback_ascii;
             } else {
-                // Switch back to the last used non-ASCII input source (or first available one).
                 TISInputSourceRef fallback_non_ascii = NULL;
                 for (CFIndex i = 0; i < count; ++i) {
                     TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
@@ -168,5 +316,65 @@ bool rimless_toggle_input_source_roman(void) {
         CFRelease(list);
         CFRelease(current);
         return ok;
+    }
+}
+
+// Triggers macOS's native input-source switcher via the user's enabled SymbolicHotKey 60
+// ("Select the previous input source", default Ctrl+Space), avoiding the well-known macOS
+// `TISSelectInputSource` CJK engine-stall bug (WeType / Pinyin / Shuangpin) and working
+// reliably from background daemon threads. Falls back to `TISSelectInputSource` if disabled.
+bool rimless_switch_macos_input_source(int64_t magic_tag) {
+    @autoreleasepool {
+        CFPropertyListRef allKeys = CFPreferencesCopyAppValue(
+            CFSTR("AppleSymbolicHotKeys"),
+            CFSTR("com.apple.symbolichotkeys")
+        );
+        int64_t keycode = -1;
+        uint64_t flags = 0;
+        if (allKeys && CFGetTypeID(allKeys) == CFDictionaryGetTypeID()) {
+            NSDictionary *dict = (__bridge NSDictionary *)allKeys;
+            for (NSString *hkId in @[@"60", @"61"]) {
+                NSDictionary *entry = dict[hkId];
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber *enabled = entry[@"enabled"];
+                if (!enabled || !enabled.boolValue) continue;
+                NSDictionary *val = entry[@"value"];
+                if (![val isKindOfClass:[NSDictionary class]]) continue;
+                NSArray *params = val[@"parameters"];
+                if (![params isKindOfClass:[NSArray class]] || params.count < 3) continue;
+                NSNumber *kc = params[1];
+                NSNumber *fl = params[2];
+                if ([kc isKindOfClass:[NSNumber class]] && [fl isKindOfClass:[NSNumber class]]) {
+                    keycode = kc.longLongValue;
+                    flags = fl.unsignedLongLongValue;
+                    break;
+                }
+            }
+        }
+        if (allKeys) CFRelease(allKeys);
+
+        if (keycode >= 0 && keycode <= 0xFFFF) {
+            CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+            if (src) {
+                CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
+                CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
+                if (down && up) {
+                    CGEventSetFlags(down, (CGEventFlags)flags);
+                    CGEventSetFlags(up, (CGEventFlags)flags);
+                    CGEventSetIntegerValueField(down, kCGEventSourceUserData, magic_tag);
+                    CGEventSetIntegerValueField(up, kCGEventSourceUserData, magic_tag);
+                    CGEventPost(kCGHIDEventTap, down);
+                    CGEventPost(kCGHIDEventTap, up);
+                    CFRelease(down);
+                    CFRelease(up);
+                    CFRelease(src);
+                    return true;
+                }
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                CFRelease(src);
+            }
+        }
+        return rimless_toggle_input_source_roman();
     }
 }

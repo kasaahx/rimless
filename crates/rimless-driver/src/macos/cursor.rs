@@ -235,6 +235,7 @@ pub fn ensure_cursor_visible() {
 }
 
 fn restore_cursor(wake: bool) {
+    crate::macos::hook::restore_caps_lock_remap_sync();
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
