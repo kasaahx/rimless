@@ -53,7 +53,7 @@ fn extract_daemon_cli_args(args: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -756,12 +756,16 @@ fn open_or_focus_settings(app: &AppHandle) {
         return;
     }
 
-    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("Rimless")
         .inner_size(1120.0, 760.0)
         .min_inner_size(880.0, 600.0)
-        .center()
-        .build();
+        .center();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    let _ = builder.build();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -868,6 +872,9 @@ struct TrayPeerItem {
     host_id: String,
     host_name: String,
     can_focus: bool,
+    connected: bool,
+    paused_locally: bool,
+    remote_paused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -900,15 +907,31 @@ impl TraySnapshot {
                 ..Default::default()
             };
         };
-        let peers = s
+        let mut peers: Vec<TrayPeerItem> = s
             .peers
             .iter()
             .map(|p| TrayPeerItem {
                 host_id: p.host_id.clone(),
                 host_name: p.host_name.clone(),
-                can_focus: p.direction != PeerDirection::IncomingOnly,
+                can_focus: p.direction != PeerDirection::IncomingOnly && !p.remote_paused,
+                connected: true,
+                paused_locally: false,
+                remote_paused: p.remote_paused,
             })
             .collect();
+        for known in &s.known_peers {
+            if !known.disabled || peers.iter().any(|p| p.host_id == known.host_id) {
+                continue;
+            }
+            peers.push(TrayPeerItem {
+                host_id: known.host_id.clone(),
+                host_name: known.host_name.clone(),
+                can_focus: false,
+                connected: false,
+                paused_locally: true,
+                remote_paused: false,
+            });
+        }
 
         Self {
             status,
@@ -960,18 +983,29 @@ fn tray_menu(
             "Couldn’t stop sharing — retry quit",
         )?
     } else {
-        item(
-            "quit",
-            "完全退出 Rimless（停止跨屏）",
-            "Quit Rimless and stop sharing",
-        )?
+        item("quit", "退出 Rimless", "Quit Rimless")?
+    };
+
+    let connected_count = snap.peers.iter().filter(|p| p.connected).count();
+    let status_label = if state == SharingStatus::Connected && connected_count > 0 {
+        if english {
+            if connected_count == 1 {
+                "Connected · 1 device".to_owned()
+            } else {
+                format!("Connected · {connected_count} devices")
+            }
+        } else {
+            format!("已连接 · {connected_count} 台设备")
+        }
+    } else {
+        state.label(english).to_owned()
     };
 
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::with_id(
         app,
         "state",
-        state.label(english),
+        status_label,
         false,
         None::<&str>,
     )?)?;
@@ -1019,34 +1053,96 @@ fn tray_menu(
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         let local_active = snap.active_target.is_none() && snap.control_state != "receiving";
         let local_label = format!(
-            "{}{} ({})",
-            if local_active { "✓ " } else { "   " },
+            "{} ({})",
             snap.local_host_name,
             if english { "This device" } else { "本机" }
         );
-        menu.append(&MenuItem::with_id(
+        menu.append(&CheckMenuItem::with_id(
             app,
             format!("focus:{}", snap.local_host_id),
             local_label,
             state != SharingStatus::Paused,
+            local_active,
             None::<&str>,
         )?)?;
         for peer in &snap.peers {
             let active = snap.active_target.as_deref() == Some(peer.host_id.as_str());
-            let label = format!("{}{}", if active { "✓ " } else { "   " }, peer.host_name);
-            menu.append(&MenuItem::with_id(
-                app,
-                format!("focus:{}", peer.host_id),
-                label,
-                state != SharingStatus::Paused && peer.can_focus,
-                None::<&str>,
-            )?)?;
+            let title = if peer.paused_locally {
+                format!(
+                    "{} ({})",
+                    peer.host_name,
+                    if english { "Paused" } else { "已暂停" }
+                )
+            } else if peer.remote_paused {
+                format!(
+                    "{} ({})",
+                    peer.host_name,
+                    if english {
+                        "Paused by peer"
+                    } else {
+                        "对方已暂停"
+                    }
+                )
+            } else {
+                peer.host_name.clone()
+            };
+            let sub = Submenu::new(app, title, true)?;
+            if peer.connected {
+                sub.append(&CheckMenuItem::with_id(
+                    app,
+                    format!("focus:{}", peer.host_id),
+                    if english {
+                        "Switch to device"
+                    } else {
+                        "切换到此设备"
+                    },
+                    state != SharingStatus::Paused && peer.can_focus,
+                    active,
+                    None::<&str>,
+                )?)?;
+                sub.append(&MenuItem::with_id(
+                    app,
+                    format!("send_file:{}", peer.host_id),
+                    if english {
+                        "Send file…"
+                    } else {
+                        "发送文件…"
+                    },
+                    state != SharingStatus::Paused && !peer.remote_paused,
+                    None::<&str>,
+                )?)?;
+                sub.append(&PredefinedMenuItem::separator(app)?)?;
+                sub.append(&MenuItem::with_id(
+                    app,
+                    format!("pause_peer:{}", peer.host_id),
+                    if english {
+                        "Pause device"
+                    } else {
+                        "暂停此设备"
+                    },
+                    true,
+                    None::<&str>,
+                )?)?;
+            } else {
+                sub.append(&MenuItem::with_id(
+                    app,
+                    format!("resume_peer:{}", peer.host_id),
+                    if english {
+                        "Resume device"
+                    } else {
+                        "恢复此设备"
+                    },
+                    true,
+                    None::<&str>,
+                )?)?;
+            }
+            menu.append(&sub)?;
         }
     }
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     if state == SharingStatus::Stopped {
-        menu.append(&item("start_daemon", "启动跨屏服务", "Start sharing")?)?;
+        menu.append(&item("start_daemon", "启动服务", "Start service")?)?;
     } else {
         menu.append(&if state == SharingStatus::Paused {
             item("pause", "恢复共享", "Resume sharing")?
@@ -1054,19 +1150,19 @@ fn tray_menu(
             item("pause", "暂停共享", "Pause sharing")?
         })?;
 
-        let lock_label = match (snap.cursor_locked, english) {
-            (true, true) => "✓ Cursor locked locally",
-            (true, false) => "✓ 已锁定指针在本机",
-            (false, true) => "Lock cursor locally",
-            (false, false) => "锁定指针在本机",
-        };
-        menu.append(&MenuItem::with_id(
+        menu.append(&CheckMenuItem::with_id(
             app,
             "lock",
-            lock_label,
+            if english {
+                "Lock cursor locally"
+            } else {
+                "锁定指针在本机"
+            },
             true,
+            snap.cursor_locked,
             None::<&str>,
         )?)?;
+        menu.append(&item("restart_daemon", "重启服务", "Restart service")?)?;
     }
 
     menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -1287,6 +1383,41 @@ fn main() {
                         });
                         return;
                     }
+                    if let Some(host_id) = id.strip_prefix("pause_peer:") {
+                        let host_id = host_id.to_owned();
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = call_daemon(IpcRequest::SetPeerDisabled {
+                                host_id,
+                                disabled: true,
+                            })
+                            .await;
+                            refresh_tray_now(&app_handle).await;
+                        });
+                        return;
+                    }
+                    if let Some(host_id) = id.strip_prefix("resume_peer:") {
+                        let host_id = host_id.to_owned();
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = call_daemon(IpcRequest::SetPeerDisabled {
+                                host_id,
+                                disabled: false,
+                            })
+                            .await;
+                            refresh_tray_now(&app_handle).await;
+                        });
+                        return;
+                    }
+                    if let Some(host_id) = id.strip_prefix("send_file:") {
+                        let host_id = host_id.to_owned();
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = pick_and_send_file(Some(host_id)).await;
+                            refresh_tray_now(&app_handle).await;
+                        });
+                        return;
+                    }
                     match id {
                         "open" => open_or_focus_settings(app),
                         "open_pending" => {
@@ -1324,6 +1455,14 @@ fn main() {
                         "start_daemon" => {
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
+                                let _ = start_daemon().await;
+                                refresh_tray_now(&app_handle).await;
+                            });
+                        }
+                        "restart_daemon" => {
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = stop_daemon().await;
                                 let _ = start_daemon().await;
                                 refresh_tray_now(&app_handle).await;
                             });

@@ -118,19 +118,32 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         "same-os": "Same-OS",
       };
 
-  const targetKeyOptions: Array<{ code: string; label: string }> = [
-    { code: "", label: zh ? "默认不改" : "Default" },
-    { code: "SuperLeft", label: zh ? "左 Cmd / Win" : "Left Super (Cmd / Win)" },
-    { code: "SuperRight", label: zh ? "右 Cmd / Win" : "Right Super (Cmd / Win)" },
-    { code: "AltLeft", label: zh ? "左 Alt / Option" : "Left Alt / Option" },
-    { code: "AltRight", label: zh ? "右 Alt / Option" : "Right Alt / Option" },
-    { code: "ControlLeft", label: zh ? "左 Ctrl" : "Left Ctrl" },
-    { code: "ControlRight", label: zh ? "右 Ctrl" : "Right Ctrl" },
-    { code: "ShiftLeft", label: zh ? "左 Shift" : "Left Shift" },
-    { code: "ShiftRight", label: zh ? "右 Shift" : "Right Shift" },
-    { code: "CapsLock", label: "Caps Lock" },
-    { code: "Escape", label: "Esc" },
-  ];
+  const targetKeyOptions: Array<{ code: string; label: string }> =
+    dirTab === "mac_to_windows_remaps"
+      ? [
+          { code: "SuperLeft", label: zh ? "左 Win (⊞)" : "Left Win (⊞)" },
+          { code: "SuperRight", label: zh ? "右 Win (⊞)" : "Right Win (⊞)" },
+          { code: "AltLeft", label: zh ? "左 Alt" : "Left Alt" },
+          { code: "AltRight", label: zh ? "右 Alt" : "Right Alt" },
+          { code: "ControlLeft", label: zh ? "左 Ctrl" : "Left Ctrl" },
+          { code: "ControlRight", label: zh ? "右 Ctrl" : "Right Ctrl" },
+          { code: "ShiftLeft", label: zh ? "左 Shift" : "Left Shift" },
+          { code: "ShiftRight", label: zh ? "右 Shift" : "Right Shift" },
+          { code: "CapsLock", label: "Caps Lock" },
+          { code: "Escape", label: "Esc" },
+        ]
+      : [
+          { code: "SuperLeft", label: zh ? "左 Cmd (⌘)" : "Left Cmd (⌘)" },
+          { code: "SuperRight", label: zh ? "右 Cmd (⌘)" : "Right Cmd (⌘)" },
+          { code: "AltLeft", label: zh ? "左 Option (⌥)" : "Left Option (⌥)" },
+          { code: "AltRight", label: zh ? "右 Option (⌥)" : "Right Option (⌥)" },
+          { code: "ControlLeft", label: zh ? "左 Control (⌃)" : "Left Control (⌃)" },
+          { code: "ControlRight", label: zh ? "右 Control (⌃)" : "Right Control (⌃)" },
+          { code: "ShiftLeft", label: zh ? "左 Shift (⇧)" : "Left Shift (⇧)" },
+          { code: "ShiftRight", label: zh ? "右 Shift (⇧)" : "Right Shift (⇧)" },
+          { code: "CapsLock", label: "Caps Lock (⇪)" },
+          { code: "Escape", label: "Esc" },
+        ];
 
   const handleComboCapture = useCallback(
     ({ mods, key }: KeyComboCapture) => {
@@ -178,7 +191,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         ? {}
         : { ...customW2M };
     const targetMap = bucket === "mac_to_windows_remaps" ? baseM2W : baseW2M;
-    if (!targetCode) delete targetMap[sourceCode];
+    if (!targetCode || targetCode === sourceCode) delete targetMap[sourceCode];
     else targetMap[sourceCode] = targetCode;
 
     onUpdate(
@@ -393,7 +406,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           {MODIFIER_SLOTS.map((slot) => {
-            const currentVal = activeBucketMap[slot.code] ?? "";
+            const currentVal = activeBucketMap[slot.code] || slot.code;
             const sourceLabel =
               dirTab === "mac_to_windows_remaps"
                 ? zh
@@ -417,7 +430,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                   className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer"
                 >
                   {targetKeyOptions.map((opt) => (
-                    <option key={opt.code || "auto"} value={opt.code}>
+                    <option key={opt.code} value={opt.code}>
                       {opt.label}
                     </option>
                   ))}

@@ -242,6 +242,7 @@ struct PeerKvmContext {
     scroll_pipeline: ScrollPipeline,
     sent_guard: StuckKeyGuard,
     received_guard: StuckKeyGuard,
+    remote_paused: bool,
 }
 
 /// Only one physical edge can be armed at a time.
@@ -474,6 +475,7 @@ impl KvmEngine {
                 scroll_pipeline,
                 sent_guard: StuckKeyGuard::new(),
                 received_guard: StuckKeyGuard::new(),
+                remote_paused: false,
             },
         );
     }
@@ -744,6 +746,27 @@ impl KvmEngine {
 
     pub fn crossing_modifier(&self) -> CrossingModifier {
         self.crossing_modifier
+    }
+
+    pub fn set_peer_remote_paused(
+        &mut self,
+        host_id: &str,
+        paused: bool,
+        now_ms: u64,
+    ) -> Vec<KvmAction> {
+        let mut actions = Vec::new();
+        if let Some(ctx) = self.peers.get_mut(host_id) {
+            ctx.remote_paused = paused;
+        }
+        if paused {
+            if let ControlState::Sending { target_host_id, .. } = &self.state {
+                if target_host_id == host_id {
+                    let fallback = self.last_exit_pos.or_else(|| self.local_center_fallback());
+                    self.finish_sending_to_local(now_ms, fallback, &mut actions);
+                }
+            }
+        }
+        actions
     }
 
     pub fn set_crossing_modifier(&mut self, modifier: CrossingModifier) {
@@ -1096,7 +1119,7 @@ impl KvmEngine {
         let outgoing_peers: Vec<String> = self
             .peers
             .iter()
-            .filter(|(_, ctx)| ctx.direction.allows_outgoing())
+            .filter(|(_, ctx)| ctx.direction.allows_outgoing() && !ctx.remote_paused)
             .map(|(id, _)| id.clone())
             .collect();
 
@@ -1394,6 +1417,7 @@ impl KvmEngine {
                     return actions;
                 };
                 if !peer_ctx.direction.allows_outgoing()
+                    || peer_ctx.remote_paused
                     || !self.crossing_modifier_satisfied(captured.modifier_mask)
                 {
                     self.clear_crossing_gates();

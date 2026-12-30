@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { listen } from "@tauri-apps/api/event";
 import { version as appVersion } from "../package.json";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeftRight,
   Check,
@@ -9,6 +10,7 @@ import {
   Keyboard,
   LayoutGrid,
   Moon,
+  MousePointer2,
   Network,
   Pause,
   Play,
@@ -24,10 +26,7 @@ import {
   approvePeer,
   clearLogs,
   connectPeer,
-  DEFAULT_GESTURE_RULES,
   DEFAULT_HOTKEYS,
-  DEFAULT_KEY_RULES,
-  DEFAULT_SCROLL_PROFILE,
   DEMO_SNAPSHOT,
   exportDiagnostics,
   fetchInputActivity,
@@ -71,12 +70,15 @@ import {
   switchHost,
   uninstallAutostart,
 } from "./api";
+import { ActivityLogsView } from "./components/ActivityLogsView";
+import { PageHeader } from "./components/AppleControls";
 import { BrandMark } from "./components/BrandMark";
 import { CrossingSyncView } from "./components/CrossingSyncView";
 import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
 import { GeneralSafetyView } from "./components/GeneralSafetyView";
 import { KeyboardScrollView } from "./components/KeyboardScrollView";
+import { PointerTrackpadView } from "./components/PointerTrackpadView";
 import { checkUpdates } from "./updates";
 import { failedPoll, type DaemonStatus } from "./daemonLink";
 import { COPY, detectInitialLocale, type Locale } from "./i18n";
@@ -94,7 +96,14 @@ import type {
   ScrollProfile,
 } from "./types";
 
-type NavSection = "displays" | "devices" | "crossing" | "keyboard" | "general";
+type NavSection =
+  | "devices"
+  | "displays"
+  | "crossing"
+  | "keyboard"
+  | "pointer"
+  | "logs"
+  | "general";
 type ThemePref = "auto" | "light" | "dark";
 
 interface SearchableSetting {
@@ -186,16 +195,9 @@ const SEARCH_INDEX: SearchableSetting[] = [
   {
     id: "setting-quick-rules",
     section: "keyboard",
-    zhLabel: "常用快捷键（CapsLock / ⌘Q / Alt+Tab）",
+    zhLabel: "常用跨系统快捷键（CapsLock / ⌘Q / Alt+Tab）",
     enLabel: "Quick Cross-OS Shortcuts",
     keywords: "输入法 capslock ime cmd+q alt+tab",
-  },
-  {
-    id: "setting-scroll",
-    section: "keyboard",
-    zhLabel: "滚轮、触控板与手势映射",
-    enLabel: "Scroll & Trackpad Gestures",
-    keywords: "滚轮 自然滚动 触控板 手势 gesture scroll trackpad",
   },
   {
     id: "setting-shortcuts",
@@ -205,8 +207,22 @@ const SEARCH_INDEX: SearchableSetting[] = [
     keywords: "热键 快捷键 录制 pause switch lock hotkey",
   },
   {
+    id: "setting-scroll",
+    section: "pointer",
+    zhLabel: "滚轮、触控板与多指手势",
+    enLabel: "Scroll & Trackpad Gestures",
+    keywords: "滚轮 自然滚动 触控板 手势 gesture scroll trackpad",
+  },
+  {
+    id: "setting-pointer-ergo",
+    section: "pointer",
+    zhLabel: "物理速度统一与摇晃找回指针",
+    enLabel: "Pointer Speed & Shake to Recall",
+    keywords: "指针 速度 摇晃 找回 shake speed",
+  },
+  {
     id: "setting-activity",
-    section: "general",
+    section: "logs",
     zhLabel: "运行日志与实时输入监视",
     enLabel: "Activity Logs & Live Input Inspector",
     keywords: "日志 过滤 聚合 可视化 实时 按键 鼠标 log visualizer telemetry",
@@ -317,7 +333,12 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [autoCheck, inTauri]);
-  const [section, setSection] = useState<NavSection>("displays");
+  const [section, setSection] = useState<NavSection>("devices");
+  const [inputScope, setInputScope] = useState<string>("global");
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    mainScrollRef.current?.scrollTo({ top: 0 });
+  }, [section]);
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -1079,7 +1100,6 @@ export const App: React.FC = () => {
     badge?: string;
     badgeTone?: "amber" | "default";
   }> = [
-    { id: "displays", label: t.nav.displays, icon: <LayoutGrid className="w-4 h-4" /> },
     {
       id: "devices",
       label: t.nav.devices,
@@ -1092,8 +1112,11 @@ export const App: React.FC = () => {
           : undefined,
       badgeTone: devicesAttentionCount > 0 ? "amber" : "default",
     },
+    { id: "displays", label: t.nav.displays, icon: <LayoutGrid className="w-4 h-4" /> },
     { id: "crossing", label: t.nav.crossing, icon: <ArrowLeftRight className="w-4 h-4" /> },
     { id: "keyboard", label: t.nav.keyboard, icon: <Keyboard className="w-4 h-4" /> },
+    { id: "pointer", label: t.nav.pointer, icon: <MousePointer2 className="w-4 h-4" /> },
+    { id: "logs", label: t.nav.logs, icon: <Activity className="w-4 h-4" /> },
     {
       id: "general",
       label: t.nav.general,
@@ -1131,13 +1154,18 @@ export const App: React.FC = () => {
     ? t.status.connectedCount(snapshot.peers.length)
     : t.status.waiting;
 
+  const isMacOverlayTitlebar = inTauri && snapshot.os === "MacOS";
+
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[var(--bg-window)] text-[var(--text-primary)]">
       {/* Minimalist Native Sidebar */}
-      <aside className="w-[224px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3">
+      <aside className="w-[224px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-hairline)] flex flex-col justify-between p-3 select-none">
         <div className="space-y-3.5">
+          {isMacOverlayTitlebar && (
+            <div data-tauri-drag-region className="h-6 -mt-1 -mx-1" />
+          )}
           {/* Monochrome Brand Identity */}
-          <div className="flex items-center justify-between gap-2 px-1.5 pt-1">
+          <div data-tauri-drag-region className="flex items-center justify-between gap-2 px-1.5 pt-1">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-[9px] bg-gradient-to-br from-[#3889fc] to-[#1c59d1] shadow-xs flex items-center justify-center text-white shrink-0">
                 <BrandMark className="w-4.5 h-4.5" />
@@ -1298,7 +1326,19 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 flex flex-col min-w-0 overflow-y-auto px-6 py-5">
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {isMacOverlayTitlebar && (
+          <div
+            data-tauri-drag-region
+            className="h-7 shrink-0 w-full select-none"
+          />
+        )}
+        <main
+          ref={mainScrollRef}
+          className={`flex-1 flex flex-col min-w-0 overflow-y-auto px-6 ${
+            isMacOverlayTitlebar ? "pt-1 pb-5" : "py-5"
+          }`}
+        >
         {autoCheck && newRelease && (
           <button
             className="mb-4 rounded-xl bg-[var(--accent-soft)] px-4 py-2 text-sm text-[var(--accent)] cursor-pointer"
@@ -1526,8 +1566,12 @@ export const App: React.FC = () => {
               onSetIncomingFileSharing={handleIncomingFileSharing}
               onSetPeerDirection={handleSetPeerDirection}
               onSetPeerDisabled={handleSetPeerDisabled}
-              onSetPeerInputOverride={handleSetPeerInputOverride}
               onSetDeviceName={handleSetDeviceName}
+              onOpenScopedInput={(targetSection, hostId) => {
+                setInputScope(hostId);
+                setSection(targetSection);
+              }}
+              onGoToDisplays={() => setSection("displays")}
             />
           )}
 
@@ -1546,20 +1590,51 @@ export const App: React.FC = () => {
           {section === "keyboard" && (
             <KeyboardScrollView
               locale={locale}
-              localOs={snapshot.os}
-              keyRules={snapshot.key_rules ?? DEFAULT_KEY_RULES}
-              mouseWheel={snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE}
-              trackpad={snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE}
-              gestureMode={snapshot.gesture_mode}
-              gestureRules={snapshot.gesture_rules ?? DEFAULT_GESTURE_RULES}
+              snapshot={snapshot}
+              scope={inputScope}
+              onScopeChange={setInputScope}
               hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
               highlightId={highlightId}
               onUpdateKeyRules={handleKeyRulesUpdate}
+              onUpdateHotkeys={handleUpdateHotkeys}
+              onSetPeerInputOverride={handleSetPeerInputOverride}
+            />
+          )}
+
+          {section === "pointer" && (
+            <PointerTrackpadView
+              locale={locale}
+              snapshot={snapshot}
+              scope={inputScope}
+              onScopeChange={setInputScope}
+              highlightId={highlightId}
               onUpdateScroll={handleUpdateScroll}
               onGestureModeChange={handleGestureModeChange}
               onUpdateGestureRules={handleUpdateGestureRules}
-              onUpdateHotkeys={handleUpdateHotkeys}
+              onUpdateSafety={handleUpdateSafety}
+              onSetPeerInputOverride={handleSetPeerInputOverride}
             />
+          )}
+
+          {section === "logs" && (
+            <div id="setting-activity" className="max-w-[920px] mx-auto space-y-4 pb-8">
+              <PageHeader
+                title={t.nav.logs}
+                subtitle={
+                  locale === "zh"
+                    ? "查看连接、跨屏日志与实时键鼠事件映射。"
+                    : "Inspect daemon logs and live pointer/keyboard translation."
+                }
+              />
+              <ActivityLogsView
+                locale={locale}
+                snapshot={snapshot}
+                inTauri={inTauri}
+                onFetchLogs={handleFetchLogs}
+                onClearLogs={handleClearLogs}
+                onFetchInputActivity={handleFetchInputActivity}
+              />
+            </div>
           )}
 
           {section === "general" && (
@@ -1584,13 +1659,11 @@ export const App: React.FC = () => {
               onToggleAutostart={handleToggleAutostart}
               onInstallAutostart={handleInstallAutostart}
               onExportDiagnostics={handleExportDiagnostics}
-              onFetchLogs={handleFetchLogs}
-              onClearLogs={handleClearLogs}
-              onFetchInputActivity={handleFetchInputActivity}
             />
           )}
         </div>
       </main>
+      </div>
 
       {toast && (
         <div

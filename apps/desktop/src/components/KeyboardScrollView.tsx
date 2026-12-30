@@ -1,15 +1,13 @@
 import React, { useCallback, useState } from "react";
 import { ChevronDown, ChevronRight, Radio, RotateCcw } from "lucide-react";
-import { DEFAULT_HOTKEYS } from "../api";
+import { DEFAULT_HOTKEYS, DEFAULT_KEY_RULES } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
   ChordRule,
-  GestureMode,
-  GestureRuleConfig,
+  DaemonStatusSnapshot,
   HotkeysConfig,
   KeyRuleConfig,
-  OsKind,
-  ScrollProfile,
+  PeerInputOverride,
 } from "../types";
 import {
   formatHotkey,
@@ -19,32 +17,30 @@ import {
   useKeyComboRecorder,
 } from "../utils/keys";
 import {
-  AppleSegmented,
   AppleSwitch,
   Kbd,
   PageHeader,
   SettingsGroup,
   SettingsRow,
 } from "./AppleControls";
-import { GestureRulesEditor } from "./GestureRulesEditor";
 import { KeymapPanel } from "./KeymapPanel";
-import { ScrollProfilesSection } from "./ScrollProfilesSection";
+import {
+  collectScopeDevices,
+  hasKeyboardOverride,
+  pruneEmptyOverride,
+  ScopeBar,
+} from "./ScopeBar";
 
 interface KeyboardScrollViewProps {
   locale: Locale;
-  localOs: OsKind;
-  keyRules: KeyRuleConfig;
-  mouseWheel: ScrollProfile;
-  trackpad: ScrollProfile;
-  gestureMode: GestureMode;
-  gestureRules: GestureRuleConfig;
+  snapshot: DaemonStatusSnapshot;
+  scope: string;
+  onScopeChange: (next: string) => void;
   hotkeys: HotkeysConfig;
   highlightId: string | null;
   onUpdateKeyRules: (next: KeyRuleConfig, toastMsg?: string) => void;
-  onUpdateScroll: (mouseWheel: ScrollProfile, trackpad: ScrollProfile) => void;
-  onGestureModeChange: (mode: GestureMode) => void;
-  onUpdateGestureRules: (next: GestureRuleConfig) => void;
   onUpdateHotkeys: (patch: Partial<HotkeysConfig>) => void;
+  onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
 }
 
 interface QuickRuleDef {
@@ -129,27 +125,68 @@ const QUICK_RULES: QuickRuleDef[] = [
 
 export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   locale,
-  localOs,
-  keyRules,
-  mouseWheel,
-  trackpad,
-  gestureMode,
-  gestureRules,
+  snapshot,
+  scope,
+  onScopeChange,
   hotkeys,
   highlightId,
   onUpdateKeyRules,
-  onUpdateScroll,
-  onGestureModeChange,
-  onUpdateGestureRules,
   onUpdateHotkeys,
+  onSetPeerInputOverride,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
-  const isMac = localOs === "MacOS";
-  const [gestureMapOpen, setGestureMapOpen] = useState(false);
+  const localOs = snapshot.os;
+  const devices = collectScopeDevices(snapshot);
+  const effectiveScope =
+    scope !== "global" && devices.some((d) => d.host_id === scope) ? scope : "global";
+  const isGlobal = effectiveScope === "global";
+  const selectedDevice = devices.find((d) => d.host_id === effectiveScope) ?? null;
+
+  const hasCrossOsDevice = selectedDevice
+    ? selectedDevice.os !== localOs
+    : devices.some((d) => d.os !== localOs);
+
+  const [quickRulesOpen, setQuickRulesOpen] = useState<boolean | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+
+  const overrides = snapshot.peer_overrides ?? {};
+  const peerOverride = isGlobal ? null : overrides[effectiveScope] ?? null;
+  const isCustomized = !isGlobal && hasKeyboardOverride(peerOverride);
+  const globalKeyRules = snapshot.key_rules ?? DEFAULT_KEY_RULES;
+  const activeKeyRules = isCustomized ? peerOverride!.key_rules! : globalKeyRules;
+
+  const updateKeyRulesForScope = (next: KeyRuleConfig, toastMsg?: string) => {
+    if (isGlobal) {
+      onUpdateKeyRules(next, toastMsg);
+    } else {
+      onSetPeerInputOverride(effectiveScope, {
+        ...(peerOverride ?? {}),
+        key_rules: next,
+      });
+    }
+  };
+
+  const enablePeerKeyboard = () => {
+    if (isGlobal) return;
+    onSetPeerInputOverride(effectiveScope, {
+      ...(peerOverride ?? {}),
+      key_rules: {
+        ...globalKeyRules,
+        mac_to_windows_remaps: { ...globalKeyRules.mac_to_windows_remaps },
+        windows_to_mac_remaps: { ...globalKeyRules.windows_to_mac_remaps },
+        chord_rules: [...globalKeyRules.chord_rules],
+      },
+    });
+  };
+
+  const resetPeerKeyboard = () => {
+    if (isGlobal || !peerOverride) return;
+    const { key_rules: _drop, ...rest } = peerOverride;
+    onSetPeerInputOverride(effectiveScope, pruneEmptyOverride(rest));
+  };
 
   const handleHotkeyCapture = useCallback(
     ({ mods, key }: KeyComboCapture) => {
@@ -198,233 +235,239 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
   const toggleQuickRule = (def: QuickRuleDef, enabled: boolean) => {
-    const exists = keyRules.chord_rules.some((r) => r.id === def.rule.id);
+    const exists = activeKeyRules.chord_rules.some((r) => r.id === def.rule.id);
     const nextRules = enabled
       ? exists
-        ? keyRules.chord_rules.map((r) => (r.id === def.rule.id ? { ...r, enabled: true } : r))
-        : [...keyRules.chord_rules, def.rule]
-      : keyRules.chord_rules.filter((r) => r.id !== def.rule.id);
-    onUpdateKeyRules({ ...keyRules, chord_rules: nextRules });
+        ? activeKeyRules.chord_rules.map((r) => (r.id === def.rule.id ? { ...r, enabled: true } : r))
+        : [...activeKeyRules.chord_rules, def.rule]
+      : activeKeyRules.chord_rules.filter((r) => r.id !== def.rule.id);
+    updateKeyRulesForScope({ ...activeKeyRules, chord_rules: nextRules });
   };
 
-  const customGestureCount = Object.values(gestureRules.mappings ?? {}).filter(
-    (a) => a && a.kind !== "default"
+  const activeQuickCount = QUICK_RULES.filter((def) =>
+    activeKeyRules.chord_rules.some((r) => r.id === def.rule.id && r.enabled)
   ).length;
+  const isQuickExpanded =
+    quickRulesOpen !== null ? quickRulesOpen : hasCrossOsDevice || highlightId === "setting-quick-rules";
+  const disabledPeerEdit = !isGlobal && !isCustomized;
 
   return (
     <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.keyboard.title} subtitle={t.keyboard.subtitle} />
 
+      <ScopeBar
+        locale={locale}
+        devices={devices}
+        scope={effectiveScope}
+        onScopeChange={onScopeChange}
+        hasOverrideFor={(id) => hasKeyboardOverride(overrides[id])}
+        isCustomized={isCustomized}
+        onEnableCustom={enablePeerKeyboard}
+        onResetToGlobal={resetPeerKeyboard}
+      />
+
       {/* 1. Unified Modifier Key Mapping */}
-      <section id="setting-modifiers" className={`space-y-2.5 ${hl("setting-modifiers")}`}>
+      <section
+        id="setting-modifiers"
+        className={`space-y-2.5 ${hl("setting-modifiers")} ${
+          disabledPeerEdit ? "opacity-55 pointer-events-none" : ""
+        }`}
+      >
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.keyboard.presetTitle}
         </h3>
         <KeymapPanel
+          key={effectiveScope}
           locale={locale}
           localOs={localOs}
-          keyRules={keyRules}
+          keyRules={activeKeyRules}
           showPresetSelector
           sections="modifiers"
-          onUpdate={onUpdateKeyRules}
+          onUpdate={updateKeyRulesForScope}
         />
       </section>
 
-      {/* 2. Quick Cross-OS Shortcuts */}
-      <div id="setting-quick-rules" className={hl("setting-quick-rules")}>
-        <SettingsGroup title={t.keyboard.quickRulesTitle}>
-          {QUICK_RULES.map((def) => {
-            const active = keyRules.chord_rules.some((r) => r.id === def.rule.id && r.enabled);
-            return (
-              <SettingsRow
-                key={def.rule.id}
-                title={
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span>{zh ? def.zhTitle : def.enTitle}</span>
-                    <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
-                      {def.shortcutPreview}
-                    </span>
-                  </div>
-                }
-                right={
-                  <AppleSwitch
-                    checked={active}
-                    onChange={(next) => toggleQuickRule(def, next)}
-                  />
-                }
-              />
-            );
-          })}
-        </SettingsGroup>
-      </div>
+      {/* 2. Collapsible Quick Cross-OS Shortcuts (auto-expanded only when cross-OS peer exists) */}
+      <div
+        id="setting-quick-rules"
+        className={`${hl("setting-quick-rules")} ${
+          disabledPeerEdit ? "opacity-55 pointer-events-none" : ""
+        }`}
+      >
+        <SettingsGroup>
+          <button
+            type="button"
+            onClick={() => setQuickRulesOpen(!isQuickExpanded)}
+            className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
+          >
+            <div>
+              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+                <span>{t.keyboard.quickRulesTitle}</span>
+                {activeQuickCount > 0 && (
+                  <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
+                    {activeQuickCount}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                {zh
+                  ? "仅在 Mac ↔ Windows 跨系统控制时生效（同系统设备自动忽略）"
+                  : "Applies only between Mac and Windows hosts"}
+              </div>
+            </div>
+            {isQuickExpanded ? (
+              <ChevronDown className="w-4 h-4 text-[var(--text-secondary)]" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--text-secondary)]" />
+            )}
+          </button>
 
-      {/* 3. Scroll & Trackpad Gestures */}
-      <div id="setting-scroll" className={hl("setting-scroll")}>
-        <SettingsGroup title={t.keyboard.scrollTitle}>
-          <ScrollProfilesSection
-            locale={locale}
-            mouseWheel={mouseWheel}
-            trackpad={trackpad}
-            onChange={onUpdateScroll}
-          />
-
-          {isMac && (
-            <div id="setting-gestures" className={hl("setting-gestures")}>
-              <SettingsRow
-                title={t.keyboard.gesturesLabel}
-                description={t.keyboard.gesturesDesc}
-                right={
-                  <AppleSegmented<GestureMode>
-                    size="sm"
-                    value={gestureMode}
-                    onChange={onGestureModeChange}
-                    options={[
-                      { value: "off", label: t.keyboard.gestureOff },
-                      { value: "multitouch", label: t.keyboard.gestureShortcut },
-                      { value: "multitouch-dock", label: t.keyboard.gestureDock },
-                    ]}
-                  />
-                }
-              />
-              {gestureMode !== "off" && (
-                <div className="border-t border-[var(--border-hairline)]">
-                  <button
-                    type="button"
-                    onClick={() => setGestureMapOpen((v) => !v)}
-                    className="w-full flex items-center justify-between px-4 py-2 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-card-subtle)] cursor-pointer transition"
-                  >
-                    <span className="flex items-center gap-2 font-medium">
-                      <span>{t.keyboard.gestureCustomTitle}</span>
-                      {customGestureCount > 0 && (
-                        <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
-                          {customGestureCount}
-                        </span>
-                      )}
-                    </span>
-                    {gestureMapOpen ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                  {gestureMapOpen && (
-                    <div className="bg-[var(--bg-card-subtle)] border-t border-[var(--border-hairline)]">
-                      <GestureRulesEditor
-                        locale={locale}
-                        localOs={localOs}
-                        rules={gestureRules}
-                        onChange={onUpdateGestureRules}
-                      />
+          {isQuickExpanded &&
+            QUICK_RULES.map((def) => {
+              const active = activeKeyRules.chord_rules.some(
+                (r) => r.id === def.rule.id && r.enabled
+              );
+              return (
+                <SettingsRow
+                  key={def.rule.id}
+                  title={
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span>{zh ? def.zhTitle : def.enTitle}</span>
+                      <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                        {def.shortcutPreview}
+                      </span>
                     </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+                  }
+                  right={
+                    <AppleSwitch
+                      checked={active}
+                      onChange={(next) => toggleQuickRule(def, next)}
+                    />
+                  }
+                />
+              );
+            })}
         </SettingsGroup>
       </div>
 
-      {/* 4. Global Hotkeys with Press-to-Record */}
-      <div id="setting-shortcuts" className={hl("setting-shortcuts")}>
-        <SettingsGroup
-          title={t.keyboard.shortcutsTitle}
-          action={
-            <button
-              type="button"
-              onClick={() => {
-                setHotkeyError(null);
-                setRecordingHotkey(null);
-                onUpdateHotkeys(DEFAULT_HOTKEYS);
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2 py-0.5 cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              {zh ? "恢复默认" : "Reset Defaults"}
-            </button>
-          }
-        >
-          {hotkeyError && (
-            <div className="px-4 py-2 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)]">
-              {hotkeyError}
+      {/* 3. Collapsible Custom Shortcut Chord Rules */}
+      <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>
+        <SettingsGroup>
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
+          >
+            <div>
+              <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                {t.keyboard.advancedTitle}
+              </div>
+              <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                {t.keyboard.advancedDesc}
+              </div>
             </div>
-          )}
-          {(
-            [
-              { key: "switch_host" as const, label: t.keyboard.scSwitch, binding: hotkeys.switch_host },
-              { key: "cursor_lock" as const, label: t.keyboard.scLock, binding: hotkeys.cursor_lock },
-              {
-                key: "pause" as const,
-                label: t.keyboard.scPause,
-                binding: hotkeys.pause ?? DEFAULT_HOTKEYS.pause,
-              },
-            ] as const
-          ).map((item) => {
-            const isRec = recordingHotkey === item.key;
-            return (
-              <SettingsRow
-                key={item.key}
-                title={item.label}
-                right={
-                  <div className="flex items-center gap-2">
-                    <Kbd active={isRec}>{formatHotkey(item.binding, localOs)}</Kbd>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setHotkeyError(null);
-                        setRecordingHotkey(isRec ? null : item.key);
-                      }}
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
-                        isRec
-                          ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
-                          : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <Radio className="w-3 h-3" />
-                      {isRec ? t.keyboard.recordingHotkey : t.keyboard.recordHotkey}
-                    </button>
-                  </div>
-                }
+            {advancedOpen ? (
+              <ChevronDown className="w-4 h-4 text-[var(--text-secondary)]" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--text-secondary)]" />
+            )}
+          </button>
+
+          {advancedOpen && (
+            <div className="p-4 bg-[var(--bg-card-subtle)]">
+              <KeymapPanel
+                key={`${effectiveScope}-chords`}
+                locale={locale}
+                localOs={localOs}
+                keyRules={activeKeyRules}
+                sections="chords"
+                onUpdate={updateKeyRulesForScope}
               />
-            );
-          })}
-          <SettingsRow title={t.keyboard.scEscape} right={<Kbd>{t.keyboard.scEscapeKeys}</Kbd>} />
+            </div>
+          )}
         </SettingsGroup>
       </div>
 
-      {/* 5. Collapsible Custom Shortcut Chord Rules */}
-      <SettingsGroup>
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((v) => !v)}
-          className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
-        >
-          <div>
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">
-              {t.keyboard.advancedTitle}
-            </div>
-            <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-              {t.keyboard.advancedDesc}
-            </div>
-          </div>
-          {advancedOpen ? (
-            <ChevronDown className="w-4 h-4 text-[var(--text-secondary)]" />
-          ) : (
-            <ChevronRight className="w-4 h-4 text-[var(--text-secondary)]" />
-          )}
-        </button>
-
-        {advancedOpen && (
-          <div className="p-4 bg-[var(--bg-card-subtle)]">
-            <KeymapPanel
-              locale={locale}
-              localOs={localOs}
-              keyRules={keyRules}
-              sections="chords"
-              onUpdate={onUpdateKeyRules}
+      {/* 4. Global Hotkeys (Global Scope Only) */}
+      {isGlobal && (
+        <div id="setting-shortcuts" className={hl("setting-shortcuts")}>
+          <SettingsGroup
+            title={t.keyboard.shortcutsTitle}
+            action={
+              <button
+                type="button"
+                onClick={() => {
+                  setHotkeyError(null);
+                  setRecordingHotkey(null);
+                  onUpdateHotkeys(DEFAULT_HOTKEYS);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2 py-0.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                {zh ? "恢复默认" : "Reset Defaults"}
+              </button>
+            }
+          >
+            {hotkeyError && (
+              <div className="px-4 py-2 text-[11.5px] text-[var(--amber)] bg-[var(--amber-soft)]">
+                {hotkeyError}
+              </div>
+            )}
+            {(
+              [
+                {
+                  key: "switch_host" as const,
+                  label: t.keyboard.scSwitch,
+                  binding: hotkeys.switch_host,
+                },
+                {
+                  key: "cursor_lock" as const,
+                  label: t.keyboard.scLock,
+                  binding: hotkeys.cursor_lock,
+                },
+                {
+                  key: "pause" as const,
+                  label: t.keyboard.scPause,
+                  binding: hotkeys.pause ?? DEFAULT_HOTKEYS.pause,
+                },
+              ] as const
+            ).map((item) => {
+              const isRec = recordingHotkey === item.key;
+              return (
+                <SettingsRow
+                  key={item.key}
+                  title={item.label}
+                  right={
+                    <div className="flex items-center gap-2">
+                      <Kbd active={isRec}>{formatHotkey(item.binding, localOs)}</Kbd>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHotkeyError(null);
+                          setRecordingHotkey(isRec ? null : item.key);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
+                          isRec
+                            ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
+                            : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <Radio className="w-3 h-3" />
+                        {isRec ? t.keyboard.recordingHotkey : t.keyboard.recordHotkey}
+                      </button>
+                    </div>
+                  }
+                />
+              );
+            })}
+            <SettingsRow
+              title={t.keyboard.scEscape}
+              right={<Kbd>{t.keyboard.scEscapeKeys}</Kbd>}
             />
-          </div>
-        )}
-      </SettingsGroup>
+          </SettingsGroup>
+        </div>
+      )}
     </div>
   );
 };
+

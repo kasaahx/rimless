@@ -237,28 +237,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
               }
             />
           </div>
-
-          <SettingsRow
-            title={t.crossing.shakeLabel}
-            description={t.crossing.shakeDesc}
-            right={
-              <AppleSwitch
-                checked={snapshot.shake_to_recall ?? true}
-                onChange={(v) => onUpdateSafety({ shakeToRecall: v })}
-              />
-            }
-          />
-
-          <SettingsRow
-            title={t.crossing.speedNormLabel}
-            description={t.crossing.speedNormDesc}
-            right={
-              <AppleSwitch
-                checked={snapshot.normalize_pointer_speed}
-                onChange={(v) => onUpdateSafety({ normalizePointerSpeed: v })}
-              />
-            }
-          />
         </SettingsGroup>
       </div>
 

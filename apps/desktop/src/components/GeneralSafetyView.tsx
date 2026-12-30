@@ -1,10 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Download,
   Power,
   RefreshCw,
@@ -14,8 +11,7 @@ import {
 import { version as appVersion } from "../../package.json";
 import { COPY, type Locale } from "../i18n";
 import { openReleases, type SafetyPatch } from "../api";
-import type { DaemonStatusSnapshot, InputActivitySummary, LogEntrySummary } from "../types";
-import { ActivityLogsView } from "./ActivityLogsView";
+import type { DaemonStatusSnapshot } from "../types";
 import { AppleSwitch, PageHeader, SettingsGroup, SettingsRow } from "./AppleControls";
 
 function formatUptime(secs: number): string {
@@ -44,16 +40,12 @@ interface GeneralSafetyViewProps {
   onToggleAutostart: (enabled: boolean) => void | Promise<void>;
   onInstallAutostart: () => void | Promise<void>;
   onExportDiagnostics: () => Promise<void>;
-  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[] | null>;
-  onClearLogs: () => Promise<boolean>;
-  onFetchInputActivity: (sinceSeq: number, enableCapture: boolean) => Promise<InputActivitySummary[]>;
 }
 
 export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   autoCheck,
   onAutoCheck,
   locale,
-  inTauri,
   snapshot,
   daemonOnline,
   autostartEnabled,
@@ -67,9 +59,6 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   onToggleAutostart,
   onInstallAutostart,
   onExportDiagnostics,
-  onFetchLogs,
-  onClearLogs,
-  onFetchInputActivity,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -77,14 +66,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   const inputMonOk = snapshot.input_monitoring_trusted ?? true;
   const captureOk = snapshot.capture_active ?? true;
   const [releaseError, setReleaseError] = useState(false);
-  const [logsOpen, setLogsOpen] = useState(false);
   const [serviceBusy, setServiceBusy] = useState(false);
-
-  useEffect(() => {
-    if (highlightId === "setting-activity") {
-      setLogsOpen(true);
-    }
-  }, [highlightId]);
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -328,46 +310,6 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
           }
         />
 
-        {/* 4. Collapsible Logs & Live Input Diagnostics Drawer */}
-        <div id="setting-activity" className={hl("setting-activity")}>
-          <button
-            type="button"
-            onClick={() => setLogsOpen((v) => !v)}
-            className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
-          >
-            <div className="flex items-center gap-2.5">
-              <Activity className="w-4 h-4 text-[var(--text-secondary)]" />
-              <div>
-                <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  {zh ? "运行日志与实时输入监视" : "Activity Logs & Live Input Inspector"}
-                </div>
-                <div className="text-[11.5px] text-[var(--text-secondary)]">
-                  {zh
-                    ? "排查连接、跨屏或按键映射问题时展开查看"
-                    : "Expand to inspect daemon logs and live pointer/key translation"}
-                </div>
-              </div>
-            </div>
-            {logsOpen ? (
-              <ChevronDown className="w-4 h-4 text-[var(--text-secondary)]" />
-            ) : (
-              <ChevronRight className="w-4 h-4 text-[var(--text-secondary)]" />
-            )}
-          </button>
-
-          {logsOpen && (
-            <div className="p-3 border-t border-[var(--border-hairline)] bg-[var(--bg-card-subtle)]">
-              <ActivityLogsView
-                locale={locale}
-                snapshot={snapshot}
-                inTauri={inTauri}
-                onFetchLogs={onFetchLogs}
-                onClearLogs={onClearLogs}
-                onFetchInputActivity={onFetchInputActivity}
-              />
-            </div>
-          )}
-        </div>
       </SettingsGroup>
     </div>
   );

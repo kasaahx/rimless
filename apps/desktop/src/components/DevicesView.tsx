@@ -12,39 +12,30 @@ import {
   Globe,
   Keyboard,
   Laptop,
+  LayoutGrid,
   Monitor,
+  MousePointer2,
   Pause,
   Play,
   Plus,
   Radio,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
-  Sliders,
   Trash2,
   Wifi,
   X,
 } from "lucide-react";
-import {
-  DEFAULT_GESTURE_RULES,
-  DEFAULT_KEY_RULES,
-  DEFAULT_SCROLL_PROFILE,
-  revealInFolder,
-} from "../api";
+import { revealInFolder } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
   DaemonStatusSnapshot,
   FileTransferSummary,
-  GestureMode,
-  GestureRuleConfig,
-  KeyRuleConfig,
   KnownPeerSummary,
   OsKind,
   PeerDirection,
   PeerInputOverride,
   PendingPeerSummary,
   RemotePeerSummary,
-  ScrollProfile,
 } from "../types";
 import {
   AppleSegmented,
@@ -54,9 +45,7 @@ import {
   SettingsRow,
 } from "./AppleControls";
 import { buildHostNameMap, formatBytes, formatPairCode, normalizePairCode } from "../utils/format";
-import { GestureRulesEditor } from "./GestureRulesEditor";
-import { KeymapPanel } from "./KeymapPanel";
-import { ScrollProfilesSection } from "./ScrollProfilesSection";
+import { hasKeyboardOverride, hasPointerOverride } from "./ScopeBar";
 
 interface DevicesViewProps {
   locale: Locale;
@@ -82,8 +71,9 @@ interface DevicesViewProps {
   onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
   onSetPeerDirection: (hostId: string, direction: PeerDirection) => void;
   onSetPeerDisabled: (hostId: string, disabled: boolean) => void;
-  onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
   onSetDeviceName: (hostId: string | null, displayName: string) => void;
+  onOpenScopedInput: (section: "keyboard" | "pointer", hostId: string) => void;
+  onGoToDisplays: () => void;
 }
 
 type UnifiedDeviceState =
@@ -136,8 +126,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSetIncomingFileSharing,
   onSetPeerDirection,
   onSetPeerDisabled,
-  onSetPeerInputOverride,
   onSetDeviceName,
+  onOpenScopedInput,
+  onGoToDisplays,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -286,8 +277,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
-  const [overrideEditorOpen, setOverrideEditorOpen] = useState(false);
-  const [overrideSliderCancelToken, setOverrideSliderCancelToken] = useState(0);
 
   const peerNameMap = useMemo(
     () => buildHostNameMap(snapshot, snapshot.host_name || "Local"),
@@ -364,23 +353,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const selectedOverride: PeerInputOverride | null =
     (selectedPeer && snapshot.peer_overrides?.[selectedPeer.host_id]) || null;
-
-  const updateSelectedOverride = (patch: Partial<PeerInputOverride>) => {
-    if (!selectedPeer) return;
-    const base: PeerInputOverride = selectedOverride ?? {};
-    onSetPeerInputOverride(selectedPeer.host_id, { ...base, ...patch });
-  };
-
-  const enableCustomInputForSelected = () => {
-    if (!selectedPeer) return;
-    onSetPeerInputOverride(selectedPeer.host_id, {
-      key_rules: snapshot.key_rules ?? DEFAULT_KEY_RULES,
-      mouse_wheel_scroll: snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE,
-      trackpad_scroll: snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE,
-      gesture_mode: snapshot.gesture_mode,
-      gesture_rules: snapshot.gesture_rules ?? DEFAULT_GESTURE_RULES,
-    });
-  };
 
   const renderTransferStatus = (xf: FileTransferSummary) => {
     const s = xf.status;
@@ -1225,7 +1197,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setOverrideSliderCancelToken((c) => c + 1);
                       setConfirmRevokeId(null);
                       onRevokePeer(selectedPeer.host_id);
                     }}
@@ -1304,138 +1275,58 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <SettingsRow
             icon={<Keyboard className="w-4 h-4" />}
             title={
-              selectedOverride
-                ? zh
-                  ? "专属键位、滚动与手势（已自定义）"
-                  : "Custom Keymap, Scroll & Gestures (Active)"
-                : zh
-                ? "专属键位、滚动与手势（跟随全局默认）"
-                : "Keymap, Scroll & Gestures (Global Default)"
+              zh ? "此设备的专属输入与布局" : "Per-Device Input & Layout"
             }
             description={
-              zh
-                ? "开启后仅在本机控制这台设备时生效，不影响其他电脑"
-                : "Overrides apply only when this computer controls the selected device"
+              hasKeyboardOverride(selectedOverride) || hasPointerOverride(selectedOverride)
+                ? zh
+                  ? `已单独配置：${[
+                      hasKeyboardOverride(selectedOverride) ? "键盘" : null,
+                      hasPointerOverride(selectedOverride) ? "指针触控" : null,
+                    ]
+                      .filter(Boolean)
+                      .join("、")}`
+                  : `Custom overrides: ${[
+                      hasKeyboardOverride(selectedOverride) ? "Keyboard" : null,
+                      hasPointerOverride(selectedOverride) ? "Pointer" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}`
+                : zh
+                ? "当前继承全局默认，可前往对应页面为这台设备单独覆盖"
+                : "Inheriting global defaults; customize in Keyboard or Pointer"
             }
             right={
-              selectedOverride ? (
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedPeer.remote && (
                   <button
                     type="button"
-                    onClick={() => setOverrideEditorOpen((v) => !v)}
-                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                    onClick={onGoToDisplays}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
                   >
-                    {overrideEditorOpen
-                      ? zh
-                        ? "收起编辑"
-                        : "Hide Editor"
-                      : zh
-                      ? "编辑专属配置"
-                      : "Edit Overrides"}
+                    <LayoutGrid className="w-3 h-3 text-[var(--text-secondary)]" />
+                    {zh ? "屏幕布局" : "Layout"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOverrideSliderCancelToken((c) => c + 1);
-                      setOverrideEditorOpen(false);
-                      onSetPeerInputOverride(selectedPeer.host_id, null);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    {zh ? "恢复跟随全局" : "Reset to Global"}
-                  </button>
-                </div>
-              ) : (
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    enableCustomInputForSelected();
-                    setOverrideEditorOpen(true);
-                  }}
-                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
+                  onClick={() => onOpenScopedInput("keyboard", selectedPeer.host_id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
                 >
-                  {zh ? "为此设备自定义" : "Customize"}
+                  <Keyboard className="w-3 h-3 text-[var(--text-secondary)]" />
+                  {zh ? "键盘" : "Keyboard"}
                 </button>
-              )
+                <button
+                  type="button"
+                  onClick={() => onOpenScopedInput("pointer", selectedPeer.host_id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                >
+                  <MousePointer2 className="w-3 h-3 text-[var(--text-secondary)]" />
+                  {zh ? "指针触控" : "Pointer"}
+                </button>
+              </div>
             }
           />
-
-          {selectedOverride && overrideEditorOpen && (
-            <div className="p-4 space-y-4 bg-[var(--bg-card-subtle)]">
-              {/* Per-peer Scroll Override */}
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] divide-y divide-[var(--border-hairline)]">
-                <div className="px-3.5 py-2 text-[12px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
-                  <Sliders className="w-3.5 h-3.5" />
-                  {zh ? "滚轮与触控板滚动" : "Scroll Profiles"}
-                </div>
-                <ScrollProfilesSection
-                  locale={locale}
-                  mouseWheel={
-                    selectedOverride.mouse_wheel_scroll ??
-                    snapshot.mouse_wheel_scroll ??
-                    DEFAULT_SCROLL_PROFILE
-                  }
-                  trackpad={
-                    selectedOverride.trackpad_scroll ??
-                    snapshot.trackpad_scroll ??
-                    DEFAULT_SCROLL_PROFILE
-                  }
-                  cancelToken={`${selectedPeer.host_id}:${overrideSliderCancelToken}`}
-                  flushOnUnmount={false}
-                  onChange={(mouse_wheel_scroll: ScrollProfile, trackpad_scroll: ScrollProfile) =>
-                    updateSelectedOverride({ mouse_wheel_scroll, trackpad_scroll })
-                  }
-                />
-              </div>
-
-              {/* Per-peer Gesture Mode & Discrete Gesture Mapping */}
-              {snapshot.os === "MacOS" && (
-                <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] overflow-hidden">
-                  <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)]">
-                    <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                      {zh ? "此设备触控板手势模式" : "Trackpad Gesture Mode"}
-                    </span>
-                    <AppleSegmented<GestureMode>
-                      size="sm"
-                      value={selectedOverride.gesture_mode ?? snapshot.gesture_mode}
-                      onChange={(mode) => updateSelectedOverride({ gesture_mode: mode })}
-                      options={[
-                        { value: "off", label: t.keyboard.gestureOff },
-                        { value: "multitouch", label: t.keyboard.gestureShortcut },
-                        { value: "multitouch-dock", label: t.keyboard.gestureDock },
-                      ]}
-                    />
-                  </div>
-                  {(selectedOverride.gesture_mode ?? snapshot.gesture_mode) !== "off" && (
-                    <GestureRulesEditor
-                      key={selectedPeer.host_id}
-                      locale={locale}
-                      localOs={snapshot.os}
-                      rules={
-                        selectedOverride.gesture_rules ??
-                        snapshot.gesture_rules ??
-                        DEFAULT_GESTURE_RULES
-                      }
-                      onChange={(next: GestureRuleConfig) =>
-                        updateSelectedOverride({ gesture_rules: next })
-                      }
-                    />
-                  )}
-                </div>
-              )}
-
-              {/* Per-peer Keymap & Chords (unified 3-mode selector + custom matrix) */}
-              <KeymapPanel
-                key={selectedPeer.host_id}
-                locale={locale}
-                localOs={snapshot.os}
-                showPresetSelector
-                keyRules={selectedOverride.key_rules ?? snapshot.key_rules ?? DEFAULT_KEY_RULES}
-                onUpdate={(next: KeyRuleConfig) => updateSelectedOverride({ key_rules: next })}
-              />
-            </div>
-          )}
         </SettingsGroup>
       )}
 

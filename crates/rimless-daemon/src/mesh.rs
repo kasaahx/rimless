@@ -3797,12 +3797,26 @@ pub async fn run_peer_hub(
                         peer.last_rx_ms = now;
                         peer.received_any_frame = true;
                         peer.awaiting_remote_approval = false;
-                        if !matches!(
-                            frame,
-                            ControlFrame::PeerPaused { paused: true } | ControlFrame::PeerRevoked
-                        ) {
+                        // Only clear `remote_paused_peers` on a fresh unpaused session, or when
+                        // the peer explicitly resumes / sends active control input — never on
+                        // passive keepalive Heartbeat/DisplaysChanged frames while globally paused.
+                        if !peer.remote_paused
+                            && !matches!(
+                                frame,
+                                ControlFrame::PeerPaused { paused: true }
+                                    | ControlFrame::PeerRevoked
+                            )
+                        {
+                            remote_paused_peers.lock().unwrap().remove(&host_id);
+                        } else if peer.remote_paused
+                            && matches!(
+                                frame,
+                                ControlFrame::Enter { .. } | ControlFrame::InputBatch(_)
+                            )
+                        {
                             peer.remote_paused = false;
                             remote_paused_peers.lock().unwrap().remove(&host_id);
+                            let _ = engine.set_peer_remote_paused(&host_id, false, now);
                         }
                         match frame {
                         ControlFrame::PairingApproved => {
@@ -3810,12 +3824,25 @@ pub async fn run_peer_hub(
                         }
                         ControlFrame::PeerPaused { paused } => {
                             peer.remote_paused = paused;
+                            let remote_addr = peer.remote_addr.clone();
+                            let actions = engine.set_peer_remote_paused(&host_id, paused, now);
+                            if !actions.is_empty() {
+                                execute_hub_actions(
+                                    actions,
+                                    &peers,
+                                    &safety,
+                                    &hb_notify,
+                                    &opts,
+                                    &mut injector,
+                                )
+                                .await;
+                            }
                             if paused {
                                 remote_paused_peers.lock().unwrap().insert(host_id.clone());
                                 if let Some(ref ctx) = dial_ctx {
                                     let mut mm = ctx.pair_code_mismatch.lock().await;
                                     mm.insert(host_id.clone());
-                                    if let Some(ref addr) = peer.remote_addr {
+                                    if let Some(ref addr) = remote_addr {
                                         mm.insert(addr.clone());
                                     }
                                 }
@@ -3824,7 +3851,7 @@ pub async fn run_peer_hub(
                                 if let Some(ref ctx) = dial_ctx {
                                     let mut mm = ctx.pair_code_mismatch.lock().await;
                                     mm.remove(&host_id);
-                                    if let Some(ref addr) = peer.remote_addr {
+                                    if let Some(ref addr) = remote_addr {
                                         mm.remove(addr);
                                     }
                                 }
