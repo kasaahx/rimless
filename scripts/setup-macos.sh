@@ -37,7 +37,7 @@ else
 fi
 
 echo "==> [5/5] Installing & activating LaunchAgent auto-start service..."
-SERVICE_ARGS=(install-service --role start --apply)
+SERVICE_ARGS=(install-service --apply)
 if [[ -n "${GESTURE_MODE}" ]]; then
   SERVICE_ARGS+=(--gesture-mode "${GESTURE_MODE}")
 fi

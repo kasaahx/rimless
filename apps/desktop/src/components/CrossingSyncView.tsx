@@ -65,21 +65,18 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     if (mode === "push") {
       onUpdateSafety({
         doubleTapToSwitch: false,
-        switchDelayMs: 0,
         crossingModifier: "none",
         edgePushPx: snapshot.edge_push_px > 0 ? snapshot.edge_push_px : 6,
       });
     } else if (mode === "double-tap") {
       onUpdateSafety({
         doubleTapToSwitch: true,
-        switchDelayMs: 0,
         crossingModifier: "none",
         edgePushPx: 0,
       });
     } else {
       onUpdateSafety({
         doubleTapToSwitch: false,
-        switchDelayMs: 0,
         crossingModifier: crossingMod !== "none" ? crossingMod : "alt",
         edgePushPx: 0,
       });
@@ -90,8 +87,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const deadCornerBucket =
     deadCornerMm <= 0 ? "0" : deadCornerMm <= 4 ? "4" : deadCornerMm <= 12 ? "8" : "20";
 
-  const clipboardMode: ClipboardMode =
-    snapshot.clipboard_mode ?? (snapshot.clipboard_enabled === false ? "off" : "bidirectional");
+  const clipboardMode: ClipboardMode = snapshot.clipboard_mode ?? "bidirectional";
 
   const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
   const displayedEdgePush = edgePushPreview ?? Math.round(snapshot.edge_push_px);
@@ -193,7 +189,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                   cancelToken={edgePushCancelToken}
                   flushOnUnmount={false}
                   onDraftChange={setEdgePushPreview}
-                  onCommit={(v) => onUpdateSafety({ edgePushPx: v, switchDelayMs: 0 })}
+                  onCommit={(v) => onUpdateSafety({ edgePushPx: v })}
                   className="apple-slider flex-1 min-w-[160px]"
                 />
                 <div className="flex items-center gap-1">
@@ -208,7 +204,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                       onClick={() => {
                         setEdgePushCancelToken((c) => c + 1);
                         setEdgePushPreview(null);
-                        onUpdateSafety({ edgePushPx: preset.px, switchDelayMs: 0 });
+                        onUpdateSafety({ edgePushPx: preset.px });
                       }}
                       className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
                         displayedEdgePush === preset.px
@@ -333,12 +329,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
               <AppleSegmented<ClipboardMode>
                 size="sm"
                 value={clipboardMode}
-                onChange={(mode) =>
-                  onUpdateSafety({
-                    clipboardMode: mode,
-                    clipboardEnabled: mode !== "off",
-                  })
-                }
+                onChange={(mode) => onUpdateSafety({ clipboardMode: mode })}
                 options={[
                   { value: "off", label: t.crossing.clipboardModeOff },
                   { value: "bidirectional", label: t.crossing.clipboardModeBidirectional },

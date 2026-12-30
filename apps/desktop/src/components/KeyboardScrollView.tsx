@@ -153,20 +153,6 @@ const SLOT_KEYCODES: Record<ModifierSlotId, { left: string; right?: string }> = 
   caps: { left: "CapsLock" },
 };
 
-const POSITION_M2W: Record<string, string> = {
-  SuperLeft: "AltLeft",
-  SuperRight: "AltRight",
-  AltLeft: "SuperLeft",
-  AltRight: "SuperRight",
-};
-
-const POSITION_W2M: Record<string, string> = {
-  AltLeft: "SuperLeft",
-  AltRight: "SuperRight",
-  SuperLeft: "AltLeft",
-  SuperRight: "AltRight",
-};
-
 function targetCodeForSide(target: ModifierTargetId, isRight: boolean): string {
   switch (target) {
     case "ctrl":
@@ -200,24 +186,6 @@ function keyCodeToTargetId(code: string | undefined, fallback: ModifierSlotId): 
     default:
       return fallback;
   }
-}
-
-function inferActivePreset(keyRules: KeyRuleConfig): KeymapPresetMode {
-  if (keyRules.preset_mode) return keyRules.preset_mode;
-  const m2wKeys = Object.keys(keyRules.mac_to_windows_remaps);
-  const w2mKeys = Object.keys(keyRules.windows_to_mac_remaps);
-  if (!keyRules.swap_super_control_cross_os && m2wKeys.length === 0 && w2mKeys.length === 0) {
-    return "by-name";
-  }
-  const isPos =
-    !keyRules.swap_super_control_cross_os &&
-    m2wKeys.length === 4 &&
-    w2mKeys.length === 4 &&
-    keyRules.mac_to_windows_remaps.SuperLeft === "AltLeft" &&
-    keyRules.mac_to_windows_remaps.AltLeft === "SuperLeft" &&
-    keyRules.windows_to_mac_remaps.AltLeft === "SuperLeft" &&
-    keyRules.windows_to_mac_remaps.SuperLeft === "AltLeft";
-  return isPos ? "by-position" : "custom";
 }
 
 export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
@@ -299,55 +267,24 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
-  const activePreset = inferActivePreset(keyRules);
-  const savedCustomM2W = keyRules.custom_mac_to_windows_remaps ?? {};
-  const savedCustomW2M = keyRules.custom_windows_to_mac_remaps ?? {};
+  const activePreset = keyRules.preset_mode ?? "by-name";
+  const customM2W = keyRules.mac_to_windows_remaps;
+  const customW2M = keyRules.windows_to_mac_remaps;
 
-  // Select one of the 3 top-level options while NEVER erasing remembered custom maps!
   const selectPreset = (mode: KeymapPresetMode) => {
-    const nextCustomM2W = { ...savedCustomM2W };
-    const nextCustomW2M = { ...savedCustomW2M };
-
-    if (mode === "by-name") {
-      onUpdateKeyRules(
-        {
-          ...keyRules,
-          preset_mode: "by-name",
-          mac_to_windows_remaps: {},
-          windows_to_mac_remaps: {},
-          custom_mac_to_windows_remaps: nextCustomM2W,
-          custom_windows_to_mac_remaps: nextCustomW2M,
-          swap_super_control_cross_os: false,
-        },
-        zh ? "已切换为「按键类型」映射" : "Switched to Key Type preset"
-      );
-    } else if (mode === "by-position") {
-      onUpdateKeyRules(
-        {
-          ...keyRules,
-          preset_mode: "by-position",
-          mac_to_windows_remaps: { ...POSITION_M2W },
-          windows_to_mac_remaps: { ...POSITION_W2M },
-          custom_mac_to_windows_remaps: nextCustomM2W,
-          custom_windows_to_mac_remaps: nextCustomW2M,
-          swap_super_control_cross_os: false,
-        },
-        zh ? "已切换为「按键位置」映射" : "Switched to Key Position preset"
-      );
-    } else {
-      onUpdateKeyRules(
-        {
-          ...keyRules,
-          preset_mode: "custom",
-          mac_to_windows_remaps: { ...nextCustomM2W },
-          windows_to_mac_remaps: { ...nextCustomW2M },
-          custom_mac_to_windows_remaps: nextCustomM2W,
-          custom_windows_to_mac_remaps: nextCustomW2M,
-          swap_super_control_cross_os: false,
-        },
-        zh ? "已切换为「自定义」映射（已还原上次自定义）" : "Switched to Custom preset"
-      );
-    }
+    const toast =
+      mode === "by-name"
+        ? zh
+          ? "已切换为「按键类型」映射"
+          : "Switched to Key Type preset"
+        : mode === "by-position"
+        ? zh
+          ? "已切换为「按键位置」映射"
+          : "Switched to Key Position preset"
+        : zh
+        ? "已切换为「自定义」映射（已还原上次自定义）"
+        : "Switched to Custom preset";
+    onUpdateKeyRules({ ...keyRules, preset_mode: mode }, toast);
   };
 
   const resolveEffectiveTarget = (dir: "m2w" | "w2m", slot: ModifierSlotId): ModifierTargetId => {
@@ -358,14 +295,14 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       return slot;
     }
     const leftCode = SLOT_KEYCODES[slot].left;
-    const map = dir === "m2w" ? savedCustomM2W : savedCustomW2M;
+    const map = dir === "m2w" ? customM2W : customW2M;
     return keyCodeToTargetId(map[leftCode], slot);
   };
 
   const updateCustomSlot = (dir: "m2w" | "w2m", slot: ModifierSlotId, target: ModifierTargetId) => {
-    const nextCustomM2W = { ...savedCustomM2W };
-    const nextCustomW2M = { ...savedCustomW2M };
-    const targetMap = dir === "m2w" ? nextCustomM2W : nextCustomW2M;
+    const nextM2W = { ...customM2W };
+    const nextW2M = { ...customW2M };
+    const targetMap = dir === "m2w" ? nextM2W : nextW2M;
     const codes = SLOT_KEYCODES[slot];
     if (target === slot) {
       delete targetMap[codes.left];
@@ -377,11 +314,8 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
     onUpdateKeyRules({
       ...keyRules,
       preset_mode: "custom",
-      mac_to_windows_remaps: { ...nextCustomM2W },
-      windows_to_mac_remaps: { ...nextCustomW2M },
-      custom_mac_to_windows_remaps: nextCustomM2W,
-      custom_windows_to_mac_remaps: nextCustomW2M,
-      swap_super_control_cross_os: false,
+      mac_to_windows_remaps: nextM2W,
+      windows_to_mac_remaps: nextW2M,
     });
   };
 
@@ -392,9 +326,6 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
         preset_mode: "custom",
         mac_to_windows_remaps: {},
         windows_to_mac_remaps: {},
-        custom_mac_to_windows_remaps: {},
-        custom_windows_to_mac_remaps: {},
-        swap_super_control_cross_os: false,
       },
       zh ? "已重置自定义映射" : "Reset custom mappings"
     );

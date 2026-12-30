@@ -277,13 +277,9 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub dead_corner_mm: f32,
     #[serde(default)]
-    pub switch_delay_ms: u64,
-    #[serde(default)]
     pub double_tap_to_switch: bool,
     #[serde(default)]
     pub crossing_modifier: CrossingModifier,
-    #[serde(default)]
-    pub clipboard_enabled: bool,
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
     #[serde(default)]
@@ -350,19 +346,9 @@ pub enum IpcRequest {
     SetCursorLock {
         locked: Option<bool>,
     },
-    /// Hot-update a display's millimeter origin on the live 2D canvas and persist to config.
-    SetDisplayOrigin {
-        host_id: String,
-        display_id: String,
-        origin_mm: CanvasPointMm,
-    },
     /// Atomically batch-update multiple display millimeter origins, save once, and broadcast once.
     SetDisplayOrigins {
         origins: Vec<DisplayOriginUpdate>,
-    },
-    /// Hot-update edge push-through distance in logical pixels and persist to config.
-    SetEdgePushPx {
-        px: f32,
     },
     /// Hot-update gesture forwarding mode (`off`, `multitouch`, `multitouch-dock`).
     SetGestureMode {
@@ -405,14 +391,12 @@ pub enum IpcRequest {
         trackpad: ScrollProfile,
     },
     /// Hot-update crossing ergonomics and safety toggles (Game Mode, Shake-to-Recall, edge resistance,
-    /// edge dwell delay, double-tap, dead corner, clipboard policy, lock-key & screen-lock sync).
+    /// double-tap, dead corner, clipboard policy, lock-key & screen-lock sync).
     SetSafety {
         #[serde(default)]
         edge_push_px: Option<f32>,
         #[serde(default)]
         dead_corner_mm: Option<f32>,
-        #[serde(default)]
-        switch_delay_ms: Option<u64>,
         #[serde(default)]
         double_tap_to_switch: Option<bool>,
         #[serde(default)]
@@ -423,8 +407,6 @@ pub enum IpcRequest {
         prevent_fullscreen_crossing: Option<bool>,
         #[serde(default)]
         normalize_pointer_speed: Option<bool>,
-        #[serde(default)]
-        clipboard_enabled: Option<bool>,
         #[serde(default)]
         clipboard_mode: Option<ClipboardMode>,
         #[serde(default)]
@@ -662,7 +644,6 @@ impl IpcServer {
     /// Binds a Unix Domain Socket at `socket_path` and forwards incoming JSON-RPC commands
     /// to `cmd_tx`.
     pub fn bind(socket_path: PathBuf, cmd_tx: mpsc::Sender<IpcCommand>) -> std::io::Result<Self> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
 
         if let Some(parent) = socket_path.parent() {
@@ -701,21 +682,7 @@ impl IpcServer {
                     break;
                 };
                 let tx = cmd_tx.clone();
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = stream.into_split();
-                    let mut reader = BufReader::new(read_half);
-                    let mut line = String::new();
-                    if !matches!(tokio::time::timeout(Duration::from_secs(2),reader.read_line(&mut line)).await,Ok(Ok(n)) if n>0)
-                    {
-                        return;
-                    }
-                    let response = handle_ipc_line(&line, &tx).await;
-                    if let Ok(mut encoded) = serde_json::to_string(&response) {
-                        encoded.push('\n');
-                        let _ = write_half.write_all(encoded.as_bytes()).await;
-                        let _ = write_half.flush().await;
-                    }
-                });
+                tokio::spawn(serve_ipc_stream(stream, tx));
             }
         });
 
@@ -725,6 +692,62 @@ impl IpcServer {
             task,
         })
     }
+}
+
+async fn serve_ipc_stream<S>(stream: S, tx: mpsc::Sender<IpcCommand>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await,
+        Ok(Ok(n)) if n > 0
+    ) {
+        return;
+    }
+    let response = handle_ipc_line(&line, &tx).await;
+    if let Ok(mut encoded) = serde_json::to_string(&response) {
+        encoded.push('\n');
+        let _ = write_half.write_all(encoded.as_bytes()).await;
+        let _ = write_half.flush().await;
+    }
+}
+
+async fn roundtrip_ipc_stream<S>(stream: S, req: &IpcRequest) -> std::io::Result<IpcResponse>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut encoded = encode_request(req)?;
+    encoded.push('\n');
+    tokio::time::timeout(Duration::from_secs(2), async {
+        write_half.write_all(encoded.as_bytes()).await?;
+        write_half.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out"))??;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
+        })??;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed IPC connection without reply",
+        ));
+    }
+    serde_json::from_str::<IpcResponse>(line.trim())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(windows)]
@@ -797,8 +820,6 @@ fn create_user_only_pipe(
 impl IpcServer {
     /// Binds a Windows Named Pipe server at `socket_path` (e.g. `\\.\pipe\rimless-ipc`).
     pub fn bind(socket_path: PathBuf, cmd_tx: mpsc::Sender<IpcCommand>) -> std::io::Result<Self> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
         let pipe_name = socket_path.to_string_lossy().into_owned();
         let mut server = create_user_only_pipe(&pipe_name, true)?;
 
@@ -813,21 +834,7 @@ impl IpcServer {
                     Err(_) => break,
                 };
                 let tx = cmd_tx.clone();
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = tokio::io::split(connected);
-                    let mut reader = BufReader::new(read_half);
-                    let mut line = String::new();
-                    if !matches!(tokio::time::timeout(Duration::from_secs(2),reader.read_line(&mut line)).await,Ok(Ok(n)) if n>0)
-                    {
-                        return;
-                    }
-                    let response = handle_ipc_line(&line, &tx).await;
-                    if let Ok(mut encoded) = serde_json::to_string(&response) {
-                        encoded.push('\n');
-                        let _ = write_half.write_all(encoded.as_bytes()).await;
-                        let _ = write_half.flush().await;
-                    }
-                });
+                tokio::spawn(serve_ipc_stream(connected, tx));
             }
         });
 
@@ -841,7 +848,6 @@ pub async fn send_ipc_request(
     socket_path: &Path,
     req: &IpcRequest,
 ) -> std::io::Result<IpcResponse> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let stream = tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(socket_path))
@@ -849,32 +855,7 @@ pub async fn send_ipc_request(
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC connect timed out")
         })??;
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut encoded = encode_request(req)?;
-    encoded.push('\n');
-    tokio::time::timeout(Duration::from_secs(2), async {
-        write_half.write_all(encoded.as_bytes()).await?;
-        write_half.flush().await
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out"))??;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
-        })??;
-    if n == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "daemon closed IPC connection without reply",
-        ));
-    }
-    serde_json::from_str::<IpcResponse>(line.trim())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    roundtrip_ipc_stream(stream, req).await
 }
 
 #[cfg(windows)]
@@ -906,36 +887,9 @@ pub async fn send_ipc_request(
     socket_path: &Path,
     req: &IpcRequest,
 ) -> std::io::Result<IpcResponse> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
     let pipe_name = socket_path.to_string_lossy().into_owned();
     let client = open_ipc_pipe(&pipe_name).await?;
-    let (read_half, mut write_half) = tokio::io::split(client);
-
-    let mut encoded = encode_request(req)?;
-    encoded.push('\n');
-    tokio::time::timeout(Duration::from_secs(2), async {
-        write_half.write_all(encoded.as_bytes()).await?;
-        write_half.flush().await
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC write timed out"))??;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
-        })??;
-    if n == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "daemon closed IPC pipe without reply",
-        ));
-    }
-    serde_json::from_str::<IpcResponse>(line.trim())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    roundtrip_ipc_stream(client, req).await
 }
 
 #[cfg(all(test, unix))]

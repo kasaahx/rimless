@@ -22,23 +22,8 @@ export const DEFAULT_HOTKEYS: HotkeysConfig = {
 
 export const DEFAULT_KEY_RULES: KeyRuleConfig = {
   preset_mode: "by-name",
-  physical_remaps: {},
   mac_to_windows_remaps: {},
   windows_to_mac_remaps: {},
-  custom_mac_to_windows_remaps: {},
-  custom_windows_to_mac_remaps: {},
-  swap_super_control_cross_os: false,
-  preserve_native_ctrl_apps: [
-    "windowsterminal",
-    "wt.exe",
-    "wezterm",
-    "alacritty",
-    "ghostty",
-    "iterm",
-    "terminal",
-    "code",
-    "cursor",
-  ],
   chord_rules: [],
 };
 
@@ -111,7 +96,6 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   fullscreen_active: false,
   mouse_wheel_scroll: { ...DEFAULT_SCROLL_PROFILE },
   trackpad_scroll: { ...DEFAULT_SCROLL_PROFILE },
-  clipboard_enabled: true,
   clipboard_mode: "bidirectional",
   clipboard_max_mb: 16,
   awdl_enabled: false,
@@ -227,13 +211,11 @@ export async function resetLayout(): Promise<CommandReply> {
 export interface SafetyPatch {
   edgePushPx?: number | null;
   deadCornerMm?: number | null;
-  switchDelayMs?: number | null;
   doubleTapToSwitch?: boolean | null;
   crossingModifier?: CrossingModifier | null;
   shakeToRecall?: boolean | null;
   preventFullscreenCrossing?: boolean | null;
   normalizePointerSpeed?: boolean | null;
-  clipboardEnabled?: boolean | null;
   clipboardMode?: ClipboardMode | null;
   clipboardMaxMb?: number | null;
   syncLockKeys?: boolean | null;
@@ -246,13 +228,11 @@ export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
   return invoke<CommandReply>("set_safety", {
     edgePushPx: opts.edgePushPx ?? null,
     deadCornerMm: opts.deadCornerMm ?? null,
-    switchDelayMs: opts.switchDelayMs ?? null,
     doubleTapToSwitch: opts.doubleTapToSwitch ?? null,
     crossingModifier: opts.crossingModifier ?? null,
     shakeToRecall: opts.shakeToRecall ?? null,
     preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
     normalizePointerSpeed: opts.normalizePointerSpeed ?? null,
-    clipboardEnabled: opts.clipboardEnabled ?? null,
     clipboardMode: opts.clipboardMode ?? null,
     clipboardMaxMb: opts.clipboardMaxMb ?? null,
     syncLockKeys: opts.syncLockKeys ?? null,

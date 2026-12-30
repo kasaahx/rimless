@@ -139,100 +139,30 @@ pub enum KeymapPresetMode {
     Custom,
 }
 
-/// Configurable 4-stage keyboard & IME mapping rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Configurable keyboard modifier & shortcut/IME chord mapping rules.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KeyRuleConfig {
     /// Active cross-OS modifier preset (`by-name`, `by-position`, or `custom`).
-    /// When `None` (older configs), falls back to legacy `mac_to_windows_remaps` / `windows_to_mac_remaps`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset_mode: Option<KeymapPresetMode>,
-    /// Stage 1: unconditional physical remaps applied to all peers (e.g. `CapsLock -> ControlLeft`).
     #[serde(default)]
-    pub physical_remaps: HashMap<KeyCode, KeyCode>,
-    /// Stage 2a: explicit per-key remaps when sending from macOS -> Windows (takes priority over
-    /// `swap_super_control_cross_os`, e.g. `SuperLeft -> AltLeft`, `AltLeft -> SuperLeft`).
+    pub preset_mode: KeymapPresetMode,
+    /// Custom per-key remaps when sending from macOS -> Windows (active when `preset_mode == Custom`).
     #[serde(default)]
     pub mac_to_windows_remaps: HashMap<KeyCode, KeyCode>,
-    /// Stage 2b: explicit per-key remaps when sending from Windows -> macOS (takes priority over
-    /// `swap_super_control_cross_os`, e.g. `AltLeft -> SuperLeft`, `SuperLeft -> AltLeft`).
+    /// Custom per-key remaps when sending from Windows -> macOS (active when `preset_mode == Custom`).
     #[serde(default)]
     pub windows_to_mac_remaps: HashMap<KeyCode, KeyCode>,
-    /// Remembered user custom remaps for macOS -> Windows so switching to a built-in preset
-    /// and back to `Custom` restores previous custom entries intact.
-    #[serde(default)]
-    pub custom_mac_to_windows_remaps: HashMap<KeyCode, KeyCode>,
-    /// Remembered user custom remaps for Windows -> macOS.
-    #[serde(default)]
-    pub custom_windows_to_mac_remaps: HashMap<KeyCode, KeyCode>,
-    /// Stage 3: optional legacy cross-OS swap of `Super` and `Control` for any key not explicitly
-    /// overridden in Stage 2. Disabled by default so `Ctrl` always stays `Ctrl` across OSes.
-    #[serde(default)]
-    pub swap_super_control_cross_os: bool,
-    /// Stage 3b: foreground app process/bundle substrings where native `Control` stays `Control`
-    /// so terminal/IDE `Ctrl+C` SIGINT remains intact.
-    #[serde(default = "default_preserve_native_ctrl_apps")]
-    pub preserve_native_ctrl_apps: Vec<String>,
-    /// Stage 4: user-configurable shortcut & IME switching chord rules.
+    /// User-configurable shortcut & IME switching chord rules.
     #[serde(default)]
     pub chord_rules: Vec<ChordRule>,
-}
-
-fn default_preserve_native_ctrl_apps() -> Vec<String> {
-    vec![
-        "windowsterminal".into(),
-        "wt.exe".into(),
-        "wezterm".into(),
-        "alacritty".into(),
-        "ghostty".into(),
-        "iterm".into(),
-        "terminal".into(),
-        "code".into(),
-        "cursor".into(),
-    ]
-}
-
-impl Default for KeyRuleConfig {
-    fn default() -> Self {
-        Self {
-            preset_mode: None,
-            physical_remaps: HashMap::new(),
-            mac_to_windows_remaps: HashMap::new(),
-            windows_to_mac_remaps: HashMap::new(),
-            custom_mac_to_windows_remaps: HashMap::new(),
-            custom_windows_to_mac_remaps: HashMap::new(),
-            swap_super_control_cross_os: false,
-            preserve_native_ctrl_apps: default_preserve_native_ctrl_apps(),
-            chord_rules: Vec::new(),
-        }
-    }
 }
 
 impl KeyRuleConfig {
     /// Preset: aligns physical thumb key positions between Mac and Windows keyboards
     /// (`Cmd <-> Alt`, `Option <-> Win`) while leaving `Ctrl` untouched.
     pub fn physical_position_preset() -> Self {
-        let mut mac_to_win = HashMap::new();
-        mac_to_win.insert(KeyCode::SuperLeft, KeyCode::AltLeft);
-        mac_to_win.insert(KeyCode::SuperRight, KeyCode::AltRight);
-        mac_to_win.insert(KeyCode::AltLeft, KeyCode::SuperLeft);
-        mac_to_win.insert(KeyCode::AltRight, KeyCode::SuperRight);
-
-        let mut win_to_mac = HashMap::new();
-        win_to_mac.insert(KeyCode::AltLeft, KeyCode::SuperLeft);
-        win_to_mac.insert(KeyCode::AltRight, KeyCode::SuperRight);
-        win_to_mac.insert(KeyCode::SuperLeft, KeyCode::AltLeft);
-        win_to_mac.insert(KeyCode::SuperRight, KeyCode::AltRight);
-
         Self {
-            preset_mode: Some(KeymapPresetMode::ByPosition),
-            physical_remaps: HashMap::new(),
-            mac_to_windows_remaps: mac_to_win,
-            windows_to_mac_remaps: win_to_mac,
-            custom_mac_to_windows_remaps: HashMap::new(),
-            custom_windows_to_mac_remaps: HashMap::new(),
-            swap_super_control_cross_os: false,
-            preserve_native_ctrl_apps: default_preserve_native_ctrl_apps(),
-            chord_rules: Vec::new(),
+            preset_mode: KeymapPresetMode::ByPosition,
+            ..Default::default()
         }
     }
 }
@@ -303,16 +233,6 @@ impl KeyRuleEngine {
         self.suppressed_raw_releases.clear();
     }
 
-    fn is_ctrl_preserved_app(&self) -> bool {
-        let Some(app) = &self.foreground_app else {
-            return false;
-        };
-        self.config
-            .preserve_native_ctrl_apps
-            .iter()
-            .any(|pattern| app.contains(&pattern.to_ascii_lowercase()))
-    }
-
     fn app_filter_matches(&self, filter: &[String]) -> bool {
         if filter.is_empty() {
             return true;
@@ -327,8 +247,8 @@ impl KeyRuleEngine {
 
     fn directional_remap(&self, code: KeyCode) -> Option<KeyCode> {
         match self.config.preset_mode {
-            Some(KeymapPresetMode::ByName) => None,
-            Some(KeymapPresetMode::ByPosition) => match (self.source_os, self.target_os) {
+            KeymapPresetMode::ByName => None,
+            KeymapPresetMode::ByPosition => match (self.source_os, self.target_os) {
                 (OsKind::MacOS, OsKind::Windows) | (OsKind::Windows, OsKind::MacOS) => match code {
                     KeyCode::SuperLeft => Some(KeyCode::AltLeft),
                     KeyCode::SuperRight => Some(KeyCode::AltRight),
@@ -338,16 +258,7 @@ impl KeyRuleEngine {
                 },
                 _ => None,
             },
-            Some(KeymapPresetMode::Custom) => match (self.source_os, self.target_os) {
-                (OsKind::MacOS, OsKind::Windows) => {
-                    self.config.custom_mac_to_windows_remaps.get(&code).copied()
-                }
-                (OsKind::Windows, OsKind::MacOS) => {
-                    self.config.custom_windows_to_mac_remaps.get(&code).copied()
-                }
-                _ => None,
-            },
-            None => match (self.source_os, self.target_os) {
+            KeymapPresetMode::Custom => match (self.source_os, self.target_os) {
                 (OsKind::MacOS, OsKind::Windows) => {
                     self.config.mac_to_windows_remaps.get(&code).copied()
                 }
@@ -360,49 +271,12 @@ impl KeyRuleEngine {
     }
 
     fn map_key(&self, key: PhysicalKey) -> PhysicalKey {
-        let PhysicalKey::Code(mut code) = key else {
+        let PhysicalKey::Code(code) = key else {
             return key;
         };
-
-        // Stage 1: global physical remap.
-        if let Some(&remapped) = self.config.physical_remaps.get(&code) {
-            code = remapped;
-        }
-
-        // Stage 2: explicit per-direction cross-OS remap (always takes precedence over Stage 3).
-        if let Some(dir_mapped) = self.directional_remap(code) {
-            return PhysicalKey::Code(dir_mapped);
-        }
-
-        // Stage 3: cross-OS semantic Super <-> Control mapping with terminal/IDE awareness.
-        // Skipped when an explicit `ByName` or `ByPosition` preset is selected so neither
-        // preset silently mutates Control into Super when legacy `swap_super_control_cross_os` is set.
-        let cross_os = self.source_os != self.target_os;
-        if cross_os
-            && self.config.swap_super_control_cross_os
-            && !matches!(
-                self.config.preset_mode,
-                Some(KeymapPresetMode::ByName | KeymapPresetMode::ByPosition)
-            )
-        {
-            if !self.is_ctrl_preserved_app() {
-                code = match code {
-                    KeyCode::SuperLeft => KeyCode::ControlLeft,
-                    KeyCode::SuperRight => KeyCode::ControlRight,
-                    KeyCode::ControlLeft => KeyCode::SuperLeft,
-                    KeyCode::ControlRight => KeyCode::SuperRight,
-                    other => other,
-                };
-            } else if self.source_os == OsKind::MacOS && self.target_os == OsKind::Windows {
-                code = match code {
-                    KeyCode::SuperLeft => KeyCode::ControlLeft,
-                    KeyCode::SuperRight => KeyCode::ControlRight,
-                    other => other,
-                };
-            }
-        }
-
-        PhysicalKey::Code(code)
+        self.directional_remap(code)
+            .map(PhysicalKey::Code)
+            .unwrap_or(key)
     }
 
     fn find_matching_chord(&self, raw_code: KeyCode, active_mods: ModMask) -> Option<ChordRule> {
@@ -545,24 +419,6 @@ impl KeyRuleEngine {
             }
         }
     }
-
-    /// Single-key translation helper preserving backwards compatibility with non-chord callers.
-    pub fn translate(&mut self, key: PhysicalKey, state: KeyState) -> PhysicalKey {
-        match state {
-            KeyState::Pressed => {
-                if let Some(&existing) = self.in_flight.get(&key) {
-                    return existing;
-                }
-                let mapped = self.map_key(key);
-                self.in_flight.insert(key, mapped);
-                mapped
-            }
-            KeyState::Released => self
-                .in_flight
-                .remove(&key)
-                .unwrap_or_else(|| self.map_key(key)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -572,96 +428,42 @@ mod tests {
     #[test]
     fn default_config_keeps_ctrl_as_ctrl_and_native_modifiers_cross_os() {
         let mut m2w = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, KeyRuleConfig::default());
-        assert_eq!(
-            m2w.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            m2w.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::AltLeft)
-        );
-        assert_eq!(
-            m2w.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::SuperLeft)
-        );
+        for k in [KeyCode::ControlLeft, KeyCode::AltLeft, KeyCode::SuperLeft] {
+            assert_eq!(
+                m2w.translate_events(PhysicalKey::Code(k), KeyState::Pressed),
+                vec![(PhysicalKey::Code(k), KeyState::Pressed)]
+            );
+        }
 
         let mut w2m = KeyRuleEngine::new(OsKind::Windows, OsKind::MacOS, KeyRuleConfig::default());
-        assert_eq!(
-            w2m.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            w2m.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::AltLeft)
-        );
-        assert_eq!(
-            w2m.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::SuperLeft)
-        );
+        for k in [KeyCode::ControlLeft, KeyCode::AltLeft, KeyCode::SuperLeft] {
+            assert_eq!(
+                w2m.translate_events(PhysicalKey::Code(k), KeyState::Pressed),
+                vec![(PhysicalKey::Code(k), KeyState::Pressed)]
+            );
+        }
     }
 
     #[test]
-    fn swaps_cmd_to_ctrl_in_browser_but_preserves_ctrl_in_terminal() {
-        let cfg = KeyRuleConfig {
-            swap_super_control_cross_os: true,
+    fn mid_keystroke_config_switch_never_leaks_mismatched_release() {
+        let mut cfg = KeyRuleConfig {
+            preset_mode: KeymapPresetMode::Custom,
             ..Default::default()
         };
+        cfg.mac_to_windows_remaps
+            .insert(KeyCode::SuperLeft, KeyCode::ControlLeft);
         let mut engine = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
 
-        // Browser: Cmd -> Ctrl
-        engine.set_foreground_app(Some("chrome.exe".into()));
         assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
-            PhysicalKey::Code(KeyCode::ControlLeft)
+            engine.translate_events(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed)]
         );
 
-        // Windows Terminal / Cursor / VS Code: native Ctrl stays ControlLeft (Ctrl+C SIGINT),
-        // while Mac Cmd (`SuperLeft`) still maps to `ControlLeft` (Cmd+S/C/P works seamlessly!).
-        engine.set_foreground_app(Some("WindowsTerminal.exe".into()));
+        // Switching preset mid-keystroke must still release the originally sent ControlLeft.
+        engine.set_config(KeyRuleConfig::default());
         assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-    }
-
-    #[test]
-    fn mid_keystroke_app_switch_never_leaks_mismatched_release() {
-        let cfg = KeyRuleConfig {
-            swap_super_control_cross_os: true,
-            ..Default::default()
-        };
-        let mut engine = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
-
-        // Press SuperLeft while Chrome is focused -> emits ControlLeft down.
-        engine.set_foreground_app(Some("chrome.exe".into()));
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-
-        // Focus shifts to WindowsTerminal BEFORE user releases SuperLeft!
-        engine.set_foreground_app(Some("WindowsTerminal.exe".into()));
-
-        // Releasing SuperLeft MUST still release ControlLeft, not SuperLeft.
-        assert_eq!(
-            engine.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
-            PhysicalKey::Code(KeyCode::ControlLeft)
+            engine.translate_events(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
+            vec![(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Released)]
         );
     }
 
@@ -889,65 +691,43 @@ mod tests {
     #[test]
     fn preset_mode_switches_active_mapping_while_preserving_custom_remaps() {
         let mut cfg = KeyRuleConfig::default();
-        cfg.custom_mac_to_windows_remaps
+        cfg.mac_to_windows_remaps
             .insert(KeyCode::CapsLock, KeyCode::Escape);
-        cfg.custom_mac_to_windows_remaps
+        cfg.mac_to_windows_remaps
             .insert(KeyCode::SuperLeft, KeyCode::ControlLeft);
 
         // ByName: CapsLock stays CapsLock, Super stays Super, custom map preserved
-        cfg.preset_mode = Some(KeymapPresetMode::ByName);
+        cfg.preset_mode = KeymapPresetMode::ByName;
         let mut eng = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg.clone());
         assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::SuperLeft)
+            eng.translate_events(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed)]
         );
         assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::CapsLock)
+            eng.translate_events(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed)]
         );
 
         // ByPosition: Super -> Alt, CapsLock untouched
-        cfg.preset_mode = Some(KeymapPresetMode::ByPosition);
+        cfg.preset_mode = KeymapPresetMode::ByPosition;
         eng.set_config(cfg.clone());
         eng.clear_in_flight();
         assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::AltLeft)
+            eng.translate_events(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed)]
         );
 
         // Back to Custom: previous custom remaps immediately active again!
-        cfg.preset_mode = Some(KeymapPresetMode::Custom);
+        cfg.preset_mode = KeymapPresetMode::Custom;
         eng.set_config(cfg);
         eng.clear_in_flight();
         assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
+            eng.translate_events(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed)]
         );
         assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::Escape)
-        );
-    }
-
-    #[test]
-    fn by_position_preset_ignores_legacy_swap_super_control_flag() {
-        let cfg = KeyRuleConfig {
-            preset_mode: Some(KeymapPresetMode::ByPosition),
-            swap_super_control_cross_os: true,
-            ..Default::default()
-        };
-        let mut eng = KeyRuleEngine::new(OsKind::MacOS, OsKind::Windows, cfg);
-        assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::ControlLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::ControlLeft)
-        );
-        assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::AltLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::SuperLeft)
-        );
-        assert_eq!(
-            eng.translate(PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
-            PhysicalKey::Code(KeyCode::AltLeft)
+            eng.translate_events(PhysicalKey::Code(KeyCode::CapsLock), KeyState::Pressed),
+            vec![(PhysicalKey::Code(KeyCode::Escape), KeyState::Pressed)]
         );
     }
 }

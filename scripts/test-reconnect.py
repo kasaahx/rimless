@@ -164,7 +164,7 @@ def exercise(binary, root):
         assert received.read_bytes() == payload.read_bytes()
         rpc(a, "set_gesture_mode", mode="multitouch")
         assert rpc(a, "set_gesture_mode", mode="off")["gesture_mode"] == "off"
-        rpc(a, "set_safety", clipboard_enabled=False, edge_push_px=11)
+        rpc(a, "set_safety", clipboard_mode="off", edge_push_px=11)
         rpc(a, "set_file_sharing", host_id="unpaired", enabled=True, expect_error=True)
         rpc(a, "set_file_sharing", host_id=peer, enabled=True)
         rpc(a, "set_file_sharing", host_id=None, enabled=True)
@@ -180,7 +180,7 @@ def exercise(binary, root):
         assert saved["host_id"] == first["host_id"] and saved["gesture_mode"] == "off"
         assert saved["paused"] and saved["edge_push_px"] == 11
         assert saved["auto_file_peers"] == [peer] and saved["auto_send_files"]
-        assert not saved["clipboard_enabled"]
+        assert saved["clipboard_mode"] == "off"
         assert settings == json.loads((a / "rimless/config.json").read_text())
         assert not rpc(a, "set_paused", paused=False)["paused"]
         # Refuse to drive old daemons that can warp the real cursor even with --no-kvm.
@@ -241,7 +241,6 @@ def exercise(binary, root):
             config.chmod(0o400)
             try:
                 # Every persistent config IPC must report an error and avoid diverging from disk.
-                rpc(a, "set_edge_push_px", px=23, expect_error=True)
                 rpc(a, "set_safety", edge_push_px=23, expect_error=True)
                 rpc(a, "set_scroll_profiles",
                     mouse_wheel=before_ro["mouse_wheel_scroll"],

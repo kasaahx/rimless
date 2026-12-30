@@ -78,22 +78,6 @@ const CHORD_KEY_OPTIONS: Array<{ code: string; label: string }> = [
   { code: "Enter", label: "Enter" },
 ];
 
-function inferPresetMode(keyRules: KeyRuleConfig): KeymapPresetMode {
-  if (keyRules.preset_mode) return keyRules.preset_mode;
-  const m2w = Object.keys(keyRules.mac_to_windows_remaps);
-  const w2m = Object.keys(keyRules.windows_to_mac_remaps);
-  if (!keyRules.swap_super_control_cross_os && m2w.length === 0 && w2m.length === 0) {
-    return "by-name";
-  }
-  const isPos =
-    !keyRules.swap_super_control_cross_os &&
-    m2w.length === 4 &&
-    w2m.length === 4 &&
-    keyRules.mac_to_windows_remaps.SuperLeft === "AltLeft" &&
-    keyRules.windows_to_mac_remaps.AltLeft === "SuperLeft";
-  return isPos ? "by-position" : "custom";
-}
-
 const EMPTY_MODS: ModMask = { ctrl: false, alt: false, shift: false, super_key: false };
 
 export const KeymapPanel: React.FC<KeymapPanelProps> = ({
@@ -116,9 +100,9 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   const [appFilterText, setAppFilterText] = useState("");
   const [recordingFor, setRecordingFor] = useState<"trigger" | "target" | null>(null);
 
-  const activePreset = inferPresetMode(keyRules);
-  const customM2W = keyRules.custom_mac_to_windows_remaps ?? {};
-  const customW2M = keyRules.custom_windows_to_mac_remaps ?? {};
+  const activePreset = keyRules.preset_mode ?? "by-name";
+  const customM2W = keyRules.mac_to_windows_remaps;
+  const customW2M = keyRules.windows_to_mac_remaps;
 
   const directionLabels: Record<DirectionScope, string> = zh
     ? {
@@ -187,40 +171,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   }, [recordingFor]);
 
   const selectPreset = (mode: KeymapPresetMode) => {
-    const preservedM2W = { ...customM2W };
-    const preservedW2M = { ...customW2M };
-
-    if (mode === "by-name") {
-      onUpdate({
-        ...keyRules,
-        preset_mode: "by-name",
-        mac_to_windows_remaps: {},
-        windows_to_mac_remaps: {},
-        custom_mac_to_windows_remaps: preservedM2W,
-        custom_windows_to_mac_remaps: preservedW2M,
-        swap_super_control_cross_os: false,
-      });
-    } else if (mode === "by-position") {
-      onUpdate({
-        ...keyRules,
-        preset_mode: "by-position",
-        mac_to_windows_remaps: { ...POSITION_M2W },
-        windows_to_mac_remaps: { ...POSITION_W2M },
-        custom_mac_to_windows_remaps: preservedM2W,
-        custom_windows_to_mac_remaps: preservedW2M,
-        swap_super_control_cross_os: false,
-      });
-    } else {
-      onUpdate({
-        ...keyRules,
-        preset_mode: "custom",
-        mac_to_windows_remaps: { ...preservedM2W },
-        windows_to_mac_remaps: { ...preservedW2M },
-        custom_mac_to_windows_remaps: preservedM2W,
-        custom_windows_to_mac_remaps: preservedW2M,
-        swap_super_control_cross_os: false,
-      });
-    }
+    onUpdate({ ...keyRules, preset_mode: mode });
   };
 
   // Editing any individual left/right modifier forks from the currently displayed preset matrix
@@ -250,11 +201,8 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
       {
         ...keyRules,
         preset_mode: "custom",
-        mac_to_windows_remaps: { ...baseM2W },
-        windows_to_mac_remaps: { ...baseW2M },
-        custom_mac_to_windows_remaps: baseM2W,
-        custom_windows_to_mac_remaps: baseW2M,
-        swap_super_control_cross_os: false,
+        mac_to_windows_remaps: baseM2W,
+        windows_to_mac_remaps: baseW2M,
       },
       zh ? "已更新自定义逐键映射" : "Updated custom key mapping"
     );
@@ -442,9 +390,6 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                     preset_mode: "by-name",
                     mac_to_windows_remaps: {},
                     windows_to_mac_remaps: {},
-                    custom_mac_to_windows_remaps: {},
-                    custom_windows_to_mac_remaps: {},
-                    swap_super_control_cross_os: false,
                   },
                   zh ? "已重置修饰键映射（已保留自定义组合键）" : "Reset modifier remaps (custom chords kept)"
                 )

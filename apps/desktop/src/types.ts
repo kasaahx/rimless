@@ -183,14 +183,9 @@ export interface ChordRule {
 export type KeymapPresetMode = "by-name" | "by-position" | "custom";
 
 export interface KeyRuleConfig {
-  preset_mode?: KeymapPresetMode | null;
-  physical_remaps: Record<string, string>;
+  preset_mode: KeymapPresetMode;
   mac_to_windows_remaps: Record<string, string>;
   windows_to_mac_remaps: Record<string, string>;
-  custom_mac_to_windows_remaps?: Record<string, string>;
-  custom_windows_to_mac_remaps?: Record<string, string>;
-  swap_super_control_cross_os: boolean;
-  preserve_native_ctrl_apps: string[];
   chord_rules: ChordRule[];
 }
 
@@ -277,10 +272,8 @@ export interface DaemonStatusSnapshot {
   trackpad_scroll?: ScrollProfile;
   manual_peers?: string[];
   dead_corner_mm?: number;
-  switch_delay_ms?: number;
   double_tap_to_switch?: boolean;
   crossing_modifier?: CrossingModifier;
-  clipboard_enabled?: boolean;
   clipboard_mode?: ClipboardMode;
   clipboard_max_mb?: number;
   sync_lock_keys?: boolean;

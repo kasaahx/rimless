@@ -333,68 +333,16 @@ impl DisplayGraph {
         origin_overrides: &HashMap<(String, String), CanvasPointMm>,
     ) -> Self {
         let mut graph = Self::new();
-        let local_nodes = layout_host_cluster(local_host_id, local_displays);
-        let mut remote_nodes = layout_host_cluster(remote_host_id, remote_displays);
-
-        if let (Some(local_anchor), Some(remote_anchor)) = (
-            pick_anchor_bounds(&local_nodes, local_displays, remote_side),
-            pick_anchor_bounds(&remote_nodes, remote_displays, remote_side.opposite()),
-        ) {
-            let (lx0, lx1, ly0, ly1) = local_anchor;
-            let (rx0, rx1, ry0, ry1) = remote_anchor;
-            let l_cx = (lx0 + lx1) * 0.5;
-            let l_cy = (ly0 + ly1) * 0.5;
-            let r_cx = (rx0 + rx1) * 0.5;
-            let r_cy = (ry0 + ry1) * 0.5;
-
-            let (dx, dy) = match remote_side {
-                Edge::Right => {
-                    let y_shift = match align {
-                        SeamAlign::Center => l_cy - r_cy,
-                        SeamAlign::Start => ly0 - ry0,
-                        SeamAlign::End => ly1 - ry1,
-                    };
-                    (lx1 - rx0, y_shift)
-                }
-                Edge::Left => {
-                    let y_shift = match align {
-                        SeamAlign::Center => l_cy - r_cy,
-                        SeamAlign::Start => ly0 - ry0,
-                        SeamAlign::End => ly1 - ry1,
-                    };
-                    (lx0 - rx1, y_shift)
-                }
-                Edge::Bottom => {
-                    let x_shift = match align {
-                        SeamAlign::Center => l_cx - r_cx,
-                        SeamAlign::Start => lx0 - rx0,
-                        SeamAlign::End => lx1 - rx1,
-                    };
-                    (x_shift, ly1 - ry0)
-                }
-                Edge::Top => {
-                    let x_shift = match align {
-                        SeamAlign::Center => l_cx - r_cx,
-                        SeamAlign::Start => lx0 - rx0,
-                        SeamAlign::End => lx1 - rx1,
-                    };
-                    (x_shift, ly0 - ry1)
-                }
-            };
-            for node in &mut remote_nodes {
-                node.canvas_origin_mm.x += dx;
-                node.canvas_origin_mm.y += dy;
-            }
-        }
-
-        for mut node in local_nodes.into_iter().chain(remote_nodes) {
-            if let Some(&override_mm) =
-                origin_overrides.get(&(node.host_id.clone(), node.display_id.clone()))
-            {
-                node.canvas_origin_mm = override_mm;
-            }
-            graph.add_display(node);
-        }
+        graph.set_local_host_displays(local_host_id, local_displays, origin_overrides);
+        graph.add_peer_displays(
+            local_host_id,
+            local_displays,
+            remote_host_id,
+            remote_displays,
+            remote_side,
+            align,
+            origin_overrides,
+        );
         graph
     }
 

@@ -192,13 +192,11 @@ async fn set_scroll_profiles(
 async fn set_safety(
     edge_push_px: Option<f32>,
     dead_corner_mm: Option<f32>,
-    switch_delay_ms: Option<u64>,
     double_tap_to_switch: Option<bool>,
     crossing_modifier: Option<CrossingModifier>,
     shake_to_recall: Option<bool>,
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
-    clipboard_enabled: Option<bool>,
     clipboard_mode: Option<ClipboardMode>,
     clipboard_max_mb: Option<u32>,
     sync_lock_keys: Option<bool>,
@@ -209,13 +207,11 @@ async fn set_safety(
     call_daemon(IpcRequest::SetSafety {
         edge_push_px,
         dead_corner_mm,
-        switch_delay_ms,
         double_tap_to_switch,
         crossing_modifier,
         shake_to_recall,
         prevent_fullscreen_crossing,
         normalize_pointer_speed,
-        clipboard_enabled,
         clipboard_mode,
         clipboard_max_mb,
         sync_lock_keys,
@@ -327,13 +323,11 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
     call_daemon(IpcRequest::SetSafety {
         edge_push_px: None,
         dead_corner_mm: None,
-        switch_delay_ms: None,
         double_tap_to_switch: None,
         crossing_modifier: None,
         shake_to_recall: None,
         prevent_fullscreen_crossing: None,
         normalize_pointer_speed: None,
-        clipboard_enabled: None,
         clipboard_mode: None,
         clipboard_max_mb: None,
         sync_lock_keys: None,
@@ -651,7 +645,7 @@ async fn get_autostart_status() -> Result<bool, String> {
 async fn install_autostart() -> Result<String, String> {
     tokio::task::spawn_blocking(|| {
         let mut cmd = daemon_command();
-        cmd.args(["install-service", "--role", "start", "--desktop", "--apply"]);
+        cmd.args(["install-service", "--desktop", "--apply"]);
         let out = cmd
             .output()
             .map_err(|err| format!("Failed to run install-service ({err})"))?;

@@ -28,8 +28,6 @@ use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
-#[cfg(any(target_os = "macos", test))]
-use crate::config::{TransportMode, TransportPolicy, TransportPreference};
 use crate::ipc::{
     discovery_removal_matches, DaemonStatusSnapshot, DiscoveredPeerRecord, FileTransferSummary,
     IpcCommand, IpcRequest, IpcResponse, KnownPeerSummary, PendingPeerSummary, RemotePeerSummary,
@@ -190,21 +188,6 @@ fn read_live_info(shared: &Arc<std::sync::RwLock<PeerInfo>>) -> PeerInfo {
         .read()
         .map(|g| g.clone())
         .expect("local_info lock poisoned")
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn apply_awdl_policy(transport: &mut TransportPolicy, enabled: bool) {
-    if enabled {
-        transport.mode = TransportMode::Manual;
-        transport.priority = vec![
-            TransportPreference::Awdl,
-            TransportPreference::Lan,
-            TransportPreference::Direct,
-        ];
-    } else {
-        transport.mode = TransportMode::Auto;
-        transport.priority = vec![TransportPreference::Lan, TransportPreference::Direct];
-    }
 }
 
 /// Spawns macOS AWDL P2P listener + browser + reconnect watchdog tasks (`_rimless-awdl._tcp`).
@@ -1789,15 +1772,9 @@ pub async fn run_peer_hub(
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
     engine.set_crossing_modifier(opts.safety.crossing_modifier);
     engine.set_gesture_rules(cfg.gesture_rules.clone());
-    engine.set_switch_delay_ms(opts.safety.switch_delay_ms);
     engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
     engine.set_hotkeys(cfg.hotkeys.clone());
     engine.set_paused(cfg.safety.paused, monotonic_now_ms());
-    if cfg.migrate_local_display_ids(&local_info.displays) {
-        let _ = cfg.save(&opts.config_path);
-    } else {
-        cfg.last_local_displays = local_info.displays.clone();
-    }
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
     let layout_restored = !cfg.local_display_origins_mm.is_empty()
         || cfg
@@ -1834,7 +1811,7 @@ pub async fn run_peer_hub(
     let files_enabled = Arc::new(AtomicBool::new(
         opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg),
     ));
-    let initial_clip_mode = cfg.safety.effective_clipboard_mode();
+    let initial_clip_mode = cfg.safety.clipboard_mode;
     let clip_send_flag = Arc::new(AtomicBool::new(
         opts.enable_clipboard && !engine.paused() && initial_clip_mode.allows_send(),
     ));
@@ -2305,7 +2282,7 @@ pub async fn run_peer_hub(
         if engine.paused() != cfg.safety.paused {
             let paused = engine.paused();
             cfg.safety.paused = paused;
-            let clip_mode = cfg.safety.effective_clipboard_mode();
+            let clip_mode = cfg.safety.clipboard_mode;
             clip_send_flag.store(
                 !paused && opts.enable_clipboard && clip_mode.allows_send(),
                 Ordering::Release,
@@ -2692,13 +2669,10 @@ pub async fn run_peer_hub(
                             trackpad_scroll: eng.trackpad_scroll(),
                             manual_peers: cfg_ref.transport.direct_addrs.clone(),
                             dead_corner_mm: eng.dead_corner_mm(),
-                            switch_delay_ms: eng.switch_delay_ms(),
                             double_tap_to_switch: eng.double_tap_to_switch(),
                             crossing_modifier: eng.crossing_modifier(),
-                            clipboard_enabled: opts.enable_clipboard
-                                && cfg_ref.safety.effective_clipboard_mode().is_enabled(),
                             clipboard_mode: if opts.enable_clipboard {
-                                cfg_ref.safety.effective_clipboard_mode()
+                                cfg_ref.safety.clipboard_mode
                             } else {
                                 crate::config::ClipboardMode::Off
                             },
@@ -2766,7 +2740,7 @@ pub async fn run_peer_hub(
                                     &mut injector,
                                 )
                                 .await;
-                                let clip_mode = cfg.safety.effective_clipboard_mode();
+                                let clip_mode = cfg.safety.clipboard_mode;
                                 clip_send_flag.store(
                                     opts.enable_clipboard && clip_mode.allows_send(),
                                     Ordering::Release,
@@ -2979,17 +2953,8 @@ pub async fn run_peer_hub(
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("cursor_locked={}", engine.cursor_locked()))));
                         }
-                        request @ (IpcRequest::SetDisplayOrigin { .. } | IpcRequest::SetDisplayOrigins { .. } | IpcRequest::ResetLayout) => {
+                        request @ (IpcRequest::SetDisplayOrigins { .. } | IpcRequest::ResetLayout) => {
                             let origins = match request {
-                                IpcRequest::SetDisplayOrigin {
-                                    host_id,
-                                    display_id,
-                                    origin_mm,
-                                } => Some(vec![crate::ipc::DisplayOriginUpdate {
-                                    host_id,
-                                    display_id,
-                                    origin_mm,
-                                }]),
                                 IpcRequest::SetDisplayOrigins { origins } => Some(origins),
                                 _ => None,
                             };
@@ -3058,27 +3023,6 @@ pub async fn run_peer_hub(
                                 Some(Box::new(snap)),
                                 Some("saved layout".into()),
                             ));
-                        }
-                        IpcRequest::SetEdgePushPx { px } => {
-                            if !px.is_finite() {
-                                let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: "edge_push_px must be a finite number".into(),
-                                });
-                                continue;
-                            }
-                            let clamped = px.max(0.0);
-                            let mut next = cfg.clone();
-                            next.safety.edge_push_px = clamped;
-                            if let Err(err) = next.save(&opts.config_path) {
-                                let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: err.to_string(),
-                                });
-                                continue;
-                            }
-                            cfg = next;
-                            engine.set_edge_push_px(clamped);
-                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
-                            let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some(format!("edge_push_px={:.1}", engine.edge_push_px()))));
                         }
                         IpcRequest::SetGestureMode { mode } => {
                             let mut next = cfg.clone();
@@ -3498,13 +3442,11 @@ pub async fn run_peer_hub(
                         IpcRequest::SetSafety {
                             edge_push_px,
                             dead_corner_mm,
-                            switch_delay_ms,
                             double_tap_to_switch,
                             crossing_modifier,
                             shake_to_recall,
                             prevent_fullscreen_crossing,
                             normalize_pointer_speed,
-                            clipboard_enabled,
                             clipboard_mode,
                             clipboard_max_mb,
                             sync_lock_keys,
@@ -3527,9 +3469,6 @@ pub async fn run_peer_hub(
                             if let Some(mm) = dead_corner_mm {
                                 next.safety.dead_corner_mm = mm.clamp(0.0, 60.0);
                             }
-                            if let Some(ms) = switch_delay_ms {
-                                next.safety.switch_delay_ms = ms.min(2_000);
-                            }
                             if let Some(dt) = double_tap_to_switch {
                                 next.safety.double_tap_to_switch = dt;
                             }
@@ -3546,9 +3485,7 @@ pub async fn run_peer_hub(
                                 next.safety.normalize_pointer_speed = norm;
                             }
                             if let Some(mode) = clipboard_mode {
-                                next.safety.set_clipboard_mode(mode);
-                            } else if let Some(cb_on) = clipboard_enabled {
-                                next.safety.set_clipboard_enabled(cb_on);
+                                next.safety.clipboard_mode = mode;
                             }
                             if let Some(mb) = clipboard_max_mb {
                                 next.safety.clipboard_max_mb = mb.clamp(1, 64);
@@ -3592,9 +3529,6 @@ pub async fn run_peer_hub(
                             if dead_corner_mm.is_some() {
                                 engine.set_dead_corner_mm(cfg.safety.dead_corner_mm);
                             }
-                            if switch_delay_ms.is_some() {
-                                engine.set_switch_delay_ms(cfg.safety.switch_delay_ms);
-                            }
                             if double_tap_to_switch.is_some() {
                                 engine.set_double_tap_to_switch(cfg.safety.double_tap_to_switch);
                             }
@@ -3614,8 +3548,7 @@ pub async fn run_peer_hub(
                                     cfg.safety.normalize_pointer_speed,
                                 );
                             }
-                            if clipboard_mode.is_some() || clipboard_enabled.is_some() {
-                                let mode = cfg.safety.effective_clipboard_mode();
+                            if let Some(mode) = clipboard_mode {
                                 clip_send_flag.store(
                                     opts.enable_clipboard && !engine.paused() && mode.allows_send(),
                                     Ordering::Release,
@@ -3698,7 +3631,7 @@ pub async fn run_peer_hub(
                             #[cfg(target_os = "macos")]
                             {
                                 let mut next = cfg.clone();
-                                apply_awdl_policy(&mut next.transport, enabled);
+                                next.transport.awdl_enabled = enabled;
                                 if let Err(err) = next.save(&opts.config_path) {
                                     let _ = cmd.reply.send(IpcResponse::Error {
                                         message: err.to_string(),
@@ -4359,8 +4292,6 @@ pub async fn run_peer_hub(
                             guard.displays = new_displays.clone();
                         }
                     }
-                    let _ = cfg.migrate_local_display_ids(&local_info.displays);
-                    let _ = cfg.save(&opts.config_path);
                     if let Some(ref mut inj) = injector {
                         inj.set_display_bounds(
                             local_info.displays.iter().map(|d| d.logical_rect).collect(),
@@ -4637,7 +4568,7 @@ pub async fn run_peer_hub(
                             if let Some(p) = peers.get_mut(&host_id) {
                                 p.remote_info.displays = displays.clone();
                             }
-                            let _ = cfg.remember_peer_displays(&host_id, &displays);
+                            cfg.remember_peer_displays(&host_id, &displays);
                             let _ = cfg.save(&opts.config_path);
                             let ov = cfg.display_origin_overrides(&host_id);
                             let count = displays.len();
@@ -4942,7 +4873,7 @@ async fn admit_peer(
         side,
         align,
     );
-    let _ = cfg.remember_peer_displays(&remote_id, &session.remote_info.displays);
+    cfg.remember_peer_displays(&remote_id, &session.remote_info.displays);
     if let Some(peer) = cfg.trusted_peers.get_mut(&remote_id) {
         peer.last_os = Some(session.remote_info.os);
     }
@@ -5732,34 +5663,6 @@ mod tests {
     }
 
     #[test]
-    fn awdl_policy_toggle_switches_between_manual_awdl_and_auto_lan() {
-        let mut policy = TransportPolicy::default();
-        assert_eq!(policy.mode, TransportMode::Auto);
-        assert_eq!(
-            policy.priority,
-            vec![TransportPreference::Lan, TransportPreference::Direct]
-        );
-
-        apply_awdl_policy(&mut policy, true);
-        assert_eq!(policy.mode, TransportMode::Manual);
-        assert_eq!(
-            policy.priority,
-            vec![
-                TransportPreference::Awdl,
-                TransportPreference::Lan,
-                TransportPreference::Direct
-            ]
-        );
-
-        apply_awdl_policy(&mut policy, false);
-        assert_eq!(policy.mode, TransportMode::Auto);
-        assert_eq!(
-            policy.priority,
-            vec![TransportPreference::Lan, TransportPreference::Direct]
-        );
-    }
-
-    #[test]
     fn awdl_host_id_strips_rimless_service_prefix_for_tie_breaking() {
         assert_eq!(
             extract_awdl_host_id(None, "rimless-desk-0000000a"),
@@ -6143,20 +6046,14 @@ mod tests {
                 };
 
                 assert!(matches!(
-                    call_ipc(IpcRequest::SetEdgePushPx { px: 23.0 }).await,
-                    IpcResponse::Error { .. }
-                ));
-                assert!(matches!(
                     call_ipc(IpcRequest::SetSafety {
                         edge_push_px: Some(23.0),
                         dead_corner_mm: None,
-                        switch_delay_ms: None,
                         double_tap_to_switch: None,
                         crossing_modifier: None,
                         shake_to_recall: None,
                         prevent_fullscreen_crossing: None,
                         normalize_pointer_speed: None,
-                        clipboard_enabled: None,
                         clipboard_mode: None,
                         clipboard_max_mb: None,
                         sync_lock_keys: None,

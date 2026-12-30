@@ -756,24 +756,13 @@ export const App: React.FC = () => {
       ...prev,
       edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
       dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
-      switch_delay_ms: opts.switchDelayMs ?? prev.switch_delay_ms,
       double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
       crossing_modifier: opts.crossingModifier ?? prev.crossing_modifier,
       shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
       prevent_fullscreen_crossing:
         opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
       normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
-      clipboard_enabled:
-        opts.clipboardMode != null
-          ? opts.clipboardMode !== "off"
-          : opts.clipboardEnabled ?? prev.clipboard_enabled,
-      clipboard_mode:
-        opts.clipboardMode ??
-        (opts.clipboardEnabled != null
-          ? opts.clipboardEnabled
-            ? "bidirectional"
-            : "off"
-          : prev.clipboard_mode),
+      clipboard_mode: opts.clipboardMode ?? prev.clipboard_mode,
       clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
       sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
       sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,

@@ -31,8 +31,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-#[cfg(target_os = "macos")]
-use crate::config::TransportPreference;
 use crate::config::{DaemonConfig, GestureMode, PeerDirection};
 use crate::ipc::{
     default_socket_path, send_ipc_request, IpcCommand, IpcRequest, IpcResponse, IpcServer,
@@ -132,12 +130,6 @@ impl From<CliDirection> for PeerDirection {
             CliDirection::ReceiveOnly => PeerDirection::IncomingOnly,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ServiceRole {
-    /// Symmetric peer-to-peer mesh daemon (`rimless start`).
-    Start,
 }
 
 #[derive(Debug, Parser)]
@@ -314,9 +306,6 @@ enum Commands {
     PromptAccessibility,
     /// Generate (or install & activate with `--apply`) OS auto-start & firewall rules (macOS launchd / Windows Task Scheduler + Firewall).
     InstallService {
-        /// Daemon role (`start`).
-        #[arg(long, value_enum, default_value_t = ServiceRole::Start)]
-        role: ServiceRole,
         /// Transport backend (`auto`, `ip`, or `awdl`).
         #[arg(long, value_enum, default_value_t = CliTransport::Auto)]
         transport: CliTransport,
@@ -659,7 +648,6 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             );
         }
         Commands::InstallService {
-            role,
             transport,
             pair_code,
             side,
@@ -685,7 +673,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                     let _ = cfg.save(&config_path);
                 }
             }
-            run_install_service(role, transport, side, align, gesture_mode, desktop, apply);
+            run_install_service(transport, side, align, gesture_mode, desktop, apply);
         }
         Commands::UninstallService => run_uninstall_service(),
         Commands::Monitor => run_monitor(),
@@ -1022,12 +1010,7 @@ fn should_enable_mesh_awdl(
     }
     #[cfg(target_os = "macos")]
     {
-        if no_awdl {
-            return false;
-        }
-        explicit_awdl
-            || (transport.mode == config::TransportMode::Manual
-                && transport.priority.first() == Some(&TransportPreference::Awdl))
+        !no_awdl && (explicit_awdl || transport.awdl_enabled)
     }
 }
 
@@ -1653,7 +1636,6 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn run_install_service(
-    role: ServiceRole,
     transport: CliTransport,
     side: CliSide,
     align: CliAlign,
@@ -1666,9 +1648,6 @@ fn run_install_service(
         .display()
         .to_string();
     let exe_xml = xml_escape(&exe);
-    let role_str = match role {
-        ServiceRole::Start => "start",
-    };
     let transport_args = match transport {
         CliTransport::Awdl => "        <string>--awdl</string>\n".to_owned(),
         CliTransport::Ip => "        <string>--no-awdl</string>\n".to_owned(),
@@ -1698,7 +1677,7 @@ fn run_install_service(
     let arguments = if desktop {
         "        <string>--login</string>\n".to_owned()
     } else {
-        format!("        <string>{role_str}</string>\n{transport_args}        <string>--side</string>\n        <string>{side_str}</string>\n        <string>--align</string>\n        <string>{align_str}</string>\n{gesture_xml}")
+        format!("        <string>start</string>\n{transport_args}        <string>--side</string>\n        <string>{side_str}</string>\n        <string>--align</string>\n        <string>{align_str}</string>\n{gesture_xml}")
     };
 
     let home = std::env::var_os("HOME")
@@ -1764,7 +1743,7 @@ fn run_install_service(
             // elevation prompt so the Firewall rule & High-Integrity logon supervisor install cleanly.
             if !rimless_driver::is_process_elevated() {
                 let ps_args = format!(
-                    "$p = Start-Process -FilePath '{}' -ArgumentList 'install-service --role {role_str} --side {side_str} --align {align_str}{gesture_args}{desktop_arg} --apply' -Verb RunAs -Wait -PassThru; exit $p.ExitCode", exe.replace('\'', "''")
+                    "$p = Start-Process -FilePath '{}' -ArgumentList 'install-service --side {side_str} --align {align_str}{gesture_args}{desktop_arg} --apply' -Verb RunAs -Wait -PassThru; exit $p.ExitCode", exe.replace('\'', "''")
                 );
                 match std::process::Command::new("powershell")
                     .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_args])
@@ -1956,37 +1935,26 @@ fn run_uninstall_service() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{TransportMode, TransportPolicy};
+    use crate::config::TransportPolicy;
 
     #[test]
-    fn mesh_awdl_is_opt_in_even_for_legacy_auto_configs() {
-        // Legacy configs persisted `mode: auto, priority: [awdl, lan, direct]` before AWDL was
-        // made opt-in to eliminate macOS 512 TU (~500ms) Wi-Fi channel-hop spikes on shared LANs.
-        let legacy_auto = TransportPolicy {
-            mode: TransportMode::Auto,
-            priority: vec![
-                TransportPreference::Awdl,
-                TransportPreference::Lan,
-                TransportPreference::Direct,
-            ],
-            direct_addrs: Vec::new(),
-        };
-        assert!(!should_enable_mesh_awdl(false, false, &legacy_auto));
+    fn mesh_awdl_is_opt_in_by_default() {
+        let default_policy = TransportPolicy::default();
+        assert!(!should_enable_mesh_awdl(false, false, &default_policy));
         #[cfg(target_os = "macos")]
-        assert!(should_enable_mesh_awdl(true, false, &legacy_auto));
+        assert!(should_enable_mesh_awdl(true, false, &default_policy));
         #[cfg(not(target_os = "macos"))]
-        assert!(!should_enable_mesh_awdl(true, false, &legacy_auto));
-        assert!(!should_enable_mesh_awdl(true, true, &legacy_auto));
+        assert!(!should_enable_mesh_awdl(true, false, &default_policy));
+        assert!(!should_enable_mesh_awdl(true, true, &default_policy));
 
-        let manual_awdl = TransportPolicy {
-            mode: TransportMode::Manual,
-            priority: vec![TransportPreference::Awdl],
+        let awdl_policy = TransportPolicy {
+            awdl_enabled: true,
             direct_addrs: Vec::new(),
         };
         #[cfg(target_os = "macos")]
-        assert!(should_enable_mesh_awdl(false, false, &manual_awdl));
+        assert!(should_enable_mesh_awdl(false, false, &awdl_policy));
         #[cfg(not(target_os = "macos"))]
-        assert!(!should_enable_mesh_awdl(false, false, &manual_awdl));
-        assert!(!should_enable_mesh_awdl(false, true, &manual_awdl));
+        assert!(!should_enable_mesh_awdl(false, false, &awdl_policy));
+        assert!(!should_enable_mesh_awdl(false, true, &awdl_policy));
     }
 }

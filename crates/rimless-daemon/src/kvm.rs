@@ -268,10 +268,6 @@ pub struct KvmEngine {
     edge_push_accum: f32,
     edge_push_last_ms: u64,
     edge_push_edge: Option<Edge>,
-    switch_delay_ms: u64,
-    edge_dwell_start_ms: Option<u64>,
-    edge_dwell_last_ms: u64,
-    edge_dwell_edge: Option<Edge>,
     double_tap_to_switch: bool,
     double_tap_armed_ms: Option<u64>,
     double_tap_edge: Option<Edge>,
@@ -333,10 +329,6 @@ impl KvmEngine {
             edge_push_accum: 0.0,
             edge_push_last_ms: 0,
             edge_push_edge: None,
-            switch_delay_ms: 0,
-            edge_dwell_start_ms: None,
-            edge_dwell_last_ms: 0,
-            edge_dwell_edge: None,
             double_tap_to_switch: false,
             double_tap_armed_ms: None,
             double_tap_edge: None,
@@ -691,8 +683,6 @@ impl KvmEngine {
     fn clear_crossing_gates(&mut self) {
         self.edge_push_accum = 0.0;
         self.edge_push_edge = None;
-        self.edge_dwell_start_ms = None;
-        self.edge_dwell_edge = None;
         self.double_tap_armed_ms = None;
         self.double_tap_edge = None;
         self.double_tap_seen_gap = false;
@@ -725,16 +715,6 @@ impl KvmEngine {
 
     pub fn set_dead_corner_mm(&mut self, mm: f32) {
         self.graph.dead_corner_mm = mm.clamp(0.0, 60.0);
-    }
-
-    pub fn switch_delay_ms(&self) -> u64 {
-        self.switch_delay_ms
-    }
-
-    pub fn set_switch_delay_ms(&mut self, ms: u64) {
-        self.switch_delay_ms = ms.min(2_000);
-        self.edge_dwell_start_ms = None;
-        self.edge_dwell_edge = None;
     }
 
     pub fn double_tap_to_switch(&self) -> bool {
@@ -1177,20 +1157,7 @@ impl KvmEngine {
                 if prev_target == target_host_id {
                     return;
                 }
-                if let Some(ctx) = self.peers.get_mut(&prev_target) {
-                    for rel in ctx.sent_guard.release_all() {
-                        actions.push(KvmAction::SendInput {
-                            target_host_id: prev_target.clone(),
-                            event: rel,
-                        });
-                    }
-                    ctx.key_engine.clear_in_flight();
-                    ctx.gesture_engine.reset_continuous_state();
-                }
-                actions.push(KvmAction::SendControl {
-                    target_host_id: prev_target,
-                    frame: ControlFrame::ReleaseAllKeys,
-                });
+                self.release_sending_peer(&prev_target, true, actions);
             }
             ControlState::Receiving {
                 source_host_id,
@@ -1369,8 +1336,6 @@ impl KvmEngine {
                 else {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
-                    self.edge_dwell_start_ms = None;
-                    self.edge_dwell_edge = None;
                     if self.double_tap_armed_ms.is_some() {
                         self.double_tap_seen_gap = true;
                     }
@@ -1384,15 +1349,11 @@ impl KvmEngine {
                 let Some(peer_ctx) = self.peers.get(&crossing.target_host_id) else {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
-                    self.edge_dwell_start_ms = None;
-                    self.edge_dwell_edge = None;
                     return actions;
                 };
                 if !peer_ctx.direction.allows_outgoing() || !self.crossing_modifier_satisfied() {
                     self.edge_push_accum = 0.0;
                     self.edge_push_edge = None;
-                    self.edge_dwell_start_ms = None;
-                    self.edge_dwell_edge = None;
                     return actions;
                 }
                 let outward = outward_delta(crossing.exit_edge, dx, dy);
@@ -1403,8 +1364,6 @@ impl KvmEngine {
                     if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
                         self.edge_push_accum = 0.0;
                         self.edge_push_edge = None;
-                        self.edge_dwell_start_ms = None;
-                        self.edge_dwell_edge = None;
                         if self.double_tap_armed_ms.is_some() {
                             self.double_tap_seen_gap = true;
                         }
@@ -1412,12 +1371,9 @@ impl KvmEngine {
                     return actions;
                 }
 
-                // Crossing trigger gates are evaluated cleanly without conflicting with each other:
-                // 1. Double-tap mode: first outward tap arms; second tap after a brief gap crosses
-                //    immediately without re-requiring `edge_push_px` or `switch_delay_ms`.
-                // 2. Edge dwell mode (`switch_delay_ms > 0`): tracks its own timestamp window
-                //    separately from `edge_push_last_ms` and crosses once dwell is satisfied.
-                // 3. Edge push mode (`edge_push_px > 0`): accumulates outward push within 400ms.
+                // Crossing trigger gates:
+                // 1. Double-tap mode: first outward tap arms; second tap after a brief gap crosses.
+                // 2. Edge push mode (`edge_push_px > 0`): accumulates outward push within 400ms.
                 if self.double_tap_to_switch {
                     let armed_same_edge = self.double_tap_edge == Some(crossing.exit_edge);
                     let elapsed = self
@@ -1441,22 +1397,6 @@ impl KvmEngine {
                         self.edge_push_last_ms = now_ms;
                         return actions;
                     }
-                } else if self.switch_delay_ms > 0 {
-                    let dwell_gap_limit = self.switch_delay_ms.saturating_add(400).max(800);
-                    if self.edge_dwell_edge != Some(crossing.exit_edge)
-                        || now_ms.saturating_sub(self.edge_dwell_last_ms) > dwell_gap_limit
-                    {
-                        self.edge_dwell_start_ms = Some(now_ms);
-                        self.edge_dwell_edge = Some(crossing.exit_edge);
-                    }
-                    self.edge_dwell_last_ms = now_ms;
-                    let dwell_elapsed = self
-                        .edge_dwell_start_ms
-                        .map(|t0| now_ms.saturating_sub(t0))
-                        .unwrap_or(0);
-                    if dwell_elapsed < self.switch_delay_ms {
-                        return actions;
-                    }
                 } else if self.edge_push_px > 0.0 {
                     if self.edge_push_edge != Some(crossing.exit_edge)
                         || now_ms.saturating_sub(self.edge_push_last_ms) > 400
@@ -1472,8 +1412,6 @@ impl KvmEngine {
                 }
                 self.edge_push_accum = 0.0;
                 self.edge_push_edge = None;
-                self.edge_dwell_start_ms = None;
-                self.edge_dwell_edge = None;
 
                 let epoch = self.allocate_epoch();
                 let target_host_id = crossing.target_host_id.clone();
@@ -1808,22 +1746,11 @@ impl KvmEngine {
                         }
                         return actions;
                     }
-                    if let Some(ctx) = self.peers.get_mut(&prev_target) {
-                        for rel in ctx.sent_guard.release_all() {
-                            actions.push(KvmAction::SendInput {
-                                target_host_id: prev_target.clone(),
-                                event: rel,
-                            });
-                        }
-                        ctx.key_engine.clear_in_flight();
-                        ctx.gesture_engine.reset_continuous_state();
-                    }
-                    if prev_target != from_host_id {
-                        actions.push(KvmAction::SendControl {
-                            target_host_id: prev_target,
-                            frame: ControlFrame::ReleaseAllKeys,
-                        });
-                    }
+                    self.release_sending_peer(
+                        &prev_target,
+                        prev_target != from_host_id,
+                        &mut actions,
+                    );
                     actions.push(KvmAction::ExitRemoteSwallowing { warp_to: None });
                 } else if let ControlState::Receiving {
                     source_host_id,
@@ -1918,20 +1845,7 @@ impl KvmEngine {
                             .get(&next_host_id)
                             .is_some_and(|c| c.direction.allows_outgoing());
                         if can_reach_next {
-                            if let Some(ctx) = self.peers.get_mut(&cur_target) {
-                                for rel in ctx.sent_guard.release_all() {
-                                    actions.push(KvmAction::SendInput {
-                                        target_host_id: cur_target.clone(),
-                                        event: rel,
-                                    });
-                                }
-                                ctx.key_engine.clear_in_flight();
-                                ctx.gesture_engine.reset_continuous_state();
-                            }
-                            actions.push(KvmAction::SendControl {
-                                target_host_id: cur_target,
-                                frame: ControlFrame::ReleaseAllKeys,
-                            });
+                            self.release_sending_peer(&cur_target, true, &mut actions);
 
                             let next_epoch = self.allocate_epoch();
                             self.active_speed_ratio = if self.normalize_pointer_speed {
@@ -2269,6 +2183,30 @@ impl KvmEngine {
         e
     }
 
+    fn release_sending_peer(
+        &mut self,
+        target_host_id: &str,
+        send_release_all_keys: bool,
+        actions: &mut Vec<KvmAction>,
+    ) {
+        if let Some(ctx) = self.peers.get_mut(target_host_id) {
+            for rel in ctx.sent_guard.release_all() {
+                actions.push(KvmAction::SendInput {
+                    target_host_id: target_host_id.to_owned(),
+                    event: rel,
+                });
+            }
+            ctx.key_engine.clear_in_flight();
+            ctx.gesture_engine.reset_continuous_state();
+        }
+        if send_release_all_keys {
+            actions.push(KvmAction::SendControl {
+                target_host_id: target_host_id.to_owned(),
+                frame: ControlFrame::ReleaseAllKeys,
+            });
+        }
+    }
+
     fn finish_sending_to_local(
         &mut self,
         now_ms: u64,
@@ -2276,19 +2214,7 @@ impl KvmEngine {
         actions: &mut Vec<KvmAction>,
     ) {
         if let ControlState::Sending { target_host_id, .. } = self.state.clone() {
-            if let Some(ctx) = self.peers.get_mut(&target_host_id) {
-                for rel in ctx.sent_guard.release_all() {
-                    actions.push(KvmAction::SendInput {
-                        target_host_id: target_host_id.clone(),
-                        event: rel,
-                    });
-                }
-                ctx.key_engine.clear_in_flight();
-            }
-            actions.push(KvmAction::SendControl {
-                target_host_id,
-                frame: ControlFrame::ReleaseAllKeys,
-            });
+            self.release_sending_peer(&target_host_id, true, actions);
         }
         self.shake_detector.reset();
         self.local_return_edge = None;
@@ -3428,45 +3354,6 @@ mod tests {
     }
 
     #[test]
-    fn switch_delay_ms_requires_dwell_before_crossing() {
-        let mut engine = KvmEngine::new_hub(
-            "mac".into(),
-            OsKind::MacOS,
-            vec![make_display("m0", 1728, 1117, 344.2, 222.5)],
-            GestureMode::Off,
-            0.0,
-            false,
-            0.0,
-            true,
-            KeyRuleConfig::default(),
-            ScrollProfile::default(),
-            ScrollProfile::default(),
-        );
-        engine.add_peer(
-            "win".into(),
-            OsKind::Windows,
-            &[make_display("w0", 3840, 2160, 597.0, 336.0)],
-            PeerDirection::Bidirectional,
-            Edge::Top,
-            SeamAlign::Center,
-            &HashMap::new(),
-        );
-        engine.set_switch_delay_ms(200);
-
-        let push = || CapturedEvent {
-            event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
-            pointer_abs: Some((864, 0)),
-            capture_epoch: 0,
-        };
-        assert!(engine.on_local_captured(push(), 500).is_empty());
-        assert!(engine.on_local_captured(push(), 650).is_empty());
-        assert_eq!(engine.active_target_host_id(), None);
-        let actions = engine.on_local_captured(push(), 710);
-        assert_eq!(engine.active_target_host_id(), Some("win"));
-        assert!(!actions.is_empty());
-    }
-
-    #[test]
     fn double_tap_to_switch_crosses_on_second_edge_tap() {
         let mut engine = KvmEngine::new_hub(
             "mac".into(),
@@ -3739,12 +3626,35 @@ mod tests {
         use rimless_pipeline::{ChordSpec, GestureAction, GestureTrigger, ModMask};
         use rimless_proto::SwipeDirection;
 
-        let mut eng = make_engine("mac-a", "win-b", Edge::Right, PeerDirection::Bidirectional);
-        eng.set_gesture_mode(GestureMode::Multitouch);
+        let mut eng = KvmEngine::new_hub(
+            "mac-a".into(),
+            OsKind::MacOS,
+            vec![make_display("d1", 2000, 1000, 600.0, 300.0)],
+            GestureMode::Multitouch,
+            8.0,
+            true,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        eng.add_peer(
+            "win-b".into(),
+            OsKind::Windows,
+            &[make_display("d2", 2000, 1000, 600.0, 300.0)],
+            PeerDirection::Bidirectional,
+            Edge::Right,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
 
-        let mut custom_keys = KeyRuleConfig::default();
+        let mut custom_keys = KeyRuleConfig {
+            preset_mode: rimless_pipeline::KeymapPresetMode::Custom,
+            ..Default::default()
+        };
         custom_keys
-            .physical_remaps
+            .mac_to_windows_remaps
             .insert(KeyCode::CapsLock, KeyCode::Escape);
         let mut custom_gestures = GestureRuleConfig::default();
         custom_gestures.mappings.insert(

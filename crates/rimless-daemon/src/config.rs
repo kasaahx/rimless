@@ -48,71 +48,16 @@ impl PeerDirection {
     }
 }
 
-/// Multi-transport selection strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TransportMode {
-    /// Evaluate transports in `priority` order and select the highest-priority reachable link.
-    #[default]
-    Auto,
-    /// Pin a single explicit transport backend.
-    Manual,
-}
-
-/// Named transport preference entry that users can reorder in config or UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TransportPreference {
-    /// Wired Ethernet / USB4 / Thunderbolt IP bridge.
-    Wired,
-    /// Standard LAN IP discovery (mDNS `_rimless._tcp.local.`).
-    Lan,
-    /// macOS `Network.framework` peer-to-peer (BLE discovery + `awdl0` / LAN auto-selection).
-    Awdl,
-    /// Direct static IP address fallback (`direct_addrs`).
-    Direct,
-    /// Reserved for future Windows ↔ Windows Wi-Fi Direct backend.
-    WifiDirect,
-    /// Reserved for future cross-OS Classic Bluetooth RFCOMM fallback backend.
-    Bluetooth,
-}
-
-impl TransportPreference {
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "wired" | "ethernet" | "thunderbolt" => Some(Self::Wired),
-            "lan" | "mdns" | "ip" => Some(Self::Lan),
-            "awdl" | "p2p" => Some(Self::Awdl),
-            "direct" | "static" => Some(Self::Direct),
-            "wifi-direct" | "wifi_direct" | "wifidirect" => Some(Self::WifiDirect),
-            "bluetooth" | "bt" | "rfcomm" => Some(Self::Bluetooth),
-            _ => None,
-        }
-    }
-}
-
-/// Configurable transport priority and fallback policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Configurable transport policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportPolicy {
-    pub mode: TransportMode,
-    pub priority: Vec<TransportPreference>,
+    /// Opt-in macOS `Network.framework` peer-to-peer (BLE discovery + `awdl0`).
+    /// Disabled by default so shared Wi-Fi LANs don't incur periodic AWDL off-channel hops.
+    #[serde(default)]
+    pub awdl_enabled: bool,
+    /// Direct static IP endpoints (`ip:port`) to dial in addition to mDNS discovery.
+    #[serde(default)]
     pub direct_addrs: Vec<String>,
-}
-
-impl Default for TransportPolicy {
-    fn default() -> Self {
-        // Default to LAN IP + Direct on all platforms (including macOS). Keeping an AWDL
-        // `includePeerToPeer` listener/browser open forces macOS Wi-Fi to hop off-channel for
-        // ~60ms every 512 TU (~0.5s), causing rhythmic mouse stutter over shared Wi-Fi LANs.
-        // Router-less Mac-to-Mac users can explicitly opt into AWDL via `--awdl` or UI toggle.
-        let priority = vec![TransportPreference::Lan, TransportPreference::Direct];
-
-        Self {
-            mode: TransportMode::Auto,
-            priority,
-            direct_addrs: Vec::new(),
-        }
-    }
 }
 
 fn default_edge_push_px() -> f32 {
@@ -187,9 +132,6 @@ pub struct SafetyConfig {
     /// (prevents accidental jumps when clicking the Dock or Menu Bar; `0` = instant).
     #[serde(default = "default_edge_push_px")]
     pub edge_push_px: f32,
-    /// Optional edge dwell delay (ms) before crossing a seam (`0` = instant once push threshold met).
-    #[serde(default)]
-    pub switch_delay_ms: u64,
     /// Require double-tapping a screen edge (within 600ms) to cross onto a peer host.
     #[serde(default)]
     pub double_tap_to_switch: bool,
@@ -210,13 +152,9 @@ pub struct SafetyConfig {
     /// Copying a file requires both this switch and consent for the destination.
     #[serde(default)]
     pub auto_send_files: bool,
-    /// Enable cross-machine clipboard synchronization (text, HTML, PNG/DIB).
-    #[serde(default = "default_true")]
-    pub clipboard_enabled: bool,
-    /// Optional directional clipboard mode (`off`, `bidirectional`, `send-only`, `receive-only`).
-    /// Falls back to `clipboard_enabled` when absent in older `config.json` profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clipboard_mode: Option<ClipboardMode>,
+    /// Directional clipboard synchronization mode (`off`, `bidirectional`, `send-only`, `receive-only`).
+    #[serde(default)]
+    pub clipboard_mode: ClipboardMode,
     /// Maximum clipboard payload size in MiB (1..=64 MiB).
     #[serde(default = "default_clipboard_max_mb")]
     pub clipboard_max_mb: u32,
@@ -244,15 +182,13 @@ impl Default for SafetyConfig {
             shake_to_recall: true,
             dead_corner_mm: 8.0,
             edge_push_px: default_edge_push_px(),
-            switch_delay_ms: 0,
             double_tap_to_switch: false,
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,
             paused: false,
             auto_send_files: false,
-            clipboard_enabled: true,
-            clipboard_mode: Some(ClipboardMode::Bidirectional),
+            clipboard_mode: ClipboardMode::Bidirectional,
             clipboard_max_mb: default_clipboard_max_mb(),
             sync_lock_keys: true,
             sync_screen_lock: false,
@@ -270,37 +206,6 @@ impl SafetyConfig {
             .filter(|s| !s.is_empty())
             .map(expand_user_path)
             .unwrap_or_else(crate::transfer::downloads_dir)
-    }
-
-    pub fn effective_clipboard_mode(&self) -> ClipboardMode {
-        match self.clipboard_mode {
-            Some(mode) => mode,
-            None => {
-                if self.clipboard_enabled {
-                    ClipboardMode::Bidirectional
-                } else {
-                    ClipboardMode::Off
-                }
-            }
-        }
-    }
-
-    pub fn set_clipboard_mode(&mut self, mode: ClipboardMode) {
-        self.clipboard_mode = Some(mode);
-        self.clipboard_enabled = mode.is_enabled();
-    }
-
-    pub fn set_clipboard_enabled(&mut self, enabled: bool) {
-        self.clipboard_enabled = enabled;
-        self.clipboard_mode = Some(if enabled {
-            match self.clipboard_mode {
-                Some(ClipboardMode::SendOnly) => ClipboardMode::SendOnly,
-                Some(ClipboardMode::ReceiveOnly) => ClipboardMode::ReceiveOnly,
-                _ => ClipboardMode::Bidirectional,
-            }
-        } else {
-            ClipboardMode::Off
-        });
     }
 }
 
@@ -563,9 +468,6 @@ pub struct DaemonConfig {
     pub gesture_rules: GestureRuleConfig,
     #[serde(default)]
     pub local_display_origins_mm: HashMap<String, CanvasPointMm>,
-    /// Last enumerated local displays, used to migrate layout keys after a display-id change.
-    #[serde(default)]
-    pub last_local_displays: Vec<rimless_proto::DisplayDescriptor>,
     #[serde(default)]
     pub trusted_peers: HashMap<String, TrustedPeerConfig>,
 }
@@ -656,7 +558,6 @@ impl DaemonConfig {
             key_rules: KeyRuleConfig::default(),
             gesture_rules: GestureRuleConfig::default(),
             local_display_origins_mm: HashMap::new(),
-            last_local_displays: Vec::new(),
             trusted_peers: HashMap::new(),
         };
         cfg.save(path)?;
@@ -887,29 +788,15 @@ impl DaemonConfig {
         }
     }
 
-    /// Copies saved origins from previous display IDs onto the current stable IDs.
-    pub fn migrate_local_display_ids(&mut self, live: &[rimless_proto::DisplayDescriptor]) -> bool {
-        let changed = migrate_origin_keys(
-            &mut self.local_display_origins_mm,
-            &self.last_local_displays,
-            live,
-        );
-        self.last_local_displays = live.to_vec();
-        changed
-    }
-
-    /// Remembers the latest remote display list and migrates saved origins onto stable IDs.
+    /// Remembers the latest remote display list so offline peers keep their canvas slots.
     pub fn remember_peer_displays(
         &mut self,
         peer_host_id: &str,
         live: &[rimless_proto::DisplayDescriptor],
-    ) -> bool {
-        let Some(peer) = self.trusted_peers.get_mut(peer_host_id) else {
-            return false;
-        };
-        let changed = migrate_origin_keys(&mut peer.display_origins_mm, &peer.last_displays, live);
-        peer.last_displays = live.to_vec();
-        changed
+    ) {
+        if let Some(peer) = self.trusted_peers.get_mut(peer_host_id) {
+            peer.last_displays = live.to_vec();
+        }
     }
 
     /// Records a manually entered peer IP address (`ip:port`) into `transport.direct_addrs`.
@@ -951,118 +838,6 @@ fn expand_user_path(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(trimmed)
-}
-
-fn migrate_origin_keys(
-    origins: &mut HashMap<String, CanvasPointMm>,
-    previous: &[rimless_proto::DisplayDescriptor],
-    live: &[rimless_proto::DisplayDescriptor],
-) -> bool {
-    if origins.is_empty() || live.is_empty() {
-        return false;
-    }
-
-    let mut remapped = HashMap::new();
-    let mut used_previous = std::collections::HashSet::new();
-
-    for live_disp in live {
-        if let Some(origin) = origins.get(&live_disp.display_id).copied() {
-            remapped.insert(live_disp.display_id.clone(), origin);
-            used_previous.insert(live_disp.display_id.clone());
-        }
-    }
-
-    for live_disp in live {
-        if remapped.contains_key(&live_disp.display_id) {
-            continue;
-        }
-        let mut best: Option<(u8, &rimless_proto::DisplayDescriptor)> = None;
-        for old in previous {
-            if used_previous.contains(&old.display_id) || !origins.contains_key(&old.display_id) {
-                continue;
-            }
-            let Some(score) = panel_match_score(old, live_disp) else {
-                continue;
-            };
-            if best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, old));
-            }
-        }
-        if let Some((_, old)) = best {
-            if let Some(origin) = origins.get(&old.display_id).copied() {
-                remapped.insert(live_disp.display_id.clone(), origin);
-                used_previous.insert(old.display_id.clone());
-            }
-        }
-    }
-
-    if remapped.is_empty() && origins.len() == 1 && live.len() == 1 {
-        let previous_matches = previous
-            .first()
-            .is_none_or(|old| displays_look_like_same_panel(old, &live[0]));
-        if previous_matches {
-            if let Some((old_id, origin)) = origins.iter().next() {
-                used_previous.insert(old_id.clone());
-                let origin = *origin;
-                remapped.insert(live[0].display_id.clone(), origin);
-            }
-        }
-    }
-    if remapped.is_empty() || remapped == *origins {
-        return false;
-    }
-    // A missing panel may only be unplugged. Retire keys only for panels
-    // positively matched to a new ID, leaving the other saved positions intact.
-    let before = origins.clone();
-    for old_id in used_previous {
-        if !remapped.contains_key(&old_id) {
-            origins.remove(&old_id);
-        }
-    }
-    origins.extend(remapped);
-    *origins != before
-}
-
-fn panel_match_score(
-    old: &rimless_proto::DisplayDescriptor,
-    new: &rimless_proto::DisplayDescriptor,
-) -> Option<u8> {
-    if old.display_id == new.display_id {
-        return Some(100);
-    }
-    if !displays_look_like_same_panel(old, new) {
-        return None;
-    }
-    let mut score = 1u8;
-    if !old.name.is_empty() && old.name.eq_ignore_ascii_case(&new.name) {
-        score = score.saturating_add(10);
-    }
-    let size_close = (old.physical_mm.width_mm - new.physical_mm.width_mm).abs() <= 8.0
-        && (old.physical_mm.height_mm - new.physical_mm.height_mm).abs() <= 8.0;
-    let pixels_close = old.logical_rect.width.abs_diff(new.logical_rect.width) <= 16
-        && old.logical_rect.height.abs_diff(new.logical_rect.height) <= 16;
-    if size_close {
-        score = score.saturating_add(5);
-    }
-    if pixels_close {
-        score = score.saturating_add(5);
-    }
-    Some(score)
-}
-
-fn displays_look_like_same_panel(
-    old: &rimless_proto::DisplayDescriptor,
-    new: &rimless_proto::DisplayDescriptor,
-) -> bool {
-    if old.display_id == new.display_id {
-        return true;
-    }
-    let same_name = !old.name.is_empty() && old.name.eq_ignore_ascii_case(&new.name);
-    let size_close = (old.physical_mm.width_mm - new.physical_mm.width_mm).abs() <= 8.0
-        && (old.physical_mm.height_mm - new.physical_mm.height_mm).abs() <= 8.0;
-    let pixels_close = old.logical_rect.width.abs_diff(new.logical_rect.width) <= 16
-        && old.logical_rect.height.abs_diff(new.logical_rect.height) <= 16;
-    same_name || (size_close && pixels_close)
 }
 
 pub fn default_host_name() -> String {
@@ -1200,7 +975,6 @@ mod tests {
         cfg.remember_peer("pc", "PC", &[17; 32], Edge::Top, SeamAlign::Center);
         cfg.trusted_peers.get_mut("pc").unwrap().allow_auto_files = true;
         let mut old = serde_json::to_value(&cfg).unwrap();
-        old.as_object_mut().unwrap().remove("last_local_displays");
         for field in ["allow_incoming_files", "last_os", "last_displays"] {
             old["trusted_peers"]["pc"]
                 .as_object_mut()
@@ -1217,59 +991,16 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_mode_preserves_legacy_boolean_compatibility() {
-        let mut raw = serde_json::to_value(SafetyConfig::default()).unwrap();
-        raw.as_object_mut().unwrap().remove("clipboard_mode");
-        raw["clipboard_enabled"] = serde_json::Value::Bool(false);
-        let legacy_off: SafetyConfig = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(legacy_off.effective_clipboard_mode(), ClipboardMode::Off);
-        assert!(!legacy_off.effective_clipboard_mode().allows_send());
-        assert!(!legacy_off.effective_clipboard_mode().allows_receive());
-
-        raw["clipboard_enabled"] = serde_json::Value::Bool(true);
-        let legacy_on: SafetyConfig = serde_json::from_value(raw).unwrap();
-        assert_eq!(
-            legacy_on.effective_clipboard_mode(),
-            ClipboardMode::Bidirectional
-        );
-
-        let mut cfg = SafetyConfig::default();
-        cfg.set_clipboard_mode(ClipboardMode::SendOnly);
-        assert!(cfg.clipboard_enabled);
-        assert!(cfg.effective_clipboard_mode().allows_send());
-        assert!(!cfg.effective_clipboard_mode().allows_receive());
-
-        cfg.set_clipboard_mode(ClipboardMode::ReceiveOnly);
-        assert!(cfg.clipboard_enabled);
-        assert!(!cfg.effective_clipboard_mode().allows_send());
-        assert!(cfg.effective_clipboard_mode().allows_receive());
-
-        cfg.set_clipboard_mode(ClipboardMode::Off);
-        assert!(!cfg.clipboard_enabled);
-
-        cfg.set_clipboard_enabled(true);
-        assert_eq!(cfg.effective_clipboard_mode(), ClipboardMode::Bidirectional);
-    }
-
-    #[test]
-    fn parses_transport_preference_aliases() {
-        assert_eq!(
-            TransportPreference::parse_str("awdl"),
-            Some(TransportPreference::Awdl)
-        );
-        assert_eq!(
-            TransportPreference::parse_str("lan"),
-            Some(TransportPreference::Lan)
-        );
-        assert_eq!(
-            TransportPreference::parse_str("wifi-direct"),
-            Some(TransportPreference::WifiDirect)
-        );
-        assert_eq!(
-            TransportPreference::parse_str("bluetooth"),
-            Some(TransportPreference::Bluetooth)
-        );
-        assert_eq!(TransportPreference::parse_str("unknown"), None);
+    fn clipboard_mode_directions_match_expected_flags() {
+        assert!(ClipboardMode::Bidirectional.allows_send());
+        assert!(ClipboardMode::Bidirectional.allows_receive());
+        assert!(ClipboardMode::SendOnly.allows_send());
+        assert!(!ClipboardMode::SendOnly.allows_receive());
+        assert!(!ClipboardMode::ReceiveOnly.allows_send());
+        assert!(ClipboardMode::ReceiveOnly.allows_receive());
+        assert!(!ClipboardMode::Off.is_enabled());
+        assert!(!ClipboardMode::Off.allows_send());
+        assert!(!ClipboardMode::Off.allows_receive());
     }
 
     #[test]
@@ -1310,156 +1041,6 @@ mod tests {
         assert!(!cfg.revoke_peer("peer-1"));
 
         let _ = fs::remove_file(&tmp);
-    }
-
-    fn sample_display(
-        id: &str,
-        name: &str,
-        w: u32,
-        h: u32,
-        w_mm: f32,
-        h_mm: f32,
-    ) -> rimless_proto::DisplayDescriptor {
-        rimless_proto::DisplayDescriptor {
-            display_id: id.into(),
-            name: name.into(),
-            primary: true,
-            logical_rect: rimless_proto::LogicalRect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-            dpi_scale: 1.0,
-            physical_mm: rimless_proto::PhysicalSizeMm {
-                width_mm: w_mm,
-                height_mm: h_mm,
-            },
-        }
-    }
-
-    #[test]
-    fn layout_memory_migrates_legacy_ids_but_ignores_unrelated_stub_displays() {
-        let mut cfg = DaemonConfig::load_or_create(
-            &std::env::temp_dir().join(format!(
-                "rimless-layout-migrate-{}.json",
-                std::process::id()
-            )),
-            Some("TestMac"),
-        )
-        .unwrap();
-        cfg.local_display_origins_mm
-            .insert("cg-1".into(), CanvasPointMm { x: 0.0, y: 0.0 });
-        cfg.last_local_displays = vec![sample_display(
-            "cg-1",
-            "Display 1 (Main)",
-            1728,
-            1117,
-            344.0,
-            222.0,
-        )];
-        let live = vec![sample_display(
-            "mac-0610-a050-fd626d62-0",
-            "Display 1 (Main)",
-            1728,
-            1117,
-            344.2,
-            222.5,
-        )];
-        assert!(cfg.migrate_local_display_ids(&live));
-        assert!(cfg
-            .local_display_origins_mm
-            .contains_key("mac-0610-a050-fd626d62-0"));
-
-        cfg.local_display_origins_mm.clear();
-        cfg.local_display_origins_mm
-            .insert("WinDisc".into(), CanvasPointMm { x: -10.0, y: -20.0 });
-        cfg.last_local_displays = vec![sample_display(
-            "WinDisc", "WinDisc", 1024, 768, 271.0, 203.0,
-        )];
-        let real = vec![sample_display(
-            "edid-hec-965e-00000001",
-            "HISENSE",
-            3840,
-            2160,
-            698.0,
-            392.0,
-        )];
-        assert!(!cfg.migrate_local_display_ids(&real));
-        assert!(!cfg
-            .local_display_origins_mm
-            .contains_key("edid-hec-965e-00000001"));
-    }
-
-    #[test]
-    fn replug_restores_displays_without_discarding_absent_origins() {
-        let a = sample_display("a", "A", 1000, 500, 300.0, 150.0);
-        let b = sample_display("b", "B", 2000, 1000, 600.0, 300.0);
-        let both = [a.clone(), b];
-        let mut saved = HashMap::from([
-            ("a".into(), CanvasPointMm { x: 0.0, y: 0.0 }),
-            ("b".into(), CanvasPointMm { x: 300.0, y: 25.0 }),
-        ]);
-        let original = saved.clone();
-        assert!(!migrate_origin_keys(
-            &mut saved,
-            &both,
-            std::slice::from_ref(&a)
-        ));
-        assert!(!migrate_origin_keys(
-            &mut saved,
-            std::slice::from_ref(&a),
-            &both
-        ));
-        assert_eq!(saved, original);
-    }
-
-    #[test]
-    fn layout_memory_matches_swapped_multi_display_order_by_panel_identity() {
-        let mut cfg = DaemonConfig::load_or_create(
-            &std::env::temp_dir().join(format!("rimless-layout-swap-{}.json", std::process::id())),
-            Some("TestMac"),
-        )
-        .unwrap();
-        cfg.local_display_origins_mm
-            .insert("cg-1".into(), CanvasPointMm { x: 0.0, y: 0.0 });
-        cfg.local_display_origins_mm
-            .insert("cg-2".into(), CanvasPointMm { x: 344.0, y: 0.0 });
-        cfg.last_local_displays = vec![
-            sample_display("cg-1", "Built-in", 1728, 1117, 344.0, 222.0),
-            sample_display("cg-2", "HISENSE", 3840, 2160, 698.0, 392.0),
-        ];
-        let live = vec![
-            sample_display(
-                "edid-hec-965e-00000001",
-                "HISENSE",
-                3840,
-                2160,
-                698.0,
-                392.0,
-            ),
-            sample_display(
-                "mac-0610-a050-fd626d62-0",
-                "Built-in",
-                1728,
-                1117,
-                344.2,
-                222.5,
-            ),
-        ];
-        assert!(cfg.migrate_local_display_ids(&live));
-        assert_eq!(
-            cfg.local_display_origins_mm
-                .get("mac-0610-a050-fd626d62-0")
-                .copied(),
-            Some(CanvasPointMm { x: 0.0, y: 0.0 })
-        );
-        assert_eq!(
-            cfg.local_display_origins_mm
-                .get("edid-hec-965e-00000001")
-                .copied(),
-            Some(CanvasPointMm { x: 344.0, y: 0.0 })
-        );
     }
 
     #[test]

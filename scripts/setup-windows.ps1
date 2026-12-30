@@ -41,7 +41,7 @@ Copy-Item -Force (Join-Path $RootDir "target\release\rimless.exe") $BinDest
 
 if (-not $SkipService) {
     Write-Host "==> [3/4] Configuring Windows Defender Firewall & elevated logon task..." -ForegroundColor Cyan
-    $svcArgs = @("install-service", "--role", "start", "--apply")
+    $svcArgs = @("install-service", "--apply")
     if ($PairCode) { $svcArgs += @("--pair-code", $PairCode) }
     & $BinDest @svcArgs
     if ($LASTEXITCODE -ne 0) {
