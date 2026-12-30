@@ -4,9 +4,9 @@
 
 **一套键鼠控制 Mac 和 Windows。** 如果竖屏右上方是 Windows 主屏，右下方是 MacBook，鼠标从哪一段划出去，就进入对应的电脑。键盘跟着指针走，文字、图片和文件通过局域网共享。无需云账号或视频串流。
 
-**下载 [v0.2.0-beta.3](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.3)** · [Mac（Apple 芯片）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_arm64.dmg) · [Mac（Intel）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x64-setup.exe) · [全部版本与校验文件](https://github.com/kasaahx/rimless/releases)
+**下载 [v0.2.0-beta.4](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.4)** · [Mac（Apple 芯片）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_arm64.dmg) · [Mac（Intel）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x64-setup.exe) · [全部版本与校验文件](https://github.com/kasaahx/rimless/releases)
 
-测试版安装包尚未签名，Mac 版尚未经过 Apple 公证。**本版使用协议 v4，两台电脑请同时升级。** 旧版用户请先阅读[升级说明](CHANGELOG.md)，升级后在两端的「系统」页检查权限。
+测试版安装包尚未签名，Mac 版尚未经过 Apple 公证。**本版使用协议 v5，两台电脑请同时升级。** 旧版用户请先阅读[升级说明](CHANGELOG.md)，升级后在两端的「通用设置」页检查权限。
 
 ## 三台电脑，四块屏幕
 
@@ -44,12 +44,13 @@
 
 | 页面 | 用途 |
 | --- | --- |
-| 桌面布局 | 调整每台电脑的位置，预览跨屏边缘。同一台电脑的多块屏幕会一起移动。 |
-| 设备与连接 | 添加设备、修改配对码、限制控制方向、指定下载目录，或单独设置某台设备的键位和手势。 |
-| 跨屏与同步 | 设置跨屏触发方式、屏幕死角、全屏保护、指针速度和剪贴板同步。 |
-| 键盘与输入 | 调整修饰键、跨系统快捷键、触控板手势和滚动行为。 |
-| 监视与日志 | 检查连接活动、查看日志、观察指针和按键转换。 |
-| 系统 | 检查权限、管理后台服务和开机启动、复制脱敏诊断报告。 |
+| 设备连接 | 管理已连接/附近设备、配对码、直连地址、设备备注、控制方向与文件传输权限。 |
+| 桌面布局 | 在毫米画布上调整每台电脑的位置，预览橙色跨屏边缘并同步布局。 |
+| 跨屏同步 | 设置跨屏触发方式（边缘阻力或按住修饰键）、防误触死角、全屏保护、剪贴板同步与文件下载目录。 |
+| 键盘热键 | 按全局或指定设备配置跨系统修饰键映射、常用快捷键与全局热键。 |
+| 指针触控 | 按全局或指定设备调整滚轮/触控板滚动、多指手势、物理指针速度统一与摇晃找回指针。 |
+| 运行日志 | 查看结构化/原始运行日志与实时键鼠事件映射可视化。 |
+| 通用设置 | 检查系统权限、管理后台服务与开机自启、设置更新检查或导出脱敏诊断报告。 |
 
 ## 共享文件和剪贴板
 

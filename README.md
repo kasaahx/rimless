@@ -4,9 +4,9 @@ English · [简体中文](README.zh-CN.md)
 
 **One keyboard and mouse for Mac and Windows.** Put a Windows monitor above a MacBook beside a portrait display. Move right near the top to reach Windows, or lower down to reach the MacBook. Your keyboard follows the pointer. Share text, images and files over LAN without a cloud account or video streaming.
 
-**Download [v0.2.0-beta.3](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.3)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.3/Rimless_0.2.0-beta.3_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
+**Download [v0.2.0-beta.4](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.4)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
 
-These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.3 uses protocol 4.** Upgrade both computers together. Check **System** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.4 uses protocol 5.** Upgrade both computers together. Check **General** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
 
 ## Three computers, four displays
 
@@ -44,12 +44,13 @@ These are documented setup workflows, not performance benchmarks.
 
 | Page | What you can change |
 | --- | --- |
+| Devices & Links | View device connection topology, randomize or edit your pairing code, connect nearby or by IP, rename devices, set per-peer control direction, and manage file sharing permissions. |
 | Desk Layout | Arrange color-coded display groups on a millimeter canvas (multiple monitors of the same computer move together), preview crossing seams, and save & sync atomically. |
-| Devices & Links | View device connection topology, randomize or edit your one-time pairing code, connect by IP, rename devices, set per-peer control direction, file sharing permissions, custom download folder, and per-device keymap/scroll/gesture overrides. |
-| Crossing & Sync | Choose edge crossing resistance or hold-modifier crossing, dead corners, fullscreen protection, pointer speed, clipboard sync, and lock settings. |
-| Keyboard & Input | Switch between Key Type, Key Position, and remembered Custom modifier presets, configure cross-OS chords, discrete trackpad gestures, scroll profiles, and press-to-record global hotkeys. |
+| Crossing & Sync | Choose edge crossing resistance or hold-modifier crossing, dead corners, fullscreen protection, clipboard sync, incoming file download folder, and lock synchronization. |
+| Keyboard & Hotkeys | Switch between Key Type, Key Position, and Custom modifier presets globally or per device, configure cross-OS chords, and press-to-record global hotkeys. |
+| Pointer & Trackpad | Tune mouse wheel and trackpad scroll profiles, discrete or continuous trackpad gestures (globally or per device), pointer speed normalization, and shake-to-recall. |
 | Activity & Logs | Inspect structured filterable logs with expandable Key-Value details, view raw text/JSON logs, or open the live pointer & keystroke translation visualizer. |
-| System | Check permissions, configure login startup and tray behavior, manage the daemon, or copy redacted diagnostics. |
+| General | Check permissions, configure login startup, tray behavior and update checks, manage the daemon, or copy redacted diagnostics. |
 
 **File transfer.** Choose a connected device and send a regular file up to 256 MiB. Rimless encrypts the transfer and verifies its SHA-256 digest. Incoming files wait for local approval before being saved to your configured download folder (`Downloads/Rimless` by default). To automatically send copied files or accept incoming files without a prompt, enable the per-device switches in **Devices & Links**. Replacing a device key clears those authorizations. The 1–64 MiB clipboard limit applies to each copied file. Text and image sync has its own switch.
 

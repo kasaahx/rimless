@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0-beta.4 — protocol 5
+
+### Upgrading from 0.2.0-beta.3 or earlier
+
+- **Protocol 5 requires upgrading both computers together.** Existing trusted peers, pairing codes, desk layouts, and preferences carry over automatically—no re-pairing is needed.
+- **Versioned config migration (`v0 -> v1`):** On first launch, Rimless backs up your previous `config.json` to `config.v0.bak.json`, moves your device cryptographic keypair into a dedicated `identity.json` (`0600`), cleans up obsolete fields, and protects future config schemas from being overwritten by older builds.
+
+### Highlights
+
+- **Redesigned 7-tab desktop UI & native tray submenus:** Opens on **Devices & Links**, adds top-level Global / per-device scope switching for **Keyboard & Hotkeys** and **Pointer & Trackpad**, macOS overlay titlebar, and native aligned tray menus with per-device actions (Switch, Send File, Pause/Resume) and Restart Service.
+- **Simpler edge crossing:** Streamlined into two clear modes—push across edge (`0 / 120 / 300 px` resistance tiers) or hold-modifier crossing (enforced in both directions)—with real macOS & Windows live modifier state tracking.
+- **macOS input & gesture fixes:** Dynamic user-space IOHID CapsLock handling + native `SymbolicHotKey` input source switching (fixes CJK IME lockups), captures synthetic embedded modifier flags from third-party mouse drivers (such as Logi Options+ side buttons), and prevents two-finger swipe false triggers on Notification Center.
+- **Windows driver & clipboard overhaul:** Replaced `arboard` with native macOS/Windows clipboard bridges (preserving UTF-8 filenames, HTML, and PNG/DIB images) and moved Windows cursor hiding into the existing hook message loop (removing the 60 Hz background thread).
+- **Hardened stability, pairing & file transfers:** Unified mutual `pair_proof` handshake, progressive auth backoff, immediate 8 s stale-link eviction after sleep, atomic config writes, clipboard backpressure isolation, unilateral peer revocation sync, persistent remote-paused indicators, and unified UI/tray preferences in `config.json`.
+
 ## 0.2.0-beta.3 — protocol 4
 
 - The desktop waits for two failed polls before showing the service as offline and avoids overlapping activity requests.
