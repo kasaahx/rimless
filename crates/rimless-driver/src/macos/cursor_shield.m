@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <stdatomic.h>
 #import <stdbool.h>
+#import <os/lock.h>
 
 /*
  * Lightweight macOS AppKit cursor shield running on Thread 0 (main thread) in
@@ -38,7 +39,34 @@ static RimlessShieldWindow *g_window = nil;
 static NSRunningApplication *g_prev_app = nil;
 static NSCursor *g_blank_cursor = nil;
 static BOOL g_ns_cursor_hidden = NO;
+// The inactive and headless paths may run off the AppKit thread. Serialize the
+// WindowServer call with its accounting so a concurrent restore always balances it.
+static os_unfair_lock g_cursor_lock = OS_UNFAIR_LOCK_INIT;
 static int g_cg_hide_depth = 0;
+
+void rimless_cursor_hide(int limit) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (g_cg_hide_depth < limit && CGDisplayHideCursor(CGMainDisplayID()) == kCGErrorSuccess)
+        ++g_cg_hide_depth;
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
+
+bool rimless_cursor_hidden(void) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    bool hidden = g_cg_hide_depth > 0;
+    os_unfair_lock_unlock(&g_cursor_lock);
+    return hidden;
+}
+
+void rimless_cursor_restore(bool wake) {
+    os_unfair_lock_lock(&g_cursor_lock);
+    if (wake && !g_cg_hide_depth) CGDisplayShowCursor(CGMainDisplayID());
+    while (g_cg_hide_depth > 0) {
+        if (CGDisplayShowCursor(CGMainDisplayID()) != kCGErrorSuccess) break;
+        --g_cg_hide_depth;
+    }
+    os_unfair_lock_unlock(&g_cursor_lock);
+}
 
 static void enable_bg_cursor_prop(void) {
     int cid = _CGSDefaultConnection();
@@ -93,10 +121,7 @@ static void activate_self_on_main(void) {
 
 static void stop_app_on_main(void) {
     CGAssociateMouseAndMouseCursorPosition(1);
-    while (g_cg_hide_depth > 0) {
-        CGDisplayShowCursor(CGMainDisplayID());
-        g_cg_hide_depth--;
-    }
+    rimless_cursor_restore(false);
     if (g_ns_cursor_hidden) {
         [NSCursor unhide];
         g_ns_cursor_hidden = NO;
@@ -185,10 +210,7 @@ void rimless_cursor_shield_engage(double anchor_x, double anchor_y) {
         rimless_mark_cursor_shield_warp();
         CGWarpMouseCursorPosition(CGPointMake(anchor_x, anchor_y));
         CGAssociateMouseAndMouseCursorPosition(0);
-        if (g_cg_hide_depth == 0) {
-            CGDisplayHideCursor(CGMainDisplayID());
-            g_cg_hide_depth = 1;
-        }
+        rimless_cursor_hide(1);
         if (!g_ns_cursor_hidden) {
             [NSCursor hide];
             g_ns_cursor_hidden = YES;
@@ -220,10 +242,7 @@ void rimless_cursor_shield_maintain(bool has_anchor, double anchor_x, double anc
         boolean_t visible = CGCursorIsVisible();
 #pragma clang diagnostic pop
         if (visible) {
-            if (g_cg_hide_depth < 3) {
-                CGDisplayHideCursor(CGMainDisplayID());
-                g_cg_hide_depth++;
-            }
+            rimless_cursor_hide(3);
             if (has_anchor) {
                 rimless_mark_cursor_shield_warp();
                 CGWarpMouseCursorPosition(CGPointMake(anchor_x, anchor_y));
@@ -232,10 +251,11 @@ void rimless_cursor_shield_maintain(bool has_anchor, double anchor_x, double anc
     });
 }
 
-void rimless_cursor_shield_disengage(void) {
+void rimless_cursor_shield_disengage(bool wake) {
     atomic_store_explicit(&g_shield_active, false, memory_order_release);
     /* Synchronously re-associate immediately so emergency escape is zero-latency. */
     CGAssociateMouseAndMouseCursorPosition(1);
+    rimless_cursor_restore(wake);
     if (!atomic_load_explicit(&g_loop_running, memory_order_acquire)) {
         return;
     }
@@ -244,10 +264,8 @@ void rimless_cursor_shield_disengage(void) {
             return;
         }
         CGAssociateMouseAndMouseCursorPosition(1);
-        while (g_cg_hide_depth > 0) {
-            CGDisplayShowCursor(CGMainDisplayID());
-            g_cg_hide_depth--;
-        }
+        // Balance an engage already executing when the background thread released control.
+        rimless_cursor_restore(false);
         if (g_ns_cursor_hidden) {
             [NSCursor unhide];
             g_ns_cursor_hidden = NO;

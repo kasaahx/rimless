@@ -5,6 +5,7 @@ use crossbeam_channel::Sender;
 use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect, OsKind};
 use thiserror::Error;
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod clipboard;
 pub mod edid;
 pub mod raw_motion;
@@ -18,7 +19,8 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-pub use clipboard::{get_clipboard_text, set_clipboard_text, ClipboardDriver};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub use clipboard::{get_clipboard_text, set_clipboard_text};
 #[cfg(target_os = "macos")]
 pub use macos::gesture::{
     is_notification_center_open, probe_notification_center_clock_ax, toggle_notification_center_ax,
@@ -29,9 +31,13 @@ pub use macos::multitouch::{
     start_multitouch_gestures, start_multitouch_gestures_with_raw_tap, MultitouchHandle,
     MultitouchOutputMode, RawMultitouchFrame, ThreeFingerSwipeEngine,
 };
+#[cfg(target_os = "macos")]
+pub use macos::pasteboard::{get_clipboard_text, set_clipboard_text};
 pub use safety::{
     install_cursor_panic_hook, monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker,
 };
+#[cfg(target_os = "windows")]
+pub use windows::clipboard::{get_clipboard_text, set_clipboard_text};
 
 #[derive(Debug, Error)]
 pub enum DriverError {

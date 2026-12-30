@@ -10,11 +10,8 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let src = manifest_dir.join("src/macos/cursor_shield.m");
-    let obj = out_dir.join("cursor_shield.o");
-    let lib = out_dir.join("librmls_cursor_shield.a");
 
-    println!("cargo:rerun-if-changed={}", src.display());
+    let lib = out_dir.join("librmls_cursor_shield.a");
 
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "arm64".into());
     let clang_arch = match arch.as_str() {
@@ -22,35 +19,42 @@ fn main() {
         other => other,
     };
 
-    let status = Command::new("xcrun")
-        .args([
-            "clang",
-            "-c",
-            "-O2",
-            "-fobjc-arc",
-            "-fblocks",
-            "-Wall",
-            "-Wextra",
-            "-Werror=implicit-function-declaration",
-            "-arch",
-            clang_arch,
-            "-mmacosx-version-min=11.0",
-        ])
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke xcrun clang for cursor_shield.m");
-    assert!(
-        status.success(),
-        "xcrun clang failed to compile {}",
-        src.display()
-    );
+    let mut objects = Vec::new();
+    for name in ["cursor_shield", "pasteboard"] {
+        let src = manifest_dir.join(format!("src/macos/{name}.m"));
+        let obj = out_dir.join(format!("{name}.o"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let status = Command::new("xcrun")
+            .args([
+                "clang",
+                "-c",
+                "-O2",
+                "-fobjc-arc",
+                "-fblocks",
+                "-Wall",
+                "-Wextra",
+                "-Werror=implicit-function-declaration",
+                "-arch",
+                clang_arch,
+                "-mmacosx-version-min=11.0",
+            ])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke xcrun clang for AppKit bridge");
+        assert!(
+            status.success(),
+            "xcrun clang failed to compile {}",
+            src.display()
+        );
 
+        objects.push(obj);
+    }
     let ar_status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib)
-        .arg(&obj)
+        .args(objects)
         .status()
         .expect("failed to invoke ar for librmls_cursor_shield.a");
     assert!(

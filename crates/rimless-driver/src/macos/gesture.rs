@@ -367,7 +367,6 @@ extern "C" {
 
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const AX_VALUE_CGPOINT_TYPE: i32 = 1;
-const AX_VALUE_CGSIZE_TYPE: i32 = 2;
 
 fn find_process_pid_by_suffix(path_suffix: &str) -> Option<i32> {
     unsafe {
@@ -533,10 +532,8 @@ pub fn probe_notification_center_clock_ax() -> bool {
     }
 }
 
-/// Returns `true` when macOS Notification Center sidebar/panel is currently open, checking:
-/// 1. `ControlCenter`'s `com.apple.menuextra.clock` `AXSelected` state,
-/// 2. `NotificationCenter.app` on-screen `CGWindowList` panel window (`height >= 300` pt), and
-/// 3. `NotificationCenter.app` Accessibility `AXWindows` (`height >= 300` pt).
+/// Check the selected menu extra or a visible panel. AXWindows can also list
+/// off-screen windows, which should not trigger a dismissal toggle.
 pub fn is_notification_center_open() -> bool {
     // 1. ControlCenter clock menu extra highlighted (`AXSelected == true`).
     unsafe {
@@ -570,60 +567,7 @@ pub fn is_notification_center_open() -> bool {
         return false;
     };
 
-    // 2. On-screen CGWindowList panel window owned by NotificationCenter (height >= 300 pt).
-    if crate::macos::display::has_tall_onscreen_window(pid, 300.0) {
-        return true;
-    }
-
-    // 3. Accessibility AXWindows owned by NotificationCenter (height >= 300 pt).
-    unsafe {
-        let ax_app = AXUIElementCreateApplication(pid);
-        if ax_app.is_null() {
-            return false;
-        }
-        let k_windows = CFStringCreateWithCString(
-            std::ptr::null(),
-            c"AXWindows".as_ptr(),
-            CF_STRING_ENCODING_UTF8,
-        );
-        let k_size = CFStringCreateWithCString(
-            std::ptr::null(),
-            c"AXSize".as_ptr(),
-            CF_STRING_ENCODING_UTF8,
-        );
-        let mut wins: *const c_void = std::ptr::null();
-        let mut open = false;
-        if AXUIElementCopyAttributeValue(ax_app, k_windows, &mut wins) == 0 && !wins.is_null() {
-            let count = CFArrayGetCount(wins);
-            for idx in 0..count {
-                let win = CFArrayGetValueAtIndex(wins, idx);
-                if win.is_null() {
-                    continue;
-                }
-                let mut size_val: *const c_void = std::ptr::null();
-                if AXUIElementCopyAttributeValue(win, k_size, &mut size_val) == 0
-                    && !size_val.is_null()
-                {
-                    let mut sz = CGPointGestureFfi { x: 0.0, y: 0.0 };
-                    let ok = AXValueGetValue(
-                        size_val,
-                        AX_VALUE_CGSIZE_TYPE,
-                        &mut sz as *mut CGPointGestureFfi as *mut c_void,
-                    );
-                    CFRelease(size_val);
-                    if ok && sz.y >= 300.0 {
-                        open = true;
-                        break;
-                    }
-                }
-            }
-            CFRelease(wins);
-        }
-        CFRelease(k_size);
-        CFRelease(k_windows);
-        CFRelease(ax_app);
-        open
-    }
+    crate::macos::display::has_tall_onscreen_window(pid, 300.0)
 }
 
 /// Toggles macOS Notification Center via `AXUIElementPerformAction(AXPress)` on

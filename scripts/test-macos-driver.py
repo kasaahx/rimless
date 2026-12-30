@@ -116,7 +116,7 @@ def window_snapshot(probe_bin: Path) -> dict:
 def suite_tap_matrix(probe_bin: Path, selftest_bin: Path):
     print("\n=== Suite 1: WindowServer CGEventTap + IOHIDEvent + NSEvent(cgEvent:) Matrix ===", flush=True)
     proc, reader, records = start_probe(
-        probe_bin, "tap-monitor", "--duration", "3.0", "--swallow-magic"
+        probe_bin, "tap-monitor", "--duration", "6.0", "--swallow-magic"
     )
     try:
         subprocess.run([str(selftest_bin), "inject-matrix"], check=True, timeout=10)

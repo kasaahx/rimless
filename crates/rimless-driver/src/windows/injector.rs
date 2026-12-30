@@ -226,32 +226,8 @@ impl WinInjector {
     }
 
     fn clamp_to_displays(&self, x: i32, y: i32) -> (i32, i32) {
-        if self.display_bounds.is_empty() {
-            return (x, y);
-        }
-        for rect in &self.display_bounds {
-            let x_max = rect.x + (rect.width as i32) - 1;
-            let y_max = rect.y + (rect.height as i32) - 1;
-            if x >= rect.x && x <= x_max && y >= rect.y && y <= y_max {
-                return (x, y);
-            }
-        }
-        let mut best = (x, y);
-        let mut best_dist = i64::MAX;
-        for rect in &self.display_bounds {
-            let x_max = rect.x + (rect.width as i32) - 1;
-            let y_max = rect.y + (rect.height as i32) - 1;
-            let cx = x.clamp(rect.x, x_max);
-            let cy = y.clamp(rect.y, y_max);
-            let dx = (cx - x) as i64;
-            let dy = (cy - y) as i64;
-            let d = dx * dx + dy * dy;
-            if d < best_dist {
-                best_dist = d;
-                best = (cx, cy);
-            }
-        }
-        best
+        let (x, y) = self.clamp_to_displays_f64(x.into(), y.into());
+        (x as i32, y as i32)
     }
 
     /// Releases every currently tracked held key and mouse button on disconnect, escape, or

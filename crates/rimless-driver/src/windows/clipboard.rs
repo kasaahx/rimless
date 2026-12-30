@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::ptr::copy_nonoverlapping;
 
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -37,19 +37,54 @@ fn html_clipboard_format() -> Option<u32> {
     (fmt != 0).then_some(fmt)
 }
 
-struct ClipboardGuard;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+
+struct ClipboardGuard(Option<HWND>);
 
 impl ClipboardGuard {
     fn open() -> Result<Self> {
+        Self::open_with(None)
+    }
+
+    fn for_write() -> Result<Self> {
+        // EmptyClipboard needs a real owner before SetClipboardData can publish.
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| DriverError::Platform(format!("Clipboard owner: {e}")))?;
+        Self::open_with(Some(owner))
+    }
+
+    fn open_with(owner: Option<HWND>) -> Result<Self> {
         // Retry up to 250ms (10 x 25ms) so Windows Clipboard History / Ditto lock contention
         // never drops a synced screenshot.
         let mut last_err = None;
         for _ in 0..10 {
-            match unsafe { OpenClipboard(None) } {
-                Ok(()) => return Ok(Self),
+            match unsafe { OpenClipboard(owner) } {
+                Ok(()) => return Ok(Self(owner)),
                 Err(e) => last_err = Some(e),
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if let Some(hwnd) = owner {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
         }
         Err(DriverError::Platform(match last_err {
             Some(e) => format!("OpenClipboard failed: {e}"),
@@ -62,6 +97,9 @@ impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseClipboard();
+            if let Some(hwnd) = self.0 {
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }
@@ -173,7 +211,7 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
         ));
     }
 
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::for_write()?;
     unsafe {
         EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
         if let Some(fmt) = png_fmt {
@@ -294,17 +332,44 @@ pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
     })?;
     let cf_html = encode_cf_html(html);
 
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::for_write()?;
     unsafe {
         EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
         set_clipboard_format_bytes(fmt, &cf_html)?;
         if let Some(text) = plain_text.filter(|t| !t.is_empty()) {
-            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2);
-            set_clipboard_format_bytes(CF_UNICODETEXT, bytes)?;
+            set_clipboard_format_bytes(CF_UNICODETEXT, &unicode_text(text))?;
         }
     }
     Ok(())
+}
+
+fn unicode_text(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+pub fn get_clipboard_text() -> Result<Option<String>> {
+    let _guard = ClipboardGuard::open()?;
+    let Some(raw) = read_clipboard_format_bytes(CF_UNICODETEXT)? else {
+        return Ok(None);
+    };
+    let units: Vec<_> = raw
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+pub fn set_clipboard_text(text: &str) -> Result<()> {
+    let bytes = unicode_text(text);
+    let _guard = ClipboardGuard::for_write()?;
+    unsafe {
+        EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
+        set_clipboard_format_bytes(CF_UNICODETEXT, &bytes)
+    }
 }
 
 fn extract_channel(pixel: u32, mask: u32) -> u8 {
@@ -631,7 +696,7 @@ pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
         return Ok(());
     }
     let hdrop = encode_cf_hdrop(paths);
-    let _guard = ClipboardGuard::open()?;
+    let _guard = ClipboardGuard::for_write()?;
     unsafe {
         EmptyClipboard().map_err(|e| DriverError::Platform(format!("EmptyClipboard: {e}")))?;
         set_clipboard_format_bytes(CF_HDROP, &hdrop)?;

@@ -210,18 +210,17 @@ struct HookState {
     has_last: AtomicBool,
 }
 
-static HOOK_STATE: Mutex<Option<Arc<HookState>>> = Mutex::new(None);
+thread_local! {
+    static HOOK_STATE: RefCell<Option<Arc<HookState>>> = const { RefCell::new(None) };
+}
 
 fn current_hook_state() -> Option<Arc<HookState>> {
-    HOOK_STATE.lock().ok().and_then(|g| g.clone())
+    HOOK_STATE.with(|state| state.borrow().clone())
 }
 
 /// Signals the Win32 low-level hook message loop thread to unhook and exit cleanly,
 /// allowing unlimited clean reconnects without ever failing with "already initialized".
 pub fn stop_capture_handle(thread_id: u32) {
-    if let Ok(mut guard) = HOOK_STATE.lock() {
-        *guard = None;
-    }
     if thread_id != 0 {
         unsafe {
             let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -635,13 +634,6 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
         has_last: AtomicBool::new(false),
     });
 
-    {
-        let mut guard = HOOK_STATE
-            .lock()
-            .map_err(|_| DriverError::Platform("HOOK_STATE lock poisoned".into()))?;
-        *guard = Some(new_state);
-    }
-
     let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32>>(1);
     thread::Builder::new()
         .name("rimless-win32-hook".into())
@@ -656,7 +648,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
             THREAD_MOTION.with(|cell| {
                 *cell.borrow_mut() = Some(HookThreadLocal::new());
             });
-            crate::windows::cursor_hider::ensure_started();
+            HOOK_STATE.with(|state| *state.borrow_mut() = Some(new_state));
             let raw_hwnd = create_raw_input_window();
 
             let tid = GetCurrentThreadId();
@@ -688,10 +680,11 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 raw_input = raw_hwnd.is_some(),
                 "Windows low-level hooks + Raw Input active"
             );
+            let _hider = crate::windows::cursor_hider::Hider::install();
             let _ = ready_tx.send(Ok(tid));
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

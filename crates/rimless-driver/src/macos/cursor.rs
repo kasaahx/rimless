@@ -19,9 +19,6 @@ struct ProcessSerialNumber {
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 
-/// Tracks exact `CGDisplayHideCursor` nesting depth so `show_cursor()` always unwinds cleanly
-/// to 0 without leaving the cursor permanently invisible.
-static CURSOR_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
 static WINDOW_SERVER_INIT: Once = Once::new();
 /// Reused IOKit user-activity assertion ID for waking sleeping displays on remote `Enter`.
 static WAKE_ASSERTION_ID: AtomicU32 = AtomicU32::new(0);
@@ -38,12 +35,9 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGMainDisplayID() -> u32;
     fn CGWarpMouseCursorPosition(p: CGPointFfi) -> i32;
     fn CGEventCreate(source: *const c_void) -> *const c_void;
     fn CGEventGetLocation(event: *const c_void) -> CGPointFfi;
-    fn CGDisplayHideCursor(display: u32) -> i32;
-    fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGCursorIsVisible() -> c_int;
     /// macOS SDK declares `boolean_t` (`typedef int`), NOT 1-byte `bool`.
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> i32;
@@ -138,12 +132,14 @@ pub extern "C" fn rimless_mark_cursor_shield_warp() {
 }
 
 extern "C" {
+    fn rimless_cursor_hide(limit: c_int);
+    fn rimless_cursor_hidden() -> bool;
     fn rimless_cursor_shield_run_loop();
     fn rimless_cursor_shield_stop_loop();
     fn rimless_cursor_shield_is_running() -> bool;
     fn rimless_cursor_shield_engage(anchor_x: f64, anchor_y: f64);
     fn rimless_cursor_shield_maintain(has_anchor: bool, anchor_x: f64, anchor_y: f64);
-    fn rimless_cursor_shield_disengage();
+    fn rimless_cursor_shield_disengage(wake: bool);
 }
 
 /// Runs the macOS AppKit `NSApplication` accessory event loop on Thread 0 (main thread)
@@ -175,12 +171,7 @@ pub fn hide_cursor_at(anchor: Option<(i32, i32)>) {
     enable_background_cursor_control();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(0);
-        if CURSOR_HIDE_DEPTH
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _ = CGDisplayHideCursor(CGMainDisplayID());
-        }
+        rimless_cursor_hide(1);
     }
 }
 
@@ -204,18 +195,14 @@ pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&crate:
         }
         return;
     }
-    let depth = CURSOR_HIDE_DEPTH.load(Ordering::Acquire);
-    if depth == 0 {
+    if !unsafe { rimless_cursor_hidden() } {
         return;
     }
     enable_background_cursor_control();
     unsafe {
         let _ = CGAssociateMouseAndMouseCursorPosition(0);
         if CGCursorIsVisible() != 0 {
-            if depth < 3 {
-                CURSOR_HIDE_DEPTH.fetch_add(1, Ordering::AcqRel);
-                let _ = CGDisplayHideCursor(CGMainDisplayID());
-            }
+            rimless_cursor_hide(3);
             if let Some((ax, ay)) = anchor {
                 if let Some(s) = safety {
                     s.mark_warp();
@@ -232,50 +219,26 @@ pub fn hide_inactive_cursor() {
     ensure_window_server_setup();
     enable_background_cursor_control();
     unsafe {
-        if CURSOR_HIDE_DEPTH
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _ = CGDisplayHideCursor(CGMainDisplayID());
-        }
+        rimless_cursor_hide(1);
     }
 }
 
 /// Re-associates mouse motion with the local cursor and balances any prior [`hide_cursor`].
 pub fn show_cursor() {
-    if unsafe { rimless_cursor_shield_is_running() } {
-        unsafe {
-            rimless_cursor_shield_disengage();
-        }
-    }
-    ensure_window_server_setup();
-    enable_background_cursor_control();
-    unsafe {
-        let _ = CGAssociateMouseAndMouseCursorPosition(1);
-        let depth = CURSOR_HIDE_DEPTH.swap(0, Ordering::AcqRel);
-        for _ in 0..depth {
-            let _ = CGDisplayShowCursor(CGMainDisplayID());
-        }
-    }
+    restore_cursor(false);
 }
 
-/// Explicitly wakes and ensures the hardware cursor is visible when receiving remote control
-/// (handles macOS's `setHiddenUntilMouseMoves` auto-hide after local typing).
+/// Wake a cursor automatically hidden by local typing when receiving input.
 pub fn ensure_cursor_visible() {
-    if unsafe { rimless_cursor_shield_is_running() } {
-        unsafe {
-            rimless_cursor_shield_disengage();
-        }
-    }
+    disable_warp_suppression();
+    restore_cursor(true);
+}
+
+fn restore_cursor(wake: bool) {
     ensure_window_server_setup();
     enable_background_cursor_control();
-    disable_warp_suppression();
     unsafe {
-        let _ = CGAssociateMouseAndMouseCursorPosition(1);
-        let depth = CURSOR_HIDE_DEPTH.swap(0, Ordering::AcqRel).max(1);
-        for _ in 0..depth {
-            let _ = CGDisplayShowCursor(CGMainDisplayID());
-        }
+        rimless_cursor_shield_disengage(wake);
     }
 }
 
