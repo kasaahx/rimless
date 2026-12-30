@@ -27,7 +27,7 @@ interface ActivityLogsViewProps {
   locale: Locale;
   snapshot: DaemonStatusSnapshot;
   inTauri: boolean;
-  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[]>;
+  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[] | null>;
   onClearLogs: () => Promise<boolean>;
   onFetchInputActivity: (
     sinceSeq: number,
@@ -526,7 +526,9 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           return;
         }
         const entries = await onFetchLogs(0);
-        if (!cancelled && gen === clearGenRef.current) setLogs(entries);
+        if (!cancelled && gen === clearGenRef.current && entries !== null) {
+          setLogs(entries);
+        }
       } finally {
         inFlight = false;
       }

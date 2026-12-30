@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -225,7 +225,9 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent, node: DisplayNode) => {
     if (node.online === false) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // Capture on the persistent <svg> container (not the <g> tile) so hot-unplugging
+    // the tile mid-drag can never lose pointerup/pointercancel events.
+    svgRef.current?.setPointerCapture(e.pointerId);
     const lockedBox = computedViewBox;
     const pt = clientToMm(e.clientX, e.clientY, lockedBox);
     const group = effectiveDisplays.filter(
@@ -239,6 +241,30 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
       lockedViewBox: lockedBox,
     };
   };
+
+  // Cancel any active drag if the dragged host goes offline or its online monitor set
+  // changes (hot-plug/unplug) so rigid groups never split and viewBox never freezes.
+  const draggedOnlineSig = useMemo(() => {
+    if (!draggingHostId) return "";
+    return displays
+      .filter((d) => d.host_id === draggingHostId && d.online !== false)
+      .map((d) => d.display_id)
+      .sort()
+      .join("\u0000");
+  }, [displays, draggingHostId]);
+
+  useEffect(() => {
+    if (!draggingHostId || !dragStartRef.current) return;
+    const startSig = dragStartRef.current.baseGroup
+      .map((d) => d.display_id)
+      .sort()
+      .join("\u0000");
+    if (!draggedOnlineSig || draggedOnlineSig !== startSig) {
+      setDraggingHostId(null);
+      dragStartRef.current = null;
+      setGuides([]);
+    }
+  }, [draggingHostId, draggedOnlineSig]);
 
   const handlePointerMove = (e: React.PointerEvent) => {
     const start = dragStartRef.current;
@@ -277,7 +303,8 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
     const liveKeys = new Set(
       displays.filter((d) => d.online !== false).map((d) => `${d.host_id}:${d.display_id}`)
     );
-    const entries = Object.entries(draftPositions).filter(([key]) => liveKeys.has(key));
+    const beforeSave = new Map(Object.entries(draftPositions));
+    const entries = [...beforeSave.entries()].filter(([key]) => liveKeys.has(key));
     if (entries.length === 0) {
       setDraftPositions({});
       return;
@@ -294,13 +321,12 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
         };
       });
       if (await onCommitBatchOrigins(updates)) {
-        // Remove only the exact submitted draft entries so concurrent drags (including
-        // newly-online displays) are preserved cleanly.
-        const submitted = new Map(entries);
+        // Prune all pre-save draft entries (including stale offline drafts) while
+        // preserving any concurrent drags created while the save was in flight.
         setDraftPositions((current) =>
           Object.fromEntries(
             Object.entries(current).filter(
-              ([key, pos]) => submitted.get(key) !== pos
+              ([key, pos]) => beforeSave.get(key) !== pos
             )
           )
         );
@@ -456,6 +482,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
         >
           <defs>
             <pattern id="mm-dot-grid" width="44" height="44" patternUnits="userSpaceOnUse">

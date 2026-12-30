@@ -305,19 +305,8 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
   // Select one of the 3 top-level options while NEVER erasing remembered custom maps!
   const selectPreset = (mode: KeymapPresetMode) => {
-    // If migrating from legacy custom state where custom_* wasn't populated yet, preserve it
-    const nextCustomM2W =
-      Object.keys(savedCustomM2W).length > 0
-        ? savedCustomM2W
-        : activePreset === "custom"
-        ? keyRules.mac_to_windows_remaps
-        : {};
-    const nextCustomW2M =
-      Object.keys(savedCustomW2M).length > 0
-        ? savedCustomW2M
-        : activePreset === "custom"
-        ? keyRules.windows_to_mac_remaps
-        : {};
+    const nextCustomM2W = { ...savedCustomM2W };
+    const nextCustomW2M = { ...savedCustomW2M };
 
     if (mode === "by-name") {
       onUpdateKeyRules(
@@ -369,24 +358,13 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       return slot;
     }
     const leftCode = SLOT_KEYCODES[slot].left;
-    const map =
-      dir === "m2w"
-        ? Object.keys(savedCustomM2W).length > 0
-          ? savedCustomM2W
-          : keyRules.mac_to_windows_remaps
-        : Object.keys(savedCustomW2M).length > 0
-        ? savedCustomW2M
-        : keyRules.windows_to_mac_remaps;
+    const map = dir === "m2w" ? savedCustomM2W : savedCustomW2M;
     return keyCodeToTargetId(map[leftCode], slot);
   };
 
   const updateCustomSlot = (dir: "m2w" | "w2m", slot: ModifierSlotId, target: ModifierTargetId) => {
-    const nextCustomM2W = {
-      ...(Object.keys(savedCustomM2W).length > 0 ? savedCustomM2W : keyRules.mac_to_windows_remaps),
-    };
-    const nextCustomW2M = {
-      ...(Object.keys(savedCustomW2M).length > 0 ? savedCustomW2M : keyRules.windows_to_mac_remaps),
-    };
+    const nextCustomM2W = { ...savedCustomM2W };
+    const nextCustomW2M = { ...savedCustomW2M };
     const targetMap = dir === "m2w" ? nextCustomM2W : nextCustomW2M;
     const codes = SLOT_KEYCODES[slot];
     if (target === slot) {

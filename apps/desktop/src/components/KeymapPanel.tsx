@@ -187,18 +187,8 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   }, [recordingFor]);
 
   const selectPreset = (mode: KeymapPresetMode) => {
-    const preservedM2W =
-      Object.keys(customM2W).length > 0
-        ? customM2W
-        : activePreset === "custom"
-        ? keyRules.mac_to_windows_remaps
-        : {};
-    const preservedW2M =
-      Object.keys(customW2M).length > 0
-        ? customW2M
-        : activePreset === "custom"
-        ? keyRules.windows_to_mac_remaps
-        : {};
+    const preservedM2W = { ...customM2W };
+    const preservedW2M = { ...customW2M };
 
     if (mode === "by-name") {
       onUpdate({
@@ -245,13 +235,13 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         ? { ...POSITION_M2W }
         : activePreset === "by-name"
         ? {}
-        : { ...(Object.keys(customM2W).length > 0 ? customM2W : keyRules.mac_to_windows_remaps) };
+        : { ...customM2W };
     const baseW2M: Record<string, string> =
       activePreset === "by-position"
         ? { ...POSITION_W2M }
         : activePreset === "by-name"
         ? {}
-        : { ...(Object.keys(customW2M).length > 0 ? customW2M : keyRules.windows_to_mac_remaps) };
+        : { ...customW2M };
     const targetMap = bucket === "mac_to_windows_remaps" ? baseM2W : baseW2M;
     if (!targetCode) delete targetMap[sourceCode];
     else targetMap[sourceCode] = targetCode;
@@ -347,12 +337,8 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   const activeBucketMap =
     activePreset === "custom"
       ? dirTab === "mac_to_windows_remaps"
-        ? Object.keys(customM2W).length > 0
-          ? customM2W
-          : keyRules.mac_to_windows_remaps
-        : Object.keys(customW2M).length > 0
-        ? customW2M
-        : keyRules.windows_to_mac_remaps
+        ? customM2W
+        : customW2M
       : activePreset === "by-position"
       ? dirTab === "mac_to_windows_remaps"
         ? POSITION_M2W

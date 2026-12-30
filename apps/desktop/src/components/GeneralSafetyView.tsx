@@ -44,7 +44,7 @@ interface GeneralSafetyViewProps {
   onToggleAutostart: (enabled: boolean) => void | Promise<void>;
   onInstallAutostart: () => void | Promise<void>;
   onExportDiagnostics: () => Promise<void>;
-  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[]>;
+  onFetchLogs: (sinceSeq?: number) => Promise<LogEntrySummary[] | null>;
   onClearLogs: () => Promise<boolean>;
   onFetchInputActivity: (sinceSeq: number, enableCapture: boolean) => Promise<InputActivitySummary[]>;
 }

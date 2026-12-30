@@ -205,13 +205,17 @@ export const DebouncedSlider: React.FC<{
 
   const flush = () => {
     clearTimer();
-    draggingRef.current = false;
     const pending = draftRef.current;
     if (pending == null) return;
     draftRef.current = null;
     setDraft(null);
     onDraftChangeRef.current?.(null);
     onCommitRef.current(pending);
+  };
+
+  const finishPointerDrag = () => {
+    draggingRef.current = false;
+    flush();
   };
 
   // Cancel any in-flight draft whenever the parent explicitly resets/switches mode or entity.
@@ -225,7 +229,7 @@ export const DebouncedSlider: React.FC<{
 
   useEffect(() => {
     const onWinUp = () => {
-      if (draggingRef.current) flush();
+      if (draggingRef.current) finishPointerDrag();
     };
     window.addEventListener("pointerup", onWinUp);
     window.addEventListener("pointercancel", onWinUp);
@@ -233,9 +237,14 @@ export const DebouncedSlider: React.FC<{
       window.removeEventListener("pointerup", onWinUp);
       window.removeEventListener("pointercancel", onWinUp);
       if (flushOnUnmountRef.current) {
-        flush();
+        finishPointerDrag();
       } else {
         clearTimer();
+        draggingRef.current = false;
+        if (draftRef.current != null) {
+          draftRef.current = null;
+          onDraftChangeRef.current?.(null);
+        }
       }
     };
   }, []);
@@ -258,7 +267,7 @@ export const DebouncedSlider: React.FC<{
         clearTimer();
         timerRef.current = window.setTimeout(flush, delayMs);
       }}
-      onPointerUp={flush}
+      onPointerUp={finishPointerDrag}
       onKeyUp={flush}
       onBlur={flush}
       className={className}

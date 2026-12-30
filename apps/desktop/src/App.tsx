@@ -1205,7 +1205,7 @@ export const App: React.FC = () => {
         const res = await fetchLogs(sinceSeq, 500);
         return res.logs ?? [];
       } catch {
-        return [];
+        return null;
       }
     },
     [inTauri]
