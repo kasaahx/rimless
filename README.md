@@ -46,7 +46,7 @@ These are documented setup workflows, not performance benchmarks.
 | --- | --- |
 | Desk Layout | Arrange color-coded display groups on a millimeter canvas (multiple monitors of the same computer move together), preview crossing seams, and save & sync atomically. |
 | Devices & Links | View device connection topology, randomize or edit your one-time pairing code, connect by IP, rename devices, set per-peer control direction, file sharing permissions, custom download folder, and per-device keymap/scroll/gesture overrides. |
-| Crossing & Sync | Choose edge push, dwell delay, double-tap, or hold-modifier crossing, dead corners, fullscreen protection, pointer speed, clipboard sync, and lock settings. |
+| Crossing & Sync | Choose edge crossing resistance or hold-modifier crossing, dead corners, fullscreen protection, pointer speed, clipboard sync, and lock settings. |
 | Keyboard & Input | Switch between Key Type, Key Position, and remembered Custom modifier presets, configure cross-OS chords, discrete trackpad gestures, scroll profiles, and press-to-record global hotkeys. |
 | Activity & Logs | Inspect structured filterable logs with expandable Key-Value details, view raw text/JSON logs, or open the live pointer & keystroke translation visualizer. |
 | System | Check permissions, configure login startup and tray behavior, manage the daemon, or copy redacted diagnostics. |

@@ -55,7 +55,7 @@ The mesh checks for display changes every 2.5 seconds outside the input hook. A 
 
 - **Deterministic Stuck-Key Guard (`StuckKeyGuard`)**: Records every `Pressed` key and mouse button forwarded to a remote host. Any `Leave`, heartbeat timeout (`1200ms` IP / `1500ms` AWDL), emergency escape, or disconnect triggers synthetic `Released` events for every remaining held input.
 - **Shake to Recall (`ShakeDetector`)**: Detects rapid back-and-forth horizontal mouse movement (`>= 5` reversals within `450ms`) to immediately pull control back to the local machine when the cursor is lost across screens.
-- **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. Fullscreen protection, edge dwell and double-tap switching are configurable.
+- **Cursor Lock & Seam Resistance**: Supports a global hotkey (`Ctrl+Option+L`) to pin the pointer to the local host and configurable `edge_push_px` seam resistance. Fullscreen protection and hold-modifier crossing are configurable.
 - **Physical Pointer Speed Normalization**: Automatically scales relative pointer deltas by `target_px_per_mm / source_px_per_mm` so equal hand motion travels equal physical millimeters across mixed-size monitors.
 
 ### 3. Source-Aware Scroll & 4-Stage Keymap / IME Pipeline (`rimless-pipeline`)

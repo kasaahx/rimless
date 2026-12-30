@@ -244,8 +244,7 @@ struct PeerKvmContext {
     received_guard: StuckKeyGuard,
 }
 
-/// Only one physical edge can be armed at a time. The receiving path always
-/// uses push distance so a deliberate reversal can immediately return control.
+/// Only one physical edge can be armed at a time.
 #[derive(Default)]
 enum CrossingGate {
     #[default]
@@ -255,54 +254,15 @@ enum CrossingGate {
         last: u64,
         distance: f32,
     },
-    Tap {
-        edge: Edge,
-        first: u64,
-        last: u64,
-        gap: bool,
-    },
 }
 
 impl CrossingGate {
     fn leave_edge(&mut self) {
-        match self {
-            Self::Tap { gap, .. } => *gap = true,
-            _ => *self = Self::Idle,
-        }
+        *self = Self::Idle;
     }
 
-    fn allows(
-        &mut self,
-        edge: Edge,
-        now: u64,
-        outward: f32,
-        double_tap: bool,
-        threshold: f32,
-    ) -> bool {
-        if double_tap {
-            match self {
-                Self::Tap {
-                    edge: armed,
-                    first,
-                    last,
-                    gap,
-                } if *armed == edge && now.saturating_sub(*first) <= 600 => {
-                    if !*gap && now.saturating_sub(*last) < 60 {
-                        *last = now;
-                        return false;
-                    }
-                }
-                _ => {
-                    *self = Self::Tap {
-                        edge,
-                        first: now,
-                        last: now,
-                        gap: false,
-                    };
-                    return false;
-                }
-            }
-        } else if threshold > 0.0 {
+    fn allows(&mut self, edge: Edge, now: u64, outward: f32, threshold: f32) -> bool {
+        if threshold > 0.0 {
             let distance = outward
                 + match self {
                     Self::Push {
@@ -348,7 +308,6 @@ pub struct KvmEngine {
     last_exit_pos: Option<(i32, i32)>,
     edge_push_px: f32,
     gate: CrossingGate,
-    double_tap_to_switch: bool,
     crossing_modifier: CrossingModifier,
     normalize_pointer_speed: bool,
     prevent_fullscreen_crossing: bool,
@@ -404,7 +363,6 @@ impl KvmEngine {
             last_exit_pos: None,
             edge_push_px: edge_push_px.max(0.0),
             gate: CrossingGate::Idle,
-            double_tap_to_switch: false,
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed,
             prevent_fullscreen_crossing: false,
@@ -784,31 +742,55 @@ impl KvmEngine {
         self.graph.dead_corner_mm = mm.clamp(0.0, 60.0);
     }
 
-    pub fn double_tap_to_switch(&self) -> bool {
-        self.double_tap_to_switch
-    }
-
-    pub fn set_double_tap_to_switch(&mut self, enabled: bool) {
-        self.double_tap_to_switch = enabled;
-        self.clear_crossing_gates();
-    }
-
     pub fn crossing_modifier(&self) -> CrossingModifier {
         self.crossing_modifier
     }
 
     pub fn set_crossing_modifier(&mut self, modifier: CrossingModifier) {
         self.crossing_modifier = modifier;
+        self.clear_crossing_gates();
     }
 
-    fn crossing_modifier_satisfied(&self) -> bool {
-        let held = held_mods_mask(self.local_held_mod_keys);
+    fn modifier_matches(modifier: CrossingModifier, held_mask: u8) -> bool {
+        match modifier {
+            CrossingModifier::None => true,
+            CrossingModifier::Alt => (held_mask & HOTKEY_MOD_ALT) != 0,
+            CrossingModifier::Ctrl => (held_mask & HOTKEY_MOD_CTRL) != 0,
+            CrossingModifier::Shift => (held_mask & HOTKEY_MOD_SHIFT) != 0,
+            CrossingModifier::Super => (held_mask & HOTKEY_MOD_SUPER) != 0,
+        }
+    }
+
+    fn crossing_modifier_satisfied(&mut self, live_modifier_mask: Option<u8>) -> bool {
+        if let Some(mask) = live_modifier_mask {
+            if mask == 0 {
+                self.local_held_mod_keys = 0;
+            }
+            return Self::modifier_matches(self.crossing_modifier, mask);
+        }
+        Self::modifier_matches(
+            self.crossing_modifier,
+            held_mods_mask(self.local_held_mod_keys),
+        )
+    }
+
+    fn received_crossing_modifier_satisfied(&self, source_host_id: &str) -> bool {
+        if self.crossing_modifier == CrossingModifier::None {
+            return true;
+        }
+        let Some(ctx) = self.peers.get(source_host_id) else {
+            return false;
+        };
+        let held = |a: KeyCode, b: KeyCode| {
+            ctx.received_guard.is_key_held(PhysicalKey::Code(a))
+                || ctx.received_guard.is_key_held(PhysicalKey::Code(b))
+        };
         match self.crossing_modifier {
             CrossingModifier::None => true,
-            CrossingModifier::Alt => (held & HOTKEY_MOD_ALT) != 0,
-            CrossingModifier::Ctrl => (held & HOTKEY_MOD_CTRL) != 0,
-            CrossingModifier::Shift => (held & HOTKEY_MOD_SHIFT) != 0,
-            CrossingModifier::Super => (held & HOTKEY_MOD_SUPER) != 0,
+            CrossingModifier::Alt => held(KeyCode::AltLeft, KeyCode::AltRight),
+            CrossingModifier::Ctrl => held(KeyCode::ControlLeft, KeyCode::ControlRight),
+            CrossingModifier::Shift => held(KeyCode::ShiftLeft, KeyCode::ShiftRight),
+            CrossingModifier::Super => held(KeyCode::SuperLeft, KeyCode::SuperRight),
         }
     }
 
@@ -1411,7 +1393,9 @@ impl KvmEngine {
                     self.clear_crossing_gates();
                     return actions;
                 };
-                if !peer_ctx.direction.allows_outgoing() || !self.crossing_modifier_satisfied() {
+                if !peer_ctx.direction.allows_outgoing()
+                    || !self.crossing_modifier_satisfied(captured.modifier_mask)
+                {
                     self.clear_crossing_gates();
                     return actions;
                 }
@@ -1426,13 +1410,17 @@ impl KvmEngine {
                     return actions;
                 }
 
-                if !self.gate.allows(
-                    crossing.exit_edge,
-                    now_ms,
-                    outward,
-                    self.double_tap_to_switch,
-                    self.edge_push_px,
-                ) {
+                // In Hold-Modifier mode, holding the required modifier crosses immediately
+                // without requiring extra push resistance or clobbering `edge_push_px`.
+                let threshold = if self.crossing_modifier != CrossingModifier::None {
+                    0.0
+                } else {
+                    self.edge_push_px
+                };
+                if !self
+                    .gate
+                    .allows(crossing.exit_edge, now_ms, outward, threshold)
+                {
                     return actions;
                 }
 
@@ -2051,6 +2039,10 @@ impl KvmEngine {
             self.clear_crossing_gates();
             return actions;
         }
+        if !self.received_crossing_modifier_satisfied(&source_host_id) {
+            self.clear_crossing_gates();
+            return actions;
+        }
         let outward = outward_delta(crossing.exit_edge, dx, dy);
         if outward <= 0.0 {
             if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
@@ -2058,13 +2050,15 @@ impl KvmEngine {
             }
             return actions;
         }
-        if !self.gate.allows(
-            crossing.exit_edge,
-            now_ms,
-            outward,
-            false,
-            self.edge_push_px,
-        ) {
+        let threshold = if self.crossing_modifier != CrossingModifier::None {
+            0.0
+        } else {
+            self.edge_push_px
+        };
+        if !self
+            .gate
+            .allows(crossing.exit_edge, now_ms, outward, threshold)
+        {
             return actions;
         }
 
@@ -2404,6 +2398,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: -2.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -2414,6 +2409,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             510,
         );
@@ -2437,6 +2433,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             550,
         );
@@ -2469,6 +2466,7 @@ mod tests {
             },
             pointer_abs: None,
             capture_epoch: 0,
+            modifier_mask: None,
         }
     }
 
@@ -2506,6 +2504,7 @@ mod tests {
                     event: InputEvent::MouseMoveRel { dx: 4.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
                     capture_epoch: 0,
+                    modifier_mask: None,
                 },
                 now,
             );
@@ -2602,6 +2601,7 @@ mod tests {
                     event: InputEvent::MouseMoveRel { dx: 5.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
                     capture_epoch: 0,
+                    modifier_mask: None,
                 },
                 500,
             )
@@ -2617,6 +2617,7 @@ mod tests {
                     event: InputEvent::MouseMoveRel { dx: -5.0, dy: 0.0 },
                     pointer_abs: Some((0, 500)),
                     capture_epoch: 0,
+                    modifier_mask: None,
                 },
                 500,
             )
@@ -2717,6 +2718,7 @@ mod tests {
                     event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                     pointer_abs: Some((1999, 500)),
                     capture_epoch: 0,
+                    modifier_mask: None,
                 },
                 500,
             )
@@ -2803,6 +2805,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 4.0 },
                 pointer_abs: Some((1920, 2163)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -2814,6 +2817,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 },
                 pointer_abs: Some((1921, 2159)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             505,
         );
@@ -2825,6 +2829,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 3.0 },
                 pointer_abs: Some((1921, 2162)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             510,
         );
@@ -2897,6 +2902,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -2917,6 +2923,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1300,
         );
@@ -3013,6 +3020,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 5.0 },
                 pointer_abs: Some((1920, 2159)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -3084,6 +3092,7 @@ mod tests {
             },
             pointer_abs: Some((500, 500)),
             capture_epoch: 0,
+            modifier_mask: None,
         };
 
         // Old default Ctrl+Alt+Tab should NOT switch anymore
@@ -3173,6 +3182,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: -4.0 },
                 pointer_abs: Some((864, 0)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -3239,6 +3249,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 7.0 },
                 pointer_abs: Some((1920, 2165)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -3321,6 +3332,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 0.0, dy: 7.0 },
                 pointer_abs: Some((1920, 2159)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             500,
         );
@@ -3367,82 +3379,13 @@ mod tests {
     }
 
     #[test]
-    fn crossing_gate_expires_and_never_combines_edges_or_modes() {
+    fn crossing_gate_expires_and_never_combines_edges() {
         let mut gate = CrossingGate::Idle;
-        assert!(!gate.allows(Edge::Left, 0, 7.0, false, 10.0));
-        assert!(!gate.allows(Edge::Right, 1, 7.0, false, 10.0));
-        assert!(!gate.allows(Edge::Right, 402, 7.0, false, 10.0));
-        assert!(gate.allows(Edge::Right, 802, 3.0, false, 10.0));
-        assert!(!gate.allows(Edge::Left, 900, 1.0, true, 0.0));
-        assert!(!gate.allows(Edge::Left, 1501, 1.0, true, 0.0));
-        assert!(!gate.allows(Edge::Left, 1560, 1.0, true, 0.0));
-        assert!(gate.allows(Edge::Left, 1620, 1.0, true, 0.0));
-        assert!(!gate.allows(Edge::Left, 1621, 1.0, true, 0.0));
-        gate.leave_edge();
-        assert!(gate.allows(Edge::Left, 1622, 1.0, true, 0.0));
-    }
-
-    #[test]
-    fn double_tap_to_switch_crosses_on_second_edge_tap() {
-        let mut engine = KvmEngine::new_hub(
-            "mac".into(),
-            OsKind::MacOS,
-            vec![make_display("m0", 1728, 1117, 344.2, 222.5)],
-            GestureMode::Off,
-            0.0,
-            false,
-            0.0,
-            true,
-            KeyRuleConfig::default(),
-            ScrollProfile::default(),
-            ScrollProfile::default(),
-        );
-        engine.add_peer(
-            "win".into(),
-            OsKind::Windows,
-            &[make_display("w0", 3840, 2160, 597.0, 336.0)],
-            PeerDirection::Bidirectional,
-            Edge::Top,
-            SeamAlign::Center,
-            &HashMap::new(),
-        );
-        engine.set_double_tap_to_switch(true);
-
-        // First tap arms the top edge without crossing
-        assert!(engine
-            .on_local_captured(
-                CapturedEvent {
-                    event: InputEvent::MouseMoveRel { dx: 0.0, dy: -5.0 },
-                    pointer_abs: Some((864, 0)),
-                    capture_epoch: 0,
-                },
-                500,
-            )
-            .is_empty());
-        assert_eq!(engine.active_target_host_id(), None);
-
-        // Pull back slightly off the seam
-        assert!(engine
-            .on_local_captured(
-                CapturedEvent {
-                    event: InputEvent::MouseMoveRel { dx: 0.0, dy: 12.0 },
-                    pointer_abs: Some((864, 15)),
-                    capture_epoch: 0,
-                },
-                620,
-            )
-            .is_empty());
-
-        // Second tap within 600ms crosses cleanly!
-        let actions = engine.on_local_captured(
-            CapturedEvent::new(
-                InputEvent::MouseMoveRel { dx: 0.0, dy: -6.0 },
-                Some((864, 0)),
-            ),
-            760,
-        );
-        assert_eq!(engine.active_target_host_id(), Some("win"));
-        assert!(!actions.is_empty());
+        assert!(!gate.allows(Edge::Left, 0, 7.0, 10.0));
+        assert!(!gate.allows(Edge::Right, 1, 7.0, 10.0));
+        assert!(!gate.allows(Edge::Right, 402, 7.0, 10.0));
+        assert!(gate.allows(Edge::Right, 802, 3.0, 10.0));
+        assert!(gate.allows(Edge::Left, 900, 1.0, 0.0));
     }
 
     #[test]
@@ -3523,6 +3466,7 @@ mod tests {
                         },
                         pointer_abs: Some(pos),
                         capture_epoch: 0,
+                        modifier_mask: None,
                     },
                     t,
                 );
@@ -3716,6 +3660,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_050,
         );
@@ -3747,6 +3692,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 40.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_000,
         );
@@ -3762,6 +3708,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_010,
         );
@@ -3770,6 +3717,7 @@ mod tests {
                 event: InputEvent::MouseMoveRel { dx: 40.0, dy: 0.0 },
                 pointer_abs: Some((1999, 500)),
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_020,
         );
@@ -3809,6 +3757,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_050,
         );
@@ -3853,44 +3802,55 @@ mod tests {
     }
 
     #[test]
-    fn double_tap_crossing_works_even_when_edge_push_px_is_nonzero() {
+    fn crossing_modifier_bypasses_edge_push_and_enforces_return_edge() {
         let mut eng = make_engine("mac-a", "mac-b", Edge::Right, PeerDirection::Bidirectional);
-        eng.set_edge_push_px(80.0);
-        eng.set_double_tap_to_switch(true);
+        eng.set_edge_push_px(160.0);
+        eng.set_crossing_modifier(CrossingModifier::Alt);
 
-        // First tap at edge -> primes double-tap without crossing.
-        let first = eng.on_local_captured(
-            CapturedEvent {
-                event: InputEvent::MouseMoveRel { dx: 6.0, dy: 0.0 },
-                pointer_abs: Some((1999, 500)),
-                capture_epoch: 0,
+        // Holding Alt crosses on a tiny 5px move even though `edge_push_px` is 160px.
+        let mut move_with_alt = CapturedEvent::new(
+            InputEvent::MouseMoveRel { dx: 5.0, dy: 0.0 },
+            Some((1999, 500)),
+        );
+        move_with_alt.modifier_mask = Some(rimless_driver::MODIFIER_MASK_ALT);
+        let crossed = eng.on_local_captured(move_with_alt, 1_000);
+        assert!(eng.is_sending());
+        assert!(crossed
+            .iter()
+            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+
+        // On receiving side with Alt crossing modifier, return edge blocks without Alt
+        // and crosses immediately once remote Alt is held.
+        let mut recv = make_engine("mac-b", "mac-a", Edge::Left, PeerDirection::Bidirectional);
+        recv.set_edge_push_px(160.0);
+        recv.set_crossing_modifier(CrossingModifier::Alt);
+        let _ = recv.on_remote_control(
+            "mac-a",
+            ControlFrame::Enter {
+                epoch: 1,
+                target_display_id: "d0".into(),
+                x: 20,
+                y: 500,
             },
             1_000,
         );
-        assert!(!eng.is_sending());
-        assert!(first.is_empty());
-
-        // Brief pullback + second tap within 450ms -> crosses immediately (no 80px push required).
-        let _ = eng.on_local_captured(
-            CapturedEvent {
-                event: InputEvent::MouseMoveRel { dx: -10.0, dy: 0.0 },
-                pointer_abs: Some((1980, 500)),
-                capture_epoch: 0,
+        let blocked = recv.check_receiving_return_edge(-200.0, 0.0, (0, 500), 1_500);
+        assert!(blocked.is_empty());
+        let _ = recv.on_remote_input(
+            "mac-a",
+            InputEvent::Key {
+                key: PhysicalKey::Code(KeyCode::AltLeft),
+                state: KeyState::Pressed,
             },
-            1_120,
         );
-        let second = eng.on_local_captured(
-            CapturedEvent {
-                event: InputEvent::MouseMoveRel { dx: 8.0, dy: 0.0 },
-                pointer_abs: Some((1999, 500)),
-                capture_epoch: 0,
-            },
-            1_200,
-        );
-        assert!(eng.is_sending());
-        assert!(second
-            .iter()
-            .any(|a| matches!(a, KvmAction::EnterRemoteSwallowing { .. })));
+        let returned = recv.check_receiving_return_edge(-5.0, 0.0, (0, 500), 1_510);
+        assert!(returned.iter().any(|a| matches!(
+            a,
+            KvmAction::SendControl {
+                frame: ControlFrame::Leave { .. },
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -3952,6 +3912,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_000,
         );
@@ -3963,6 +3924,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_010,
         );
@@ -3974,6 +3936,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_020,
         );
@@ -3985,6 +3948,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_030,
         );
@@ -3997,6 +3961,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_040,
         );
@@ -4011,6 +3976,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_080,
         );
@@ -4025,6 +3991,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_120,
         );
@@ -4036,6 +4003,7 @@ mod tests {
                 },
                 pointer_abs: None,
                 capture_epoch: 0,
+                modifier_mask: None,
             },
             1_160,
         );

@@ -287,8 +287,6 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub dead_corner_mm: f32,
     #[serde(default)]
-    pub double_tap_to_switch: bool,
-    #[serde(default)]
     pub crossing_modifier: CrossingModifier,
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -401,14 +399,12 @@ pub enum IpcRequest {
         trackpad: ScrollProfile,
     },
     /// Hot-update crossing ergonomics and safety toggles (Game Mode, Shake-to-Recall, edge resistance,
-    /// double-tap, dead corner, clipboard policy, lock-key & screen-lock sync).
+    /// crossing modifier, dead corner, clipboard policy, lock-key & screen-lock sync).
     SetSafety {
         #[serde(default)]
         edge_push_px: Option<f32>,
         #[serde(default)]
         dead_corner_mm: Option<f32>,
-        #[serde(default)]
-        double_tap_to_switch: Option<bool>,
         #[serde(default)]
         crossing_modifier: Option<CrossingModifier>,
         #[serde(default)]

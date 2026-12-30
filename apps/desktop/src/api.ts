@@ -76,7 +76,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   gesture_mode: "multitouch",
   gesture_rules: DEFAULT_GESTURE_RULES,
   direction: "bidirectional",
-  edge_push_px: 6,
+  edge_push_px: 60,
   normalize_pointer_speed: true,
   last_heartbeat_rtt_us: 1420,
   udp_datagrams_sent: 18420,
@@ -222,7 +222,6 @@ export function resetLayout(): Promise<CommandReply> {
 export interface SafetyPatch {
   edgePushPx?: number | null;
   deadCornerMm?: number | null;
-  doubleTapToSwitch?: boolean | null;
   crossingModifier?: CrossingModifier | null;
   shakeToRecall?: boolean | null;
   preventFullscreenCrossing?: boolean | null;
@@ -239,7 +238,6 @@ export function setSafety(opts: SafetyPatch): Promise<CommandReply> {
   return daemonRpc("set_safety", {
     edge_push_px: opts.edgePushPx ?? null,
     dead_corner_mm: opts.deadCornerMm ?? null,
-    double_tap_to_switch: opts.doubleTapToSwitch ?? null,
     crossing_modifier: opts.crossingModifier ?? null,
     shake_to_recall: opts.shakeToRecall ?? null,
     prevent_fullscreen_crossing: opts.preventFullscreenCrossing ?? null,

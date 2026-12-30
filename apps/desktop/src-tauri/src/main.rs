@@ -132,7 +132,6 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
     let resp = call_daemon(IpcRequest::SetSafety {
         edge_push_px: None,
         dead_corner_mm: None,
-        double_tap_to_switch: None,
         crossing_modifier: None,
         shake_to_recall: None,
         prevent_fullscreen_crossing: None,

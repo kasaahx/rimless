@@ -884,7 +884,6 @@ pub async fn run_peer_hub(
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
     engine.set_crossing_modifier(opts.safety.crossing_modifier);
     engine.set_gesture_rules(cfg.gesture_rules.clone());
-    engine.set_double_tap_to_switch(opts.safety.double_tap_to_switch);
     engine.set_hotkeys(cfg.hotkeys.clone());
     engine.set_paused(cfg.safety.paused, monotonic_now_ms());
     engine.apply_local_display_overrides(&cfg.local_display_origin_overrides());
@@ -1807,7 +1806,6 @@ pub async fn run_peer_hub(
                             trackpad_scroll: eng.trackpad_scroll(),
                             manual_peers: cfg_ref.transport.direct_addrs.clone(),
                             dead_corner_mm: eng.dead_corner_mm(),
-                            double_tap_to_switch: eng.double_tap_to_switch(),
                             crossing_modifier: eng.crossing_modifier(),
                             clipboard_mode: if opts.enable_clipboard {
                                 cfg_ref.safety.clipboard_mode
@@ -2622,7 +2620,6 @@ pub async fn run_peer_hub(
                         IpcRequest::SetSafety {
                             edge_push_px,
                             dead_corner_mm,
-                            double_tap_to_switch,
                             crossing_modifier,
                             shake_to_recall,
                             prevent_fullscreen_crossing,
@@ -2648,9 +2645,6 @@ pub async fn run_peer_hub(
                             }
                             if let Some(mm) = dead_corner_mm {
                                 next.safety.dead_corner_mm = mm.clamp(0.0, 60.0);
-                            }
-                            if let Some(dt) = double_tap_to_switch {
-                                next.safety.double_tap_to_switch = dt;
                             }
                             if let Some(cm) = crossing_modifier {
                                 next.safety.crossing_modifier = cm;
@@ -2708,9 +2702,6 @@ pub async fn run_peer_hub(
                             }
                             if dead_corner_mm.is_some() {
                                 engine.set_dead_corner_mm(cfg.safety.dead_corner_mm);
-                            }
-                            if double_tap_to_switch.is_some() {
-                                engine.set_double_tap_to_switch(cfg.safety.double_tap_to_switch);
                             }
                             if crossing_modifier.is_some() {
                                 engine.set_crossing_modifier(cfg.safety.crossing_modifier);
@@ -5293,7 +5284,6 @@ mod tests {
                     call_ipc(IpcRequest::SetSafety {
                         edge_push_px: Some(23.0),
                         dead_corner_mm: None,
-                        double_tap_to_switch: None,
                         crossing_modifier: None,
                         shake_to_recall: None,
                         prevent_fullscreen_crossing: None,

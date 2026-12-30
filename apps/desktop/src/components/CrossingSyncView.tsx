@@ -5,7 +5,6 @@ import {
   Command,
   FolderOpen,
   Gamepad2,
-  MousePointerClick,
   RotateCcw,
   Shield,
   Zap,
@@ -32,7 +31,7 @@ interface CrossingSyncViewProps {
   onGoToDevices?: () => void;
 }
 
-type CrossingTriggerMode = "push" | "double-tap" | "modifier";
+type CrossingTriggerMode = "push" | "modifier";
 
 export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   locale,
@@ -46,42 +45,25 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const t = COPY[locale];
   const zh = locale === "zh";
 
-  const [edgePushPreview, setEdgePushPreview] = useState<number | null>(null);
-  const [edgePushCancelToken, setEdgePushCancelToken] = useState(0);
   const [maxMbPreview, setMaxMbPreview] = useState<number | null>(null);
   const [pickingDir, setPickingDir] = useState(false);
 
   const crossingMod: CrossingModifier = snapshot.crossing_modifier ?? "none";
-  const triggerMode: CrossingTriggerMode =
-    crossingMod !== "none"
-      ? "modifier"
-      : snapshot.double_tap_to_switch
-      ? "double-tap"
-      : "push";
+  const triggerMode: CrossingTriggerMode = crossingMod !== "none" ? "modifier" : "push";
 
   const selectTriggerMode = (mode: CrossingTriggerMode) => {
-    setEdgePushCancelToken((c) => c + 1);
-    setEdgePushPreview(null);
     if (mode === "push") {
-      onUpdateSafety({
-        doubleTapToSwitch: false,
-        crossingModifier: "none",
-        edgePushPx: snapshot.edge_push_px > 0 ? snapshot.edge_push_px : 6,
-      });
-    } else if (mode === "double-tap") {
-      onUpdateSafety({
-        doubleTapToSwitch: true,
-        crossingModifier: "none",
-        edgePushPx: 0,
-      });
+      onUpdateSafety({ crossingModifier: "none" });
     } else {
       onUpdateSafety({
-        doubleTapToSwitch: false,
         crossingModifier: crossingMod !== "none" ? crossingMod : "alt",
-        edgePushPx: 0,
       });
     }
   };
+
+  const edgePushPx = Math.round(snapshot.edge_push_px ?? 60);
+  const edgePushBucket: "0" | "60" | "160" =
+    edgePushPx <= 0 ? "0" : edgePushPx <= 110 ? "60" : "160";
 
   const deadCornerMm = Math.round(snapshot.dead_corner_mm ?? 8);
   const deadCornerBucket =
@@ -90,7 +72,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const clipboardMode: ClipboardMode = snapshot.clipboard_mode ?? "bidirectional";
 
   const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
-  const displayedEdgePush = edgePushPreview ?? Math.round(snapshot.edge_push_px);
   const displayedMaxMb = maxMbPreview ?? (snapshot.clipboard_max_mb ?? 16);
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
@@ -99,13 +80,13 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.crossing.title} subtitle={t.crossing.subtitle} />
 
-      {/* 1. 3-Way Mutually Exclusive Crossing Trigger (Push / Double-Tap / Hold Modifier) */}
+      {/* 1. 2-Way Mutually Exclusive Crossing Trigger (Edge Push / Hold Modifier) */}
       <section id="setting-trigger" className={`space-y-2 ${hl("setting-trigger")}`}>
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.crossing.triggerTitle}
         </h3>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {(
             [
               {
@@ -116,19 +97,12 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
                 desc: t.crossing.modePushDesc,
               },
               {
-                id: "double-tap" as const,
-                icon: <MousePointerClick className="w-3.5 h-3.5" />,
-                title: t.crossing.modeDoubleTapTitle,
-                badge: null,
-                desc: t.crossing.modeDoubleTapDesc,
-              },
-              {
                 id: "modifier" as const,
                 icon: <Command className="w-3.5 h-3.5" />,
                 title: zh ? "按住修饰键" : "Hold Modifier",
                 badge: null,
                 desc: zh
-                  ? "按住指定修饰键划过边缘才切换，平时零误触。"
+                  ? "按住指定修饰键划过边缘才切换，松开时锁定在当前屏幕。"
                   : "Hold a chosen modifier key while sliding across edges.",
               },
             ] as const
@@ -171,53 +145,22 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
 
         {triggerMode === "push" && (
           <SettingsGroup>
-            <div className="px-4 py-3 space-y-2">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {t.crossing.edgePushLabel}
-                </span>
-                <span className="font-mono text-[12px] text-[var(--accent)]">
-                  {displayedEdgePush} px
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <DebouncedSlider
-                  min={0}
-                  max={24}
-                  step={1}
-                  value={Math.round(snapshot.edge_push_px)}
-                  cancelToken={edgePushCancelToken}
-                  flushOnUnmount={false}
-                  onDraftChange={setEdgePushPreview}
-                  onCommit={(v) => onUpdateSafety({ edgePushPx: v })}
-                  className="apple-slider flex-1 min-w-[160px]"
+            <SettingsRow
+              title={t.crossing.edgePushLabel}
+              description={t.crossing.edgePushDesc}
+              right={
+                <AppleSegmented<"0" | "60" | "160">
+                  size="sm"
+                  value={edgePushBucket}
+                  onChange={(v) => onUpdateSafety({ edgePushPx: Number(v) })}
+                  options={[
+                    { value: "0", label: t.crossing.edgeInstant },
+                    { value: "60", label: t.crossing.edgeRecommended },
+                    { value: "160", label: t.crossing.edgeFirm },
+                  ]}
                 />
-                <div className="flex items-center gap-1">
-                  {[
-                    { px: 0, label: t.crossing.edgeInstant },
-                    { px: 6, label: t.crossing.edgeRecommended },
-                    { px: 16, label: t.crossing.edgeFirm },
-                  ].map((preset) => (
-                    <button
-                      key={preset.px}
-                      type="button"
-                      onClick={() => {
-                        setEdgePushCancelToken((c) => c + 1);
-                        setEdgePushPreview(null);
-                        onUpdateSafety({ edgePushPx: preset.px });
-                      }}
-                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
-                        displayedEdgePush === preset.px
-                          ? "bg-[var(--accent)] text-white"
-                          : "bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
+              }
+            />
           </SettingsGroup>
         )}
 

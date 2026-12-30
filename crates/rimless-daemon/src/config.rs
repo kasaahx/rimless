@@ -61,7 +61,7 @@ pub struct TransportPolicy {
 }
 
 fn default_edge_push_px() -> f32 {
-    6.0
+    60.0
 }
 
 fn default_true() -> bool {
@@ -132,9 +132,6 @@ pub struct SafetyConfig {
     /// (prevents accidental jumps when clicking the Dock or Menu Bar; `0` = instant).
     #[serde(default = "default_edge_push_px")]
     pub edge_push_px: f32,
-    /// Require double-tapping a screen edge (within 600ms) to cross onto a peer host.
-    #[serde(default)]
-    pub double_tap_to_switch: bool,
     /// Optional modifier key required to be held when pushing across a screen edge.
     #[serde(default)]
     pub crossing_modifier: CrossingModifier,
@@ -182,7 +179,6 @@ impl Default for SafetyConfig {
             shake_to_recall: true,
             dead_corner_mm: 8.0,
             edge_push_px: default_edge_push_px(),
-            double_tap_to_switch: false,
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,

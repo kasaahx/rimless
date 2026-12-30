@@ -51,6 +51,11 @@ pub enum DriverError {
 
 pub type Result<T> = std::result::Result<T, DriverError>;
 
+pub const MODIFIER_MASK_CTRL: u8 = 1 << 0;
+pub const MODIFIER_MASK_ALT: u8 = 1 << 1;
+pub const MODIFIER_MASK_SHIFT: u8 = 1 << 2;
+pub const MODIFIER_MASK_SUPER: u8 = 1 << 3;
+
 /// Event captured from the host OS input hook.
 #[derive(Debug, Clone, Copy)]
 pub struct CapturedEvent {
@@ -59,6 +64,9 @@ pub struct CapturedEvent {
     pub pointer_abs: Option<(i32, i32)>,
     /// Transition epoch at capture time (used by the hub to drop stale pre-transition moves).
     pub capture_epoch: u64,
+    /// Live OS modifier bitmask (`MODIFIER_MASK_*`) sampled directly from the pointer event
+    /// when supported by the platform hook, preventing stale modifier state after sleep/lock.
+    pub modifier_mask: Option<u8>,
 }
 
 impl CapturedEvent {
@@ -67,6 +75,7 @@ impl CapturedEvent {
             event,
             pointer_abs,
             capture_epoch: 0,
+            modifier_mask: None,
         }
     }
 
@@ -79,6 +88,7 @@ impl CapturedEvent {
             event,
             pointer_abs,
             capture_epoch,
+            modifier_mask: None,
         }
     }
 }

@@ -51,6 +51,10 @@ impl StuckKeyGuard {
         !self.pressed_keys.is_empty() || !self.pressed_buttons.is_empty()
     }
 
+    pub fn is_key_held(&self, key: PhysicalKey) -> bool {
+        self.pressed_keys.contains(&key)
+    }
+
     /// Generates synthetic `Released` events for every currently held input and
     /// clears the guard state.
     pub fn release_all(&mut self) -> Vec<InputEvent> {

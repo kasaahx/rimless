@@ -137,9 +137,9 @@ const SEARCH_INDEX: SearchableSetting[] = [
   {
     id: "setting-trigger",
     section: "crossing",
-    zhLabel: "边缘切屏触发方式（轻推 / 双击 / 按住修饰键）",
-    enLabel: "Crossing Trigger (Push / Double-Tap / Modifier)",
-    keywords: "切屏 穿越 阻力 双击 修饰键 push double tap modifier",
+    zhLabel: "边缘切屏触发方式（滑过边缘 / 按住修饰键）",
+    enLabel: "Crossing Trigger (Edge Push / Hold Modifier)",
+    keywords: "切屏 穿越 阻力 修饰键 push modifier",
   },
   {
     id: "setting-game-mode",
@@ -728,7 +728,6 @@ export const App: React.FC = () => {
         ...prev,
         edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
         dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
-        double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
         crossing_modifier: opts.crossingModifier ?? prev.crossing_modifier,
         shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
         prevent_fullscreen_crossing:

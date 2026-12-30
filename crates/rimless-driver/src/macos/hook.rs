@@ -348,7 +348,28 @@ unsafe fn convert_event(
         _ => return None,
     };
 
-    Some(CapturedEvent::new(event, pointer_abs))
+    let mut captured = CapturedEvent::new(event, pointer_abs);
+    if matches!(
+        ev_type,
+        EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED | EV_OTHER_MOUSE_DRAGGED
+    ) {
+        let raw_flags = CGEventGetFlags(raw_event);
+        let mut mask = 0u8;
+        if (raw_flags & 0x0004_0000) != 0 {
+            mask |= crate::MODIFIER_MASK_CTRL;
+        }
+        if (raw_flags & 0x0008_0000) != 0 {
+            mask |= crate::MODIFIER_MASK_ALT;
+        }
+        if (raw_flags & 0x0002_0000) != 0 {
+            mask |= crate::MODIFIER_MASK_SHIFT;
+        }
+        if (raw_flags & 0x0010_0000) != 0 {
+            mask |= crate::MODIFIER_MASK_SUPER;
+        }
+        captured.modifier_mask = Some(mask);
+    }
+    Some(captured)
 }
 
 /// Raw CoreGraphics event tap callback returning a true `NULL` pointer when suppressing events.

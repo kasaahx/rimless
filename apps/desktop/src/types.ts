@@ -278,7 +278,6 @@ export interface DaemonStatusSnapshot {
   trackpad_scroll?: ScrollProfile;
   manual_peers?: string[];
   dead_corner_mm?: number;
-  double_tap_to_switch?: boolean;
   crossing_modifier?: CrossingModifier;
   clipboard_mode?: ClipboardMode;
   clipboard_max_mb?: number;
