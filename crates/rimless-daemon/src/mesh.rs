@@ -4755,6 +4755,23 @@ async fn execute_hub_actions_with_sender(
             }
             KvmAction::InjectLocalInput(ev) => {
                 if let Some(inj) = injector.as_mut() {
+                    if matches!(
+                        ev,
+                        InputEvent::Key {
+                            key: rimless_proto::PhysicalKey::Code(
+                                rimless_proto::KeyCode::InputSourceSwitch
+                            ),
+                            state: rimless_proto::KeyState::Pressed,
+                        }
+                    ) {
+                        logbuf::push_log_with_meta(
+                            "INFO",
+                            "rimless::input",
+                            Some("input"),
+                            None,
+                            "Injecting InputSourceSwitch",
+                        );
+                    }
                     if inj.inject_with_sender_os(ev, receiving_sender_os).is_ok() {
                         tracing::trace!(?ev, "injected local input");
                     }

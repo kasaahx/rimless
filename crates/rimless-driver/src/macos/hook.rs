@@ -164,6 +164,7 @@ struct TapContext {
     caps_short_ms: AtomicU64,
     caps_f19_down_ms: AtomicU64,
     caps_f19_long_fired: AtomicBool,
+    caps_last_switch_ms: AtomicU64,
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -505,18 +506,23 @@ unsafe extern "C" fn raw_event_tap_callback(
                     let epoch = ctx.safety.capture_epoch();
                     let caps_currently_on = REMOTE_CAPS_ON.load(Ordering::Acquire);
                     if !caps_currently_on && held_ms < 350 {
-                        // Let the receiver decide whether a short CapsLock tap switches its
-                        // input source or toggles CapsLock based on enabled non-ASCII sources.
-                        for state in [KeyState::Pressed, KeyState::Released] {
-                            let mut captured = CapturedEvent::new(
-                                InputEvent::Key {
-                                    key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
-                                    state,
-                                },
-                                None,
-                            );
-                            captured.capture_epoch = epoch;
-                            ctx.safety.forward_capture(&ctx.tx, captured);
+                        // Debounce rapid bounce/chatter so one physical tap never switches twice.
+                        let prev = ctx.caps_last_switch_ms.load(Ordering::Acquire);
+                        if now_ms.saturating_sub(prev) >= 180 {
+                            ctx.caps_last_switch_ms.store(now_ms, Ordering::Release);
+                            // Let the receiver decide whether a short CapsLock tap switches its
+                            // input source or toggles CapsLock based on enabled non-ASCII sources.
+                            for state in [KeyState::Pressed, KeyState::Released] {
+                                let mut captured = CapturedEvent::new(
+                                    InputEvent::Key {
+                                        key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
+                                        state,
+                                    },
+                                    None,
+                                );
+                                captured.capture_epoch = epoch;
+                                ctx.safety.forward_capture(&ctx.tx, captured);
+                            }
                         }
                     } else {
                         let next_on = !caps_currently_on;
@@ -545,7 +551,7 @@ unsafe extern "C" fn raw_event_tap_callback(
     // macOS CapsLock short-press with "Use Caps Lock to switch ABC/IME" leaves `AlphaShift`
     // unset on `FlagsChanged (0x39)`. Detect that tap and emit `InputSourceSwitch` instead of
     // dropping it as a duplicate `CapsLock::Released`.
-    if ev_type == EV_FLAGS_CHANGED {
+    if ev_type == EV_FLAGS_CHANGED && !rimless_caps_lock_remap_is_active() {
         let sc = CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
         if sc == 0x39 {
             let alpha_on = (CGEventGetFlags(raw_event) & 0x0001_0000) != 0;
@@ -558,6 +564,11 @@ unsafe extern "C" fn raw_event_tap_callback(
                     ctx.caps_short_down.store(false, Ordering::Release);
                     KeyState::Released
                 } else {
+                    let last_sw = ctx.caps_last_switch_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(last_sw) < 180 {
+                        return std::ptr::null_mut();
+                    }
+                    ctx.caps_last_switch_ms.store(now_ms, Ordering::Release);
                     ctx.caps_short_down.store(true, Ordering::Release);
                     ctx.caps_short_ms.store(now_ms, Ordering::Release);
                     KeyState::Pressed
@@ -685,6 +696,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 caps_short_ms: AtomicU64::new(0),
                 caps_f19_down_ms: AtomicU64::new(0),
                 caps_f19_long_fired: AtomicBool::new(false),
+                caps_last_switch_ms: AtomicU64::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);
 

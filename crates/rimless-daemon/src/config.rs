@@ -61,7 +61,7 @@ pub struct TransportPolicy {
 }
 
 fn default_edge_push_px() -> f32 {
-    60.0
+    120.0
 }
 
 fn default_true() -> bool {

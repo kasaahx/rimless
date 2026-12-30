@@ -76,7 +76,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   gesture_mode: "multitouch",
   gesture_rules: DEFAULT_GESTURE_RULES,
   direction: "bidirectional",
-  edge_push_px: 60,
+  edge_push_px: 120,
   normalize_pointer_speed: true,
   last_heartbeat_rtt_us: 1420,
   udp_datagrams_sent: 18420,

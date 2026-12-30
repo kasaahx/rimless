@@ -61,9 +61,9 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
     }
   };
 
-  const edgePushPx = Math.round(snapshot.edge_push_px ?? 60);
-  const edgePushBucket: "0" | "60" | "160" =
-    edgePushPx <= 0 ? "0" : edgePushPx <= 110 ? "60" : "160";
+  const edgePushPx = Math.round(snapshot.edge_push_px ?? 120);
+  const edgePushBucket: "0" | "120" | "300" =
+    edgePushPx <= 0 ? "0" : edgePushPx <= 210 ? "120" : "300";
 
   const deadCornerMm = Math.round(snapshot.dead_corner_mm ?? 8);
   const deadCornerBucket =
@@ -149,14 +149,14 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
               title={t.crossing.edgePushLabel}
               description={t.crossing.edgePushDesc}
               right={
-                <AppleSegmented<"0" | "60" | "160">
+                <AppleSegmented<"0" | "120" | "300">
                   size="sm"
                   value={edgePushBucket}
                   onChange={(v) => onUpdateSafety({ edgePushPx: Number(v) })}
                   options={[
                     { value: "0", label: t.crossing.edgeInstant },
-                    { value: "60", label: t.crossing.edgeRecommended },
-                    { value: "160", label: t.crossing.edgeFirm },
+                    { value: "120", label: t.crossing.edgeRecommended },
+                    { value: "300", label: t.crossing.edgeFirm },
                   ]}
                 />
               }

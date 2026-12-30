@@ -364,12 +364,30 @@ static bool post_symbolic_input_switch(int64_t magic_tag) {
         CGKeyCode mods[4];
         CGEventFlags modMasks[4];
         int modCount = 0;
-        if (flags & kCGEventFlagMaskControl)   { mods[modCount] = 0x3B; modMasks[modCount] = kCGEventFlagMaskControl;   modCount++; }
-        if (flags & kCGEventFlagMaskAlternate) { mods[modCount] = 0x3A; modMasks[modCount] = kCGEventFlagMaskAlternate; modCount++; }
-        if (flags & kCGEventFlagMaskShift)     { mods[modCount] = 0x38; modMasks[modCount] = kCGEventFlagMaskShift;     modCount++; }
-        if (flags & kCGEventFlagMaskCommand)   { mods[modCount] = 0x37; modMasks[modCount] = kCGEventFlagMaskCommand;   modCount++; }
+        // Include device-side modifier masks (`NX_DEVICEL*KEYMASK`) and NonCoalesced (`0x100`)
+        // to match genuine hardware HID modifier transitions expected by WindowServer.
+        if (flags & kCGEventFlagMaskControl) {
+            mods[modCount] = 0x3B;
+            modMasks[modCount] = kCGEventFlagMaskControl | 0x00000001ULL;
+            modCount++;
+        }
+        if (flags & kCGEventFlagMaskAlternate) {
+            mods[modCount] = 0x3A;
+            modMasks[modCount] = kCGEventFlagMaskAlternate | 0x00000020ULL;
+            modCount++;
+        }
+        if (flags & kCGEventFlagMaskShift) {
+            mods[modCount] = 0x38;
+            modMasks[modCount] = kCGEventFlagMaskShift | 0x00000002ULL;
+            modCount++;
+        }
+        if (flags & kCGEventFlagMaskCommand) {
+            mods[modCount] = 0x37;
+            modMasks[modCount] = kCGEventFlagMaskCommand | 0x00000008ULL;
+            modCount++;
+        }
 
-        CGEventFlags activeFlags = 0;
+        CGEventFlags activeFlags = kCGEventFlagMaskNonCoalesced;
         for (int i = 0; i < modCount; ++i) {
             activeFlags |= modMasks[i];
             CGEventRef md = CGEventCreateKeyboardEvent(src, mods[i], true);
@@ -381,23 +399,29 @@ static bool post_symbolic_input_switch(int64_t magic_tag) {
                 CFRelease(md);
             }
         }
-        if (modCount > 0) usleep(4000);
+        if (modCount > 0) usleep(6000);
 
+        CGEventFlags keyFlags = ((CGEventFlags)flags) | activeFlags;
         CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
-        CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
-        bool ok = (down && up);
-        if (ok) {
-            CGEventSetFlags(down, (CGEventFlags)flags);
-            CGEventSetFlags(up, (CGEventFlags)flags);
+        bool ok = (down != NULL);
+        if (down) {
+            CGEventSetFlags(down, keyFlags);
             CGEventSetIntegerValueField(down, kCGEventSourceUserData, magic_tag);
-            CGEventSetIntegerValueField(up, kCGEventSourceUserData, magic_tag);
             CGEventPost(kCGHIDEventTap, down);
-            usleep(8000);
-            CGEventPost(kCGHIDEventTap, up);
-            usleep(4000);
+            CFRelease(down);
+            usleep(14000);
+            // Create KeyUp after the sleep so WindowServer sees a strictly increasing timestamp.
+            CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
+            if (up) {
+                CGEventSetFlags(up, keyFlags);
+                CGEventSetIntegerValueField(up, kCGEventSourceUserData, magic_tag);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+            } else {
+                ok = false;
+            }
+            usleep(6000);
         }
-        if (down) CFRelease(down);
-        if (up) CFRelease(up);
 
         for (int i = modCount - 1; i >= 0; --i) {
             activeFlags &= ~modMasks[i];

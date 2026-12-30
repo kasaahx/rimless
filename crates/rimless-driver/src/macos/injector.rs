@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::ffi::c_char;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static INJECTED_CAPS_LOCK: AtomicBool = AtomicBool::new(false);
+static LAST_INPUT_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
 
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -651,6 +652,12 @@ impl MacInjector {
                     }
                     if code == KeyCode::InputSourceSwitch {
                         if state.is_pressed() {
+                            let now_ms = crate::monotonic_now_ms();
+                            let prev = LAST_INPUT_SWITCH_MS.load(Ordering::Acquire);
+                            if now_ms.saturating_sub(prev) < 180 {
+                                return Ok(());
+                            }
+                            LAST_INPUT_SWITCH_MS.store(now_ms, Ordering::Release);
                             // `rimless_switch_macos_input_source` switches ABC <-> CJK whenever
                             // a non-ASCII input source is enabled (without relying on global
                             // `TISRomanSwitchState`, which macOS can leave unset on external keyboards).

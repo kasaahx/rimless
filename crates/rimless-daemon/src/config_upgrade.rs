@@ -9,15 +9,15 @@ pub(super) fn upgrade(root: &mut Value) {
             }
         }
         // One-time migration from the removed 0..24px slider & double-tap schema to the
-        // meaningful 0 / 60 / 160 px resistance presets.
+        // meaningful 0 / 120 / 300 px resistance presets.
         if let Some(map) = safety.as_object_mut() {
             if let Some(legacy_dt) = map.remove("double_tap_to_switch") {
                 let was_double_tap = legacy_dt.as_bool().unwrap_or(false);
                 if let Some(px) = map.get("edge_push_px").and_then(Value::as_f64) {
                     if was_double_tap && px <= 0.0 {
-                        map.insert("edge_push_px".into(), json!(60.0));
+                        map.insert("edge_push_px".into(), json!(120.0));
                     } else if px > 0.0 && px <= 24.0 {
-                        let upgraded = if px <= 12.0 { 60.0 } else { 160.0 };
+                        let upgraded = if px <= 12.0 { 120.0 } else { 300.0 };
                         map.insert("edge_push_px".into(), json!(upgraded));
                     }
                 }
@@ -89,14 +89,14 @@ mod tests {
         });
         upgrade(&mut old);
         assert_eq!(old["safety"]["clipboard_mode"], "off");
-        assert_eq!(old["safety"]["edge_push_px"], 60.0);
+        assert_eq!(old["safety"]["edge_push_px"], 120.0);
         assert!(old["safety"].get("double_tap_to_switch").is_none());
         let mut old_firm = json!({"safety":{"double_tap_to_switch":false,"edge_push_px":16.0}});
         upgrade(&mut old_firm);
-        assert_eq!(old_firm["safety"]["edge_push_px"], 160.0);
+        assert_eq!(old_firm["safety"]["edge_push_px"], 300.0);
         let mut old_dt = json!({"safety":{"double_tap_to_switch":true,"edge_push_px":0.0}});
         upgrade(&mut old_dt);
-        assert_eq!(old_dt["safety"]["edge_push_px"], 60.0);
+        assert_eq!(old_dt["safety"]["edge_push_px"], 120.0);
         assert_eq!(old["transport"]["awdl_enabled"], true);
         assert_eq!(old["key_rules"]["preset_mode"], "custom");
         assert_eq!(
