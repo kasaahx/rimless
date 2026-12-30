@@ -450,10 +450,7 @@ impl ThreeFingerSwipeEngine {
         }
     }
 
-    pub fn set_output_mode(&mut self, mode: MultitouchOutputMode) -> Option<TrackpadGesture> {
-        if self.mode == mode {
-            return None;
-        }
+    pub fn cancel_active_swipe(&mut self) -> Option<TrackpadGesture> {
         let cancelled =
             if self.mode == MultitouchOutputMode::ContinuousDockSwipe && self.emitted_began {
                 self.axis.map(|axis| TrackpadGesture::DockSwipeProgress {
@@ -465,13 +462,21 @@ impl ThreeFingerSwipeEngine {
             } else {
                 None
             };
-        self.mode = mode;
         self.active = false;
         self.active_fingers = 0;
         self.emitted_began = false;
         self.fired_discrete = false;
         self.axis = None;
         self.miss_frames = 0;
+        cancelled
+    }
+
+    pub fn set_output_mode(&mut self, mode: MultitouchOutputMode) -> Option<TrackpadGesture> {
+        if self.mode == mode {
+            return None;
+        }
+        let cancelled = self.cancel_active_swipe();
+        self.mode = mode;
         cancelled
     }
 
@@ -1066,19 +1071,31 @@ impl MultitouchHandle {
         );
     }
 
+    /// Cancels any in-flight continuous DockSwipe gesture and returns the `Cancelled`
+    /// frame so the caller can deliver it to the exact peer that received `Began`.
+    pub fn cancel_active_swipe(&self) -> Option<TrackpadGesture> {
+        let mut guard = mt_state_cell().lock().ok()?;
+        let state = guard.as_mut()?;
+        let cancelled = state.engine.cancel_active_swipe();
+        state
+            .active_flag
+            .store(state.engine.is_active(), Ordering::Release);
+        cancelled
+    }
+
     /// Switches between discrete shortcut detection and continuous DockSwipe streaming
     /// live without detaching Apple Multitouch hardware callbacks.
-    pub fn set_output_mode(&self, mode: MultitouchOutputMode) {
-        if let Ok(mut guard) = mt_state_cell().lock() {
-            if let Some(state) = guard.as_mut() {
-                if let Some(cancelled) = state.engine.set_output_mode(mode) {
-                    let _ = state.tx.try_send(cancelled);
-                }
-                state
-                    .active_flag
-                    .store(state.engine.is_active(), Ordering::Release);
-            }
-        }
+    ///
+    /// Returns any `DockSwipeProgress::Cancelled` frame needed to abort an in-flight
+    /// continuous swipe on the previous target peer.
+    pub fn set_output_mode(&self, mode: MultitouchOutputMode) -> Option<TrackpadGesture> {
+        let mut guard = mt_state_cell().lock().ok()?;
+        let state = guard.as_mut()?;
+        let cancelled = state.engine.set_output_mode(mode);
+        state
+            .active_flag
+            .store(state.engine.is_active(), Ordering::Release);
+        cancelled
     }
 
     fn unregister_all(&mut self, api: &MtApi) {

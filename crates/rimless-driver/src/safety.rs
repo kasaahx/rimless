@@ -7,6 +7,14 @@ use rimless_proto::{KeyCode, KeyState, PhysicalKey};
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
+/// Monotonic ms timestamp updated right before async main-thread cursor-shield warps on macOS.
+static GLOBAL_LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Records a global synthetic cursor warp timestamp (safe to invoke from main-queue callbacks).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mark_global_warp() {
+    GLOBAL_LAST_WARP_MS.store(monotonic_now_ms(), Ordering::Release);
+}
 
 /// Returns a strictly monotonic timestamp in milliseconds (always `>= 1` so `0` can mean unset).
 pub fn monotonic_now_ms() -> u64 {
@@ -110,7 +118,10 @@ impl CaptureSafety {
     }
 
     pub fn recently_warped(&self, now_ms: u64, window_ms: u64) -> bool {
-        let ts = self.last_warp_ms.load(Ordering::Acquire);
+        let ts = self
+            .last_warp_ms
+            .load(Ordering::Acquire)
+            .max(GLOBAL_LAST_WARP_MS.load(Ordering::Acquire));
         ts > 0 && now_ms.saturating_sub(ts) <= window_ms
     }
 

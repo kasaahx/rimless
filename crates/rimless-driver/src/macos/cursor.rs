@@ -132,12 +132,17 @@ pub fn wake_display() {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn rimless_mark_cursor_shield_warp() {
+    crate::safety::mark_global_warp();
+}
+
 extern "C" {
     fn rimless_cursor_shield_run_loop();
     fn rimless_cursor_shield_stop_loop();
     fn rimless_cursor_shield_is_running() -> bool;
     fn rimless_cursor_shield_engage(anchor_x: f64, anchor_y: f64);
-    fn rimless_cursor_shield_maintain(anchor_x: f64, anchor_y: f64);
+    fn rimless_cursor_shield_maintain(has_anchor: bool, anchor_x: f64, anchor_y: f64);
     fn rimless_cursor_shield_disengage();
 }
 
@@ -188,12 +193,14 @@ pub fn hide_cursor() {
 /// un-hide the hardware cursor. Never called inside the HID `CGEventTap` callback.
 pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&crate::CaptureSafety>) {
     if unsafe { rimless_cursor_shield_is_running() } {
-        let (ax, ay) = anchor.unwrap_or((0, 0));
-        if let Some(s) = safety {
-            s.mark_warp();
-        }
+        let (has_anchor, ax, ay) = match anchor {
+            Some((x, y)) => (true, x as f64, y as f64),
+            None => (false, 0.0, 0.0),
+        };
         unsafe {
-            rimless_cursor_shield_maintain(ax as f64, ay as f64);
+            // `cursor_shield.m` calls `rimless_mark_cursor_shield_warp()` on Thread 0 only
+            // right before an actual `CGWarpMouseCursorPosition` (when `CGCursorIsVisible()`).
+            rimless_cursor_shield_maintain(has_anchor, ax, ay);
         }
         return;
     }

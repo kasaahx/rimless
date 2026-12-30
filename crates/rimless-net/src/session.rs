@@ -129,7 +129,13 @@ pub async fn accept_peer_with_auth(
     auth: &PairingAuth,
 ) -> Result<PeerSession> {
     let conn = listener.accept_with_auth(auth).await?;
-    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
+    negotiate_session(
+        conn,
+        local_info,
+        auth.mesh_pair_code(),
+        listener.handshake_timeout(),
+    )
+    .await
 }
 
 /// Accepts one incoming peer on `listener`, sampling live `local_info` and `PairingAuth`
@@ -154,7 +160,13 @@ where
         .await?;
     let auth = resolved_auth.unwrap_or_else(|| listener.auth().clone());
     let local_info = local_info_fn();
-    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
+    negotiate_session(
+        conn,
+        local_info,
+        auth.mesh_pair_code(),
+        listener.handshake_timeout(),
+    )
+    .await
 }
 
 /// Connects to a remote peer, completes `Noise_XX` authentication, and negotiates
@@ -167,13 +179,28 @@ pub async fn connect_peer<A: ToSocketAddrs>(
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
     let conn = connect_control(addr, local_keypair, auth, config).await?;
-    negotiate_session(conn, local_info, auth.mesh_pair_code()).await
+    negotiate_session(
+        conn,
+        local_info,
+        auth.mesh_pair_code(),
+        config.handshake_timeout,
+    )
+    .await
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn negotiate_session(
     conn: TcpControlConnection,
     local_info: PeerInfo,
     pair_code_for_proof: Option<&str>,
+    handshake_timeout: Duration,
 ) -> Result<PeerSession> {
     let peer_tcp_addr = conn.peer_addr();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
@@ -204,8 +231,10 @@ async fn negotiate_session(
     tcp_writer.send(&local_hello).await?;
     tcp_writer.send(&local_udp).await?;
 
-    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
-    let remote_udp_port = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
+    let (remote_info, remote_pair_proof) =
+        recv_remote_hello(&mut tcp_reader, handshake_timeout).await?;
+    let remote_udp_port =
+        recv_remote_udp_port(&mut tcp_reader, noise.session_id(), handshake_timeout).await?;
 
     let peer_udp_addr = SocketAddr::new(peer_tcp_addr.ip(), remote_udp_port);
     let (udp_sender, mut udp_receiver) = udp_channel.split(peer_udp_addr);
@@ -217,7 +246,7 @@ async fn negotiate_session(
     // 3. If either direction is blocked by a strict firewall, that sender automatically falls
     //    back to encrypted `TCP_NODELAY` (`ControlFrame::InputBatch`) with zero silent drops!
     let punch_sender = udp_sender.clone();
-    let punch_task = tokio::spawn(async move {
+    let _punch_guard = AbortOnDrop(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(25));
         for _ in 0..20 {
             ticker.tick().await;
@@ -225,20 +254,16 @@ async fn negotiate_session(
                 break;
             }
         }
-    });
+    }));
 
     let udp_rx_ready = matches!(
         tokio::time::timeout(Duration::from_millis(350), udp_receiver.recv_any_datagram(),).await,
         Ok(Ok(_))
     );
 
-    let send_res = tcp_writer
+    tcp_writer
         .send(&ControlFrame::Pong(u64::from(udp_rx_ready)))
-        .await;
-    if let Err(e) = send_res {
-        punch_task.abort();
-        return Err(e);
-    }
+        .await?;
 
     // Wait for peer's UDP reachability verdict; propagate EOF, I/O errors, or timeout
     // cleanly so we never reuse a cancelled/desynchronized `TcpControlReader`.
@@ -247,16 +272,12 @@ async fn negotiate_session(
         Duration::from_millis(1_500),
         "peer UDP probe Pong",
     )
-    .await
+    .await?
     {
-        Ok(ControlFrame::Pong(flag)) => flag != 0,
-        Ok(_) => false,
-        Err(e) => {
-            punch_task.abort();
-            return Err(e);
-        }
+        ControlFrame::Pong(flag) => flag != 0,
+        _ => false,
     };
-    punch_task.abort();
+    drop(_punch_guard);
 
     Ok(PeerSession {
         local_info,
@@ -294,11 +315,9 @@ async fn recv_control_with_timeout(
 
 async fn recv_remote_hello(
     tcp_reader: &mut TcpControlReader,
+    timeout: Duration,
 ) -> Result<(PeerInfo, Option<[u8; 32]>)> {
-    let remote_hello = tcp_reader
-        .recv()
-        .await?
-        .ok_or(NetError::UnexpectedEof("peer Hello"))?;
+    let remote_hello = recv_control_with_timeout(tcp_reader, timeout, "peer Hello").await?;
     match remote_hello {
         ControlFrame::Hello {
             version,
@@ -330,11 +349,9 @@ async fn recv_remote_hello(
 async fn recv_remote_udp_port(
     tcp_reader: &mut TcpControlReader,
     expected_session_id: u32,
+    timeout: Duration,
 ) -> Result<u16> {
-    let remote_udp = tcp_reader
-        .recv()
-        .await?
-        .ok_or(NetError::UnexpectedEof("peer UdpEndpoint"))?;
+    let remote_udp = recv_control_with_timeout(tcp_reader, timeout, "peer UdpEndpoint").await?;
     match remote_udp {
         ControlFrame::UdpEndpoint { port, session_id } => {
             if session_id != expected_session_id {
@@ -480,8 +497,14 @@ where
     tcp_writer.send(&local_hello).await?;
     tcp_writer.send(&local_udp).await?;
 
-    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
-    let _remote_udp_hint = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
+    let (remote_info, remote_pair_proof) =
+        recv_remote_hello(&mut tcp_reader, listener.config.handshake_timeout).await?;
+    let _remote_udp_hint = recv_remote_udp_port(
+        &mut tcp_reader,
+        noise.session_id(),
+        listener.config.handshake_timeout,
+    )
+    .await?;
 
     // Phase 1: Wait for an authenticated UDP punch datagram from the initiator on `fwd_listener`.
     let fwd = accept_authenticated_awdl_udp(
@@ -563,22 +586,22 @@ where
                     let (rev_sender, mut rev_receiver) = split_awdl_udp(rev_conn, noise.clone());
 
                     let punch_tx = rev_sender.clone();
-                    let punch_task = tokio::spawn(async move {
+                    let _punch_guard = AbortOnDrop(tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_millis(40));
-                        loop {
+                        for _ in 0..250 {
                             ticker.tick().await;
                             if punch_tx.send_events(Vec::new()).await.is_err() {
                                 break;
                             }
                         }
-                    });
+                    }));
                     let rev_res = recv_control_with_timeout(
                         &mut tcp_reader,
                         Duration::from_millis(1_800),
                         "AWDL Phase 2 reverse Pong",
                     )
                     .await;
-                    punch_task.abort();
+                    drop(_punch_guard);
                     let rev_confirmed = matches!(rev_res?, ControlFrame::Pong(flag) if flag != 0);
 
                     if rev_confirmed {
@@ -825,8 +848,14 @@ async fn connect_awdl_established(
     };
     tcp_writer.send(&local_hello).await?;
 
-    let (remote_info, remote_pair_proof) = recv_remote_hello(&mut tcp_reader).await?;
-    let remote_udp_port = recv_remote_udp_port(&mut tcp_reader, noise.session_id()).await?;
+    let (remote_info, remote_pair_proof) =
+        recv_remote_hello(&mut tcp_reader, config.handshake_timeout).await?;
+    let remote_udp_port = recv_remote_udp_port(
+        &mut tcp_reader,
+        noise.session_id(),
+        config.handshake_timeout,
+    )
+    .await?;
     tracing::debug!(remote_udp_port, "client negotiated AWDL UDP port");
 
     // Open P2P UDP connection targeting the exact peer sockaddr (preserving awdl0 sin6_scope_id).
@@ -853,18 +882,18 @@ async fn connect_awdl_established(
     // Authenticated UDP punch with reliable TCP Pong(0) confirmation: keeps punching every 40ms
     // until responder authenticates our UDP flow and confirms over TCP.
     let punch_sender = udp_sender.clone();
-    let punch_task = tokio::spawn(async move {
+    let _punch_guard = AbortOnDrop(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(40));
-        loop {
+        for _ in 0..250 {
             ticker.tick().await;
             if punch_sender.send_events(Vec::new()).await.is_err() {
                 break;
             }
         }
-    });
+    }));
 
     let confirm_res = tokio::time::timeout(config.handshake_timeout, tcp_reader.recv()).await;
-    punch_task.abort();
+    drop(_punch_guard);
     match confirm_res {
         Ok(Ok(Some(ControlFrame::Pong(_)))) => {}
         Ok(Ok(Some(other))) => {

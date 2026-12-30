@@ -125,6 +125,10 @@ impl TcpControlListener {
         &self.auth
     }
 
+    pub fn handshake_timeout(&self) -> Duration {
+        self.config.handshake_timeout
+    }
+
     /// Accepts one incoming TCP client and completes the versioned `Noise_XX` handshake.
     pub async fn accept(&self) -> Result<TcpControlConnection> {
         self.accept_with_live_auth(|| self.auth.clone()).await

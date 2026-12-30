@@ -668,6 +668,13 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             desktop,
             apply,
         } => {
+            #[cfg(target_os = "windows")]
+            if transport == CliTransport::Awdl {
+                eprintln!(
+                    "Apple P2P (AWDL) is only supported on macOS; use --transport auto or --transport ip on Windows."
+                );
+                return 1;
+            }
             if let Ok(mut cfg) = DaemonConfig::load_or_create(&config_path, None) {
                 if let Some(code) = pair_code
                     .as_deref()
@@ -1124,6 +1131,7 @@ async fn run_start(
     let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
     let awdl_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pair_code_mismatch = Arc::new(Mutex::new(HashSet::new()));
     let dial_ctx = ManualDialContext {
         dial_issue,
         keypair: keypair.clone(),
@@ -1134,6 +1142,7 @@ async fn run_start(
         session_tx: session_tx.clone(),
         awdl_enabled: Arc::clone(&awdl_enabled),
         awdl_generation,
+        pair_code_mismatch: Arc::clone(&pair_code_mismatch),
     };
     let workers = spawn_symmetric_mesh_workers(
         shared_local_info,
@@ -1148,6 +1157,7 @@ async fn run_start(
         session_tx,
         Arc::clone(&discovered_peers),
         Arc::clone(&in_flight_dials),
+        pair_code_mismatch,
     )
     .await?;
 

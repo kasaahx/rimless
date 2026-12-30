@@ -13,7 +13,7 @@
   - Zero-config LAN discovery via `mDNS` (`_rimless._tcp.local.`).
   - Users can pin a preferred network interface or address (e.g. Ethernet over Wi-Fi) and configure direct peer IP fallback for routed networks where multicast mDNS is unavailable.
 - **macOS AWDL P2P backend (`awdl`, macOS ↔ macOS)**:
-  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless._tcp` (peer-to-peer flag enabled; LAN discovery still uses `_rimless._tcp.local.`).
+  - Uses Apple's `Network.framework` with `includePeerToPeer = true` over Bonjour `_rimless-awdl._tcp` (peer-to-peer flag enabled; LAN discovery uses `_rimless._tcp.local.`).
   - Automatically discovers nearby Macs via BLE and establishes a direct 5GHz peer-to-peer Wi-Fi (`awdl0`) link **without requiring the same Wi-Fi network, same Apple ID, or any VPN/virtual NIC**, while preferring standard LAN automatically when both Macs share a network.
   - Carries the exact same `Noise_XX` handshake, TCP `ControlFrame` channel, and UDP `InputDatagram` channel (`nw_service_class_signaling` QoS). During session setup, the initiator sends Noise-authenticated empty-event `InputDatagram` punch packets to the responder's negotiated P2P UDP listener until an authenticated empty-event ACK is returned, establishing bidirectional UDP flow state over `awdl0`. See [ADR-002](ADR/002-macos-awdl-p2p-transport.md).
 
@@ -21,7 +21,7 @@
 
 - Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` protocol version (`PROTOCOL_VERSION = 5`).
 - LAN and AWDL discovery advertise `ver`. An incompatible advertisement is shown in the device list and skipped by automatic discovery dialers. On a mismatched TCP preamble a current listener sends a terminal version notice (`00 00`, `RMLS`, its big-endian `u16` version) and closes. This unauthenticated notice is only a UI hint. No fallback or trust decision uses it. Older listeners can close silently.
-- **Session encryption**: `Noise_XXpsk3_25519_ChaChaPoly_SHA256` (or `Noise_XX_25519_ChaChaPoly_SHA256` in unauthenticated SAS mode, via `snow`), binding `RMLS || PROTOCOL_VERSION` as the Noise prologue and deriving a 32-byte PSK from the 6-digit pairing code. TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
+- **Session encryption & mesh auth**: Default mesh sessions use `Noise_XX_25519_ChaChaPoly_SHA256` (`PairingAuth::MeshPairCode`, binding `RMLS || PROTOCOL_VERSION` as prologue) so already-trusted peers reconnect automatically by pinned X25519 static key even if pairing codes rotate, while untrusted peers prove knowledge of the 6-digit pairing code via `Hello.pair_proof` bound to the Noise handshake hash (or receive `PairingCodeRequired` on mismatch). Dedicated PSK mode (`Noise_XXpsk3_25519_ChaChaPoly_SHA256`) is also supported. TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
 - **UDP anti-replay**: Every `InputDatagram` carries a 64-bit monotonic `seq` validated against a 64-packet sliding replay window (`ReplayWindow`) so minor Wi-Fi packet reordering does not drop valid pointer movement. Receivers check `ReplayWindow::would_accept(seq)` before AEAD verification and commit `ReplayWindow::check_and_accept(seq)` only after ChaCha20-Poly1305 authentication succeeds, preventing spoofed sequence numbers from advancing the window.
 
 ## Input Coalescing & Fail-Safe Heartbeats
@@ -35,7 +35,8 @@
 
 - `InputDatagram { seq: u64, events: Vec<InputEvent> }`
 - `ControlFrame`:
-  - `Hello { version, host_id, host_name, os, displays }`
+  - `Hello { version, host_id, host_name, os, displays, pair_proof }`
+  - `PairingCodeRequired`
   - `UdpEndpoint { port, session_id }`
   - `Enter { epoch, target_display_id, x, y }`
   - `Leave { epoch, source_display_id, edge, offset_mm }`
@@ -43,10 +44,16 @@
   - `ForegroundAppChanged { app_id: String }`
   - `ReleaseAllKeys`
   - `ClipboardText(String)`
+  - `ClipboardHtml { html, plain_text }`
   - `ClipboardImageChunk { transfer_id, chunk_index, total_chunks, mime, data }` *(chunked PNG image clipboard sync)*
   - `MacOsRawGesture(Vec<u8>)`
   - `Ping(u64)` / `Pong(u64)`
   - `InputBatch(InputDatagram)` *(ordered key/button transitions, plus fallback input when UDP is unavailable)*
+  - `TopologySync { origins }`
+  - `DisplaysChanged { displays }`
+  - `LockKeyState { caps_lock, num_lock, scroll_lock }`
+  - `ScreenLock { locked }`
+  - `HostNameChanged { host_name }`
   - `FileTransferStart { transfer_id, file_name, total_bytes, sha256 }`
   - `FileTransferAccept { transfer_id }`
   - `FileTransferReject { transfer_id, reason }`

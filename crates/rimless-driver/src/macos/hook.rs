@@ -176,7 +176,7 @@ unsafe fn convert_event(
                 // Never compute fallback delta across a synthetic cursor warp, and suppress any
                 // impossible warp-jump spike macOS may attach to the first post-warp event.
                 if let Ok(mut guard) = last_local_pt.lock() {
-                    *guard = Some((pt.x, pt.y));
+                    *guard = if swallowing { None } else { Some((pt.x, pt.y)) };
                 }
                 if dx.abs() > 200.0 || dy.abs() > 200.0 {
                     return None;

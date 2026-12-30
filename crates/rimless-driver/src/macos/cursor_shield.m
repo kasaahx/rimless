@@ -156,6 +156,8 @@ bool rimless_cursor_shield_is_running(void) {
     return atomic_load_explicit(&g_loop_running, memory_order_acquire);
 }
 
+extern void rimless_mark_cursor_shield_warp(void);
+
 void rimless_cursor_shield_engage(double anchor_x, double anchor_y) {
     atomic_store_explicit(&g_shield_active, true, memory_order_release);
     if (!atomic_load_explicit(&g_loop_running, memory_order_acquire)) {
@@ -180,6 +182,7 @@ void rimless_cursor_shield_engage(double anchor_x, double anchor_y) {
 
         enable_bg_cursor_prop();
         [g_blank_cursor set];
+        rimless_mark_cursor_shield_warp();
         CGWarpMouseCursorPosition(CGPointMake(anchor_x, anchor_y));
         CGAssociateMouseAndMouseCursorPosition(0);
         if (g_cg_hide_depth == 0) {
@@ -193,7 +196,7 @@ void rimless_cursor_shield_engage(double anchor_x, double anchor_y) {
     });
 }
 
-void rimless_cursor_shield_maintain(double anchor_x, double anchor_y) {
+void rimless_cursor_shield_maintain(bool has_anchor, double anchor_x, double anchor_y) {
     if (!atomic_load_explicit(&g_shield_active, memory_order_acquire) ||
         !atomic_load_explicit(&g_loop_running, memory_order_acquire)) {
         return;
@@ -203,7 +206,9 @@ void rimless_cursor_shield_maintain(double anchor_x, double anchor_y) {
             return;
         }
         if (![NSApp isActive]) {
-            [g_window setFrameOrigin:quartz_to_cocoa(anchor_x, anchor_y)];
+            if (has_anchor) {
+                [g_window setFrameOrigin:quartz_to_cocoa(anchor_x, anchor_y)];
+            }
             [g_window orderFrontRegardless];
             [g_window makeKeyAndOrderFront:nil];
             activate_self_on_main();
@@ -219,7 +224,10 @@ void rimless_cursor_shield_maintain(double anchor_x, double anchor_y) {
                 CGDisplayHideCursor(CGMainDisplayID());
                 g_cg_hide_depth++;
             }
-            CGWarpMouseCursorPosition(CGPointMake(anchor_x, anchor_y));
+            if (has_anchor) {
+                rimless_mark_cursor_shield_warp();
+                CGWarpMouseCursorPosition(CGPointMake(anchor_x, anchor_y));
+            }
         }
     });
 }

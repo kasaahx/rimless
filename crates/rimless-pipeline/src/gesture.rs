@@ -141,6 +141,20 @@ impl GestureRuleEngine {
         &self.config
     }
 
+    fn emit_chord(chord: &ChordSpec) -> GestureTranslation {
+        let mut out = Vec::new();
+        let mods = chord.mods.to_left_keycodes();
+        for &m in &mods {
+            out.push((PhysicalKey::Code(m), KeyState::Pressed));
+        }
+        out.push((PhysicalKey::Code(chord.key), KeyState::Pressed));
+        out.push((PhysicalKey::Code(chord.key), KeyState::Released));
+        for &m in mods.iter().rev() {
+            out.push((PhysicalKey::Code(m), KeyState::Released));
+        }
+        GestureTranslation::EmitKeys(out)
+    }
+
     pub fn translate(&mut self, gesture: TrackpadGesture) -> GestureTranslation {
         if let TrackpadGesture::DockSwipeProgress {
             axis,
@@ -164,45 +178,34 @@ impl GestureRuleEngine {
                     (GestureTrigger::Launchpad, GestureTrigger::ShowDesktop)
                 }
             };
-            let neg_disabled = matches!(
-                self.config.mappings.get(&neg_trigger),
-                Some(GestureAction::Disabled)
+            let neg_action = self.config.mappings.get(&neg_trigger);
+            let pos_action = self.config.mappings.get(&pos_trigger);
+            let neg_intercepted = matches!(
+                neg_action,
+                Some(GestureAction::Disabled | GestureAction::Chord { .. })
             );
-            let pos_disabled = matches!(
-                self.config.mappings.get(&pos_trigger),
-                Some(GestureAction::Disabled)
+            let pos_intercepted = matches!(
+                pos_action,
+                Some(GestureAction::Disabled | GestureAction::Chord { .. })
             );
             let idx = axis_index(axis);
 
-            if neg_disabled && pos_disabled {
-                let prev = self.continuous_state[idx];
-                if prev == ContinuousAxisState::Forwarding {
-                    if matches!(
-                        phase,
-                        rimless_proto::GesturePhase::Ended | rimless_proto::GesturePhase::Cancelled
-                    ) {
-                        self.continuous_state[idx] = ContinuousAxisState::Idle;
-                        return GestureTranslation::PassThrough(
-                            TrackpadGesture::DockSwipeProgress {
-                                axis,
-                                phase: rimless_proto::GesturePhase::Cancelled,
-                                delta: 0.0,
-                                progress: 0.0,
-                            },
-                        );
-                    }
-                    return GestureTranslation::Drop;
-                }
-                self.continuous_state[idx] = ContinuousAxisState::Idle;
-                return GestureTranslation::Drop;
-            }
-
             let dir = if progress != 0.0 { progress } else { delta };
-            let dir_disabled = (dir < 0.0 && neg_disabled) || (dir > 0.0 && pos_disabled);
+            let dir_intercepted = (dir < 0.0 && neg_intercepted) || (dir > 0.0 && pos_intercepted);
+            // Both Windows (`progress >= 0.0`) and macOS (`exit_vel` sign `progress >= 0.0`)
+            // classify `Ended` at `dir == 0.0` as the positive trigger.
+            let end_trigger = if dir < 0.0 { neg_trigger } else { pos_trigger };
+            let end_action = if dir < 0.0 { neg_action } else { pos_action };
+            let end_intercepted = if dir < 0.0 {
+                neg_intercepted
+            } else {
+                pos_intercepted
+            };
+            let _ = end_trigger;
 
             match phase {
                 rimless_proto::GesturePhase::Began => {
-                    if !neg_disabled && !pos_disabled {
+                    if !neg_intercepted && !pos_intercepted {
                         self.continuous_state[idx] = ContinuousAxisState::Forwarding;
                         return GestureTranslation::PassThrough(gesture);
                     }
@@ -210,7 +213,7 @@ impl GestureRuleEngine {
                         self.continuous_state[idx] = ContinuousAxisState::Pending;
                         return GestureTranslation::Drop;
                     }
-                    if dir_disabled {
+                    if dir_intercepted {
                         self.continuous_state[idx] = ContinuousAxisState::Suppressed;
                         return GestureTranslation::Drop;
                     }
@@ -220,13 +223,16 @@ impl GestureRuleEngine {
                 rimless_proto::GesturePhase::Changed => match self.continuous_state[idx] {
                     ContinuousAxisState::Suppressed => return GestureTranslation::Drop,
                     ContinuousAxisState::Forwarding => {
+                        if neg_intercepted && pos_intercepted {
+                            return GestureTranslation::Drop;
+                        }
                         return GestureTranslation::PassThrough(gesture);
                     }
                     ContinuousAxisState::Pending | ContinuousAxisState::Idle => {
                         if dir == 0.0 {
                             return GestureTranslation::Drop;
                         }
-                        if dir_disabled {
+                        if dir_intercepted {
                             self.continuous_state[idx] = ContinuousAxisState::Suppressed;
                             return GestureTranslation::Drop;
                         }
@@ -250,12 +256,10 @@ impl GestureRuleEngine {
                     let prev = std::mem::take(&mut self.continuous_state[idx]);
                     return match prev {
                         ContinuousAxisState::Forwarding => {
-                            // If a forwarded gesture reversed past zero into a disabled direction,
-                            // cancel cleanly instead of committing the disabled action.
-                            if phase == rimless_proto::GesturePhase::Ended
-                                && dir != 0.0
-                                && dir_disabled
-                            {
+                            // If a forwarded gesture ended in an intercepted direction (including
+                            // `dir == 0.0` when the positive direction is intercepted), cancel
+                            // cleanly instead of committing the intercepted native action.
+                            if phase == rimless_proto::GesturePhase::Ended && end_intercepted {
                                 GestureTranslation::PassThrough(
                                     TrackpadGesture::DockSwipeProgress {
                                         axis,
@@ -268,11 +272,29 @@ impl GestureRuleEngine {
                                 GestureTranslation::PassThrough(gesture)
                             }
                         }
-                        ContinuousAxisState::Suppressed | ContinuousAxisState::Pending => {
+                        ContinuousAxisState::Suppressed => {
+                            if phase == rimless_proto::GesturePhase::Ended {
+                                if let Some(GestureAction::Chord { chord }) = end_action {
+                                    return Self::emit_chord(chord);
+                                }
+                            }
+                            GestureTranslation::Drop
+                        }
+                        ContinuousAxisState::Pending => {
+                            if phase == rimless_proto::GesturePhase::Ended && dir != 0.0 {
+                                if let Some(GestureAction::Chord { chord }) = end_action {
+                                    return Self::emit_chord(chord);
+                                }
+                            }
                             GestureTranslation::Drop
                         }
                         ContinuousAxisState::Idle => {
-                            if dir_disabled || (dir == 0.0 && pos_disabled) {
+                            if end_intercepted {
+                                if phase == rimless_proto::GesturePhase::Ended {
+                                    if let Some(GestureAction::Chord { chord }) = end_action {
+                                        return Self::emit_chord(chord);
+                                    }
+                                }
                                 GestureTranslation::Drop
                             } else {
                                 GestureTranslation::PassThrough(gesture)
@@ -289,19 +311,7 @@ impl GestureRuleEngine {
         match self.config.mappings.get(&trigger) {
             None | Some(GestureAction::Default) => GestureTranslation::PassThrough(gesture),
             Some(GestureAction::Disabled) => GestureTranslation::Drop,
-            Some(GestureAction::Chord { chord }) => {
-                let mut out = Vec::new();
-                let mods = chord.mods.to_left_keycodes();
-                for &m in &mods {
-                    out.push((PhysicalKey::Code(m), KeyState::Pressed));
-                }
-                out.push((PhysicalKey::Code(chord.key), KeyState::Pressed));
-                out.push((PhysicalKey::Code(chord.key), KeyState::Released));
-                for &m in mods.iter().rev() {
-                    out.push((PhysicalKey::Code(m), KeyState::Released));
-                }
-                GestureTranslation::EmitKeys(out)
-            }
+            Some(GestureAction::Chord { chord }) => Self::emit_chord(chord),
         }
     }
 }
@@ -486,6 +496,110 @@ mod tests {
                 phase: GesturePhase::Ended,
                 delta: 0.25,
                 progress: 0.25,
+            }),
+            GestureTranslation::PassThrough(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Cancelled,
+                delta: 0.0,
+                progress: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn continuous_dock_swipe_progress_supports_chord_and_cancels_zero_progress_end() {
+        // Map SwipeLeft (+progress) to a custom chord; keep SwipeRight (-progress) default.
+        let mut cfg = GestureRuleConfig::default();
+        cfg.mappings.insert(
+            GestureTrigger::SwipeLeft,
+            GestureAction::Chord {
+                chord: ChordSpec {
+                    mods: ModMask {
+                        super_key: true,
+                        ..Default::default()
+                    },
+                    key: KeyCode::Tab,
+                },
+            },
+        );
+        let mut eng = GestureRuleEngine::new(cfg);
+
+        // 1. Swiping left (+progress) suppresses continuous DockSwipe and emits the chord on Ended.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: 0.08,
+                progress: 0.08,
+            }),
+            GestureTranslation::Drop
+        );
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Changed,
+                delta: 0.14,
+                progress: 0.22,
+            }),
+            GestureTranslation::Drop
+        );
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.10,
+                progress: 0.32,
+            }),
+            GestureTranslation::EmitKeys(vec![
+                (PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Pressed),
+                (PhysicalKey::Code(KeyCode::Tab), KeyState::Pressed),
+                (PhysicalKey::Code(KeyCode::Tab), KeyState::Released),
+                (PhysicalKey::Code(KeyCode::SuperLeft), KeyState::Released),
+            ])
+        );
+
+        // 2. Cancelled swipe in chord direction must NOT fire the chord.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: 0.08,
+                progress: 0.08,
+            }),
+            GestureTranslation::Drop
+        );
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Cancelled,
+                delta: 0.0,
+                progress: 0.08,
+            }),
+            GestureTranslation::Drop
+        );
+
+        // 3. Forwarding rightward (-progress) swipe that returns to exactly 0.0 on Ended must
+        // emit Cancelled instead of letting downstream `>= 0.0` trigger the intercepted SwipeLeft.
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: -0.15,
+                progress: -0.15,
+            }),
+            GestureTranslation::PassThrough(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Began,
+                delta: -0.15,
+                progress: -0.15,
+            })
+        );
+        assert_eq!(
+            eng.translate(TrackpadGesture::DockSwipeProgress {
+                axis: SwipeAxis::Horizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.0,
+                progress: 0.0,
             }),
             GestureTranslation::PassThrough(TrackpadGesture::DockSwipeProgress {
                 axis: SwipeAxis::Horizontal,
