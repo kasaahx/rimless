@@ -319,62 +319,10 @@ bool rimless_toggle_input_source_roman(void) {
     }
 }
 
-// Triggers macOS's native input-source switcher via the user's enabled SymbolicHotKey 60
-// ("Select the previous input source", default Ctrl+Space), avoiding the well-known macOS
-// `TISSelectInputSource` CJK engine-stall bug (WeType / Pinyin / Shuangpin) and working
-// reliably from background daemon threads. Falls back to `TISSelectInputSource` if disabled.
+// Toggles the active macOS input source directly via Carbon `TISSelectInputSource`.
+// (Synthetic `CGEventPost(Ctrl+Space)` does not trigger WindowServer's SymbolicHotKey 60,
+// whereas `TISSelectInputSource` switches cleanly between ABC and CJK IMEs like WeType/Pinyin.)
 bool rimless_switch_macos_input_source(int64_t magic_tag) {
-    @autoreleasepool {
-        CFPropertyListRef allKeys = CFPreferencesCopyAppValue(
-            CFSTR("AppleSymbolicHotKeys"),
-            CFSTR("com.apple.symbolichotkeys")
-        );
-        int64_t keycode = -1;
-        uint64_t flags = 0;
-        if (allKeys && CFGetTypeID(allKeys) == CFDictionaryGetTypeID()) {
-            NSDictionary *dict = (__bridge NSDictionary *)allKeys;
-            for (NSString *hkId in @[@"60", @"61"]) {
-                NSDictionary *entry = dict[hkId];
-                if (![entry isKindOfClass:[NSDictionary class]]) continue;
-                NSNumber *enabled = entry[@"enabled"];
-                if (!enabled || !enabled.boolValue) continue;
-                NSDictionary *val = entry[@"value"];
-                if (![val isKindOfClass:[NSDictionary class]]) continue;
-                NSArray *params = val[@"parameters"];
-                if (![params isKindOfClass:[NSArray class]] || params.count < 3) continue;
-                NSNumber *kc = params[1];
-                NSNumber *fl = params[2];
-                if ([kc isKindOfClass:[NSNumber class]] && [fl isKindOfClass:[NSNumber class]]) {
-                    keycode = kc.longLongValue;
-                    flags = fl.unsignedLongLongValue;
-                    break;
-                }
-            }
-        }
-        if (allKeys) CFRelease(allKeys);
-
-        if (keycode >= 0 && keycode <= 0xFFFF) {
-            CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-            if (src) {
-                CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
-                CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
-                if (down && up) {
-                    CGEventSetFlags(down, (CGEventFlags)flags);
-                    CGEventSetFlags(up, (CGEventFlags)flags);
-                    CGEventSetIntegerValueField(down, kCGEventSourceUserData, magic_tag);
-                    CGEventSetIntegerValueField(up, kCGEventSourceUserData, magic_tag);
-                    CGEventPost(kCGHIDEventTap, down);
-                    CGEventPost(kCGHIDEventTap, up);
-                    CFRelease(down);
-                    CFRelease(up);
-                    CFRelease(src);
-                    return true;
-                }
-                if (down) CFRelease(down);
-                if (up) CFRelease(up);
-                CFRelease(src);
-            }
-        }
-        return rimless_toggle_input_source_roman();
-    }
+    (void)magic_tag;
+    return rimless_toggle_input_source_roman();
 }
