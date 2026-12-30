@@ -993,6 +993,7 @@ pub async fn spawn_symmetric_mesh_workers(
                             if !conn_ids.lock().await.contains(&remote_id) {
                                 let mut incoming = IncomingSession::auto_outbound(sess);
                                 incoming.dial_target_addr = Some(addr);
+                                incoming.require_direct_addr = true;
                                 let _ = tx.send(incoming).await;
                             }
                         }

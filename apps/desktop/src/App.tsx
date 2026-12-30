@@ -802,9 +802,9 @@ export const App: React.FC = () => {
         ...prev,
         manual_peers: addr ? [...(prev.manual_peers ?? []), addr] : prev.manual_peers,
       }),
-      toast: locale === "zh" ? `正在连接 ${label || addr}` : `Dialing ${label || addr}`,
+      toast: locale === "zh" ? `正在连接 ${label || addr}…` : `Connecting to ${label || addr}…`,
       rollbackOnError: false,
-      refreshAfterMs: 1200,
+      refreshAfterMs: 350,
     });
 
   const handleRemoveDirectAddr = (addr: string) =>

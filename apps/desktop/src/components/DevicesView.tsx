@@ -249,6 +249,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     label: string;
   } | null>(null);
   const [remoteCodeInput, setRemoteCodeInput] = useState("");
+  const [remoteCodeRetryError, setRemoteCodeRetryError] = useState(false);
   const [dismissedDialKey, setDismissedDialKey] = useState<string | null>(null);
   const [renamingTarget, setRenamingTarget] = useState<string | null>(null); // "local" or peer host_id
   const [renameDraft, setRenameDraft] = useState("");
@@ -286,6 +287,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     if (!activePairPrompt || !code) return;
     const { addr, hostId, label } = activePairPrompt;
     setRemoteCodeTarget(null);
+    setRemoteCodeRetryError(true);
     // Keep dismissedDialKey clear so a mistyped code re-prompts cleanly when dial_issue updates.
     setDismissedDialKey(null);
     setRemoteCodeInput("");
@@ -324,6 +326,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     e.preventDefault();
     const trimmed = manualIp.trim();
     if (!trimmed) return;
+    setRemoteCodeRetryError(false);
     setDismissedDialKey(null);
     if (await onConnectPeer(trimmed)) setManualIp((value) => value.trim() === trimmed ? "" : value);
   };
@@ -598,6 +601,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   ? zh
                     ? `协议版本不一致（对方 v${dialIssue.remote_version}，本机 v${snapshot.protocol_version}），请两边更新到同一版本。`
                     : `Protocol mismatch (remote v${dialIssue.remote_version}, local v${snapshot.protocol_version}). Update both computers.`
+                  : dialIssue.host_id
+                  ? zh
+                    ? "连接失败，请确认对方 Rimless 正在运行且局域网或 AWDL 可达。"
+                    : "Connection failed. Check that Rimless is running on that device and LAN/AWDL is reachable."
                   : zh
                   ? "连接失败，请核对对方 IP、防火墙和 Rimless 运行状态。"
                   : "Connection failed. Check IP, firewall, and Rimless status."}
@@ -913,43 +920,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             )}
                             {dev.state === "available" &&
                               (dev.known?.last_addr || dev.known?.awdl_available) && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setRemoteCodeInput("");
-                                      setRemoteCodeTarget({
-                                        addr: dev.known?.last_addr ?? "",
-                                        hostId: dev.known?.last_addr ? null : dev.host_id,
-                                        label: dev.host_name,
-                                      });
-                                    }}
-                                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
-                                  >
-                                    {zh ? "输码连接" : "Pair Code"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setDismissedDialKey(null);
-                                      if (dev.known?.last_addr) {
-                                        void onConnectPeer(
-                                          dev.known.last_addr,
-                                          null,
-                                          dev.host_id,
-                                          dev.host_name
-                                        );
-                                      } else {
-                                        void onConnectPeer("", null, dev.host_id, dev.host_name);
-                                      }
-                                    }}
-                                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
-                                  >
-                                    {t.devices.connectKnownBtn}
-                                  </button>
-                                </>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRemoteCodeRetryError(false);
+                                    setDismissedDialKey(null);
+                                    void onConnectPeer("", null, dev.host_id, dev.host_name);
+                                  }}
+                                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer transition"
+                                >
+                                  {t.devices.connectKnownBtn}
+                                </button>
                               )}
                             {dev.selectable && (
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
@@ -1415,29 +1397,45 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       )}
 
-      {/* Remote Pair-Code Prompt Modal when connect hits mismatched pairing code */}
+      {/* Sleek macOS-style Pair-Code Sheet */}
       {activePairPrompt && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="w-full max-w-[380px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 space-y-4 shadow-xl">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                  {zh ? "需要输入对方的配对码" : "Remote Pairing Code Required"}
-                </h3>
-                <p className="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed">
-                  {zh
-                    ? `目标设备 ${activePairPrompt.label} 与本机配对码不一致。请输入对方电脑上显示的 6 位配对码完成一次性信任，之后将通过密钥自动重连。`
-                    : `${activePairPrompt.label} uses a different pairing code. Enter the 6-character code shown on that computer once to establish trusted key pairing.`}
-                </p>
+        <div
+          className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[3px] flex items-center justify-center p-4"
+          onClick={() => {
+            setRemoteCodeTarget(null);
+            setRemoteCodeRetryError(false);
+            setRemoteCodeInput("");
+            setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
+          }}
+        >
+          <div
+            className="w-full max-w-[336px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-5 space-y-4"
+            style={{ boxShadow: "0 20px 50px rgba(0, 0, 0, 0.28)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                  <Laptop className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)] truncate">
+                    {zh ? `连接 ${activePairPrompt.label}` : `Connect to ${activePairPrompt.label}`}
+                  </h3>
+                  <p className="text-[11.5px] text-[var(--text-secondary)]">
+                    {zh ? "输入对方屏幕上的 6 位配对码" : "Enter the 6-character code on that screen"}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
                   setRemoteCodeTarget(null);
+                  setRemoteCodeRetryError(false);
                   setRemoteCodeInput("");
                   setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
                 }}
-                className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="p-1 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-input)] transition cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1446,32 +1444,48 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <form onSubmit={handleSubmitRemotePairCode} className="space-y-3">
               <input
                 type="text"
-                autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 autoFocus
-                maxLength={32}
+                maxLength={12}
                 value={remoteCodeInput}
                 onChange={(e) => setRemoteCodeInput(e.target.value)}
-                placeholder={zh ? "输入 6 位字母或数字，区分大小写" : "6 letters or digits, case-sensitive"}
-                className="w-full rounded-lg bg-[var(--bg-input)] border border-[var(--border-strong)] focus:border-[var(--accent)] px-3 py-2 font-mono text-[18px] tracking-[0.2em] text-center text-[var(--text-primary)] focus:outline-none"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setRemoteCodeTarget(null);
+                    setRemoteCodeRetryError(false);
+                    setRemoteCodeInput("");
+                    setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
+                  }
+                }}
+                placeholder="123 456"
+                className="w-full rounded-xl bg-[var(--bg-input)] border border-[var(--border-hairline)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]/20 px-3 py-2.5 font-mono text-[20px] font-semibold tracking-[0.22em] text-center text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]/50 focus:outline-none transition"
               />
-              <div className="flex items-center justify-end gap-2">
+              {remoteCodeRetryError && (
+                <p className="text-[11.5px] text-[var(--red)] text-center">
+                  {zh ? "配对码不匹配，请核对对方屏幕后重试" : "Code didn't match — check the other screen and retry"}
+                </p>
+              )}
+              <div className="flex items-center gap-2 pt-0.5">
                 <button
                   type="button"
                   onClick={() => {
                     setRemoteCodeTarget(null);
+                    setRemoteCodeRetryError(false);
                     setRemoteCodeInput("");
                     setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
                   }}
-                  className="rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] text-[12px] font-medium px-3.5 py-1.5 cursor-pointer"
+                  className="flex-1 rounded-xl bg-[var(--bg-input)] hover:bg-[var(--border-hairline)] text-[var(--text-secondary)] text-[12.5px] font-medium py-2 transition cursor-pointer"
                 >
                   {t.devices.cancel}
                 </button>
                 <button
                   type="submit"
                   disabled={!normalizePairCode(remoteCodeInput)}
-                  className="rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12px] font-medium px-4 py-1.5 cursor-pointer"
+                  className="flex-1 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-[12.5px] font-medium py-2 transition cursor-pointer"
                 >
-                  {zh ? "使用此配对码连接" : "Connect with Code"}
+                  {t.devices.connectBtn}
                 </button>
               </div>
             </form>
