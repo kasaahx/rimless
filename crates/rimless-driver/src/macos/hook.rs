@@ -110,7 +110,6 @@ extern "C" {
     fn rimless_set_caps_lock_remap_sync(enabled: bool) -> bool;
     fn rimless_set_caps_lock_remap_async(enabled: bool);
     fn rimless_caps_lock_remap_is_active() -> bool;
-    fn rimless_caps_lock_switches_input_source() -> bool;
 }
 
 static CAPTURE_LIVE: AtomicBool = AtomicBool::new(false);
@@ -478,10 +477,9 @@ unsafe extern "C" fn raw_event_tap_callback(
                     let held_ms = now_ms.saturating_sub(down_ms);
                     let epoch = ctx.safety.capture_epoch();
                     let caps_currently_on = ctx.last_caps_alpha.load(Ordering::Acquire);
-                    if !caps_currently_on
-                        && held_ms < 350
-                        && rimless_caps_lock_switches_input_source()
-                    {
+                    if !caps_currently_on && held_ms < 350 {
+                        // Let the receiver decide whether a short CapsLock tap switches its
+                        // input source or toggles CapsLock based on the *receiver's* OS setting.
                         for state in [KeyState::Pressed, KeyState::Released] {
                             let mut captured = CapturedEvent::new(
                                 InputEvent::Key {

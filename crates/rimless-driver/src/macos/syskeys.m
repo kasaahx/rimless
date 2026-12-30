@@ -10,6 +10,7 @@ typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 
 extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
 extern CFArrayRef IOHIDEventSystemClientCopyServices(IOHIDEventSystemClientRef client);
+extern Boolean IOHIDServiceClientConformsTo(IOHIDServiceClientRef service, uint32_t usagePage, uint32_t usage);
 extern CFTypeRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef service, CFStringRef key);
 extern Boolean IOHIDServiceClientSetProperty(IOHIDServiceClientRef service, CFStringRef key, CFTypeRef property);
 
@@ -79,21 +80,9 @@ static bool apply_caps_lock_remap_locked(bool enabled) {
             for (CFIndex i = 0; i < count; ++i) {
                 IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
                 if (!svc) continue;
-                // Only touch services that expose `UserKeyMapping` or keyboard usage page (0x01/0x06).
-                CFTypeRef usagePage = IOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsagePage"));
-                CFTypeRef usage = IOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsage"));
-                bool isKeyboard = false;
-                if (usagePage && usage &&
-                    CFGetTypeID(usagePage) == CFNumberGetTypeID() &&
-                    CFGetTypeID(usage) == CFNumberGetTypeID()) {
-                    int up = 0, u = 0;
-                    CFNumberGetValue((CFNumberRef)usagePage, kCFNumberIntType, &up);
-                    CFNumberGetValue((CFNumberRef)usage, kCFNumberIntType, &u);
-                    isKeyboard = (up == 1 && u == 6);
-                }
-                if (usagePage) CFRelease(usagePage);
-                if (usage) CFRelease(usage);
-                if (!isKeyboard) continue;
+                // Match every keyboard service (including composite USB/2.4G/Bluetooth keyboards
+                // whose PrimaryUsage is 128/SystemControl but conform to GenericDesktop/Keyboard).
+                if (!IOHIDServiceClientConformsTo(svc, 1, 6)) continue;
 
                 CFTypeRef raw = IOHIDServiceClientCopyProperty(svc, CFSTR("UserKeyMapping"));
                 NSArray *existing = nil;

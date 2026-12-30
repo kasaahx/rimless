@@ -650,10 +650,13 @@ impl MacInjector {
                     if code == KeyCode::InputSourceSwitch {
                         if state.is_pressed() {
                             let switched = unsafe {
-                                rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
+                                rimless_caps_lock_switches_input_source()
+                                    && rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
                             };
                             if !switched {
-                                let _ = toggle_macos_caps_lock();
+                                if let Some(caps_on) = toggle_macos_caps_lock() {
+                                    self.post_caps_lock_flags_changed(caps_on);
+                                }
                             }
                         }
                         return Ok(());
