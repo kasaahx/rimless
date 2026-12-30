@@ -129,15 +129,25 @@ impl TcpControlListener {
         self.config.handshake_timeout
     }
 
+    pub(crate) fn local_keypair(&self) -> &StaticKeypair {
+        &self.local_keypair
+    }
+
+    pub(crate) fn config(&self) -> &TcpControlConfig {
+        &self.config
+    }
+
+    /// Accepts one raw TCP stream without blocking on the Noise handshake so callers can
+    /// spawn the handshake concurrently.
+    pub(crate) async fn accept_raw(&self) -> Result<(TcpStream, SocketAddr)> {
+        let (stream, peer_addr) = self.listener.accept().await?;
+        stream.set_nodelay(true)?;
+        Ok((stream, peer_addr))
+    }
+
     /// Accepts one incoming TCP client and completes the versioned `Noise_XX` handshake.
     pub async fn accept(&self) -> Result<TcpControlConnection> {
         self.accept_with_live_auth(|| self.auth.clone()).await
-    }
-
-    /// Accepts one incoming TCP client using an explicit [`PairingAuth`].
-    pub async fn accept_with_auth(&self, auth: &PairingAuth) -> Result<TcpControlConnection> {
-        let auth = auth.clone();
-        self.accept_with_live_auth(move || auth.clone()).await
     }
 
     /// Accepts one incoming TCP client and resolves the live [`PairingAuth`] *after* a socket
@@ -146,20 +156,29 @@ impl TcpControlListener {
     where
         F: FnOnce() -> PairingAuth,
     {
-        let (stream, peer_addr) = self.listener.accept().await?;
-        stream.set_nodelay(true)?;
+        let (stream, peer_addr) = self.accept_raw().await?;
         let auth = auth_fn();
-        let (read_half, write_half) = stream.into_split();
-        accept_stream(
-            ControlStreamRead::Ip(read_half),
-            ControlStreamWrite::Ip(write_half),
-            peer_addr,
-            &self.local_keypair,
-            &auth,
-            &self.config,
-        )
-        .await
+        accept_ip_control(stream, peer_addr, &self.local_keypair, &auth, &self.config).await
     }
+}
+
+pub(crate) async fn accept_ip_control(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+) -> Result<TcpControlConnection> {
+    let (read_half, write_half) = stream.into_split();
+    accept_stream(
+        ControlStreamRead::Ip(read_half),
+        ControlStreamWrite::Ip(write_half),
+        peer_addr,
+        local_keypair,
+        auth,
+        config,
+    )
+    .await
 }
 
 /// Connects to a remote Rimless TCP control listener and completes the `Noise_XX` handshake.
@@ -707,39 +726,5 @@ mod tests {
         assert_eq!(rx2, ControlFrame::ClipboardText(big_clipboard));
         assert_eq!(rx3, leave);
         assert_eq!(eof, None);
-    }
-
-    #[tokio::test]
-    async fn tcp_control_rejects_wrong_pairing_code() {
-        let server_kp = StaticKeypair::generate().unwrap();
-        let client_kp = StaticKeypair::generate().unwrap();
-
-        let listener = TcpControlListener::bind(
-            "127.0.0.1:0",
-            server_kp,
-            PairingAuth::from_code("111111"),
-            TcpControlConfig::default(),
-        )
-        .await
-        .unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server_task = tokio::spawn(async move { listener.accept().await });
-        let client_res = connect_control(
-            addr,
-            &client_kp,
-            &PairingAuth::from_code("222222"),
-            &TcpControlConfig::default(),
-        )
-        .await;
-
-        // Server rejects message 3 due to PSK mismatch.
-        let server_res = server_task.await.unwrap();
-        assert!(matches!(server_res, Err(NetError::Crypto(_))));
-        // Client may complete write of msg3 before server closes; subsequent recv fails cleanly.
-        if let Ok(mut client) = client_res {
-            let next = client.recv().await;
-            assert!(next.is_err() || matches!(next, Ok(None)));
-        }
     }
 }

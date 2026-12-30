@@ -476,6 +476,48 @@ fn nw_err_to_net_error(context: &str, code: i32) -> NetError {
     }
 }
 
+type StartedNwConn = (
+    Arc<NwConnHandle>,
+    oneshot::Receiver<Result<()>>,
+    mpsc::UnboundedReceiver<RecvEvent>,
+);
+
+/// Synchronously creates an `nw_connection` and wires its readiness & receive channels, freeing
+/// `ConnCallbackCtx` on null failure. Keeping creation synchronous ensures raw pointers never
+/// cross `.await` points.
+fn start_nw_conn<F>(create_err: &'static str, create_fn: F) -> Result<StartedNwConn>
+where
+    F: FnOnce(*mut c_void) -> *mut RimlessNwConn,
+{
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (recv_tx, recv_rx) = mpsc::unbounded_channel();
+    let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
+        ready_tx: Mutex::new(Some(ready_tx)),
+        recv_tx,
+    })) as *mut c_void;
+
+    let raw = create_fn(ctx);
+    if raw.is_null() {
+        unsafe {
+            drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
+        }
+        return Err(NetError::Awdl(create_err.into()));
+    }
+    Ok((Arc::new(NwConnHandle { raw }), ready_rx, recv_rx))
+}
+
+async fn await_nw_ready(
+    ready_rx: oneshot::Receiver<Result<()>>,
+    timeout: Duration,
+    closed_err: &'static str,
+) -> Result<()> {
+    tokio::time::timeout(timeout, ready_rx)
+        .await
+        .map_err(|_| NetError::HandshakeTimeout)?
+        .map_err(|_| NetError::Awdl(closed_err.into()))??;
+    Ok(())
+}
+
 /// Async byte-stream TCP connection backed by macOS `Network.framework` (`includePeerToPeer`).
 pub struct AwdlTcpConnection {
     handle: Arc<NwConnHandle>,
@@ -483,22 +525,14 @@ pub struct AwdlTcpConnection {
 }
 
 impl AwdlTcpConnection {
-    /// Connects to a Bonjour `_rimless._tcp` service over LAN or AWDL (`awdl0`).
+    /// Connects to a Bonjour `_rimless-awdl._tcp` service over LAN or AWDL (`awdl0`).
     pub async fn connect_bonjour(service_name: &str, timeout: Duration) -> Result<Self> {
         let (handle, ready_rx, recv_rx) = {
             let c_name = CString::new(service_name)
                 .map_err(|_| NetError::Awdl("invalid Bonjour service name".into()))?;
             let c_type = CString::new(AWDL_SERVICE_TYPE).expect("valid static service type");
             let c_domain = CString::new("local.").expect("valid static domain");
-
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
-            let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
-                ready_tx: Mutex::new(Some(ready_tx)),
-                recv_tx,
-            })) as *mut c_void;
-
-            let raw = unsafe {
+            start_nw_conn("failed to create Bonjour TCP nw_connection", |ctx| unsafe {
                 rimless_nw_conn_connect_bonjour(
                     c_name.as_ptr(),
                     c_type.as_ptr(),
@@ -510,37 +544,16 @@ impl AwdlTcpConnection {
                     conn_recv_trampoline,
                     conn_drop_trampoline,
                 )
-            };
-            if raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
-                }
-                return Err(NetError::Awdl(
-                    "failed to create Bonjour TCP nw_connection".into(),
-                ));
-            }
-            (Arc::new(NwConnHandle { raw }), ready_rx, recv_rx)
+            })?
         };
-
-        tokio::time::timeout(timeout, ready_rx)
-            .await
-            .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| NetError::Awdl("TCP nw_connection state channel closed".into()))??;
-
+        await_nw_ready(ready_rx, timeout, "TCP nw_connection state channel closed").await?;
         Ok(Self { handle, recv_rx })
     }
 
     /// Connects directly to a resolved address (`sockaddr_storage`) using `Network.framework` P2P.
     pub async fn connect_raw_addr(addr: &RawSockAddr, timeout: Duration) -> Result<Self> {
-        let (handle, ready_rx, recv_rx) = {
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
-            let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
-                ready_tx: Mutex::new(Some(ready_tx)),
-                recv_tx,
-            })) as *mut c_void;
-
-            let raw = unsafe {
+        let (handle, ready_rx, recv_rx) =
+            start_nw_conn("failed to create address TCP nw_connection", |ctx| unsafe {
                 rimless_nw_conn_connect_address(
                     addr.as_ptr(),
                     false,
@@ -550,65 +563,39 @@ impl AwdlTcpConnection {
                     conn_recv_trampoline,
                     conn_drop_trampoline,
                 )
-            };
-            if raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
-                }
-                return Err(NetError::Awdl(
-                    "failed to create address TCP nw_connection".into(),
-                ));
-            }
-            (Arc::new(NwConnHandle { raw }), ready_rx, recv_rx)
-        };
-
-        tokio::time::timeout(timeout, ready_rx)
-            .await
-            .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| NetError::Awdl("TCP nw_connection state channel closed".into()))??;
-
+            })?;
+        await_nw_ready(ready_rx, timeout, "TCP nw_connection state channel closed").await?;
         Ok(Self { handle, recv_rx })
     }
 
-    async fn adopt(incoming: RawIncomingConn, timeout: Duration) -> Result<Self> {
+    pub(crate) async fn adopt(incoming: RawIncomingConn, timeout: Duration) -> Result<Self> {
         let (handle, ready_rx, recv_rx) = {
             let raw_nw_conn = incoming.take();
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
-            let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
-                ready_tx: Mutex::new(Some(ready_tx)),
-                recv_tx,
-            })) as *mut c_void;
-
-            let raw = unsafe {
-                rimless_nw_conn_adopt(
-                    raw_nw_conn,
-                    false,
-                    ctx,
-                    conn_state_trampoline,
-                    conn_recv_trampoline,
-                    conn_drop_trampoline,
-                )
-            };
-            if raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
-                    rimless_nw_raw_conn_cancel_and_release(raw_nw_conn);
+            start_nw_conn("failed to adopt incoming TCP nw_connection", |ctx| {
+                let raw = unsafe {
+                    rimless_nw_conn_adopt(
+                        raw_nw_conn,
+                        false,
+                        ctx,
+                        conn_state_trampoline,
+                        conn_recv_trampoline,
+                        conn_drop_trampoline,
+                    )
+                };
+                if raw.is_null() {
+                    unsafe {
+                        rimless_nw_raw_conn_cancel_and_release(raw_nw_conn);
+                    }
                 }
-                return Err(NetError::Awdl(
-                    "failed to adopt incoming TCP nw_connection".into(),
-                ));
-            }
-            (Arc::new(NwConnHandle { raw }), ready_rx, recv_rx)
+                raw
+            })?
         };
-
-        tokio::time::timeout(timeout, ready_rx)
-            .await
-            .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| {
-                NetError::Awdl("incoming TCP nw_connection state channel closed".into())
-            })??;
-
+        await_nw_ready(
+            ready_rx,
+            timeout,
+            "incoming TCP nw_connection state channel closed",
+        )
+        .await?;
         Ok(Self { handle, recv_rx })
     }
 
@@ -724,15 +711,8 @@ pub struct AwdlUdpConnection {
 impl AwdlUdpConnection {
     /// Connects a P2P UDP `nw_connection` to a resolved `RawSockAddr` (keeping `sin6_scope_id`).
     pub async fn connect_raw_addr(addr: &RawSockAddr, timeout: Duration) -> Result<Self> {
-        let (handle, ready_rx, recv_rx) = {
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
-            let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
-                ready_tx: Mutex::new(Some(ready_tx)),
-                recv_tx,
-            })) as *mut c_void;
-
-            let raw = unsafe {
+        let (handle, ready_rx, recv_rx) =
+            start_nw_conn("failed to create UDP nw_connection", |ctx| unsafe {
                 rimless_nw_conn_connect_address(
                     addr.as_ptr(),
                     true,
@@ -742,20 +722,8 @@ impl AwdlUdpConnection {
                     conn_recv_trampoline,
                     conn_drop_trampoline,
                 )
-            };
-            if raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
-                }
-                return Err(NetError::Awdl("failed to create UDP nw_connection".into()));
-            }
-            (Arc::new(NwConnHandle { raw }), ready_rx, recv_rx)
-        };
-
-        tokio::time::timeout(timeout, ready_rx)
-            .await
-            .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| NetError::Awdl("UDP nw_connection state channel closed".into()))??;
+            })?;
+        await_nw_ready(ready_rx, timeout, "UDP nw_connection state channel closed").await?;
 
         let path = handle.path_info();
         let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
@@ -776,41 +744,31 @@ impl AwdlUdpConnection {
     async fn adopt(incoming: RawIncomingConn, timeout: Duration) -> Result<Self> {
         let (handle, ready_rx, recv_rx) = {
             let raw_nw_conn = incoming.take();
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (recv_tx, recv_rx) = mpsc::unbounded_channel();
-            let ctx = Box::into_raw(Box::new(ConnCallbackCtx {
-                ready_tx: Mutex::new(Some(ready_tx)),
-                recv_tx,
-            })) as *mut c_void;
-
-            let raw = unsafe {
-                rimless_nw_conn_adopt(
-                    raw_nw_conn,
-                    true,
-                    ctx,
-                    conn_state_trampoline,
-                    conn_recv_trampoline,
-                    conn_drop_trampoline,
-                )
-            };
-            if raw.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx as *mut ConnCallbackCtx));
-                    rimless_nw_raw_conn_cancel_and_release(raw_nw_conn);
+            start_nw_conn("failed to adopt incoming UDP nw_connection", |ctx| {
+                let raw = unsafe {
+                    rimless_nw_conn_adopt(
+                        raw_nw_conn,
+                        true,
+                        ctx,
+                        conn_state_trampoline,
+                        conn_recv_trampoline,
+                        conn_drop_trampoline,
+                    )
+                };
+                if raw.is_null() {
+                    unsafe {
+                        rimless_nw_raw_conn_cancel_and_release(raw_nw_conn);
+                    }
                 }
-                return Err(NetError::Awdl(
-                    "failed to adopt incoming UDP nw_connection".into(),
-                ));
-            }
-            (Arc::new(NwConnHandle { raw }), ready_rx, recv_rx)
+                raw
+            })?
         };
-
-        tokio::time::timeout(timeout, ready_rx)
-            .await
-            .map_err(|_| NetError::HandshakeTimeout)?
-            .map_err(|_| {
-                NetError::Awdl("incoming UDP nw_connection state channel closed".into())
-            })??;
+        await_nw_ready(
+            ready_rx,
+            timeout,
+            "incoming UDP nw_connection state channel closed",
+        )
+        .await?;
 
         let path = handle.path_info();
         let fallback = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
@@ -861,7 +819,7 @@ impl AwdlUdpConnection {
 
 /* ---------- Listener wrapper ---------- */
 
-struct RawIncomingConn(*mut c_void);
+pub(crate) struct RawIncomingConn(*mut c_void);
 
 unsafe impl Send for RawIncomingConn {}
 
@@ -1077,13 +1035,15 @@ impl AwdlTcpListener {
         self.service_name.as_deref()
     }
 
+    pub(crate) async fn accept_raw(&self) -> Result<RawIncomingConn> {
+        let mut rx = self.incoming_rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or(NetError::UnexpectedEof("awdl tcp listener accept"))
+    }
+
     pub async fn accept(&self, timeout: Duration) -> Result<AwdlTcpConnection> {
-        let raw = {
-            let mut rx = self.incoming_rx.lock().await;
-            rx.recv()
-                .await
-                .ok_or(NetError::UnexpectedEof("awdl tcp listener accept"))?
-        };
+        let raw = self.accept_raw().await?;
         AwdlTcpConnection::adopt(raw, timeout).await
     }
 }

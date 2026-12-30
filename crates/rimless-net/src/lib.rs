@@ -25,7 +25,7 @@ pub use clipboard::{ClipboardSync, DEFAULT_MAX_CLIPBOARD_BYTES};
 pub use coalesce::{CoalesceConfig, CoalesceStats, InputCoalescer};
 pub use crypto::{
     compute_pair_proof, derive_pairing_psk, verify_pair_proof, NoiseSession, PairingAuth,
-    StaticKeypair, DOMAIN_UDP_BIT, NOISE_PATTERN_XX, NOISE_PATTERN_XX_PSK3,
+    StaticKeypair, DOMAIN_UDP_BIT, NOISE_PATTERN_XX,
 };
 pub use discovery::{
     discover_peers, DiscoveredPeer, DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PeerAdvertisement,
@@ -33,13 +33,13 @@ pub use discovery::{
 };
 pub use error::{NetError, Result};
 pub use session::{
-    accept_peer, accept_peer_live, accept_peer_with_auth, connect_peer, PeerInfo, PeerSession,
-    TransportKind,
+    accept_peer, accept_peer_live, accept_pending_ip, connect_peer, PeerInfo, PeerSession,
+    PendingIpAccept, TransportKind,
 };
 #[cfg(target_os = "macos")]
 pub use session::{
-    accept_peer_awdl, accept_peer_awdl_live, accept_peer_awdl_with_auth, connect_peer_awdl_addr,
-    connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener,
+    accept_peer_awdl, accept_peer_awdl_live, accept_pending_awdl, connect_peer_awdl_addr,
+    connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener, PendingAwdlAccept,
 };
 pub use tcp::{
     connect_control, TcpControlConfig, TcpControlConnection, TcpControlListener, TcpControlReader,

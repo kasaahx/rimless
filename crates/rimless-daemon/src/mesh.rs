@@ -13,16 +13,16 @@ use rimless_driver::{
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 #[cfg(target_os = "macos")]
 use rimless_net::{
-    accept_peer_awdl_live, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
+    accept_pending_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
     AwdlDiscoveryEvent,
 };
 use rimless_net::{
-    accept_peer_live, connect_peer, spawn_coalesced_sender, verify_pair_proof, ClipboardSync,
-    CoalesceConfig, DiscoveryEvent, MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement,
-    PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind,
-    UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
+    accept_pending_ip, connect_peer, spawn_coalesced_sender, verify_pair_proof, ClipboardSync,
+    CoalesceConfig, DiscoveryEvent, InputCoalescer, MdnsAdvertiser, MdnsBrowser, PairingAuth,
+    PeerAdvertisement, PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener,
+    TransportKind, UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
 };
-use rimless_proto::{ControlFrame, Edge, GesturePhase, InputDatagram, InputEvent, TrackpadGesture};
+use rimless_proto::{ControlFrame, Edge, InputDatagram, InputEvent, TrackpadGesture};
 use rimless_topology::SeamAlign;
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -101,24 +101,6 @@ impl PeerOutput {
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
             events: vec![event],
         }));
-    }
-}
-
-/// Merges consecutive `MouseMoveRel` events across backlogged `InputBatch` datagrams
-/// while preserving exact ordering for discrete clicks, keys, scrolls, and gestures.
-fn merge_input_datagram(dst: &mut InputDatagram, next: InputDatagram) {
-    dst.seq = next.seq;
-    for ev in next.events {
-        if let (
-            Some(InputEvent::MouseMoveRel { dx: pdx, dy: pdy }),
-            InputEvent::MouseMoveRel { dx, dy },
-        ) = (dst.events.last_mut(), ev)
-        {
-            *pdx += dx;
-            *pdy += dy;
-        } else {
-            dst.events.push(ev);
-        }
     }
 }
 
@@ -258,21 +240,33 @@ async fn spawn_awdl_mesh_workers(
             let tx = dial_ctx.session_tx.clone();
             let shared_info = Arc::clone(&dial_ctx.local_info);
             let shared_auth = Arc::clone(&dial_ctx.auth);
+            let accept_slots = Arc::new(Semaphore::new(32));
             workers.push(tokio::spawn(async move {
                 loop {
-                    match accept_peer_awdl_live(
-                        &listener,
-                        || read_live_info(&shared_info),
-                        || read_live_auth(&shared_auth),
-                    )
-                    .await
-                    {
-                        Ok(sess) => {
-                            if tx.send(IncomingSession::inbound(sess)).await.is_err() {
-                                break;
-                            }
+                    let Ok(permit) = accept_slots.clone().acquire_owned().await else {
+                        break;
+                    };
+                    match accept_pending_awdl(&listener).await {
+                        Ok(pending) => {
+                            let tx2 = tx.clone();
+                            let info_r = Arc::clone(&shared_info);
+                            let auth_r = Arc::clone(&shared_auth);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let info = read_live_info(&info_r);
+                                let auth = read_live_auth(&auth_r);
+                                match pending.complete(info, auth).await {
+                                    Ok(sess) => {
+                                        let _ = tx2.send(IncomingSession::inbound(sess)).await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(%err, "mesh AWDL handshake failed");
+                                    }
+                                }
+                            });
                         }
                         Err(err) => {
+                            drop(permit);
                             tracing::debug!(%err, "mesh AWDL accept failed");
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
@@ -393,60 +387,21 @@ async fn spawn_awdl_mesh_workers(
                     continue;
                 }
                 let primary_dialer = should_initiate_dial(&local_host_id, &remote_id);
-                let svc = peer.service_name.clone();
-                let tx2 = tx.clone();
-                let shared_info2 = Arc::clone(&shared_info);
-                let kp2 = kp.clone();
-                let shared_auth2 = Arc::clone(&shared_auth);
-                let awdl_flag2 = Arc::clone(&awdl_flag);
-                let awdl_gen2 = Arc::clone(&awdl_gen);
-                let conn_ids2 = Arc::clone(&conn_ids);
-                let dials2 = Arc::clone(&dials);
-                tokio::spawn(async move {
-                    let still_active = || {
-                        awdl_flag2.load(Ordering::Acquire)
-                            && awdl_gen2.load(Ordering::Acquire) == expected_gen
-                    };
-                    if !primary_dialer {
-                        tokio::time::sleep(Duration::from_millis(2_500)).await;
-                        if !still_active() || conn_ids2.lock().await.contains(&remote_id) {
-                            dials2.lock().await.remove(&remote_id);
-                            return;
-                        }
-                    }
-                    for attempt in 1..=3 {
-                        if !still_active() || conn_ids2.lock().await.contains(&remote_id) {
-                            break;
-                        }
-                        let info2 = read_live_info(&shared_info2);
-                        let auth2 = read_live_auth(&shared_auth2);
-                        match connect_peer_awdl_service(
-                            &svc,
-                            &kp2,
-                            &auth2,
-                            &TcpControlConfig::default(),
-                            info2,
-                        )
-                        .await
-                        {
-                            Ok(sess) => {
-                                if still_active() && !conn_ids2.lock().await.contains(&remote_id) {
-                                    let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
-                                    // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
-                                }
-                                break;
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[Mesh] AWDL dial to '{svc}' failed (attempt {attempt}/3): {err}"
-                                );
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-                        }
-                    }
-                    dials2.lock().await.remove(&remote_id);
-                });
+                spawn_awdl_peer_dial(
+                    remote_id,
+                    peer.service_name,
+                    primary_dialer,
+                    3,
+                    expected_gen,
+                    tx.clone(),
+                    Arc::clone(&shared_info),
+                    kp.clone(),
+                    Arc::clone(&shared_auth),
+                    Arc::clone(&awdl_flag),
+                    Arc::clone(&awdl_gen),
+                    Arc::clone(&conn_ids),
+                    Arc::clone(&dials),
+                );
             }
         }));
 
@@ -490,64 +445,90 @@ async fn spawn_awdl_mesh_workers(
                         continue;
                     }
                     let primary_dialer = should_initiate_dial(&local_host_id, &remote_id);
-                    let tx2 = tx.clone();
-                    let shared_info2 = Arc::clone(&shared_info);
-                    let kp2 = kp.clone();
-                    let shared_auth2 = Arc::clone(&shared_auth);
-                    let awdl_flag2 = Arc::clone(&awdl_flag);
-                    let awdl_gen2 = Arc::clone(&awdl_gen);
-                    let conn_ids2 = Arc::clone(&conn_ids);
-                    let dials2 = Arc::clone(&dials);
-                    tokio::spawn(async move {
-                        let still_active = || {
-                            awdl_flag2.load(Ordering::Acquire)
-                                && awdl_gen2.load(Ordering::Acquire) == expected_gen
-                        };
-                        if !primary_dialer {
-                            tokio::time::sleep(Duration::from_millis(2_500)).await;
-                            if !still_active() || conn_ids2.lock().await.contains(&remote_id) {
-                                dials2.lock().await.remove(&remote_id);
-                                return;
-                            }
-                        }
-                        if still_active() && !conn_ids2.lock().await.contains(&remote_id) {
-                            let info2 = read_live_info(&shared_info2);
-                            let auth2 = read_live_auth(&shared_auth2);
-                            match connect_peer_awdl_service(
-                                &svc,
-                                &kp2,
-                                &auth2,
-                                &TcpControlConfig::default(),
-                                info2,
-                            )
-                            .await
-                            {
-                                Ok(sess) => {
-                                    if still_active()
-                                        && !conn_ids2.lock().await.contains(&remote_id)
-                                    {
-                                        let _ =
-                                            tx2.send(IncomingSession::auto_outbound(sess)).await;
-                                        tokio::time::sleep(Duration::from_secs(2)).await;
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        %err,
-                                        service = %svc,
-                                        "periodic AWDL reconnect attempt failed"
-                                    );
-                                }
-                            }
-                        }
-                        dials2.lock().await.remove(&remote_id);
-                    });
+                    spawn_awdl_peer_dial(
+                        remote_id,
+                        svc,
+                        primary_dialer,
+                        1,
+                        expected_gen,
+                        tx.clone(),
+                        Arc::clone(&shared_info),
+                        kp.clone(),
+                        Arc::clone(&shared_auth),
+                        Arc::clone(&awdl_flag),
+                        Arc::clone(&awdl_gen),
+                        Arc::clone(&conn_ids),
+                        Arc::clone(&dials),
+                    );
                 }
             }
         }));
     }
 
     workers
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_awdl_peer_dial(
+    remote_id: String,
+    svc: String,
+    primary_dialer: bool,
+    max_attempts: usize,
+    expected_gen: u64,
+    tx: mpsc::Sender<IncomingSession>,
+    shared_info: Arc<std::sync::RwLock<PeerInfo>>,
+    kp: StaticKeypair,
+    shared_auth: Arc<std::sync::RwLock<PairingAuth>>,
+    awdl_flag: Arc<AtomicBool>,
+    awdl_gen: Arc<AtomicU64>,
+    conn_ids: Arc<Mutex<HashSet<String>>>,
+    dials: Arc<Mutex<HashSet<String>>>,
+) {
+    tokio::spawn(async move {
+        let still_active = || {
+            awdl_flag.load(Ordering::Acquire) && awdl_gen.load(Ordering::Acquire) == expected_gen
+        };
+        if !primary_dialer {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            if !still_active() || conn_ids.lock().await.contains(&remote_id) {
+                dials.lock().await.remove(&remote_id);
+                return;
+            }
+        }
+        for attempt in 1..=max_attempts.max(1) {
+            if !still_active() || conn_ids.lock().await.contains(&remote_id) {
+                break;
+            }
+            let info = read_live_info(&shared_info);
+            let auth = read_live_auth(&shared_auth);
+            match connect_peer_awdl_service(&svc, &kp, &auth, &TcpControlConfig::default(), info)
+                .await
+            {
+                Ok(sess) => {
+                    if still_active() && !conn_ids.lock().await.contains(&remote_id) {
+                        let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                        // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        service = %svc,
+                        attempt,
+                        max_attempts,
+                        "AWDL dial attempt failed"
+                    );
+                    if attempt < max_attempts {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        dials.lock().await.remove(&remote_id);
+    });
 }
 
 // Older listeners close the socket on a version mismatch. In that case the
@@ -671,7 +652,6 @@ pub struct HubOptions {
 enum TcpReaderSource {
     Direct(rimless_net::TcpControlReader),
     Buffered {
-        first: Option<ControlFrame>,
         rx: mpsc::Receiver<rimless_net::Result<Option<ControlFrame>>>,
         task: JoinHandle<()>,
     },
@@ -693,8 +673,9 @@ impl Drop for PendingReaderGuard {
     }
 }
 
-struct PendingSessionParts {
-    token: u64,
+/// Shared transport and crypto fields extracted once from a [`PeerSession`] and reused by
+/// both [`PendingSessionParts`] and [`AdmitSessionParts`] without field duplication.
+struct SessionCore {
     remote_info: PeerInfo,
     transport: TransportKind,
     interface_name: Option<String>,
@@ -707,8 +688,51 @@ struct PendingSessionParts {
     udp_rx_ready: bool,
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
+}
+
+impl SessionCore {
+    fn split_session(session: PeerSession) -> (Self, rimless_net::TcpControlReader) {
+        (
+            Self {
+                remote_info: session.remote_info,
+                transport: session.transport,
+                interface_name: session.interface_name,
+                peer_tcp_addr: session.peer_tcp_addr,
+                noise: session.noise,
+                tcp_writer: session.tcp_writer,
+                udp_sender: session.udp_sender,
+                udp_receiver: session.udp_receiver,
+                udp_tx_ready: session.udp_tx_ready,
+                udp_rx_ready: session.udp_rx_ready,
+                #[cfg(target_os = "macos")]
+                _awdl_udp_listener: session._awdl_udp_listener,
+            },
+            session.tcp_reader,
+        )
+    }
+
+    fn input_transport_label(&self) -> &'static str {
+        match (self.udp_tx_ready, self.udp_rx_ready) {
+            (true, true) => "udp",
+            (true, false) => "udp-tx/tcp-rx",
+            (false, true) => "tcp-tx/udp-rx",
+            (false, false) => "tcp-fallback",
+        }
+    }
+}
+
+struct PendingSessionParts {
+    token: u64,
+    core: SessionCore,
     tcp_rx: mpsc::Receiver<rimless_net::Result<Option<ControlFrame>>>,
     tcp_reader_task: PendingReaderGuard,
+}
+
+impl std::ops::Deref for PendingSessionParts {
+    type Target = SessionCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
 }
 
 impl PendingSessionParts {
@@ -717,8 +741,8 @@ impl PendingSessionParts {
         token: u64,
         dead_tx: mpsc::Sender<(String, u64)>,
     ) -> Self {
-        let host_id = session.remote_info.host_id.clone();
-        let mut reader = session.tcp_reader;
+        let (core, mut reader) = SessionCore::split_session(session);
+        let host_id = core.remote_info.host_id.clone();
         let (tx, rx) = mpsc::channel::<rimless_net::Result<Option<ControlFrame>>>(32);
         let task = tokio::spawn(async move {
             loop {
@@ -756,18 +780,7 @@ impl PendingSessionParts {
         });
         Self {
             token,
-            remote_info: session.remote_info,
-            transport: session.transport,
-            interface_name: session.interface_name,
-            peer_tcp_addr: session.peer_tcp_addr,
-            noise: session.noise,
-            tcp_writer: session.tcp_writer,
-            udp_sender: session.udp_sender,
-            udp_receiver: session.udp_receiver,
-            udp_tx_ready: session.udp_tx_ready,
-            udp_rx_ready: session.udp_rx_ready,
-            #[cfg(target_os = "macos")]
-            _awdl_udp_listener: session._awdl_udp_listener,
+            core,
             tcp_rx: rx,
             tcp_reader_task: PendingReaderGuard(Some(task)),
         }
@@ -776,20 +789,8 @@ impl PendingSessionParts {
     fn into_admit_parts(mut self) -> AdmitSessionParts {
         let task = self.tcp_reader_task.take_handle();
         AdmitSessionParts {
-            remote_info: self.remote_info,
-            transport: self.transport,
-            interface_name: self.interface_name,
-            peer_tcp_addr: self.peer_tcp_addr,
-            noise: self.noise,
-            tcp_writer: self.tcp_writer,
-            udp_sender: self.udp_sender,
-            udp_receiver: self.udp_receiver,
-            udp_tx_ready: self.udp_tx_ready,
-            udp_rx_ready: self.udp_rx_ready,
-            #[cfg(target_os = "macos")]
-            _awdl_udp_listener: self._awdl_udp_listener,
+            core: self.core,
             tcp_reader: TcpReaderSource::Buffered {
-                first: None,
                 rx: self.tcp_rx,
                 task,
             },
@@ -798,46 +799,23 @@ impl PendingSessionParts {
 }
 
 struct AdmitSessionParts {
-    remote_info: PeerInfo,
-    transport: TransportKind,
-    interface_name: Option<String>,
-    peer_tcp_addr: SocketAddr,
-    noise: rimless_net::NoiseSession,
-    tcp_writer: rimless_net::TcpControlWriter,
-    udp_sender: UdpInputSender,
-    udp_receiver: rimless_net::UdpInputReceiver,
-    udp_tx_ready: bool,
-    udp_rx_ready: bool,
-    #[cfg(target_os = "macos")]
-    _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
+    core: SessionCore,
     tcp_reader: TcpReaderSource,
+}
+
+impl std::ops::Deref for AdmitSessionParts {
+    type Target = SessionCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
 }
 
 impl AdmitSessionParts {
     fn from_session(session: PeerSession) -> Self {
+        let (core, reader) = SessionCore::split_session(session);
         Self {
-            remote_info: session.remote_info,
-            transport: session.transport,
-            interface_name: session.interface_name,
-            peer_tcp_addr: session.peer_tcp_addr,
-            noise: session.noise,
-            tcp_writer: session.tcp_writer,
-            udp_sender: session.udp_sender,
-            udp_receiver: session.udp_receiver,
-            udp_tx_ready: session.udp_tx_ready,
-            udp_rx_ready: session.udp_rx_ready,
-            #[cfg(target_os = "macos")]
-            _awdl_udp_listener: session._awdl_udp_listener,
-            tcp_reader: TcpReaderSource::Direct(session.tcp_reader),
-        }
-    }
-
-    fn input_transport_label(&self) -> &'static str {
-        match (self.udp_tx_ready, self.udp_rx_ready) {
-            (true, true) => "udp",
-            (true, false) => "udp-tx/tcp-rx",
-            (false, true) => "tcp-tx/udp-rx",
-            (false, false) => "tcp-fallback",
+            core,
+            tcp_reader: TcpReaderSource::Direct(reader),
         }
     }
 }
@@ -946,7 +924,6 @@ struct ActivePeer {
     admitted_at: Instant,
     first_time_pairing: bool,
     received_any_frame: bool,
-    last_gesture_seq: u64,
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
     tasks: Vec<tokio::task::AbortHandle>,
@@ -1014,6 +991,55 @@ fn reconnect_backs_off_and_resets_when_peer_connects_elsewhere() {
     retry.failed(now);
     assert!(!retry.ready(true, now));
     assert!(retry.ready(false, now));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lan_peer_dial(
+    pid: String,
+    addrs: Vec<std::net::IpAddr>,
+    tcp_port: u16,
+    prefer_awdl_delay: bool,
+    primary_dialer: bool,
+    tx: mpsc::Sender<IncomingSession>,
+    info_r: Arc<std::sync::RwLock<PeerInfo>>,
+    kp: StaticKeypair,
+    auth_r: Arc<std::sync::RwLock<PairingAuth>>,
+    conn_ids: Arc<Mutex<HashSet<String>>>,
+    dials: Arc<Mutex<HashSet<String>>>,
+) {
+    tokio::spawn(async move {
+        let delay_ms = match (prefer_awdl_delay, primary_dialer) {
+            (true, true) => 3_000,
+            (true, false) => 5_500,
+            (false, true) => 0,
+            (false, false) => 2_500,
+        };
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if conn_ids.lock().await.contains(&pid) {
+                dials.lock().await.remove(&pid);
+                return;
+            }
+        }
+        let dial_cfg = TcpControlConfig {
+            handshake_timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let info = read_live_info(&info_r);
+        let auth = read_live_auth(&auth_r);
+        for ip in addrs {
+            if ip.is_loopback() || conn_ids.lock().await.contains(&pid) {
+                continue;
+            }
+            let target = SocketAddr::new(ip, tcp_port);
+            if let Ok(sess) = connect_peer(target, &kp, &auth, &dial_cfg, info.clone()).await {
+                let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                break;
+            }
+        }
+        dials.lock().await.remove(&pid);
+    });
 }
 
 /// Spawns fully symmetric dual-stack P2P listeners (macOS AWDL `_rimless-awdl._tcp` + LAN IP
@@ -1095,36 +1121,36 @@ pub async fn spawn_symmetric_mesh_workers(
                 let tx = session_tx.clone();
                 let info_r = Arc::clone(&shared_local_info);
                 let auth_r = Arc::clone(&shared_auth);
+                let accept_slots = Arc::new(Semaphore::new(32));
                 workers.push(tokio::spawn(async move {
                     let _keep_adv = advertiser;
-                    let mut consecutive_failures: u32 = 0;
                     loop {
-                        match accept_peer_live(
-                            &listener,
-                            || read_live_info(&info_r),
-                            || read_live_auth(&auth_r),
-                        )
-                        .await
-                        {
-                            Ok(sess) => {
-                                consecutive_failures = 0;
-                                if tx.send(IncomingSession::inbound(sess)).await.is_err() {
-                                    break;
-                                }
+                        let Ok(permit) = accept_slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        match accept_pending_ip(&listener).await {
+                            Ok(pending) => {
+                                let tx2 = tx.clone();
+                                let info_r2 = Arc::clone(&info_r);
+                                let auth_r2 = Arc::clone(&auth_r);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let info = read_live_info(&info_r2);
+                                    let auth = read_live_auth(&auth_r2);
+                                    match pending.complete(info, auth).await {
+                                        Ok(sess) => {
+                                            let _ = tx2.send(IncomingSession::inbound(sess)).await;
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(%err, "mesh IP handshake failed");
+                                        }
+                                    }
+                                });
                             }
                             Err(err) => {
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                let delay = accept_failure_backoff(consecutive_failures);
-                                if consecutive_failures == 5 {
-                                    tracing::warn!(
-                                        failures = consecutive_failures,
-                                        %err,
-                                        "repeated failed pairing handshakes; engaging anti-brute-force backoff"
-                                    );
-                                } else {
-                                    tracing::debug!(%err, failures = consecutive_failures, "mesh IP accept failed");
-                                }
-                                tokio::time::sleep(delay).await;
+                                drop(permit);
+                                tracing::debug!(%err, "mesh IP accept failed");
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                             }
                         }
                     }
@@ -1247,53 +1273,19 @@ pub async fn spawn_symmetric_mesh_workers(
                         continue;
                     }
                     let primary_dialer = should_initiate_dial(&local_host_id, &peer.host_id);
-                    let addrs = peer.addresses.clone();
-                    let tcp_port = peer.tcp_port;
-                    let pid = peer.host_id.clone();
-                    let tx2 = tx.clone();
-                    let info_r2 = Arc::clone(&info_r);
-                    let kp2 = kp.clone();
-                    let auth_r2 = Arc::clone(&auth_r);
-                    let conn_ids2 = Arc::clone(&conn_ids);
-                    let dials2 = Arc::clone(&dials);
-                    tokio::spawn(async move {
-                        let delay_ms = match (prefer_awdl_delay, primary_dialer) {
-                            (true, true) => 3_000,
-                            (true, false) => 5_500,
-                            (false, true) => 0,
-                            (false, false) => 2_500,
-                        };
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            if conn_ids2.lock().await.contains(&pid) {
-                                dials2.lock().await.remove(&pid);
-                                return;
-                            }
-                        }
-                        let dial_cfg = TcpControlConfig {
-                            handshake_timeout: Duration::from_secs(3),
-                            ..Default::default()
-                        };
-                        let info2 = read_live_info(&info_r2);
-                        let auth2 = read_live_auth(&auth_r2);
-                        for ip in addrs {
-                            if ip.is_loopback() {
-                                continue;
-                            }
-                            if conn_ids2.lock().await.contains(&pid) {
-                                break;
-                            }
-                            let target = SocketAddr::new(ip, tcp_port);
-                            if let Ok(sess) =
-                                connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone()).await
-                            {
-                                let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                                break;
-                            }
-                        }
-                        dials2.lock().await.remove(&pid);
-                    });
+                    spawn_lan_peer_dial(
+                        peer.host_id,
+                        peer.addresses,
+                        peer.tcp_port,
+                        prefer_awdl_delay,
+                        primary_dialer,
+                        tx.clone(),
+                        Arc::clone(&info_r),
+                        kp.clone(),
+                        Arc::clone(&auth_r),
+                        Arc::clone(&conn_ids),
+                        Arc::clone(&dials),
+                    );
                 }
             }));
 
@@ -1337,48 +1329,19 @@ pub async fn spawn_symmetric_mesh_workers(
                             false
                         };
                         let primary_dialer = should_initiate_dial(&local_host_id, &pid);
-                        let tx2 = tx.clone();
-                        let info_r2 = Arc::clone(&info_r);
-                        let kp2 = kp.clone();
-                        let auth_r2 = Arc::clone(&auth_r);
-                        let conn_ids2 = Arc::clone(&conn_ids);
-                        let dials2 = Arc::clone(&dials);
-                        tokio::spawn(async move {
-                            let delay_ms = match (prefer_awdl_delay, primary_dialer) {
-                                (true, true) => 3_000,
-                                (true, false) => 5_500,
-                                (false, true) => 0,
-                                (false, false) => 2_500,
-                            };
-                            if delay_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                if conn_ids2.lock().await.contains(&pid) {
-                                    dials2.lock().await.remove(&pid);
-                                    return;
-                                }
-                            }
-                            let dial_cfg = TcpControlConfig {
-                                handshake_timeout: Duration::from_secs(3),
-                                ..Default::default()
-                            };
-                            let info2 = read_live_info(&info_r2);
-                            let auth2 = read_live_auth(&auth_r2);
-                            for ip in addrs {
-                                if ip.is_loopback() || conn_ids2.lock().await.contains(&pid) {
-                                    continue;
-                                }
-                                let target = SocketAddr::new(ip, tcp_port);
-                                if let Ok(sess) =
-                                    connect_peer(target, &kp2, &auth2, &dial_cfg, info2.clone())
-                                        .await
-                                {
-                                    let _ = tx2.send(IncomingSession::auto_outbound(sess)).await;
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
-                                    break;
-                                }
-                            }
-                            dials2.lock().await.remove(&pid);
-                        });
+                        spawn_lan_peer_dial(
+                            pid,
+                            addrs,
+                            tcp_port,
+                            prefer_awdl_delay,
+                            primary_dialer,
+                            tx.clone(),
+                            Arc::clone(&info_r),
+                            kp.clone(),
+                            Arc::clone(&auth_r),
+                            Arc::clone(&conn_ids),
+                            Arc::clone(&dials),
+                        );
                     }
                 }
             }));
@@ -2293,8 +2256,7 @@ pub async fn run_peer_hub(
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
-    let mut file_tick = tokio::time::interval(Duration::from_millis(50));
-    file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let transfer_done = file_transfers.completion_notifier();
     let mut config_save_retry = None::<Instant>;
     #[cfg(target_os = "macos")]
     let mut last_applied_mt_mode: Option<GestureMode> = None;
@@ -2598,7 +2560,7 @@ pub async fn run_peer_hub(
                     tracing::debug!(peer = %dead_pending_id, "removed disconnected pending peer");
                 }
             }
-            _ = file_tick.tick() => {
+            _ = transfer_done.notified() => {
                 drain_completed_receivers(
                     &peers,
                     &mut file_transfers,
@@ -4228,6 +4190,15 @@ pub async fn run_peer_hub(
                     }
                     #[cfg(not(target_os = "macos"))]
                     let _ = woke_or_rebound;
+                    // Drain any timed-out pending/in-flight file transfers on the 1s tick.
+                    drain_completed_receivers(
+                        &peers,
+                        &mut file_transfers,
+                        &clip_recv_flag,
+                        &clip_generation,
+                        &clip_apply_tx,
+                    );
+
                     // Expire stale unanswered pending approval requests and old reject cooldowns.
                     let expired_pending: Vec<String> = pending_peers
                         .iter()
@@ -4741,22 +4712,7 @@ pub async fn run_peer_hub(
                             last_display_wake_ms = now;
                             rimless_driver::wake_display();
                         }
-                        let dgram_seq = dgram.seq;
                         for ev in dgram.events {
-                            if let InputEvent::TrackpadGesture(TrackpadGesture::DockSwipeProgress {
-                                phase,
-                                ..
-                            }) = ev
-                            {
-                                if let Some(p) = peers.get_mut(&host_id) {
-                                    if phase == GesturePhase::Changed && dgram_seq < p.last_gesture_seq {
-                                        continue;
-                                    }
-                                    if dgram_seq > p.last_gesture_seq {
-                                        p.last_gesture_seq = dgram_seq;
-                                    }
-                                }
-                            }
                             let actions = engine.on_remote_input(&host_id, ev);
                             // Only the movement accepted for injection can drive a return.
                             let move_delta = actions.iter().find_map(|action| match action {
@@ -5100,15 +5056,16 @@ fn spawn_peer_io(
     safety_cfg: &SafetyConfig,
     inbound_tx: mpsc::Sender<PeerInbound>,
 ) -> ActivePeer {
-    let host_id = session.remote_info.host_id.clone();
-    let remote_info = session.remote_info;
-    let sas_code = session.noise.sas_code();
-    let transport = session.transport;
-    let interface_name = session.interface_name;
+    let core = session.core;
+    let host_id = core.remote_info.host_id.clone();
+    let remote_info = core.remote_info;
+    let sas_code = core.noise.sas_code();
+    let transport = core.transport;
+    let interface_name = core.interface_name;
     let remote_addr =
-        (!session.peer_tcp_addr.ip().is_unspecified()).then(|| session.peer_tcp_addr.to_string());
+        (!core.peer_tcp_addr.ip().is_unspecified()).then(|| core.peer_tcp_addr.to_string());
     #[cfg(target_os = "macos")]
-    let awdl_udp_listener = session._awdl_udp_listener;
+    let awdl_udp_listener = core._awdl_udp_listener;
 
     let (tcp_tx, mut tcp_rx) = mpsc::channel::<ControlFrame>(2048);
     let (file_tx, mut file_rx) = mpsc::channel::<ControlFrame>(8);
@@ -5117,10 +5074,10 @@ fn spawn_peer_io(
     let writer_events = inbound_tx.clone();
     let writer_host = host_id.clone();
     let (udp_out_tx, udp_out_rx) = mpsc::channel::<InputEvent>(2048);
-    let udp_sender_metrics = session.udp_sender.clone();
-    let mut tcp_writer = session.tcp_writer;
+    let udp_sender_metrics = core.udp_sender.clone();
+    let mut tcp_writer = core.tcp_writer;
     let mut tcp_reader_source = session.tcp_reader;
-    let mut udp_receiver = session.udp_receiver;
+    let mut udp_receiver = core.udp_receiver;
     let buffered_task_abort = match &tcp_reader_source {
         TcpReaderSource::Buffered { task, .. } => Some(task.abort_handle()),
         TcpReaderSource::Direct(_) => None,
@@ -5133,6 +5090,13 @@ fn spawn_peer_io(
     let writer_task = tokio::spawn(async move {
         let write = async {
             let mut pending = None;
+            let mut coalescer = InputCoalescer::new(CoalesceConfig {
+                window: Duration::from_micros(TCP_FALLBACK_COALESCE_US),
+                max_events_per_datagram: 64,
+                max_datagram_bytes: 4096,
+                flush_on_discrete: true,
+            });
+            let mut ready_batches = Vec::new();
             loop {
                 let first = match pending.take() {
                     Some(f) => f,
@@ -5142,19 +5106,24 @@ fn spawn_peer_io(
                         Some(frame) = file_rx.recv() => frame,
                     },
                 };
-                let frame = match first {
-                    ControlFrame::InputBatch(mut batch) => {
-                        // Only continuous fallback input waits for the coalescing deadline.
-                        // A discrete event flushes immediately in its original FIFO position.
+                match first {
+                    ControlFrame::InputBatch(batch) => {
+                        let mut last_seq = batch.seq;
                         let deadline = tokio::time::Instant::now()
                             + Duration::from_micros(TCP_FALLBACK_COALESCE_US);
-                        while batch.events.len() < 64
-                            && !batch.events.last().is_some_and(input_event_is_reliable)
+                        for ev in batch.events {
+                            coalescer.push(ev, &mut ready_batches);
+                        }
+                        while ready_batches.is_empty()
+                            && !coalescer.is_empty()
                             && tokio::time::Instant::now() < deadline
                         {
                             match tokio::time::timeout_at(deadline, tcp_rx.recv()).await {
                                 Ok(Some(ControlFrame::InputBatch(next))) => {
-                                    merge_input_datagram(&mut batch, next)
+                                    last_seq = next.seq;
+                                    for ev in next.events {
+                                        coalescer.push(ev, &mut ready_batches);
+                                    }
                                 }
                                 Ok(Some(other)) => {
                                     pending = Some(other);
@@ -5163,12 +5132,24 @@ fn spawn_peer_io(
                                 _ => break,
                             }
                         }
-                        ControlFrame::InputBatch(batch)
+                        if let Some(rest) = coalescer.flush() {
+                            ready_batches.push(rest);
+                        }
+                        for events in ready_batches.drain(..) {
+                            let frame = ControlFrame::InputBatch(InputDatagram {
+                                seq: last_seq,
+                                events,
+                            });
+                            if let Err(err) = tcp_writer.send(&frame).await {
+                                return err.to_string();
+                            }
+                        }
                     }
-                    frame => frame,
-                };
-                if let Err(err) = tcp_writer.send(&frame).await {
-                    return err.to_string();
+                    frame => {
+                        if let Err(err) = tcp_writer.send(&frame).await {
+                            return err.to_string();
+                        }
+                    }
                 }
             }
             "control queue closed".to_owned()
@@ -5196,16 +5177,10 @@ fn spawn_peer_io(
         loop {
             let next_res = match &mut tcp_reader_source {
                 TcpReaderSource::Direct(reader) => reader.recv().await,
-                TcpReaderSource::Buffered { first, rx, .. } => {
-                    if let Some(frame) = first.take() {
-                        Ok(Some(frame))
-                    } else {
-                        match rx.recv().await {
-                            Some(res) => res,
-                            None => Ok(None),
-                        }
-                    }
-                }
+                TcpReaderSource::Buffered { rx, .. } => match rx.recv().await {
+                    Some(res) => res,
+                    None => Ok(None),
+                },
             };
             match next_res {
                 Ok(Some(ControlFrame::InputBatch(dgram))) => {
@@ -5327,9 +5302,9 @@ fn spawn_peer_io(
     if let Some(bg_abort) = buffered_task_abort {
         tasks.push(bg_abort);
     }
-    let motion = if session.udp_tx_ready {
+    let motion = if core.udp_tx_ready {
         tasks.push(
-            spawn_coalesced_sender(session.udp_sender, udp_out_rx, CoalesceConfig::default())
+            spawn_coalesced_sender(core.udp_sender, udp_out_rx, CoalesceConfig::default())
                 .abort_handle(),
         );
         Some(udp_out_tx)
@@ -5386,7 +5361,6 @@ fn spawn_peer_io(
         admitted_at: Instant::now(),
         first_time_pairing,
         received_any_frame: false,
-        last_gesture_seq: 0,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: awdl_udp_listener,
         tasks,
@@ -5693,6 +5667,8 @@ fn now_micros() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use rimless_proto::GesturePhase;
+
     use super::*;
 
     #[test]
@@ -5896,49 +5872,6 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), output.stalled.notified())
             .await
             .unwrap();
-    }
-
-    #[test]
-    fn merge_input_datagram_collapses_moves_while_preserving_clicks() {
-        use rimless_proto::{KeyState, MouseButton};
-
-        let mut dst = InputDatagram {
-            seq: 1,
-            events: vec![InputEvent::MouseMoveRel { dx: 3.0, dy: -2.0 }],
-        };
-        merge_input_datagram(
-            &mut dst,
-            InputDatagram {
-                seq: 2,
-                events: vec![
-                    InputEvent::MouseMoveRel { dx: 5.0, dy: 4.0 },
-                    InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        state: KeyState::Pressed,
-                    },
-                    InputEvent::MouseMoveRel { dx: 1.0, dy: 0.0 },
-                ],
-            },
-        );
-        merge_input_datagram(
-            &mut dst,
-            InputDatagram {
-                seq: 3,
-                events: vec![InputEvent::MouseMoveRel { dx: 2.0, dy: 1.0 }],
-            },
-        );
-        assert_eq!(dst.seq, 3);
-        assert_eq!(
-            dst.events,
-            vec![
-                InputEvent::MouseMoveRel { dx: 8.0, dy: 2.0 },
-                InputEvent::MouseButton {
-                    button: MouseButton::Left,
-                    state: KeyState::Pressed,
-                },
-                InputEvent::MouseMoveRel { dx: 3.0, dy: 1.0 },
-            ]
-        );
     }
 
     #[test]
@@ -6724,9 +6657,11 @@ async fn auto_approve_still_rejects_missing_or_wrong_pair_proof_for_untrusted_in
     .unwrap();
 
     // Case 3: Rogue outbound auto-dial (untrusted peer spoofing mDNS/AWDL with wrong code).
+    let info_a_c3 = info_a.clone();
+    let wrong_auth_c3 = wrong_auth.clone();
     let (sess_rogue_out, _sess_rogue_srv) = tokio::try_join!(
         connect_peer(addr, &kp_b, &wrong_auth, &tcp_cfg, info_b.clone()),
-        rimless_net::accept_peer_with_auth(&listener, info_a.clone(), &wrong_auth),
+        rimless_net::accept_peer_live(&listener, move || info_a_c3, move || wrong_auth_c3),
     )
     .unwrap();
 

@@ -450,6 +450,7 @@ impl SendJob {
 /// Manages in-flight incoming encrypted file transfers and recent transfer history for UI status.
 pub struct FileTransferManager {
     workers: std::sync::Arc<tokio::sync::Semaphore>,
+    completion_notify: std::sync::Arc<tokio::sync::Notify>,
     dest_dir: PathBuf,
     outgoing: HashMap<u64, Outgoing>,
     incoming: HashMap<(String, u64), ActiveIncoming>,
@@ -464,6 +465,7 @@ impl FileTransferManager {
     pub fn new(dest_dir: PathBuf) -> Self {
         Self {
             workers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_RECEIVERS)),
+            completion_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             dest_dir,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
@@ -473,6 +475,32 @@ impl FileTransferManager {
             #[cfg(test)]
             test_writer_gate: None,
         }
+    }
+
+    /// Notifier triggered immediately whenever a background disk receiver finishes writing.
+    pub fn completion_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.completion_notify)
+    }
+
+    fn validate_incoming_slot(
+        &self,
+        peer_host_id: &str,
+        transfer_id: u64,
+        total_bytes: u64,
+    ) -> std::result::Result<(), String> {
+        let key = (peer_host_id.to_owned(), transfer_id);
+        if self.pending.len() + self.incoming.len() >= 32 {
+            return Err("too many incoming offers".into());
+        }
+        if self.incoming.contains_key(&key) || self.pending.contains_key(&key) {
+            return Err("duplicate incoming transfer".into());
+        }
+        if total_bytes > MAX_FILE_TRANSFER_BYTES {
+            return Err(format!(
+                "file too large ({total_bytes} bytes > {MAX_FILE_TRANSFER_BYTES})"
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_dest_dir(&mut self, dest_dir: PathBuf) {
@@ -512,18 +540,7 @@ impl FileTransferManager {
         total_bytes: u64,
         sha256: [u8; 32],
     ) -> std::result::Result<FileTransferSummary, String> {
-        let key = (peer_host_id.to_owned(), transfer_id);
-        if self.pending.len() + self.incoming.len() >= 32 {
-            return Err("too many incoming offers".into());
-        }
-        if self.incoming.contains_key(&key) || self.pending.contains_key(&key) {
-            return Err("duplicate incoming transfer".into());
-        }
-        if total_bytes > MAX_FILE_TRANSFER_BYTES {
-            return Err(format!(
-                "file too large ({total_bytes} bytes > {MAX_FILE_TRANSFER_BYTES})"
-            ));
-        }
+        self.validate_incoming_slot(peer_host_id, transfer_id, total_bytes)?;
         let safe_name = sanitize_file_name(file_name);
         let offer = PendingOffer {
             created: Instant::now(),
@@ -604,18 +621,7 @@ impl FileTransferManager {
         total_bytes: u64,
         sha256: [u8; 32],
     ) -> std::result::Result<(), String> {
-        let key = (peer_host_id.to_owned(), transfer_id);
-        if self.pending.len() + self.incoming.len() >= 32 {
-            return Err("too many incoming offers".into());
-        }
-        if self.incoming.contains_key(&key) || self.pending.contains_key(&key) {
-            return Err("duplicate incoming transfer".into());
-        }
-        if total_bytes > MAX_FILE_TRANSFER_BYTES {
-            return Err(format!(
-                "file too large ({total_bytes} bytes > {MAX_FILE_TRANSFER_BYTES})"
-            ));
-        }
+        self.validate_incoming_slot(peer_host_id, transfer_id, total_bytes)?;
         let permit = self
             .workers
             .clone()
@@ -626,6 +632,7 @@ impl FileTransferManager {
         let name = safe_name.clone();
         let queue = ReceiveQueueHandle::new();
         let queue_worker = queue.clone();
+        let notify = std::sync::Arc::clone(&self.completion_notify);
         let (reply, result) = oneshot::channel();
         #[cfg(test)]
         let test_gate = self.test_writer_gate.clone();
@@ -645,6 +652,7 @@ impl FileTransferManager {
             if let Err(Ok(path)) = reply.send(saved) {
                 let _ = fs::remove_file(&path);
             }
+            notify.notify_one();
         });
         self.incoming.insert(
             (peer_host_id.to_owned(), transfer_id),

@@ -107,22 +107,11 @@ impl ClipboardSync {
         }
     }
 
-    /// Clears the last text digest (e.g. when writing to the OS clipboard failed because the
-    /// workstation was locked or busy) so the same text can be re-applied cleanly on retry.
-    pub fn clear_text_digest(&mut self) {
-        self.last_digest = None;
-    }
-
     /// Clears the text digest only if no newer clipboard generation has superseded it.
     pub fn clear_text_digest_for_epoch(&mut self, epoch: u64) {
         if self.epoch == epoch {
             self.last_digest = None;
         }
-    }
-
-    /// Clears the last HTML digest after a failed OS clipboard write so retries are not dropped.
-    pub fn clear_html_digest(&mut self) {
-        self.last_html_digest = None;
     }
 
     /// Clears the HTML and paired text digests only if no newer clipboard generation superseded them.
@@ -131,11 +120,6 @@ impl ClipboardSync {
             self.last_html_digest = None;
             self.last_digest = None;
         }
-    }
-
-    /// Clears the last image digest after a failed OS clipboard write so retries are not dropped.
-    pub fn clear_image_digest(&mut self) {
-        self.last_image_digest = None;
     }
 
     /// Clears the image digest only if no newer clipboard generation has superseded it.
@@ -289,20 +273,6 @@ impl ClipboardSync {
         Some(frames)
     }
 
-    /// Reassembles incoming [`ControlFrame::ClipboardImageChunk`] frames.
-    ///
-    /// Returns `Some(png_bytes)` once the final chunk arrives and passes size & echo checks.
-    pub fn on_remote_image_chunk(
-        &mut self,
-        transfer_id: u32,
-        chunk_index: u32,
-        total_chunks: u32,
-        mime: &str,
-        data: &[u8],
-    ) -> Option<Vec<u8>> {
-        self.on_image_from((0, 0), transfer_id, chunk_index, total_chunks, mime, data)
-    }
-
     /// Keep only the newest image. Older sessions cannot append to or reset its buffer.
     pub fn on_image_from(
         &mut self,
@@ -434,7 +404,8 @@ mod tests {
                 data,
             } = chunk
             {
-                received = host_b.on_remote_image_chunk(
+                received = host_b.on_image_from(
+                    (1, 1),
                     transfer_id,
                     chunk_index,
                     total_chunks,
@@ -458,15 +429,15 @@ mod tests {
         assert!(host_a.on_local_image_png(&fake_png).is_some());
 
         // Rolling back digest after a failed OS clipboard write (e.g. locked screen) allows retry.
-        host_b.clear_text_digest();
+        host_b.clear_text_digest_for_epoch(0);
         assert_eq!(
             host_b.on_remote_text("between images").as_deref(),
             Some("between images")
         );
-        host_b.clear_image_digest();
+        host_b.clear_image_digest_for_epoch(0);
         let retry_chunks = host_a.on_local_image_png(&fake_png);
         assert!(retry_chunks.is_none()); // host_a still holds fake_png as latest
-        host_a.clear_image_digest();
+        host_a.clear_image_digest_for_epoch(0);
         assert!(host_a.on_local_image_png(&fake_png).is_some());
     }
 
@@ -492,8 +463,7 @@ mod tests {
         assert!(host_b.on_local_change(plain).is_none());
 
         // Rollback after OS write failure allows re-delivery
-        host_b.clear_html_digest();
-        host_b.clear_text_digest();
+        host_b.clear_html_digest_for_epoch(0);
         assert!(host_b.on_remote_html(html, Some(plain)).is_some());
     }
 

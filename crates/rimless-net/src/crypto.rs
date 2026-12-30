@@ -8,8 +8,6 @@ use crate::error::{NetError, Result};
 
 /// Unauthenticated Noise XX pattern (static keys exchanged and verified via SAS / pinning).
 pub const NOISE_PATTERN_XX: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-/// PSK-authenticated Noise XX pattern used with a 6-digit pairing code or 32-byte PSK.
-pub const NOISE_PATTERN_XX_PSK3: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 
 /// Maximum Noise transport message length defined by the Noise specification.
 pub const MAX_NOISE_MESSAGE_LEN: usize = 65_535;
@@ -77,11 +75,7 @@ impl StaticKeypair {
 /// Authentication mode for the `Noise_XX` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingAuth {
-    /// User-entered pairing code (typically 6 digits, whitespace and `-` ignored) mixed into Noise_XXpsk3.
-    PairingCode(String),
-    /// Direct 32-byte pre-shared key.
-    RawPsk([u8; 32]),
-    /// Pure `Noise_XX_25519_ChaChaPoly_SHA256` without a PSK (verify via SAS / static key pinning).
+    /// Pure `Noise_XX_25519_ChaChaPoly_SHA256` without a pairing proof (verify via SAS / pinning).
     Unauthenticated,
     /// Decoupled mesh mode: runs pure `Noise_XX` (trusted peers authenticate solely via their
     /// pinned X25519 static key) while attaching an encrypted `pair_proof` bound to the handshake
@@ -91,7 +85,7 @@ pub enum PairingAuth {
 
 impl PairingAuth {
     pub fn from_code(code: impl Into<String>) -> Self {
-        Self::PairingCode(code.into())
+        Self::MeshPairCode(code.into())
     }
 
     pub fn mesh_code(code: impl Into<String>) -> Self {
@@ -101,15 +95,7 @@ impl PairingAuth {
     pub fn mesh_pair_code(&self) -> Option<&str> {
         match self {
             Self::MeshPairCode(code) => Some(code.as_str()),
-            _ => None,
-        }
-    }
-
-    fn resolve_psk(&self) -> Result<Option<[u8; 32]>> {
-        match self {
-            Self::PairingCode(code) => Ok(Some(derive_pairing_psk(code)?)),
-            Self::RawPsk(psk) => Ok(Some(*psk)),
-            Self::Unauthenticated | Self::MeshPairCode(_) => Ok(None),
+            Self::Unauthenticated => None,
         }
     }
 }
@@ -169,54 +155,30 @@ pub fn handshake_prologue() -> [u8; 6] {
     prologue
 }
 
-/// Builds a Noise_XX / Noise_XXpsk3 initiator handshake state.
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` initiator handshake state.
 pub fn build_initiator(
     local_keypair: &StaticKeypair,
-    auth: &PairingAuth,
+    _auth: &PairingAuth,
 ) -> Result<HandshakeState> {
     let prologue = handshake_prologue();
-    match auth.resolve_psk()? {
-        Some(psk) => {
-            let params: snow::params::NoiseParams = NOISE_PATTERN_XX_PSK3.parse()?;
-            Ok(Builder::new(params)
-                .local_private_key(local_keypair.private_key())
-                .prologue(&prologue)
-                .psk(3, &psk)
-                .build_initiator()?)
-        }
-        None => {
-            let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
-            Ok(Builder::new(params)
-                .local_private_key(local_keypair.private_key())
-                .prologue(&prologue)
-                .build_initiator()?)
-        }
-    }
+    let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
+    Ok(Builder::new(params)
+        .local_private_key(local_keypair.private_key())
+        .prologue(&prologue)
+        .build_initiator()?)
 }
 
-/// Builds a Noise_XX / Noise_XXpsk3 responder handshake state.
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` responder handshake state.
 pub fn build_responder(
     local_keypair: &StaticKeypair,
-    auth: &PairingAuth,
+    _auth: &PairingAuth,
 ) -> Result<HandshakeState> {
     let prologue = handshake_prologue();
-    match auth.resolve_psk()? {
-        Some(psk) => {
-            let params: snow::params::NoiseParams = NOISE_PATTERN_XX_PSK3.parse()?;
-            Ok(Builder::new(params)
-                .local_private_key(local_keypair.private_key())
-                .prologue(&prologue)
-                .psk(3, &psk)
-                .build_responder()?)
-        }
-        None => {
-            let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
-            Ok(Builder::new(params)
-                .local_private_key(local_keypair.private_key())
-                .prologue(&prologue)
-                .build_responder()?)
-        }
-    }
+    let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
+    Ok(Builder::new(params)
+        .local_private_key(local_keypair.private_key())
+        .prologue(&prologue)
+        .build_responder()?)
 }
 
 /// Established Noise transport session shared safely across concurrent TCP and UDP halves.
@@ -446,12 +408,24 @@ mod tests {
     }
 
     #[test]
-    fn noise_xx_psk3_rejects_mismatched_pairing_code() {
-        let res = run_in_memory_handshake(
+    fn pair_proof_verifies_matching_code_and_rejects_mismatch() {
+        let (init_sess, resp_sess, _, _) = run_in_memory_handshake(
+            &PairingAuth::from_code("123-456"),
             &PairingAuth::from_code("123456"),
-            &PairingAuth::from_code("654321"),
-        );
-        assert!(matches!(res, Err(NetError::Crypto(_))));
+        )
+        .unwrap();
+        let proof = compute_pair_proof(init_sess.handshake_hash(), "123-456").unwrap();
+        assert!(verify_pair_proof(
+            resp_sess.handshake_hash(),
+            "123456",
+            &proof
+        ));
+        assert!(!verify_pair_proof(
+            resp_sess.handshake_hash(),
+            "654321",
+            &proof
+        ));
+        assert!(!verify_pair_proof(&[0u8; 32], "123456", &proof));
     }
 
     #[test]
