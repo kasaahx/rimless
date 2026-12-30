@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Check, Keyboard, Languages, Plus, Radio, RotateCcw, Trash2 } from "lucide-react";
 import type { Locale } from "../i18n";
 import type {
@@ -10,10 +10,10 @@ import type {
   OsKind,
 } from "../types";
 import {
-  browserCodeToKeyCode,
   formatChord,
-  MODIFIER_BROWSER_CODES,
+  type KeyComboCapture,
   QUICK_RULE_IDS,
+  useKeyComboRecorder,
 } from "../utils/keys";
 import { AppleSwitch, Kbd } from "./AppleControls";
 
@@ -22,27 +22,24 @@ interface KeymapPanelProps {
   localOs?: OsKind;
   keyRules: KeyRuleConfig;
   showPresetSelector?: boolean;
+  sections?: "modifiers" | "chords" | "both";
   onUpdate: (next: KeyRuleConfig, toastMsg?: string) => void;
 }
 
-const MODIFIER_SLOTS: Array<{ code: string; macLabel: string; winLabel: string }> = [
-  { code: "SuperLeft", macLabel: "左 Cmd (⌘)", winLabel: "左 Win (⊞)" },
-  { code: "SuperRight", macLabel: "右 Cmd (⌘)", winLabel: "右 Win (⊞)" },
-  { code: "AltLeft", macLabel: "左 Option (⌥)", winLabel: "左 Alt" },
-  { code: "AltRight", macLabel: "右 Option (⌥)", winLabel: "右 Alt" },
-  { code: "ControlLeft", macLabel: "左 Control (⌃)", winLabel: "左 Ctrl" },
-  { code: "ControlRight", macLabel: "右 Control (⌃)", winLabel: "右 Ctrl" },
-  { code: "CapsLock", macLabel: "Caps Lock (⇪)", winLabel: "Caps Lock" },
-];
-
-const MODIFIER_SLOTS_EN: Array<{ code: string; macLabel: string; winLabel: string }> = [
-  { code: "SuperLeft", macLabel: "Left Cmd (⌘)", winLabel: "Left Win (⊞)" },
-  { code: "SuperRight", macLabel: "Right Cmd (⌘)", winLabel: "Right Win (⊞)" },
-  { code: "AltLeft", macLabel: "Left Option (⌥)", winLabel: "Left Alt" },
-  { code: "AltRight", macLabel: "Right Option (⌥)", winLabel: "Right Alt" },
-  { code: "ControlLeft", macLabel: "Left Control (⌃)", winLabel: "Left Ctrl" },
-  { code: "ControlRight", macLabel: "Right Control (⌃)", winLabel: "Right Ctrl" },
-  { code: "CapsLock", macLabel: "Caps Lock (⇪)", winLabel: "Caps Lock" },
+const MODIFIER_SLOTS: Array<{
+  code: string;
+  zhMac: string;
+  enMac: string;
+  zhWin: string;
+  enWin: string;
+}> = [
+  { code: "SuperLeft", zhMac: "左 Cmd (⌘)", enMac: "Left Cmd (⌘)", zhWin: "左 Win (⊞)", enWin: "Left Win (⊞)" },
+  { code: "SuperRight", zhMac: "右 Cmd (⌘)", enMac: "Right Cmd (⌘)", zhWin: "右 Win (⊞)", enWin: "Right Win (⊞)" },
+  { code: "AltLeft", zhMac: "左 Option (⌥)", enMac: "Left Option (⌥)", zhWin: "左 Alt", enWin: "Left Alt" },
+  { code: "AltRight", zhMac: "右 Option (⌥)", enMac: "Right Option (⌥)", zhWin: "右 Alt", enWin: "Right Alt" },
+  { code: "ControlLeft", zhMac: "左 Control (⌃)", enMac: "Left Control (⌃)", zhWin: "左 Ctrl", enWin: "Left Ctrl" },
+  { code: "ControlRight", zhMac: "右 Control (⌃)", enMac: "Right Control (⌃)", zhWin: "右 Ctrl", enWin: "Right Ctrl" },
+  { code: "CapsLock", zhMac: "Caps Lock (⇪)", enMac: "Caps Lock (⇪)", zhWin: "Caps Lock", enWin: "Caps Lock" },
 ];
 
 const POSITION_M2W: Record<string, string> = {
@@ -85,6 +82,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   localOs = "MacOS",
   keyRules,
   showPresetSelector = false,
+  sections = "both",
   onUpdate,
 }) => {
   const zh = locale === "zh";
@@ -134,41 +132,27 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
     { code: "Escape", label: "Esc" },
   ];
 
-  // One-shot full combo press-to-record (captures modifiers + trigger key in one keystroke!)
-  useEffect(() => {
-    if (!recordingFor) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        setRecordingFor(null);
-        return;
-      }
-      if (MODIFIER_BROWSER_CODES.has(e.code)) {
-        return;
-      }
-      const mapped = browserCodeToKeyCode(e.code);
-      if (!mapped) {
-        return;
-      }
-      const mods: ModMask = {
-        ctrl: e.ctrlKey,
-        alt: e.altKey,
-        shift: e.shiftKey,
-        super_key: e.metaKey,
-      };
+  const handleComboCapture = useCallback(
+    ({ mods, key }: KeyComboCapture) => {
       if (recordingFor === "trigger") {
         setTrigMods(mods);
-        setTrigKey(mapped);
-      } else {
+        setTrigKey(key);
+      } else if (recordingFor === "target") {
         setTargMods(mods);
-        setTargKey(mapped);
+        setTargKey(key);
       }
       setRecordingFor(null);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingFor]);
+    },
+    [recordingFor]
+  );
+
+  const handleComboCancel = useCallback(() => setRecordingFor(null), []);
+
+  useKeyComboRecorder({
+    active: recordingFor !== null,
+    onCapture: handleComboCapture,
+    onCancel: handleComboCancel,
+  });
 
   const selectPreset = (mode: KeymapPresetMode) => {
     onUpdate({ ...keyRules, preset_mode: mode });
@@ -281,7 +265,12 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
     </div>
   );
 
-  const slots = zh ? MODIFIER_SLOTS : MODIFIER_SLOTS_EN;
+  const showModifiers = sections === "modifiers" || sections === "both";
+  const showChords = sections === "chords" || sections === "both";
+  const visibleChordRules = showPresetSelector
+    ? keyRules.chord_rules
+    : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id));
+
   const activeBucketMap =
     activePreset === "custom"
       ? dirTab === "mac_to_windows_remaps"
@@ -295,8 +284,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Optional 3-Mode Preset Selector (shown in Per-Device Override so global & per-device match 100%) */}
-      {showPresetSelector && (
+      {showModifiers && showPresetSelector && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {(
             [
@@ -343,6 +331,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
       )}
 
       {/* Per-Modifier Remap Matrix */}
+      {showModifiers && (
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -403,10 +392,16 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {slots.map((slot) => {
+          {MODIFIER_SLOTS.map((slot) => {
             const currentVal = activeBucketMap[slot.code] ?? "";
             const sourceLabel =
-              dirTab === "mac_to_windows_remaps" ? slot.macLabel : slot.winLabel;
+              dirTab === "mac_to_windows_remaps"
+                ? zh
+                  ? slot.zhMac
+                  : slot.enMac
+                : zh
+                ? slot.zhWin
+                : slot.enWin;
             return (
               <div
                 key={slot.code}
@@ -416,6 +411,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                   {sourceLabel}
                 </span>
                 <select
+                  aria-label={sourceLabel}
                   value={currentVal}
                   onChange={(e) => setDirectionalKey(dirTab, slot.code, e.target.value)}
                   className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer"
@@ -430,39 +426,24 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
             );
           })}
         </div>
-
       </div>
+      )}
 
       {/* Custom Chord Rules with One-Shot Full Combo Recorder */}
+      {showChords && (
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4 space-y-3">
         <div className="flex items-center gap-2">
           <Languages className="w-4 h-4 text-[var(--accent)]" />
           <span className="text-[13px] font-semibold text-[var(--text-primary)]">
             {zh
-              ? `自定义组合键规则 (${
-                  (showPresetSelector
-                    ? keyRules.chord_rules
-                    : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
-                  ).length
-                })`
-              : `Custom Shortcut Chords (${
-                  (showPresetSelector
-                    ? keyRules.chord_rules
-                    : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
-                  ).length
-                })`}
+              ? `自定义组合键规则 (${visibleChordRules.length})`
+              : `Custom Shortcut Chords (${visibleChordRules.length})`}
           </span>
         </div>
 
-        {(showPresetSelector
-          ? keyRules.chord_rules
-          : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
-        ).length > 0 && (
+        {visibleChordRules.length > 0 && (
           <div className="space-y-1.5 max-h-[180px] overflow-y-auto">
-            {(showPresetSelector
-              ? keyRules.chord_rules
-              : keyRules.chord_rules.filter((r) => !QUICK_RULE_IDS.has(r.id))
-            ).map((rule) => (
+            {visibleChordRules.map((rule) => (
               <div
                 key={rule.id}
                 className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card-subtle)] px-3 py-2 flex items-center justify-between gap-2"
@@ -623,6 +604,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

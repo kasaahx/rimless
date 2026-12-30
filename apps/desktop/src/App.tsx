@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { version as appVersion } from "../package.json";
 import {
   AlertTriangle,
@@ -79,7 +80,9 @@ import { KeyboardScrollView } from "./components/KeyboardScrollView";
 import { checkUpdates } from "./updates";
 import { failedPoll, type DaemonStatus } from "./daemonLink";
 import { COPY, detectInitialLocale, type Locale } from "./i18n";
+import { formatBytes, formatPairCode } from "./utils/format";
 import type {
+  CommandReply,
   DaemonStatusSnapshot,
   GestureMode,
   GestureRuleConfig,
@@ -288,6 +291,7 @@ export const App: React.FC = () => {
   const daemonOnline = daemonLink === "online";
   const daemonOffline = daemonLink === "offline";
   const statusGeneration = useRef(0);
+  const inFlightMutationsRef = useRef(0);
   const statusRefreshInFlightRef = useRef(false);
   const statusRefreshQueuedRef = useRef(false);
   const [autoCheck, setAutoCheck] = useState(() => localStorage.getItem("rimless-auto-check") === "1");
@@ -418,13 +422,27 @@ export const App: React.FC = () => {
   }, [inTauri]);
 
   useEffect(() => {
-    refresh();
+    void refresh();
     if (!inTauri) return;
-    const retry = window.setTimeout(refresh, 250);
-    const timer = window.setInterval(refresh, 1500);
+    const retry = window.setTimeout(() => void refresh(), 250);
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    void listen<DaemonStatusSnapshot | null>("daemon-status", (event) => {
+      if (cancelled || inFlightMutationsRef.current > 0) return;
+      if (event.payload) {
+        setSnapshot(event.payload);
+        setDaemonStatus({ link: "online", failures: 0 });
+      } else {
+        setDaemonStatus(failedPoll);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
     return () => {
+      cancelled = true;
       window.clearTimeout(retry);
-      window.clearInterval(timer);
+      unlisten?.();
     };
   }, [inTauri, refresh]);
 
@@ -474,250 +492,178 @@ export const App: React.FC = () => {
       ? null
       : snapshot.active_target_host_id ?? snapshot.host_id;
 
-  const handleCommitBatchOrigins = async (
+  const runDaemonAction = useCallback(
+    async (
+      rpc: () => Promise<CommandReply>,
+      opts?: {
+        optimistic?: (prev: DaemonStatusSnapshot) => DaemonStatusSnapshot;
+        demo?: (prev: DaemonStatusSnapshot) => DaemonStatusSnapshot;
+        toast?: string | ((res: CommandReply) => string | undefined);
+        rollbackOnError?: boolean;
+        ensureDaemon?: boolean;
+        refreshAfterMs?: number;
+      }
+    ): Promise<boolean> => {
+      statusGeneration.current++;
+      if (opts?.optimistic) setSnapshot(opts.optimistic);
+      if (!inTauri) {
+        if (opts?.demo) setSnapshot(opts.demo);
+        const msg = typeof opts?.toast === "function" ? opts.toast({}) : opts?.toast;
+        if (msg) showToast(msg);
+        return true;
+      }
+      inFlightMutationsRef.current++;
+      try {
+        if (opts?.ensureDaemon && !daemonOnline) {
+          await startMeshDaemon();
+          setDaemonStatus({ link: "online", failures: 0 });
+        }
+        const res = await rpc();
+        if (res.cancelled) return false;
+        statusGeneration.current++;
+        if (res.snapshot) setSnapshot(res.snapshot);
+        const msg = typeof opts?.toast === "function" ? opts.toast(res) : opts?.toast;
+        if (msg) showToast(msg);
+        if (opts?.refreshAfterMs) window.setTimeout(() => void refresh(), opts.refreshAfterMs);
+        return true;
+      } catch (err) {
+        showToast(String(err));
+        if (opts?.rollbackOnError ?? Boolean(opts?.optimistic)) void refresh();
+        return false;
+      } finally {
+        inFlightMutationsRef.current--;
+      }
+    },
+    [inTauri, daemonOnline, refresh, showToast]
+  );
+
+  const handleCommitBatchOrigins = (
     updates: Array<{ hostId: string; displayId: string; xMm: number; yMm: number }>
-  ) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        displays: prev.displays.map((d) => {
-          const hit = updates.find((u) => u.hostId === d.host_id && u.displayId === d.display_id);
-          return hit ? { ...d, canvas_origin_mm: { x: hit.xMm, y: hit.yMm } } : d;
+  ) =>
+    runDaemonAction(
+      () =>
+        setDisplayOrigins(
+          updates.map((u) => ({
+            host_id: u.hostId,
+            display_id: u.displayId,
+            origin_mm: { x: u.xMm, y: u.yMm },
+          }))
+        ),
+      {
+        demo: (prev) => ({
+          ...prev,
+          displays: prev.displays.map((d) => {
+            const hit = updates.find((u) => u.hostId === d.host_id && u.displayId === d.display_id);
+            return hit ? { ...d, canvas_origin_mm: { x: hit.xMm, y: hit.yMm } } : d;
+          }),
         }),
-      }));
-      showToast(t.displays.savedToast);
-      return true;
-    }
-    try {
-      const res = await setDisplayOrigins(
-        updates.map((u) => ({
-          host_id: u.hostId,
-          display_id: u.displayId,
-          origin_mm: { x: u.xMm, y: u.yMm },
-        }))
-      );
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(t.displays.savedToast);
-      return true;
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-      return false;
-    }
-  };
+        toast: t.displays.savedToast,
+        rollbackOnError: true,
+      }
+    );
 
-  const handleResetLayout = async () => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot(DEMO_SNAPSHOT);
-      showToast(t.displays.resetToast);
-      return;
-    }
-    try {
-      const res = await resetLayout();
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(t.displays.resetToast);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleResetLayout = () =>
+    runDaemonAction(() => resetLayout(), {
+      demo: () => DEMO_SNAPSHOT,
+      toast: t.displays.resetToast,
+    });
 
-  const handlePause = async () => {
-    statusGeneration.current++;
+  const handlePause = () => {
     const paused = !snapshot.paused;
-    if (!inTauri) return setSnapshot((prev) => ({ ...prev, paused }));
-    try {
-      const res = await setPaused(paused);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
+    return runDaemonAction(() => setPaused(paused), {
+      demo: (prev) => ({ ...prev, paused }),
+    });
   };
 
-  const handleIncomingFileSharing = async (hostId: string, enabled: boolean) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => {
+  const handleIncomingFileSharing = (hostId: string, enabled: boolean) =>
+    runDaemonAction(() => setIncomingFileSharing(hostId, enabled), {
+      demo: (prev) => {
         const peers = new Set(prev.auto_accept_file_peers);
         if (enabled) peers.add(hostId);
         else peers.delete(hostId);
         return { ...prev, auto_accept_file_peers: [...peers] };
-      });
-      return;
-    }
-    try {
-      const res = await setIncomingFileSharing(hostId, enabled);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+      },
+    });
 
-  const handleAcceptIncomingFile = async (peerHostId: string, transferId: number) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        pending_incoming_files: (prev.pending_incoming_files ?? []).filter(
-          (f) => !(f.peer_host_id === peerHostId && f.transfer_id === transferId)
-        ),
-      }));
-      return;
-    }
-    try {
-      const res = await acceptIncomingFile(peerHostId, transferId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const dropPendingFile = (peerHostId: string, transferId: number) => (prev: DaemonStatusSnapshot) => ({
+    ...prev,
+    pending_incoming_files: (prev.pending_incoming_files ?? []).filter(
+      (f) => !(f.peer_host_id === peerHostId && f.transfer_id === transferId)
+    ),
+  });
 
-  const handleRejectIncomingFile = async (peerHostId: string, transferId: number) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        pending_incoming_files: (prev.pending_incoming_files ?? []).filter(
-          (f) => !(f.peer_host_id === peerHostId && f.transfer_id === transferId)
-        ),
-      }));
-      return;
-    }
-    try {
-      const res = await rejectIncomingFile(peerHostId, transferId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleAcceptIncomingFile = (peerHostId: string, transferId: number) =>
+    runDaemonAction(() => acceptIncomingFile(peerHostId, transferId), {
+      demo: dropPendingFile(peerHostId, transferId),
+    });
 
-  const handleFileSharing = async (hostId: string | null, enabled: boolean) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => {
+  const handleRejectIncomingFile = (peerHostId: string, transferId: number) =>
+    runDaemonAction(() => rejectIncomingFile(peerHostId, transferId), {
+      demo: dropPendingFile(peerHostId, transferId),
+    });
+
+  const handleFileSharing = (hostId: string | null, enabled: boolean) =>
+    runDaemonAction(() => setFileSharing(hostId, enabled), {
+      demo: (prev) => {
         if (hostId === null) return { ...prev, auto_send_files: enabled };
         const peers = new Set(prev.auto_file_peers);
         if (enabled) peers.add(hostId);
         else peers.delete(hostId);
         return { ...prev, auto_file_peers: [...peers] };
-      });
-      return;
-    }
-    try {
-      const res = await setFileSharing(hostId, enabled);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+      },
+    });
 
-  const handleSetPeerDirection = async (hostId: string, direction: PeerDirection) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({
-      ...prev,
-      peers: prev.peers.map((p) => (p.host_id === hostId ? { ...p, direction } : p)),
-      peer_directions: { ...(prev.peer_directions ?? {}), [hostId]: direction },
-    }));
-    if (!inTauri) {
-      showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
-      return;
-    }
-    try {
-      const res = await setPeerDirection(hostId, direction);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? "已更新控制方向" : "Updated control direction");
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
+  const handleSetPeerDirection = (hostId: string, direction: PeerDirection) =>
+    runDaemonAction(() => setPeerDirection(hostId, direction), {
+      optimistic: (prev) => ({
+        ...prev,
+        peers: prev.peers.map((p) => (p.host_id === hostId ? { ...p, direction } : p)),
+        peer_directions: { ...(prev.peer_directions ?? {}), [hostId]: direction },
+      }),
+      toast: locale === "zh" ? "已更新控制方向" : "Updated control direction",
+    });
 
-  const handleSetPeerDisabled = async (hostId: string, disabled: boolean) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
+  const handleSetPeerDisabled = (hostId: string, disabled: boolean) =>
+    runDaemonAction(() => setPeerDisabled(hostId, disabled), {
+      demo: (prev) => ({
         ...prev,
         peers: disabled ? prev.peers.filter((p) => p.host_id !== hostId) : prev.peers,
         known_peers: (prev.known_peers ?? []).map((k) =>
-          k.host_id === hostId
-            ? { ...k, disabled, presence: disabled ? "paused" : "offline" }
-            : k
+          k.host_id === hostId ? { ...k, disabled, presence: disabled ? "paused" : "offline" } : k
         ),
-      }));
-      showToast(
-        disabled
-          ? locale === "zh"
-            ? "已暂停该设备（保留认证信任，可随时恢复）"
-            : "Device paused (trust preserved)"
-          : locale === "zh"
-          ? "已恢复该设备连接"
-          : "Device resumed"
-      );
-      return;
-    }
-    try {
-      const res = await setPeerDisabled(hostId, disabled);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(
-        disabled
-          ? locale === "zh"
-            ? "已暂停该设备（保留认证信任，可随时恢复）"
-            : "Device paused (trust preserved)"
-          : locale === "zh"
-          ? "已恢复该设备，正在重连…"
-          : "Device resumed, reconnecting…"
-      );
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
-
-  const handleSetPeerInputOverride = async (
-    hostId: string,
-    override: PeerInputOverride | null
-  ) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => {
-      const nextOverrides = { ...(prev.peer_overrides ?? {}) };
-      if (override) nextOverrides[hostId] = override;
-      else delete nextOverrides[hostId];
-      return {
-        ...prev,
-        peer_overrides: nextOverrides,
-        peers: prev.peers.map((p) =>
-          p.host_id === hostId ? { ...p, has_input_override: Boolean(override) } : p
-        ),
-      };
+      }),
+      toast: disabled
+        ? locale === "zh"
+          ? "已暂停该设备（保留认证信任，可随时恢复）"
+          : "Device paused (trust preserved)"
+        : locale === "zh"
+        ? "已恢复该设备，正在重连…"
+        : "Device resumed, reconnecting…",
     });
-    if (!inTauri) {
-      showToast(
-        override
-          ? locale === "zh"
-            ? "已保存单设备专属键鼠配置"
-            : "Saved custom device profile"
-          : locale === "zh"
-          ? "已恢复跟随全局默认"
-          : "Reset device to global defaults"
-      );
+
+  const handleSetPeerInputOverride = (hostId: string, override: PeerInputOverride | null) =>
+    runDaemonAction(() => setPeerInputOverride(hostId, override), {
+      optimistic: (prev) => {
+        const nextOverrides = { ...(prev.peer_overrides ?? {}) };
+        if (override) nextOverrides[hostId] = override;
+        else delete nextOverrides[hostId];
+        return {
+          ...prev,
+          peer_overrides: nextOverrides,
+          peers: prev.peers.map((p) =>
+            p.host_id === hostId ? { ...p, has_input_override: Boolean(override) } : p
+          ),
+        };
+      },
+    });
+
+  const handleSwitchHost = (targetHostId?: string | null) => {
+    if (snapshot.paused) {
+      showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
       return;
     }
-    try {
-      const res = await setPeerInputOverride(hostId, override);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
-
-  const handleSwitchHost = async (targetHostId?: string | null) => {
-    if (snapshot.paused) {
-      return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
-    }
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => {
+    void runDaemonAction(() => switchHost(targetHostId), {
+      demo: (prev) => {
         const nextTarget =
           targetHostId === prev.host_id ? null : targetHostId ?? prev.peers[0]?.host_id ?? null;
         return {
@@ -725,66 +671,40 @@ export const App: React.FC = () => {
           active_target_host_id: nextTarget,
           control_state: nextTarget ? "sending" : "local",
         };
-      });
-      return;
-    }
-    try {
-      const res = await switchHost(targetHostId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
+      },
+    });
   };
 
-  const handleToggleLock = async () => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({ ...prev, cursor_locked: !prev.cursor_locked }));
-      return;
-    }
-    try {
-      const res = await setCursorLock(null);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleToggleLock = () =>
+    runDaemonAction(() => setCursorLock(null), {
+      demo: (prev) => ({ ...prev, cursor_locked: !prev.cursor_locked }),
+    });
 
-  const handleUpdateSafety = async (opts: SafetyPatch): Promise<boolean> => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({
-      ...prev,
-      edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
-      dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
-      double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
-      crossing_modifier: opts.crossingModifier ?? prev.crossing_modifier,
-      shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
-      prevent_fullscreen_crossing:
-        opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
-      normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
-      clipboard_mode: opts.clipboardMode ?? prev.clipboard_mode,
-      clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
-      sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
-      sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
-      start_minimized: opts.startMinimized ?? prev.start_minimized,
-      ...(opts.fileSaveDir != null
-        ? {
-            file_save_dir: opts.fileSaveDir || prev.file_save_dir,
-            file_save_dir_custom: Boolean(opts.fileSaveDir),
-          }
-        : {}),
-    }));
-    if (!inTauri) return true;
-    try {
-      const res = await setSafety(opts);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      return true;
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-      return false;
-    }
-  };
+  const handleUpdateSafety = (opts: SafetyPatch): Promise<boolean> =>
+    runDaemonAction(() => setSafety(opts), {
+      optimistic: (prev) => ({
+        ...prev,
+        edge_push_px: opts.edgePushPx ?? prev.edge_push_px,
+        dead_corner_mm: opts.deadCornerMm ?? prev.dead_corner_mm,
+        double_tap_to_switch: opts.doubleTapToSwitch ?? prev.double_tap_to_switch,
+        crossing_modifier: opts.crossingModifier ?? prev.crossing_modifier,
+        shake_to_recall: opts.shakeToRecall ?? prev.shake_to_recall,
+        prevent_fullscreen_crossing:
+          opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
+        normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
+        clipboard_mode: opts.clipboardMode ?? prev.clipboard_mode,
+        clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
+        sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,
+        sync_screen_lock: opts.syncScreenLock ?? prev.sync_screen_lock,
+        start_minimized: opts.startMinimized ?? prev.start_minimized,
+        ...(opts.fileSaveDir != null
+          ? {
+              file_save_dir: opts.fileSaveDir || prev.file_save_dir,
+              file_save_dir_custom: Boolean(opts.fileSaveDir),
+            }
+          : {}),
+      }),
+    });
 
   const hotkeysRef = useRef<HotkeysConfig>(DEFAULT_HOTKEYS);
   useEffect(() => {
@@ -793,127 +713,59 @@ export const App: React.FC = () => {
 
   const handleUpdateHotkeys = useCallback(
     async (patch: Partial<HotkeysConfig>) => {
-      statusGeneration.current++;
       const nextHotkeys: HotkeysConfig = { ...hotkeysRef.current, ...patch };
       hotkeysRef.current = nextHotkeys;
-      setSnapshot((prev) => ({ ...prev, hotkeys: nextHotkeys }));
-      if (!inTauri) return;
-      try {
-        const res = await setHotkeys(nextHotkeys);
-        if (res.snapshot) setSnapshot(res.snapshot);
-      } catch (err) {
-        showToast(String(err));
-        void refresh();
-      }
+      await runDaemonAction(() => setHotkeys(nextHotkeys), {
+        optimistic: (prev) => ({ ...prev, hotkeys: nextHotkeys }),
+      });
     },
-    [inTauri, refresh, showToast]
+    [runDaemonAction]
   );
 
-  const handleUpdateScroll = async (mouseWheel: ScrollProfile, trackpad: ScrollProfile) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({
-      ...prev,
-      mouse_wheel_scroll: mouseWheel,
-      trackpad_scroll: trackpad,
-    }));
-    if (!inTauri) return;
-    try {
-      const res = await setScrollProfiles(mouseWheel, trackpad);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
+  const handleUpdateScroll = (mouseWheel: ScrollProfile, trackpad: ScrollProfile) =>
+    runDaemonAction(() => setScrollProfiles(mouseWheel, trackpad), {
+      optimistic: (prev) => ({
+        ...prev,
+        mouse_wheel_scroll: mouseWheel,
+        trackpad_scroll: trackpad,
+      }),
+    });
 
-  const handleGestureModeChange = async (mode: GestureMode) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({ ...prev, gesture_mode: mode }));
-    if (!inTauri) return;
-    try {
-      const res = await setGestureMode(mode);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
+  const handleGestureModeChange = (mode: GestureMode) =>
+    runDaemonAction(() => setGestureMode(mode), {
+      optimistic: (prev) => ({ ...prev, gesture_mode: mode }),
+    });
 
-  const handleUpdateGestureRules = async (next: GestureRuleConfig) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({ ...prev, gesture_rules: next }));
-    if (!inTauri) return;
-    try {
-      const res = await setGestureRules(next);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
+  const handleUpdateGestureRules = (next: GestureRuleConfig) =>
+    runDaemonAction(() => setGestureRules(next), {
+      optimistic: (prev) => ({ ...prev, gesture_rules: next }),
+    });
 
-  const handleKeyRulesUpdate = async (next: KeyRuleConfig, toastMsg?: string) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({ ...prev, key_rules: next }));
-    if (!inTauri) {
-      if (toastMsg) showToast(toastMsg);
-      return;
-    }
-    try {
-      const res = await setKeyRules(next);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      if (toastMsg) showToast(toastMsg);
-    } catch (err) {
-      showToast(String(err));
-      void refresh();
-    }
-  };
+  const handleKeyRulesUpdate = (next: KeyRuleConfig, toastMsg?: string) =>
+    runDaemonAction(() => setKeyRules(next), {
+      optimistic: (prev) => ({ ...prev, key_rules: next }),
+      toast: toastMsg,
+    });
 
-  const handleToggleAwdl = async (enabled: boolean) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({ ...prev, awdl_enabled: enabled }));
-    if (!inTauri) return;
-    try {
-      if (!daemonOnline) {
-        await startMeshDaemon();
-        setDaemonStatus({ link: "online", failures: 0 });
-      }
-      const res = await setAwdl(enabled);
-      if (res.snapshot) setSnapshot(res.snapshot);
-    } catch (err) {
-      setSnapshot((prev) => ({ ...prev, awdl_enabled: !enabled }));
-      showToast(String(err));
-    }
-  };
+  const handleToggleAwdl = (enabled: boolean) =>
+    runDaemonAction(() => setAwdl(enabled), {
+      optimistic: (prev) => ({ ...prev, awdl_enabled: enabled }),
+      ensureDaemon: true,
+    });
 
-  const handleSavePairCode = async (code: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({ ...prev, pair_code: code }));
-      showToast(locale === "zh" ? "配对码已热更新（不影响已连接设备）" : "Pairing code updated");
-      return;
-    }
-    try {
-      if (!daemonOnline) {
-        await startMeshDaemon();
-        setDaemonStatus({ link: "online", failures: 0 });
-      }
-      const res = await setPairCode(code);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(
+  const handleSavePairCode = (code: string) =>
+    runDaemonAction(() => setPairCode(code), {
+      demo: (prev) => ({ ...prev, pair_code: code }),
+      ensureDaemon: true,
+      toast:
         locale === "zh"
           ? "配对码已热更新（已信任设备不受影响）"
-          : "Pairing code updated (trusted links stay connected)"
-      );
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+          : "Pairing code updated (trusted links stay connected)",
+    });
 
-  const handleSetDeviceName = async (hostId: string | null, displayName: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) =>
+  const handleSetDeviceName = (hostId: string | null, displayName: string) =>
+    runDaemonAction(() => setDeviceName(hostId, displayName), {
+      demo: (prev) =>
         hostId === null
           ? { ...prev, host_name: displayName || prev.host_name }
           : {
@@ -924,58 +776,27 @@ export const App: React.FC = () => {
               known_peers: (prev.known_peers ?? []).map((p) =>
                 p.host_id === hostId ? { ...p, host_name: displayName || p.host_name } : p
               ),
-            }
-      );
-      showToast(locale === "zh" ? "已更新设备名称" : "Updated device name");
-      return;
-    }
-    try {
-      const res = await setDeviceName(hostId, displayName);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? "已更新设备名称" : "Updated device name");
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+            },
+      toast: locale === "zh" ? "已更新设备名称" : "Updated device name",
+    });
 
-  const handleConnectPeer = async (addr: string, pairCode?: string | null) => {
-    statusGeneration.current++;
-    setSnapshot((prev) => ({ ...prev, manual_dial_issue: null }));
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        manual_peers: [...(prev.manual_peers ?? []), addr],
-      }));
-      showToast(locale === "zh" ? `正在连接 ${addr}` : `Connecting ${addr}`);
-      return;
-    }
-    try {
-      const res = await connectPeer(addr, pairCode);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? `正在连接 ${addr}` : `Dialing ${addr}`);
-      window.setTimeout(refresh, 1200);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleConnectPeer = (addr: string, pairCode?: string | null) =>
+    runDaemonAction(() => connectPeer(addr, pairCode), {
+      optimistic: (prev) => ({ ...prev, manual_dial_issue: null }),
+      demo: (prev) => ({ ...prev, manual_peers: [...(prev.manual_peers ?? []), addr] }),
+      toast: locale === "zh" ? `正在连接 ${addr}` : `Dialing ${addr}`,
+      rollbackOnError: false,
+      refreshAfterMs: 1200,
+    });
 
-  const handleRemoveDirectAddr = async (addr: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
+  const handleRemoveDirectAddr = (addr: string) =>
+    runDaemonAction(() => removeDirectAddr(addr), {
+      demo: (prev) => ({
         ...prev,
         manual_peers: (prev.manual_peers ?? []).filter((a) => a !== addr),
-      }));
-      return;
-    }
-    try {
-      const res = await removeDirectAddr(addr);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? `已删除地址 ${addr}` : `Removed ${addr}`);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+      }),
+      toast: locale === "zh" ? `已删除地址 ${addr}` : `Removed ${addr}`,
+    });
 
   const handleStartDaemon = async () => {
     if (!inTauri) {
@@ -1087,97 +908,49 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleApprovePeer = async (hostId: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        pending_peers: (prev.pending_peers ?? []).filter((p) => p.host_id !== hostId),
-      }));
-      showToast(t.devices.approvedToast);
-      return;
-    }
-    try {
-      const res = await approvePeer(hostId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(t.devices.approvedToast);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const dropPendingPeer = (hostId: string) => (prev: DaemonStatusSnapshot) => ({
+    ...prev,
+    pending_peers: (prev.pending_peers ?? []).filter((p) => p.host_id !== hostId),
+  });
 
-  const handleRejectPeer = async (hostId: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        pending_peers: (prev.pending_peers ?? []).filter((p) => p.host_id !== hostId),
-      }));
-      showToast(t.devices.rejectedToast);
-      return;
-    }
-    try {
-      const res = await rejectPeer(hostId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(t.devices.rejectedToast);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleApprovePeer = (hostId: string) =>
+    runDaemonAction(() => approvePeer(hostId), {
+      demo: dropPendingPeer(hostId),
+      toast: t.devices.approvedToast,
+    });
 
-  const handleRevokePeer = async (hostId: string) => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      setSnapshot((prev) => ({
-        ...prev,
-        peers: prev.peers.filter((p) => p.host_id !== hostId),
-      }));
-      showToast(t.devices.revokedToast);
-      return;
-    }
-    try {
-      const res = await revokePeer(hostId);
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(t.devices.revokedToast);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const handleRejectPeer = (hostId: string) =>
+    runDaemonAction(() => rejectPeer(hostId), {
+      demo: dropPendingPeer(hostId),
+      toast: t.devices.rejectedToast,
+    });
+
+  const handleRevokePeer = (hostId: string) =>
+    runDaemonAction(() => revokePeer(hostId), {
+      demo: (prev) => ({ ...prev, peers: prev.peers.filter((p) => p.host_id !== hostId) }),
+      toast: t.devices.revokedToast,
+    });
 
   const handlePickAndSendFile = async (targetHostId: string) => {
     if (snapshot.paused) {
-      return showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
-    }
-    if (!inTauri) {
-      showToast(t.devices.fileSentToast);
+      showToast(locale === "zh" ? "请先恢复共享" : "Resume sharing first");
       return;
     }
-    try {
-      const res = await pickAndSendFile(targetHostId);
-      if (res.cancelled) return;
-      statusGeneration.current++;
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(res.message || t.devices.fileSentToast);
-    } catch (err) {
-      showToast(String(err));
-    }
+    await runDaemonAction(() => pickAndSendFile(targetHostId), {
+      toast: (res) => res.message || t.devices.fileSentToast,
+    });
   };
 
   const handlePickFileSaveDir = async () => {
-    statusGeneration.current++;
-    if (!inTauri) {
-      showToast(locale === "zh" ? "预览模式：将打开系统文件夹选择器" : "Preview: opens folder picker");
-      return;
-    }
-    try {
-      const res = await pickFileSaveDir();
-      if (res.cancelled) return;
-      statusGeneration.current++;
-      if (res.snapshot) setSnapshot(res.snapshot);
-      showToast(locale === "zh" ? "已更新文件保存目录" : "Updated download folder");
-    } catch (err) {
-      showToast(String(err));
-    }
+    await runDaemonAction(() => pickFileSaveDir(), {
+      toast: inTauri
+        ? locale === "zh"
+          ? "已更新文件保存目录"
+          : "Updated download folder"
+        : locale === "zh"
+        ? "预览模式：将打开系统文件夹选择器"
+        : "Preview: opens folder picker",
+    });
   };
 
   const handleResetFileSaveDir = async () => {
@@ -1595,10 +1368,7 @@ export const App: React.FC = () => {
                       {t.devices.pendingBannerTitle}: {p.host_name}
                     </span>
                     <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-hairline)]">
-                      {t.devices.securityCodeLabel}{" "}
-                      {p.sas_code.length === 6
-                        ? `${p.sas_code.slice(0, 3)} ${p.sas_code.slice(3)}`
-                        : p.sas_code}
+                      {t.devices.securityCodeLabel} {formatPairCode(p.sas_code)}
                     </span>
                   </div>
                 </div>
@@ -1638,11 +1408,7 @@ export const App: React.FC = () => {
                     {hostMeta[xf.peer_host_id]?.name ?? xf.peer_host_id}
                   </span>
                   <span className="text-[var(--text-secondary)] truncate">
-                    {locale === "zh" ? "发来文件" : "sent"} “{xf.file_name}” (
-                    {xf.total_bytes >= 1024 * 1024
-                      ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
-                      : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`}
-                    )
+                    {locale === "zh" ? "发来文件" : "sent"} “{xf.file_name}” ({formatBytes(xf.total_bytes)})
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">

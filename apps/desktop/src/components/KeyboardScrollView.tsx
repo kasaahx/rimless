@@ -1,14 +1,5 @@
-import React, { useEffect, useState } from "react";
-import {
-  ArrowRight,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Mouse,
-  Radio,
-  RotateCcw,
-  Sliders,
-} from "lucide-react";
+import React, { useCallback, useState } from "react";
+import { ChevronDown, ChevronRight, Radio, RotateCcw } from "lucide-react";
 import { DEFAULT_HOTKEYS } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
@@ -17,21 +8,19 @@ import type {
   GestureRuleConfig,
   HotkeysConfig,
   KeyRuleConfig,
-  KeymapPresetMode,
   OsKind,
   ScrollProfile,
 } from "../types";
 import {
-  browserCodeToKeyCode,
   formatHotkey,
   hotkeysEqual,
   isValidGlobalHotkey,
-  MODIFIER_BROWSER_CODES,
+  type KeyComboCapture,
+  useKeyComboRecorder,
 } from "../utils/keys";
 import {
   AppleSegmented,
   AppleSwitch,
-  DebouncedSlider,
   Kbd,
   PageHeader,
   SettingsGroup,
@@ -39,6 +28,7 @@ import {
 } from "./AppleControls";
 import { GestureRulesEditor } from "./GestureRulesEditor";
 import { KeymapPanel } from "./KeymapPanel";
+import { ScrollProfilesSection } from "./ScrollProfilesSection";
 
 interface KeyboardScrollViewProps {
   locale: Locale;
@@ -59,7 +49,6 @@ interface KeyboardScrollViewProps {
 
 interface QuickRuleDef {
   rule: ChordRule;
-  dirBadge: string;
   zhTitle: string;
   enTitle: string;
   shortcutPreview: string;
@@ -67,7 +56,6 @@ interface QuickRuleDef {
 
 const QUICK_RULES: QuickRuleDef[] = [
   {
-    dirBadge: "Mac → Win",
     zhTitle: "CapsLock 切换 Windows 中英文",
     enTitle: "CapsLock switches Windows IME",
     shortcutPreview: "⇪ → Shift",
@@ -82,7 +70,6 @@ const QUICK_RULES: QuickRuleDef[] = [
     },
   },
   {
-    dirBadge: "Mac → Win",
     zhTitle: "Ctrl+Space 切换 Windows 输入法",
     enTitle: "Ctrl+Space switches Windows input source",
     shortcutPreview: "⌃ Space → ⊞ Space",
@@ -97,7 +84,6 @@ const QUICK_RULES: QuickRuleDef[] = [
     },
   },
   {
-    dirBadge: "Mac → Win",
     zhTitle: "⌘Q 关闭 Windows 窗口",
     enTitle: "⌘Q closes Windows apps",
     shortcutPreview: "⌘ Q → Alt F4",
@@ -112,7 +98,6 @@ const QUICK_RULES: QuickRuleDef[] = [
     },
   },
   {
-    dirBadge: "Mac → Win",
     zhTitle: "⌘Space 唤起 Windows 搜索启动器",
     enTitle: "⌘Space opens Windows Launcher",
     shortcutPreview: "⌘ Space → Alt Space",
@@ -127,7 +112,6 @@ const QUICK_RULES: QuickRuleDef[] = [
     },
   },
   {
-    dirBadge: "Win → Mac",
     zhTitle: "Alt+Tab 切换 Mac 应用",
     enTitle: "Alt+Tab switches macOS apps",
     shortcutPreview: "Alt Tab → ⌘ Tab",
@@ -142,51 +126,6 @@ const QUICK_RULES: QuickRuleDef[] = [
     },
   },
 ];
-
-type ModifierSlotId = "ctrl" | "alt" | "super" | "caps";
-type ModifierTargetId = "ctrl" | "alt" | "super" | "caps" | "escape";
-
-const SLOT_KEYCODES: Record<ModifierSlotId, { left: string; right?: string }> = {
-  ctrl: { left: "ControlLeft", right: "ControlRight" },
-  alt: { left: "AltLeft", right: "AltRight" },
-  super: { left: "SuperLeft", right: "SuperRight" },
-  caps: { left: "CapsLock" },
-};
-
-function targetCodeForSide(target: ModifierTargetId, isRight: boolean): string {
-  switch (target) {
-    case "ctrl":
-      return isRight ? "ControlRight" : "ControlLeft";
-    case "alt":
-      return isRight ? "AltRight" : "AltLeft";
-    case "super":
-      return isRight ? "SuperRight" : "SuperLeft";
-    case "caps":
-      return "CapsLock";
-    case "escape":
-      return "Escape";
-  }
-}
-
-function keyCodeToTargetId(code: string | undefined, fallback: ModifierSlotId): ModifierTargetId {
-  switch (code) {
-    case "ControlLeft":
-    case "ControlRight":
-      return "ctrl";
-    case "AltLeft":
-    case "AltRight":
-      return "alt";
-    case "SuperLeft":
-    case "SuperRight":
-      return "super";
-    case "CapsLock":
-      return "caps";
-    case "Escape":
-      return "escape";
-    default:
-      return fallback;
-  }
-}
 
 export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   locale,
@@ -209,37 +148,13 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const isMac = localOs === "MacOS";
   const [gestureMapOpen, setGestureMapOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [mapDir, setMapDir] = useState<"m2w" | "w2m">("m2w");
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
-  const [wheelSpeedPreview, setWheelSpeedPreview] = useState<number | null>(null);
-  const [trackpadSpeedPreview, setTrackpadSpeedPreview] = useState<number | null>(null);
 
-  useEffect(() => {
-    if (!recordingHotkey) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        setRecordingHotkey(null);
-        setHotkeyError(null);
-        return;
-      }
-      if (MODIFIER_BROWSER_CODES.has(e.code)) {
-        return;
-      }
-      const mapped = browserCodeToKeyCode(e.code);
-      if (!mapped) {
-        setHotkeyError(zh ? "暂不支持该按键作为全局热键" : "That key is not supported as a global hotkey");
-        return;
-      }
-      const candidate = {
-        ctrl: e.ctrlKey,
-        alt: e.altKey,
-        shift: e.shiftKey,
-        super_key: e.metaKey,
-        key: mapped,
-      };
+  const handleHotkeyCapture = useCallback(
+    ({ mods, key }: KeyComboCapture) => {
+      if (!recordingHotkey) return;
+      const candidate = { ...mods, key };
       if (!isValidGlobalHotkey(candidate)) {
         setHotkeyError(
           zh
@@ -260,76 +175,27 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       setHotkeyError(null);
       onUpdateHotkeys({ [recordingHotkey]: candidate });
       setRecordingHotkey(null);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingHotkey, onUpdateHotkeys, hotkeys, zh]);
+    },
+    [recordingHotkey, hotkeys, onUpdateHotkeys, zh]
+  );
+
+  const handleHotkeyCancel = useCallback(() => {
+    setRecordingHotkey(null);
+    setHotkeyError(null);
+  }, []);
+
+  const handleHotkeyUnsupported = useCallback(() => {
+    setHotkeyError(zh ? "暂不支持该按键作为全局热键" : "That key is not supported as a global hotkey");
+  }, [zh]);
+
+  useKeyComboRecorder({
+    active: recordingHotkey !== null,
+    onCapture: handleHotkeyCapture,
+    onCancel: handleHotkeyCancel,
+    onUnsupported: handleHotkeyUnsupported,
+  });
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
-
-  const activePreset = keyRules.preset_mode ?? "by-name";
-  const customM2W = keyRules.mac_to_windows_remaps;
-  const customW2M = keyRules.windows_to_mac_remaps;
-
-  const selectPreset = (mode: KeymapPresetMode) => {
-    const toast =
-      mode === "by-name"
-        ? zh
-          ? "已切换为「按键类型」映射"
-          : "Switched to Key Type preset"
-        : mode === "by-position"
-        ? zh
-          ? "已切换为「按键位置」映射"
-          : "Switched to Key Position preset"
-        : zh
-        ? "已切换为「自定义」映射（已还原上次自定义）"
-        : "Switched to Custom preset";
-    onUpdateKeyRules({ ...keyRules, preset_mode: mode }, toast);
-  };
-
-  const resolveEffectiveTarget = (dir: "m2w" | "w2m", slot: ModifierSlotId): ModifierTargetId => {
-    if (activePreset === "by-name") return slot;
-    if (activePreset === "by-position") {
-      if (slot === "alt") return "super";
-      if (slot === "super") return "alt";
-      return slot;
-    }
-    const leftCode = SLOT_KEYCODES[slot].left;
-    const map = dir === "m2w" ? customM2W : customW2M;
-    return keyCodeToTargetId(map[leftCode], slot);
-  };
-
-  const updateCustomSlot = (dir: "m2w" | "w2m", slot: ModifierSlotId, target: ModifierTargetId) => {
-    const nextM2W = { ...customM2W };
-    const nextW2M = { ...customW2M };
-    const targetMap = dir === "m2w" ? nextM2W : nextW2M;
-    const codes = SLOT_KEYCODES[slot];
-    if (target === slot) {
-      delete targetMap[codes.left];
-      if (codes.right) delete targetMap[codes.right];
-    } else {
-      targetMap[codes.left] = targetCodeForSide(target, false);
-      if (codes.right) targetMap[codes.right] = targetCodeForSide(target, true);
-    }
-    onUpdateKeyRules({
-      ...keyRules,
-      preset_mode: "custom",
-      mac_to_windows_remaps: nextM2W,
-      windows_to_mac_remaps: nextW2M,
-    });
-  };
-
-  const resetCustomMaps = () => {
-    onUpdateKeyRules(
-      {
-        ...keyRules,
-        preset_mode: "custom",
-        mac_to_windows_remaps: {},
-        windows_to_mac_remaps: {},
-      },
-      zh ? "已重置自定义映射" : "Reset custom mappings"
-    );
-  };
 
   const toggleQuickRule = (def: QuickRuleDef, enabled: boolean) => {
     const exists = keyRules.chord_rules.some((r) => r.id === def.rule.id);
@@ -341,38 +207,6 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
     onUpdateKeyRules({ ...keyRules, chord_rules: nextRules });
   };
 
-  const macToWinRows: Array<{ slot: ModifierSlotId; sourceLabel: string }> = [
-    { slot: "ctrl", sourceLabel: "⌃ Control" },
-    { slot: "alt", sourceLabel: "⌥ Option" },
-    { slot: "super", sourceLabel: "⌘ Command" },
-    { slot: "caps", sourceLabel: "⇪ Caps Lock" },
-  ];
-  const winToMacRows: Array<{ slot: ModifierSlotId; sourceLabel: string }> = [
-    { slot: "ctrl", sourceLabel: "Ctrl" },
-    { slot: "super", sourceLabel: "⊞ Win" },
-    { slot: "alt", sourceLabel: "Alt" },
-    { slot: "caps", sourceLabel: "Caps Lock" },
-  ];
-  const winTargetOptions: Array<{ value: ModifierTargetId; label: string }> = [
-    { value: "ctrl", label: "Ctrl" },
-    { value: "alt", label: "Alt" },
-    { value: "super", label: "⊞ Win" },
-    { value: "caps", label: "Caps Lock" },
-    { value: "escape", label: "Esc" },
-  ];
-  const macTargetOptions: Array<{ value: ModifierTargetId; label: string }> = [
-    { value: "ctrl", label: "⌃ Control" },
-    { value: "alt", label: "⌥ Option" },
-    { value: "super", label: "⌘ Command" },
-    { value: "caps", label: "⇪ Caps Lock" },
-    { value: "escape", label: "Esc" },
-  ];
-
-  const targetLabel = (dir: "m2w" | "w2m", val: ModifierTargetId) => {
-    const list = dir === "m2w" ? winTargetOptions : macTargetOptions;
-    return list.find((o) => o.value === val)?.label ?? val;
-  };
-
   const customGestureCount = Object.values(gestureRules.mappings ?? {}).filter(
     (a) => a && a.kind !== "default"
   ).length;
@@ -381,143 +215,19 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
     <div className="max-w-[760px] mx-auto space-y-5 pb-8">
       <PageHeader title={t.keyboard.title} subtitle={t.keyboard.subtitle} />
 
-      {/* 1. Three Top-Level Modifier Mapping Modes + Always-Visible Active Detail Table */}
+      {/* 1. Unified Modifier Key Mapping */}
       <section id="setting-modifiers" className={`space-y-2.5 ${hl("setting-modifiers")}`}>
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.keyboard.presetTitle}
         </h3>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          {(
-            [
-              {
-                id: "by-name" as const,
-                title: zh ? "按键类型" : "Key Type",
-                badge: zh ? "默认" : "Default",
-                desc: zh ? "按语义名称对应：Option↔Alt，Cmd↔Win" : "By key name: Option↔Alt, Cmd↔Win",
-              },
-              {
-                id: "by-position" as const,
-                title: zh ? "按键位置" : "Key Position",
-                badge: null,
-                desc: zh ? "按空格旁位置对应：Cmd↔Alt，Option↔Win" : "By thumb layout: Cmd↔Alt, Option↔Win",
-              },
-              {
-                id: "custom" as const,
-                title: zh ? "自定义" : "Custom",
-                badge: null,
-                desc: zh ? "自由配置各修饰键，并自动记住上次设置" : "Configure freely; remembers your custom map",
-              },
-            ] as const
-          ).map((card) => {
-            const active = activePreset === card.id;
-            return (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => selectPreset(card.id)}
-                className={`text-left rounded-xl border p-3.5 transition cursor-pointer bg-[var(--bg-card)] space-y-1.5 ${
-                  active
-                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
-                    : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                      {card.title}
-                    </span>
-                    {card.badge && (
-                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
-                        {card.badge}
-                      </span>
-                    )}
-                  </div>
-                  {active && <Check className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />}
-                </div>
-                <p className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
-                  {card.desc}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Always-visible mapping detail for the selected option (editable ONLY in Custom mode!) */}
-        <SettingsGroup>
-          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card-subtle)]">
-            <div className="flex items-center gap-2.5">
-              <AppleSegmented<"m2w" | "w2m">
-                size="sm"
-                value={mapDir}
-                onChange={setMapDir}
-                options={[
-                  { value: "m2w", label: t.keyboard.dirMacToWin },
-                  { value: "w2m", label: t.keyboard.dirWinToMac },
-                ]}
-              />
-              <span className="text-[11px] text-[var(--text-tertiary)]">
-                {activePreset === "custom"
-                  ? zh
-                    ? "可编辑 · 修改立即生效并记住"
-                    : "Editable · saved to Custom"
-                  : zh
-                  ? "内置预设（切到「自定义」即可调整）"
-                  : "Built-in preset (switch to Custom to edit)"}
-              </span>
-            </div>
-
-            {activePreset === "custom" && (
-              <button
-                type="button"
-                onClick={resetCustomMaps}
-                className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                {zh ? "重置自定义" : "Reset Custom"}
-              </button>
-            )}
-          </div>
-
-          {(mapDir === "m2w" ? macToWinRows : winToMacRows).map((row) => {
-            const current = resolveEffectiveTarget(mapDir, row.slot);
-            const options = mapDir === "m2w" ? winTargetOptions : macTargetOptions;
-            const changed = current !== row.slot;
-            return (
-              <SettingsRow
-                key={`${mapDir}-${row.slot}`}
-                title={<Kbd>{row.sourceLabel}</Kbd>}
-                right={
-                  <div className="flex items-center gap-2.5">
-                    <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
-                    {activePreset === "custom" ? (
-                      <select
-                        aria-label={`${mapDir}-${row.slot}`}
-                        value={current}
-                        onChange={(e) =>
-                          updateCustomSlot(mapDir, row.slot, e.target.value as ModifierTargetId)
-                        }
-                        className={`rounded-md border bg-[var(--bg-card)] px-2.5 py-1 text-[12px] font-medium cursor-pointer focus:outline-none focus:border-[var(--accent)] ${
-                          changed
-                            ? "border-[var(--accent)] text-[var(--accent)]"
-                            : "border-[var(--border-strong)] text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {options.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <Kbd active={changed}>{targetLabel(mapDir, current)}</Kbd>
-                    )}
-                  </div>
-                }
-              />
-            );
-          })}
-        </SettingsGroup>
+        <KeymapPanel
+          locale={locale}
+          localOs={localOs}
+          keyRules={keyRules}
+          showPresetSelector
+          sections="modifiers"
+          onUpdate={onUpdateKeyRules}
+        />
       </section>
 
       {/* 2. Quick Cross-OS Shortcuts */}
@@ -551,75 +261,12 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       {/* 3. Scroll & Trackpad Gestures */}
       <div id="setting-scroll" className={hl("setting-scroll")}>
         <SettingsGroup title={t.keyboard.scrollTitle}>
-          <div className="px-4 py-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
-                <Mouse className="w-4 h-4 text-[var(--text-secondary)]" />
-                {t.keyboard.mouseWheel}
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[11.5px] text-[var(--text-secondary)]">
-                  {t.keyboard.naturalScroll}
-                </span>
-                <AppleSwitch
-                  checked={mouseWheel.invert_vertical}
-                  onChange={(v) => onUpdateScroll({ ...mouseWheel, invert_vertical: v }, trackpad)}
-                />
-              </div>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className="text-[11.5px] text-[var(--text-secondary)] w-12">
-                {t.keyboard.scrollSpeed}
-              </span>
-              <DebouncedSlider
-                min={0.5}
-                max={3.0}
-                step={0.1}
-                value={mouseWheel.multiplier}
-                onDraftChange={setWheelSpeedPreview}
-                onCommit={(v) => onUpdateScroll({ ...mouseWheel, multiplier: v }, trackpad)}
-                className="apple-slider flex-1"
-              />
-              <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {(wheelSpeedPreview ?? mouseWheel.multiplier).toFixed(1)}×
-              </span>
-            </div>
-          </div>
-
-          <div className="px-4 py-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
-                <Sliders className="w-4 h-4 text-[var(--text-secondary)]" />
-                {t.keyboard.trackpad}
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="text-[11.5px] text-[var(--text-secondary)]">
-                  {t.keyboard.naturalScroll}
-                </span>
-                <AppleSwitch
-                  checked={trackpad.invert_vertical}
-                  onChange={(v) => onUpdateScroll(mouseWheel, { ...trackpad, invert_vertical: v })}
-                />
-              </div>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className="text-[11.5px] text-[var(--text-secondary)] w-12">
-                {t.keyboard.scrollSpeed}
-              </span>
-              <DebouncedSlider
-                min={0.5}
-                max={3.0}
-                step={0.1}
-                value={trackpad.multiplier}
-                onDraftChange={setTrackpadSpeedPreview}
-                onCommit={(v) => onUpdateScroll(mouseWheel, { ...trackpad, multiplier: v })}
-                className="apple-slider flex-1"
-              />
-              <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-9 text-right">
-                {(trackpadSpeedPreview ?? trackpad.multiplier).toFixed(1)}×
-              </span>
-            </div>
-          </div>
+          <ScrollProfilesSection
+            locale={locale}
+            mouseWheel={mouseWheel}
+            trackpad={trackpad}
+            onChange={onUpdateScroll}
+          />
 
           {isMac && (
             <div id="setting-gestures" className={hl("setting-gestures")}>
@@ -744,7 +391,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
         </SettingsGroup>
       </div>
 
-      {/* 5. Collapsible Advanced Custom Keymap Studio */}
+      {/* 5. Collapsible Custom Shortcut Chord Rules */}
       <SettingsGroup>
         <button
           type="button"
@@ -772,6 +419,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               locale={locale}
               localOs={localOs}
               keyRules={keyRules}
+              sections="chords"
               onUpdate={onUpdateKeyRules}
             />
           </div>

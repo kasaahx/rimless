@@ -43,13 +43,14 @@ import type {
 import {
   AppleSegmented,
   AppleSwitch,
-  DebouncedSlider,
   PageHeader,
   SettingsGroup,
   SettingsRow,
 } from "./AppleControls";
+import { buildHostNameMap, formatBytes, formatPairCode } from "../utils/format";
 import { GestureRulesEditor } from "./GestureRulesEditor";
 import { KeymapPanel } from "./KeymapPanel";
+import { ScrollProfilesSection } from "./ScrollProfilesSection";
 
 interface DevicesViewProps {
   locale: Locale;
@@ -95,12 +96,6 @@ interface UnifiedDevice {
   known?: KnownPeerSummary;
   hasOverride: boolean;
   selectable: boolean;
-}
-
-function formatPairCode(code: string): string {
-  const digits = code.replace(/\s+/g, "");
-  if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
-  return code || "------";
 }
 
 function directionArrow(dir: PeerDirection) {
@@ -251,17 +246,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
   const [overrideEditorOpen, setOverrideEditorOpen] = useState(false);
-  const [overrideSpeedPreview, setOverrideSpeedPreview] = useState<Record<string, number>>({});
   const [overrideSliderCancelToken, setOverrideSliderCancelToken] = useState(0);
 
-  const peerNameMap = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const p of snapshot.peers) map[p.host_id] = p.host_name;
-    for (const k of snapshot.known_peers ?? []) {
-      if (!map[k.host_id]) map[k.host_id] = k.host_name;
-    }
-    return map;
-  }, [snapshot.peers, snapshot.known_peers]);
+  const peerNameMap = useMemo(
+    () => buildHostNameMap(snapshot, snapshot.host_name || "Local"),
+    [snapshot]
+  );
 
   const activePairPromptAddr =
     remoteCodeModalAddr ??
@@ -1125,7 +1115,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     type="button"
                     onClick={() => {
                       setOverrideSliderCancelToken((c) => c + 1);
-                      setOverrideSpeedPreview({});
                       setConfirmRevokeId(null);
                       onRevokePeer(selectedPeer.host_id);
                     }}
@@ -1237,7 +1226,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     type="button"
                     onClick={() => {
                       setOverrideSliderCancelToken((c) => c + 1);
-                      setOverrideSpeedPreview({});
                       setOverrideEditorOpen(false);
                       onSetPeerInputOverride(selectedPeer.host_id, null);
                     }}
@@ -1270,76 +1258,24 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <Sliders className="w-3.5 h-3.5" />
                   {zh ? "滚轮与触控板滚动" : "Scroll Profiles"}
                 </div>
-                {(
-                  [
-                    {
-                      field: "mouse_wheel_scroll" as const,
-                      label: zh ? "外接鼠标滚轮" : "Mouse Wheel",
-                      profile:
-                        selectedOverride.mouse_wheel_scroll ??
-                        snapshot.mouse_wheel_scroll ??
-                        DEFAULT_SCROLL_PROFILE,
-                    },
-                    {
-                      field: "trackpad_scroll" as const,
-                      label: zh ? "触控板滚动" : "Trackpad Scroll",
-                      profile:
-                        selectedOverride.trackpad_scroll ??
-                        snapshot.trackpad_scroll ??
-                        DEFAULT_SCROLL_PROFILE,
-                    },
-                  ] as const
-                ).map(({ field, label, profile }) => {
-                  const draftKey = `${selectedPeer.host_id}:${field}`;
-                  const displayedSpeed = overrideSpeedPreview[draftKey] ?? profile.multiplier;
-                  return (
-                    <div
-                      key={field}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center gap-4 text-[12px]"
-                    >
-                      <span className="w-28 font-medium text-[var(--text-primary)]">{label}</span>
-                      <label className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
-                        <span>{zh ? "反转方向" : "Invert"}</span>
-                        <AppleSwitch
-                          checked={profile.invert_vertical}
-                          onChange={(v) =>
-                            updateSelectedOverride({
-                              [field]: { ...profile, invert_vertical: v } as ScrollProfile,
-                            })
-                          }
-                        />
-                      </label>
-                      <div className="flex items-center gap-2 flex-1 min-w-[140px]">
-                        <DebouncedSlider
-                          key={draftKey}
-                          min={0.5}
-                          max={3.0}
-                          step={0.1}
-                          value={profile.multiplier}
-                          cancelToken={`${selectedPeer.host_id}:${overrideSliderCancelToken}`}
-                          flushOnUnmount={false}
-                          onDraftChange={(v) =>
-                            setOverrideSpeedPreview((prev) => {
-                              const next = { ...prev };
-                              if (v == null) delete next[draftKey];
-                              else next[draftKey] = v;
-                              return next;
-                            })
-                          }
-                          onCommit={(v) =>
-                            updateSelectedOverride({
-                              [field]: { ...profile, multiplier: v } as ScrollProfile,
-                            })
-                          }
-                          className="apple-slider flex-1"
-                        />
-                        <span className="font-mono text-[11px] text-[var(--text-secondary)] w-8 text-right">
-                          {displayedSpeed.toFixed(1)}×
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+                <ScrollProfilesSection
+                  locale={locale}
+                  mouseWheel={
+                    selectedOverride.mouse_wheel_scroll ??
+                    snapshot.mouse_wheel_scroll ??
+                    DEFAULT_SCROLL_PROFILE
+                  }
+                  trackpad={
+                    selectedOverride.trackpad_scroll ??
+                    snapshot.trackpad_scroll ??
+                    DEFAULT_SCROLL_PROFILE
+                  }
+                  cancelToken={`${selectedPeer.host_id}:${overrideSliderCancelToken}`}
+                  flushOnUnmount={false}
+                  onChange={(mouse_wheel_scroll: ScrollProfile, trackpad_scroll: ScrollProfile) =>
+                    updateSelectedOverride({ mouse_wheel_scroll, trackpad_scroll })
+                  }
+                />
               </div>
 
               {/* Per-peer Gesture Mode & Discrete Gesture Mapping */}
@@ -1399,11 +1335,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <SettingsRow
               key={`pending-${xf.peer_host_id}-${xf.transfer_id}`}
               title={xf.file_name}
-              description={`${peerNameMap[xf.peer_host_id] ?? xf.peer_host_id} · ${
-                xf.total_bytes >= 1024 * 1024
-                  ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
-                  : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`
-              }`}
+              description={`${peerNameMap[xf.peer_host_id] ?? xf.peer_host_id} · ${formatBytes(xf.total_bytes)}`}
               right={
                 <div className="flex items-center gap-1.5">
                   <button
@@ -1438,9 +1370,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   <div className="flex items-center gap-2">
                     <span className="truncate max-w-[300px]">{xf.file_name}</span>
                     <span className="font-mono text-[11px] text-[var(--text-tertiary)]">
-                      {xf.total_bytes >= 1024 * 1024
-                        ? `${(xf.total_bytes / (1024 * 1024)).toFixed(1)} MB`
-                        : `${Math.max(1, Math.round(xf.total_bytes / 1024))} KB`}
+                      {formatBytes(xf.total_bytes)}
                     </span>
                   </div>
                 }

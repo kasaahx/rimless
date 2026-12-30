@@ -57,244 +57,48 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use rimless_daemon::config::{
-    ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride,
-};
+use rimless_daemon::config::PeerDirection;
 use rimless_daemon::ipc::{
-    default_socket_path as default_ipc_path, send_ipc_request, DisplayOriginUpdate,
-    GestureRuleConfig, IpcRequest, IpcResponse, KeyRuleConfig, ScrollProfile,
+    default_socket_path as default_ipc_path, send_ipc_request, DaemonStatusSnapshot, IpcRequest,
+    IpcResponse,
 };
 
-async fn call_daemon(request: IpcRequest) -> Result<serde_json::Value, String> {
+async fn call_daemon(request: IpcRequest) -> Result<IpcResponse, String> {
     let path = default_ipc_path();
     match send_ipc_request(&path, &request).await {
-        Ok(IpcResponse::Ok {
-            snapshot,
-            message,
-            logs,
-            activity,
-            diagnostics,
-        }) => Ok(serde_json::json!({
-            "snapshot": snapshot,
-            "message": message,
-            "logs": logs,
-            "activity": activity,
-            "diagnostics": diagnostics,
-        })),
+        Ok(resp @ IpcResponse::Ok { .. }) => Ok(resp),
         Ok(IpcResponse::Error { message }) => Err(message),
         Err(err) => Err(format!("Daemon unreachable at {} ({err})", path.display())),
     }
 }
 
-#[tauri::command]
-async fn get_status() -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::Status).await
+async fn fetch_daemon_snapshot() -> Option<Box<DaemonStatusSnapshot>> {
+    match call_daemon(IpcRequest::Status).await {
+        Ok(IpcResponse::Ok { snapshot, .. }) => snapshot,
+        _ => None,
+    }
 }
 
 #[tauri::command]
-async fn set_paused(paused: Option<bool>) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetPaused { paused }).await
-}
-
-#[tauri::command]
-async fn set_file_sharing(
-    host_id: Option<String>,
-    enabled: bool,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetFileSharing { host_id, enabled }).await
-}
-
-#[tauri::command]
-async fn switch_host(target_host_id: Option<String>) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SwitchHost { target_host_id }).await
-}
-
-#[tauri::command]
-async fn set_cursor_lock(locked: Option<bool>) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetCursorLock { locked }).await
-}
-
-#[tauri::command]
-async fn set_display_origins(
-    origins: Vec<DisplayOriginUpdate>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetDisplayOrigins { origins }).await
-}
-
-#[tauri::command]
-async fn set_gesture_mode(mode: GestureMode) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetGestureMode { mode }).await
-}
-
-#[tauri::command]
-async fn set_gesture_rules(gesture_rules: GestureRuleConfig) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetGestureRules { gesture_rules }).await
-}
-
-#[tauri::command]
-async fn set_key_rules(key_rules: KeyRuleConfig) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetKeyRules { key_rules }).await
-}
-
-#[tauri::command]
-async fn set_peer_direction(
-    host_id: String,
-    direction: PeerDirection,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetPeerDirection { host_id, direction }).await
-}
-
-#[tauri::command]
-async fn set_peer_input_override(
-    host_id: String,
-    input_override: Option<PeerInputOverride>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetPeerInputOverride {
-        host_id,
-        input_override,
-    })
-    .await
-}
-
-#[tauri::command]
-async fn set_device_name(
-    host_id: Option<String>,
-    display_name: String,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetDeviceName {
-        host_id,
-        display_name,
-    })
-    .await
-}
-
-#[tauri::command]
-async fn set_peer_disabled(host_id: String, disabled: bool) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetPeerDisabled { host_id, disabled }).await
-}
-
-#[tauri::command]
-async fn set_scroll_profiles(
-    mouse_wheel: ScrollProfile,
-    trackpad: ScrollProfile,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetScrollProfiles {
-        mouse_wheel,
-        trackpad,
-    })
-    .await
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn set_safety(
-    edge_push_px: Option<f32>,
-    dead_corner_mm: Option<f32>,
-    double_tap_to_switch: Option<bool>,
-    crossing_modifier: Option<CrossingModifier>,
-    shake_to_recall: Option<bool>,
-    prevent_fullscreen_crossing: Option<bool>,
-    normalize_pointer_speed: Option<bool>,
-    clipboard_mode: Option<ClipboardMode>,
-    clipboard_max_mb: Option<u32>,
-    sync_lock_keys: Option<bool>,
-    sync_screen_lock: Option<bool>,
-    start_minimized: Option<bool>,
-    file_save_dir: Option<String>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetSafety {
-        edge_push_px,
-        dead_corner_mm,
-        double_tap_to_switch,
-        crossing_modifier,
-        shake_to_recall,
-        prevent_fullscreen_crossing,
-        normalize_pointer_speed,
-        clipboard_mode,
-        clipboard_max_mb,
-        sync_lock_keys,
-        sync_screen_lock,
-        start_minimized,
-        file_save_dir,
-    })
-    .await
-}
-
-#[tauri::command]
-async fn set_hotkeys(hotkeys: HotkeysConfig) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetHotkeys { hotkeys }).await
-}
-
-#[tauri::command]
-async fn set_pair_code(pair_code: String) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetPairCode { pair_code }).await
-}
-
-#[tauri::command]
-async fn set_awdl(enabled: bool) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetAwdl { enabled }).await
-}
-
-#[tauri::command]
-async fn connect_peer(
-    addr: String,
-    pair_code: Option<String>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ConnectPeer { addr, pair_code }).await
-}
-
-#[tauri::command]
-async fn remove_direct_addr(addr: String) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::RemoveDirectAddr { addr }).await
-}
-
-#[tauri::command]
-async fn approve_peer(host_id: Option<String>) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ApprovePeer { host_id }).await
-}
-
-#[tauri::command]
-async fn reject_peer(host_id: String) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::RejectPeer { host_id }).await
-}
-
-#[tauri::command]
-async fn revoke_peer(host_id: String) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::RevokePeer { host_id }).await
-}
-
-#[tauri::command]
-async fn set_incoming_file_sharing(
-    host_id: String,
-    enabled: bool,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::SetIncomingFileSharing { host_id, enabled }).await
-}
-
-#[tauri::command]
-async fn accept_incoming_file(
-    peer_host_id: String,
-    transfer_id: u64,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::AcceptIncomingFile {
-        peer_host_id,
-        transfer_id,
-    })
-    .await
-}
-
-#[tauri::command]
-async fn reject_incoming_file(
-    peer_host_id: String,
-    transfer_id: u64,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::RejectIncomingFile {
-        peer_host_id,
-        transfer_id,
-    })
-    .await
+async fn daemon_rpc(request: IpcRequest) -> Result<IpcResponse, String> {
+    // File paths and shutdown must go through their dedicated native commands.
+    match &request {
+        IpcRequest::SendFile { .. } | IpcRequest::Shutdown => {
+            Err("Use the dedicated desktop command".into())
+        }
+        IpcRequest::ExportDiagnostics => {
+            let reply = call_daemon(request).await?;
+            if !matches!(&reply, IpcResponse::Ok { diagnostics: Some(report), .. }
+                if rimless_daemon::is_public_report(report))
+            {
+                return Err("Restart the updated daemon before exporting diagnostics.".into());
+            }
+            Ok(reply)
+        }
+        _ => call_daemon(request).await,
+    }
 }
 
 #[tauri::command]
@@ -305,11 +109,12 @@ async fn pick_and_send_file(target_host_id: Option<String>) -> Result<serde_json
     let Some(path) = picked else {
         return Ok(serde_json::json!({ "cancelled": true }));
     };
-    call_daemon(IpcRequest::SendFile {
+    let resp = call_daemon(IpcRequest::SendFile {
         target_host_id,
         path,
     })
-    .await
+    .await?;
+    serde_json::to_value(resp).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -320,7 +125,7 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
     let Some(dir) = picked else {
         return Ok(serde_json::json!({ "cancelled": true }));
     };
-    call_daemon(IpcRequest::SetSafety {
+    let resp = call_daemon(IpcRequest::SetSafety {
         edge_push_px: None,
         dead_corner_mm: None,
         double_tap_to_switch: None,
@@ -335,55 +140,8 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
         start_minimized: None,
         file_save_dir: Some(dir),
     })
-    .await
-}
-
-#[tauri::command]
-async fn get_logs(
-    since_seq: Option<u64>,
-    limit: Option<usize>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::GetLogs {
-        since_seq: since_seq.unwrap_or(0),
-        limit: limit.unwrap_or(500),
-    })
-    .await
-}
-
-#[tauri::command]
-async fn clear_logs() -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ClearLogs).await
-}
-
-#[tauri::command]
-async fn get_input_activity(
-    since_seq: Option<u64>,
-    limit: Option<usize>,
-    enable_capture: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::GetInputActivity {
-        since_seq: since_seq.unwrap_or(0),
-        limit: limit.unwrap_or(120),
-        enable_capture: enable_capture.unwrap_or(false),
-    })
-    .await
-}
-
-#[tauri::command]
-async fn export_diagnostics() -> Result<serde_json::Value, String> {
-    let reply = call_daemon(IpcRequest::ExportDiagnostics).await?;
-    if !reply["diagnostics"]
-        .as_str()
-        .is_some_and(rimless_daemon::is_public_report)
-    {
-        return Err("Restart the updated daemon before exporting diagnostics.".into());
-    }
-    Ok(reply)
-}
-
-#[tauri::command]
-async fn reset_layout() -> Result<serde_json::Value, String> {
-    call_daemon(IpcRequest::ResetLayout).await
+    .await?;
+    serde_json::to_value(resp).map_err(|e| e.to_string())
 }
 
 // Serialize tray and WebView actions, including a quit during initial daemon startup.
@@ -448,7 +206,7 @@ async fn stop_daemon() -> Result<serde_json::Value, String> {
 // Bound the entire wait, including any pipe retries and slow status replies.
 async fn wait_for_daemon(budget: Duration, interval: Duration) -> bool {
     tokio::time::timeout(budget, async {
-        while get_status().await.is_err() {
+        while fetch_daemon_snapshot().await.is_none() {
             tokio::time::sleep(interval).await;
         }
     })
@@ -460,7 +218,7 @@ async fn wait_for_daemon(budget: Duration, interval: Duration) -> bool {
 #[tauri::command]
 async fn start_daemon() -> Result<String, String> {
     let _guard = DAEMON_ACTION.lock().await;
-    if get_status().await.is_ok() {
+    if fetch_daemon_snapshot().await.is_some() {
         return Ok("Rimless is already running".into());
     }
     let bin = resolve_daemon_binary();
@@ -816,9 +574,13 @@ fn should_start_minimized() -> bool {
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("safety")?.get("start_minimized")?.as_bool())
+    #[derive(serde::Deserialize)]
+    struct MinimizedCfg {
+        #[serde(default)]
+        safety: rimless_daemon::config::SafetyConfig,
+    }
+    serde_json::from_str::<MinimizedCfg>(&raw)
+        .map(|cfg| cfg.safety.start_minimized)
         .unwrap_or(false)
 }
 
@@ -1011,15 +773,15 @@ enum SharingStatus {
 }
 
 impl SharingStatus {
-    fn from_reply(reply: &serde_json::Value) -> Self {
-        let Some(s) = reply.get("snapshot").filter(|s| s.is_object()) else {
+    fn from_snapshot(snapshot: Option<&DaemonStatusSnapshot>) -> Self {
+        let Some(s) = snapshot else {
             return Self::Stopped;
         };
-        if s["paused"] == true {
+        if s.paused {
             Self::Paused
-        } else if s["capture_active"] == false {
+        } else if !s.capture_active {
             Self::NeedsAttention
-        } else if s["connected"] == true {
+        } else if s.connected {
             Self::Connected
         } else {
             Self::Waiting
@@ -1122,82 +884,52 @@ struct TraySnapshot {
 }
 
 impl TraySnapshot {
-    fn from_reply(reply: &serde_json::Value) -> Self {
-        let status = SharingStatus::from_reply(reply);
+    fn from_snapshot(snapshot: Option<&DaemonStatusSnapshot>) -> Self {
+        let status = SharingStatus::from_snapshot(snapshot);
         #[cfg(windows)]
         let light_taskbar = windows_uses_light_taskbar();
         #[cfg(not(windows))]
         let light_taskbar = false;
 
-        let Some(s) = reply.get("snapshot").filter(|s| s.is_object()) else {
+        let Some(s) = snapshot else {
             return Self {
                 status,
                 light_taskbar,
                 ..Default::default()
             };
         };
-        let peers = s["peers"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let host_id = p["host_id"].as_str()?.to_owned();
-                        let host_name = p["host_name"].as_str().unwrap_or(&host_id).to_owned();
-                        let can_focus = p["direction"].as_str() != Some("incoming-only");
-                        Some(TrayPeerItem {
-                            host_id,
-                            host_name,
-                            can_focus,
-                        })
-                    })
-                    .collect()
+        let peers = s
+            .peers
+            .iter()
+            .map(|p| TrayPeerItem {
+                host_id: p.host_id.clone(),
+                host_name: p.host_name.clone(),
+                can_focus: p.direction != PeerDirection::IncomingOnly,
             })
-            .unwrap_or_default();
-
-        let pending_peers = s["pending_peers"].as_array().map_or(0, Vec::len);
-        let pending_files = s["pending_incoming_files"].as_array().map_or(0, Vec::len);
+            .collect();
 
         Self {
             status,
-            local_host_id: s["host_id"].as_str().unwrap_or("").to_owned(),
-            local_host_name: s["host_name"].as_str().unwrap_or("Rimless").to_owned(),
+            local_host_id: s.host_id.clone(),
+            local_host_name: if s.host_name.is_empty() {
+                "Rimless".into()
+            } else {
+                s.host_name.clone()
+            },
             peers,
-            active_target: s["active_target_host_id"].as_str().map(str::to_owned),
-            control_state: s["control_state"].as_str().unwrap_or("local").to_owned(),
-            pending_peers,
-            pending_files,
-            cursor_locked: s["cursor_locked"].as_bool().unwrap_or(false),
-            pair_code: s["pair_code"].as_str().unwrap_or("").to_owned(),
+            active_target: s.active_target_host_id.clone(),
+            control_state: s.control_state.clone(),
+            pending_peers: s.pending_peers.len(),
+            pending_files: s.pending_incoming_files.len(),
+            cursor_locked: s.cursor_locked,
+            pair_code: s.pair_code.clone(),
             light_taskbar,
         }
     }
 }
 
 fn copy_text_to_clipboard(text: &str) {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    #[cfg(target_os = "macos")]
-    if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    }
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("clip.exe");
-        cmd.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::piped());
-        if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    }
+    let _ = rimless_driver::set_clipboard_text(text);
 }
 
 fn format_pair_code_display(code: &str) -> String {
@@ -1344,10 +1076,14 @@ struct TrayEnglish(std::sync::atomic::AtomicBool);
 struct TrayQuitFailed(std::sync::atomic::AtomicBool);
 
 async fn refresh_tray_now(app: &AppHandle) {
-    let reply = get_status().await.unwrap_or_default();
-    let snap = tokio::task::spawn_blocking(move || TraySnapshot::from_reply(&reply))
-        .await
-        .unwrap_or_default();
+    let daemon_snap = fetch_daemon_snapshot().await;
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.emit("daemon-status", daemon_snap.as_deref());
+    }
+    let snap =
+        tokio::task::spawn_blocking(move || TraySnapshot::from_snapshot(daemon_snap.as_deref()))
+            .await
+            .unwrap_or_default();
     let cleared_failure = snap.status == SharingStatus::Stopped
         && app
             .state::<TrayQuitFailed>()
@@ -1430,42 +1166,12 @@ fn main() {
 
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            get_status,
-            set_paused,
-            set_file_sharing,
+            daemon_rpc,
             set_tray_locale,
-            switch_host,
-            set_cursor_lock,
-            set_display_origins,
-            set_gesture_mode,
-            set_gesture_rules,
-            set_key_rules,
-            set_peer_direction,
-            set_peer_input_override,
-            set_device_name,
-            set_peer_disabled,
-            set_scroll_profiles,
-            set_safety,
-            set_hotkeys,
-            set_pair_code,
-            set_awdl,
-            connect_peer,
-            remove_direct_addr,
-            approve_peer,
-            reject_peer,
-            revoke_peer,
-            set_incoming_file_sharing,
-            accept_incoming_file,
-            reject_incoming_file,
             pick_and_send_file,
             pick_file_save_dir,
-            get_logs,
-            clear_logs,
-            get_input_activity,
-            export_diagnostics,
             open_releases,
             release_platform,
-            reset_layout,
             start_daemon,
             stop_daemon,
             request_accessibility,
@@ -1543,7 +1249,7 @@ fn main() {
                         "pause" => {
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                let _ = set_paused(None).await;
+                                let _ = call_daemon(IpcRequest::SetPaused { paused: None }).await;
                                 refresh_tray_now(&app_handle).await;
                             });
                         }
@@ -1671,20 +1377,41 @@ mod tests {
     #[test]
     fn tray_reports_pause_and_permission_errors_even_when_connected() {
         use SharingStatus::*;
-        for (value, state) in [
-            (serde_json::Value::Null, Stopped),
-            (serde_json::json!({"connected":false}), Waiting),
-            (serde_json::json!({"connected":true}), Connected),
-            (serde_json::json!({"connected":true, "paused":true}), Paused),
-            (
-                serde_json::json!({"connected":true,"capture_active":false}),
-                NeedsAttention,
-            ),
+        let make_snap = |connected: bool, paused: bool, capture_active: bool| {
+            let v = serde_json::json!({
+                "version": "0.2.0",
+                "host_id": "local",
+                "host_name": "Local",
+                "os": "MacOS",
+                "fingerprint": "abc",
+                "accessibility_trusted": true,
+                "capture_active": capture_active,
+                "connected": connected,
+                "peers": [],
+                "control_state": "local",
+                "cursor_locked": false,
+                "paused": paused,
+                "gesture_mode": "off",
+                "direction": "bidirectional",
+                "edge_push_px": 6.0,
+                "normalize_pointer_speed": true,
+                "udp_datagrams_sent": 0,
+                "udp_datagrams_received": 0,
+                "udp_replay_drops": 0,
+                "udp_auth_failures": 0,
+                "displays": [],
+                "uptime_secs": 0
+            });
+            serde_json::from_value::<DaemonStatusSnapshot>(v).unwrap()
+        };
+        for (snap, state) in [
+            (None, Stopped),
+            (Some(make_snap(false, false, true)), Waiting),
+            (Some(make_snap(true, false, true)), Connected),
+            (Some(make_snap(true, true, true)), Paused),
+            (Some(make_snap(true, false, false)), NeedsAttention),
         ] {
-            assert_eq!(
-                SharingStatus::from_reply(&serde_json::json!({"snapshot":value})),
-                state
-            );
+            assert_eq!(SharingStatus::from_snapshot(snap.as_ref()), state);
             assert_ne!(state.label(true), state.label(false));
             assert!(state.icon().unwrap().width() > 0);
         }

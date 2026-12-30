@@ -1,4 +1,5 @@
-import type { ChordSpec, HotkeyBinding, OsKind } from "../types";
+import { useEffect } from "react";
+import type { ChordSpec, HotkeyBinding, ModMask, OsKind } from "../types";
 
 export const MODIFIER_BROWSER_CODES = new Set([
   "ControlLeft",
@@ -119,4 +120,65 @@ export function formatChord(chord: ChordSpec, localOs: OsKind = "MacOS"): string
   if (chord.mods.super_key) parts.push(isMac ? "⌘" : "Win");
   parts.push(shortKeyLabel(chord.key));
   return isMac ? parts.join(" ") : parts.join("+");
+}
+
+export function isPlainTypingKey(code: string | null | undefined): boolean {
+  return Boolean(code && /^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(code));
+}
+
+export function displayKeyLabel(code: string): string {
+  return code
+    .replace(/^Key/, "")
+    .replace(/^Digit/, "")
+    .replace(/^ControlLeft$/, "L-Ctrl")
+    .replace(/^ControlRight$/, "R-Ctrl")
+    .replace(/^AltLeft$/, "L-Alt/Opt")
+    .replace(/^AltRight$/, "R-Alt/Opt")
+    .replace(/^SuperLeft$/, "L-Cmd/Win")
+    .replace(/^SuperRight$/, "R-Cmd/Win")
+    .replace(/^ShiftLeft$/, "L-Shift")
+    .replace(/^ShiftRight$/, "R-Shift");
+}
+
+export interface KeyComboCapture {
+  mods: ModMask;
+  key: string;
+}
+
+/** Captures a single non-modifier keystroke (+ held modifiers) while `active` is true; bare Esc cancels. */
+export function useKeyComboRecorder(opts: {
+  active: boolean;
+  onCapture: (combo: KeyComboCapture) => void;
+  onCancel: () => void;
+  onUnsupported?: () => void;
+}): void {
+  const { active, onCapture, onCancel, onUnsupported } = opts;
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        onCancel();
+        return;
+      }
+      if (MODIFIER_BROWSER_CODES.has(e.code)) return;
+      const key = browserCodeToKeyCode(e.code);
+      if (!key) {
+        onUnsupported?.();
+        return;
+      }
+      onCapture({
+        mods: {
+          ctrl: e.ctrlKey,
+          alt: e.altKey,
+          shift: e.shiftKey,
+          super_key: e.metaKey,
+        },
+        key,
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [active, onCapture, onCancel, onUnsupported]);
 }

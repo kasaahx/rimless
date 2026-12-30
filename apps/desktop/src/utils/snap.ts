@@ -7,12 +7,6 @@ export interface SnapGuide {
   endMm: number;
 }
 
-export interface SnapResult {
-  x: number;
-  y: number;
-  guides: SnapGuide[];
-}
-
 export interface GroupSnapResult {
   dx: number;
   dy: number;

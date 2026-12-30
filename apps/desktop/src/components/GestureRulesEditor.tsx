@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Radio } from "lucide-react";
 import type { Locale } from "../i18n";
-import type { ChordSpec, GestureAction, GestureRuleConfig, GestureTrigger, OsKind } from "../types";
-import { browserCodeToKeyCode, formatChord, MODIFIER_BROWSER_CODES } from "../utils/keys";
+import type { GestureAction, GestureRuleConfig, GestureTrigger, OsKind } from "../types";
+import { formatChord, type KeyComboCapture, useKeyComboRecorder } from "../utils/keys";
 import { Kbd } from "./AppleControls";
 
 interface GestureRulesEditorProps {
@@ -40,30 +40,9 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
   const [recordingTrigger, setRecordingTrigger] = useState<GestureTrigger | null>(null);
   const [pendingNewChordTrigger, setPendingNewChordTrigger] = useState<GestureTrigger | null>(null);
 
-  useEffect(() => {
-    if (!recordingTrigger) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        setRecordingTrigger(null);
-        setPendingNewChordTrigger(null);
-        return;
-      }
-      if (MODIFIER_BROWSER_CODES.has(e.code)) {
-        return;
-      }
-      const key = browserCodeToKeyCode(e.code);
-      if (!key) return;
-      const chord: ChordSpec = {
-        mods: {
-          ctrl: e.ctrlKey,
-          alt: e.altKey,
-          shift: e.shiftKey,
-          super_key: e.metaKey,
-        },
-        key,
-      };
+  const handleCapture = useCallback(
+    (chord: KeyComboCapture) => {
+      if (!recordingTrigger) return;
       onChange({
         mappings: {
           ...rules.mappings,
@@ -72,10 +51,20 @@ export const GestureRulesEditor: React.FC<GestureRulesEditorProps> = ({
       });
       setRecordingTrigger(null);
       setPendingNewChordTrigger(null);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingTrigger, rules, onChange]);
+    },
+    [recordingTrigger, rules, onChange]
+  );
+
+  const handleCancel = useCallback(() => {
+    setRecordingTrigger(null);
+    setPendingNewChordTrigger(null);
+  }, []);
+
+  useKeyComboRecorder({
+    active: recordingTrigger !== null,
+    onCapture: handleCapture,
+    onCancel: handleCancel,
+  });
 
   const setMode = (trigger: GestureTrigger, mode: "default" | "disabled" | "chord") => {
     const next = { ...rules.mappings };

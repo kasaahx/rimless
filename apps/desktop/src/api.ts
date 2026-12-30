@@ -186,26 +186,33 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   ],
 };
 
-export async function fetchStatus(): Promise<CommandReply> {
-  return invoke<CommandReply>("get_status");
+function daemonRpc(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<CommandReply> {
+  return invoke<CommandReply>("daemon_rpc", { request: { method, ...params } });
 }
 
-export async function switchHost(targetHostId?: string | null): Promise<CommandReply> {
-  return invoke<CommandReply>("switch_host", { targetHostId: targetHostId ?? null });
+export function fetchStatus(): Promise<CommandReply> {
+  return daemonRpc("status");
 }
 
-export async function setCursorLock(locked?: boolean | null): Promise<CommandReply> {
-  return invoke<CommandReply>("set_cursor_lock", { locked: locked ?? null });
+export function switchHost(targetHostId?: string | null): Promise<CommandReply> {
+  return daemonRpc("switch_host", { target_host_id: targetHostId ?? null });
 }
 
-export async function setDisplayOrigins(
+export function setCursorLock(locked?: boolean | null): Promise<CommandReply> {
+  return daemonRpc("set_cursor_lock", { locked: locked ?? null });
+}
+
+export function setDisplayOrigins(
   origins: Array<{ host_id: string; display_id: string; origin_mm: { x: number; y: number } }>
 ): Promise<CommandReply> {
-  return invoke<CommandReply>("set_display_origins", { origins });
+  return daemonRpc("set_display_origins", { origins });
 }
 
-export async function resetLayout(): Promise<CommandReply> {
-  return invoke<CommandReply>("reset_layout");
+export function resetLayout(): Promise<CommandReply> {
+  return daemonRpc("reset_layout");
 }
 
 export interface SafetyPatch {
@@ -224,205 +231,181 @@ export interface SafetyPatch {
   fileSaveDir?: string | null;
 }
 
-export async function setSafety(opts: SafetyPatch): Promise<CommandReply> {
-  return invoke<CommandReply>("set_safety", {
-    edgePushPx: opts.edgePushPx ?? null,
-    deadCornerMm: opts.deadCornerMm ?? null,
-    doubleTapToSwitch: opts.doubleTapToSwitch ?? null,
-    crossingModifier: opts.crossingModifier ?? null,
-    shakeToRecall: opts.shakeToRecall ?? null,
-    preventFullscreenCrossing: opts.preventFullscreenCrossing ?? null,
-    normalizePointerSpeed: opts.normalizePointerSpeed ?? null,
-    clipboardMode: opts.clipboardMode ?? null,
-    clipboardMaxMb: opts.clipboardMaxMb ?? null,
-    syncLockKeys: opts.syncLockKeys ?? null,
-    syncScreenLock: opts.syncScreenLock ?? null,
-    startMinimized: opts.startMinimized ?? null,
-    fileSaveDir: opts.fileSaveDir ?? null,
+export function setSafety(opts: SafetyPatch): Promise<CommandReply> {
+  return daemonRpc("set_safety", {
+    edge_push_px: opts.edgePushPx ?? null,
+    dead_corner_mm: opts.deadCornerMm ?? null,
+    double_tap_to_switch: opts.doubleTapToSwitch ?? null,
+    crossing_modifier: opts.crossingModifier ?? null,
+    shake_to_recall: opts.shakeToRecall ?? null,
+    prevent_fullscreen_crossing: opts.preventFullscreenCrossing ?? null,
+    normalize_pointer_speed: opts.normalizePointerSpeed ?? null,
+    clipboard_mode: opts.clipboardMode ?? null,
+    clipboard_max_mb: opts.clipboardMaxMb ?? null,
+    sync_lock_keys: opts.syncLockKeys ?? null,
+    sync_screen_lock: opts.syncScreenLock ?? null,
+    start_minimized: opts.startMinimized ?? null,
+    file_save_dir: opts.fileSaveDir ?? null,
   });
 }
 
-export async function setScrollProfiles(
+export function setScrollProfiles(
   mouseWheel: ScrollProfile,
   trackpad: ScrollProfile
 ): Promise<CommandReply> {
-  return invoke<CommandReply>("set_scroll_profiles", {
-    mouseWheel,
-    trackpad,
-  });
+  return daemonRpc("set_scroll_profiles", { mouse_wheel: mouseWheel, trackpad });
 }
 
-export async function setGestureMode(mode: GestureMode): Promise<CommandReply> {
-  return invoke<CommandReply>("set_gesture_mode", { mode });
+export function setGestureMode(mode: GestureMode): Promise<CommandReply> {
+  return daemonRpc("set_gesture_mode", { mode });
 }
 
-export async function setGestureRules(gestureRules: GestureRuleConfig): Promise<CommandReply> {
-  return invoke<CommandReply>("set_gesture_rules", { gestureRules });
+export function setGestureRules(gestureRules: GestureRuleConfig): Promise<CommandReply> {
+  return daemonRpc("set_gesture_rules", { gesture_rules: gestureRules });
 }
 
-export async function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
-  return invoke<CommandReply>("set_key_rules", { keyRules });
+export function setKeyRules(keyRules: KeyRuleConfig): Promise<CommandReply> {
+  return daemonRpc("set_key_rules", { key_rules: keyRules });
 }
 
-export async function setPeerDirection(
-  hostId: string,
-  direction: PeerDirection
-): Promise<CommandReply> {
-  return invoke<CommandReply>("set_peer_direction", { hostId, direction });
+export function setPeerDirection(hostId: string, direction: PeerDirection): Promise<CommandReply> {
+  return daemonRpc("set_peer_direction", { host_id: hostId, direction });
 }
 
-export async function setPeerInputOverride(
+export function setPeerInputOverride(
   hostId: string,
   inputOverride: PeerInputOverride | null
 ): Promise<CommandReply> {
-  return invoke<CommandReply>("set_peer_input_override", {
-    hostId,
-    inputOverride,
+  return daemonRpc("set_peer_input_override", {
+    host_id: hostId,
+    input_override: inputOverride,
   });
 }
 
-export async function setDeviceName(
-  hostId: string | null,
-  displayName: string
-): Promise<CommandReply> {
-  return invoke<CommandReply>("set_device_name", {
-    hostId,
-    displayName,
+export function setDeviceName(hostId: string | null, displayName: string): Promise<CommandReply> {
+  return daemonRpc("set_device_name", { host_id: hostId, display_name: displayName });
+}
+
+export function setPeerDisabled(hostId: string, disabled: boolean): Promise<CommandReply> {
+  return daemonRpc("set_peer_disabled", { host_id: hostId, disabled });
+}
+
+export function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
+  return daemonRpc("set_hotkeys", { hotkeys });
+}
+
+export function setPairCode(pairCode: string): Promise<CommandReply> {
+  return daemonRpc("set_pair_code", { pair_code: pairCode });
+}
+
+export function setAwdl(enabled: boolean): Promise<CommandReply> {
+  return daemonRpc("set_awdl", { enabled });
+}
+
+export function connectPeer(addr: string, pairCode?: string | null): Promise<CommandReply> {
+  return daemonRpc("connect_peer", { addr, pair_code: pairCode ?? null });
+}
+
+export function removeDirectAddr(addr: string): Promise<CommandReply> {
+  return daemonRpc("remove_direct_addr", { addr });
+}
+
+export function approvePeer(hostId?: string | null): Promise<CommandReply> {
+  return daemonRpc("approve_peer", { host_id: hostId ?? null });
+}
+
+export function rejectPeer(hostId: string): Promise<CommandReply> {
+  return daemonRpc("reject_peer", { host_id: hostId });
+}
+
+export function revokePeer(hostId: string): Promise<CommandReply> {
+  return daemonRpc("revoke_peer", { host_id: hostId });
+}
+
+export function setIncomingFileSharing(hostId: string, enabled: boolean): Promise<CommandReply> {
+  return daemonRpc("set_incoming_file_sharing", { host_id: hostId, enabled });
+}
+
+export function acceptIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+  return daemonRpc("accept_incoming_file", {
+    peer_host_id: peerHostId,
+    transfer_id: transferId,
   });
 }
 
-export async function setPeerDisabled(
-  hostId: string,
-  disabled: boolean
-): Promise<CommandReply> {
-  return invoke<CommandReply>("set_peer_disabled", {
-    hostId,
-    disabled,
+export function rejectIncomingFile(peerHostId: string, transferId: number): Promise<CommandReply> {
+  return daemonRpc("reject_incoming_file", {
+    peer_host_id: peerHostId,
+    transfer_id: transferId,
   });
 }
 
-export async function setHotkeys(hotkeys: HotkeysConfig): Promise<CommandReply> {
-  return invoke<CommandReply>("set_hotkeys", { hotkeys });
+export function fetchLogs(sinceSeq = 0, limit = 500): Promise<CommandReply> {
+  return daemonRpc("get_logs", { since_seq: sinceSeq, limit });
 }
 
-export async function setPairCode(pairCode: string): Promise<CommandReply> {
-  return invoke<CommandReply>("set_pair_code", { pairCode });
+export function clearLogs(): Promise<CommandReply> {
+  return daemonRpc("clear_logs");
 }
 
-export async function setAwdl(enabled: boolean): Promise<CommandReply> {
-  return invoke<CommandReply>("set_awdl", { enabled });
-}
-
-export async function connectPeer(addr: string, pairCode?: string | null): Promise<CommandReply> {
-  return invoke<CommandReply>("connect_peer", { addr, pairCode: pairCode ?? null });
-}
-
-export async function removeDirectAddr(addr: string): Promise<CommandReply> {
-  return invoke<CommandReply>("remove_direct_addr", { addr });
-}
-
-export async function approvePeer(hostId?: string | null): Promise<CommandReply> {
-  return invoke<CommandReply>("approve_peer", { hostId: hostId ?? null });
-}
-
-export async function rejectPeer(hostId: string): Promise<CommandReply> {
-  return invoke<CommandReply>("reject_peer", { hostId });
-}
-
-export async function revokePeer(hostId: string): Promise<CommandReply> {
-  return invoke<CommandReply>("revoke_peer", { hostId });
-}
-
-export async function setIncomingFileSharing(
-  hostId: string,
-  enabled: boolean
+export function fetchInputActivity(
+  sinceSeq = 0,
+  limit = 160,
+  enableCapture = true
 ): Promise<CommandReply> {
-  return invoke<CommandReply>("set_incoming_file_sharing", { hostId, enabled });
+  return daemonRpc("get_input_activity", {
+    since_seq: sinceSeq,
+    limit,
+    enable_capture: enableCapture,
+  });
 }
 
-export async function acceptIncomingFile(
-  peerHostId: string,
-  transferId: number
-): Promise<CommandReply> {
-  return invoke<CommandReply>("accept_incoming_file", { peerHostId, transferId });
+export function exportDiagnostics(): Promise<CommandReply> {
+  return daemonRpc("export_diagnostics");
 }
 
-export async function rejectIncomingFile(
-  peerHostId: string,
-  transferId: number
-): Promise<CommandReply> {
-  return invoke<CommandReply>("reject_incoming_file", { peerHostId, transferId });
+export function setPaused(paused: boolean): Promise<CommandReply> {
+  return daemonRpc("set_paused", { paused });
 }
 
-export async function pickAndSendFile(targetHostId?: string | null): Promise<CommandReply> {
+export function setFileSharing(hostId: string | null, enabled: boolean): Promise<CommandReply> {
+  return daemonRpc("set_file_sharing", { host_id: hostId, enabled });
+}
+
+export function pickAndSendFile(targetHostId?: string | null): Promise<CommandReply> {
   return invoke<CommandReply>("pick_and_send_file", {
     targetHostId: targetHostId ?? null,
   });
 }
 
-export async function getAutostartStatus(): Promise<boolean> {
+export function getAutostartStatus(): Promise<boolean> {
   return invoke<boolean>("get_autostart_status");
 }
 
-export async function pickFileSaveDir(): Promise<CommandReply> {
+export function pickFileSaveDir(): Promise<CommandReply> {
   return invoke<CommandReply>("pick_file_save_dir");
 }
 
-export async function fetchLogs(sinceSeq = 0, limit = 500): Promise<CommandReply> {
-  return invoke<CommandReply>("get_logs", { sinceSeq, limit });
-}
-
-export async function clearLogs(): Promise<CommandReply> {
-  return invoke<CommandReply>("clear_logs");
-}
-
-export async function fetchInputActivity(
-  sinceSeq = 0,
-  limit = 160,
-  enableCapture = true
-): Promise<CommandReply> {
-  return invoke<CommandReply>("get_input_activity", {
-    sinceSeq,
-    limit,
-    enableCapture,
-  });
-}
-
-export async function exportDiagnostics(): Promise<CommandReply> {
-  return invoke<CommandReply>("export_diagnostics");
-}
-
-export async function startMeshDaemon(): Promise<string> {
+export function startMeshDaemon(): Promise<string> {
   return invoke<string>("start_daemon");
 }
 
-export async function stopMeshDaemon(): Promise<CommandReply | null> {
+export function stopMeshDaemon(): Promise<CommandReply | null> {
   return invoke<CommandReply | null>("stop_daemon");
 }
 
-export async function requestAccessibility(): Promise<string> {
+export function requestAccessibility(): Promise<string> {
   return invoke<string>("request_accessibility");
 }
 
-export async function openInputMonitoringSettings(): Promise<string> {
+export function openInputMonitoringSettings(): Promise<string> {
   return invoke<string>("open_input_monitoring_settings");
 }
 
-export async function setPaused(paused: boolean): Promise<CommandReply> {
-  return invoke<CommandReply>("set_paused", { paused });
-}
-
-export async function setFileSharing(
-  hostId: string | null,
-  enabled: boolean
-): Promise<CommandReply> {
-  return invoke<CommandReply>("set_file_sharing", { hostId, enabled });
-}
-
-export async function installAutostart(): Promise<string> {
+export function installAutostart(): Promise<string> {
   return invoke<string>("install_autostart");
 }
 
-export async function uninstallAutostart(): Promise<string> {
+export function uninstallAutostart(): Promise<string> {
   return invoke<string>("uninstall_autostart");
 }
