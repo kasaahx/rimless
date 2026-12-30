@@ -649,9 +649,11 @@ impl MacInjector {
                     }
                     if code == KeyCode::InputSourceSwitch {
                         if state.is_pressed() {
+                            // `rimless_switch_macos_input_source` switches ABC <-> CJK whenever
+                            // a non-ASCII input source is enabled (without relying on global
+                            // `TISRomanSwitchState`, which macOS can leave unset on external keyboards).
                             let switched = unsafe {
-                                rimless_caps_lock_switches_input_source()
-                                    && rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
+                                rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
                             };
                             if !switched {
                                 if let Some(caps_on) = toggle_macos_caps_lock() {

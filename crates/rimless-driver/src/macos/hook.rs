@@ -110,15 +110,30 @@ extern "C" {
     fn rimless_set_caps_lock_remap_sync(enabled: bool) -> bool;
     fn rimless_set_caps_lock_remap_async(enabled: bool);
     fn rimless_caps_lock_remap_is_active() -> bool;
+    fn rimless_set_caps_led_async(on: bool);
 }
 
 static CAPTURE_LIVE: AtomicBool = AtomicBool::new(false);
+static SAVED_LOCAL_CAPS: AtomicBool = AtomicBool::new(false);
+static HAS_SAVED_LOCAL_CAPS: AtomicBool = AtomicBool::new(false);
+static REMOTE_CAPS_ON: AtomicBool = AtomicBool::new(false);
 
-/// Enables or disables temporary IOHID CapsLock -> F19 remapping while swallowing remote input.
-/// Only arms when a live macOS capture tap is active; always permits disarming.
+/// Enables or disables temporary IOHID CapsLock -> F19 remapping while swallowing remote input,
+/// saving and restoring the sender keyboard's physical CapsLock LED state across transitions.
 pub(crate) fn set_caps_lock_remap(enabled: bool) {
     if enabled && !CAPTURE_LIVE.load(Ordering::Acquire) {
         return;
+    }
+    if enabled {
+        let local_caps = crate::macos::injector::get_lock_key_state().caps_lock;
+        SAVED_LOCAL_CAPS.store(local_caps, Ordering::Release);
+        HAS_SAVED_LOCAL_CAPS.store(true, Ordering::Release);
+        REMOTE_CAPS_ON.store(local_caps, Ordering::Release);
+    } else if HAS_SAVED_LOCAL_CAPS.swap(false, Ordering::AcqRel) {
+        let saved = SAVED_LOCAL_CAPS.load(Ordering::Acquire);
+        unsafe {
+            rimless_set_caps_led_async(saved);
+        }
     }
     unsafe {
         rimless_set_caps_lock_remap_async(enabled);
@@ -126,8 +141,16 @@ pub(crate) fn set_caps_lock_remap(enabled: bool) {
 }
 
 /// Synchronously strips Rimless's temporary CapsLock -> F19 mapping (used on startup self-heal,
-/// clean shutdown, and panic recovery).
+/// clean shutdown, and panic recovery) and restores any saved local CapsLock LED state.
 pub(crate) fn restore_caps_lock_remap_sync() {
+    if HAS_SAVED_LOCAL_CAPS.swap(false, Ordering::AcqRel) {
+        let saved = SAVED_LOCAL_CAPS.load(Ordering::Acquire);
+        crate::macos::injector::sync_lock_key_state(crate::LockKeyStates {
+            caps_lock: saved,
+            num_lock: false,
+            scroll_lock: false,
+        });
+    }
     unsafe {
         let _ = rimless_set_caps_lock_remap_sync(false);
     }
@@ -453,8 +476,10 @@ unsafe extern "C" fn raw_event_tap_callback(
                     let down_ms = ctx.caps_f19_down_ms.load(Ordering::Acquire);
                     if down_ms > 0 && now_ms.saturating_sub(down_ms) >= 350 {
                         ctx.caps_f19_long_fired.store(true, Ordering::Release);
-                        let next_on = !ctx.last_caps_alpha.load(Ordering::Acquire);
+                        let next_on = !REMOTE_CAPS_ON.load(Ordering::Acquire);
+                        REMOTE_CAPS_ON.store(next_on, Ordering::Release);
                         ctx.last_caps_alpha.store(next_on, Ordering::Release);
+                        rimless_set_caps_led_async(next_on);
                         let mut captured = CapturedEvent::new(
                             InputEvent::Key {
                                 key: PhysicalKey::Code(KeyCode::CapsLock),
@@ -476,10 +501,10 @@ unsafe extern "C" fn raw_event_tap_callback(
                 if down_ms > 0 && !already_fired {
                     let held_ms = now_ms.saturating_sub(down_ms);
                     let epoch = ctx.safety.capture_epoch();
-                    let caps_currently_on = ctx.last_caps_alpha.load(Ordering::Acquire);
+                    let caps_currently_on = REMOTE_CAPS_ON.load(Ordering::Acquire);
                     if !caps_currently_on && held_ms < 350 {
                         // Let the receiver decide whether a short CapsLock tap switches its
-                        // input source or toggles CapsLock based on the *receiver's* OS setting.
+                        // input source or toggles CapsLock based on enabled non-ASCII sources.
                         for state in [KeyState::Pressed, KeyState::Released] {
                             let mut captured = CapturedEvent::new(
                                 InputEvent::Key {
@@ -493,7 +518,9 @@ unsafe extern "C" fn raw_event_tap_callback(
                         }
                     } else {
                         let next_on = !caps_currently_on;
+                        REMOTE_CAPS_ON.store(next_on, Ordering::Release);
                         ctx.last_caps_alpha.store(next_on, Ordering::Release);
+                        rimless_set_caps_led_async(next_on);
                         let mut captured = CapturedEvent::new(
                             InputEvent::Key {
                                 key: PhysicalKey::Code(KeyCode::CapsLock),

@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -151,6 +152,21 @@ void rimless_set_caps_lock_remap_async(bool enabled) {
 
 bool rimless_caps_lock_remap_is_active(void) {
     return g_caps_remap_active;
+}
+
+// Mirrors remote CapsLock lock state onto the local keyboard's physical CapsLock LED without
+// blocking the CGEventTap callback (runs on the ordered serial GCD queue).
+void rimless_set_caps_led_async(bool on) {
+    dispatch_async(remap_queue(), ^{
+        io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("IOHIDSystem"));
+        if (!service) return;
+        io_connect_t conn = 0;
+        if (IOServiceOpen(service, mach_task_self(), 1, &conn) == KERN_SUCCESS && conn) {
+            IOHIDSetModifierLockState(conn, 1, on);
+            IOServiceClose(conn);
+        }
+        IOObjectRelease(service);
+    });
 }
 
 // Parses a macOS `NSEventTypeSystemDefined` (CGEventType = 14) media/brightness key event.
