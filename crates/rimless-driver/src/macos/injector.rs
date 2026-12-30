@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use std::ffi::c_char;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static INJECTED_CAPS_LOCK: AtomicBool = AtomicBool::new(false);
 
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
@@ -271,6 +274,7 @@ pub fn get_lock_key_state() -> crate::LockKeyStates {
 pub fn sync_lock_key_state(target: crate::LockKeyStates) {
     const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
     const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
+    INJECTED_CAPS_LOCK.store(target.caps_lock, Ordering::Release);
     unsafe {
         let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
         if matching.is_null() {
@@ -302,21 +306,21 @@ pub fn sync_lock_key_state(target: crate::LockKeyStates) {
 }
 
 /// Toggles the real macOS HID CapsLock lock state (including the hardware keyboard LED)
-/// via IOKit `IOHIDSetModifierLockState(kIOHIDCapsLockState)`.
-fn toggle_macos_caps_lock() -> bool {
+/// via IOKit `IOHIDSetModifierLockState(kIOHIDCapsLockState)`, returning the new lock state.
+fn toggle_macos_caps_lock() -> Option<bool> {
     const K_IOHID_PARAM_CONNECT_TYPE: u32 = 1;
     const K_IOHID_CAPS_LOCK_STATE: i32 = 1;
     unsafe {
         let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
         if matching.is_null() {
-            return false;
+            return None;
         }
         let service = IOServiceGetMatchingService(0, matching);
         if service == 0 {
-            return false;
+            return None;
         }
         let mut conn: u32 = 0;
-        let ok = if IOServiceOpen(
+        let next_state = if IOServiceOpen(
             service,
             mach_task_self(),
             K_IOHID_PARAM_CONNECT_TYPE,
@@ -326,14 +330,18 @@ fn toggle_macos_caps_lock() -> bool {
         {
             let mut state = false;
             let got = IOHIDGetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, &mut state) == 0;
-            let set = got && IOHIDSetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, !state) == 0;
+            let target = !state;
+            let set = got && IOHIDSetModifierLockState(conn, K_IOHID_CAPS_LOCK_STATE, target) == 0;
             let _ = IOServiceClose(conn);
-            set
+            set.then_some(target)
         } else {
-            false
+            None
         };
         let _ = IOObjectRelease(service);
-        ok
+        if let Some(on) = next_state {
+            INJECTED_CAPS_LOCK.store(on, Ordering::Release);
+        }
+        next_state
     }
 }
 
@@ -424,7 +432,19 @@ impl MacInjector {
     }
 
     fn current_flags(&self) -> CGEventFlags {
-        modifier_flags_from_held(&self.held_modifiers)
+        let mut flags = modifier_flags_from_held(&self.held_modifiers);
+        if INJECTED_CAPS_LOCK.load(Ordering::Acquire) {
+            flags |= CGEventFlags::CGEventFlagAlphaShift;
+        }
+        flags
+    }
+
+    fn post_caps_lock_flags_changed(&self, caps_on: bool) {
+        if let Ok(cg) = CGEvent::new_keyboard_event(self.source.clone(), 0x39, caps_on) {
+            cg.set_type(CGEventType::FlagsChanged);
+            cg.set_flags(self.current_flags());
+            Self::tag_and_post(cg);
+        }
     }
 
     fn active_move_event_type(&self) -> (CGEventType, CGMouseButton) {
@@ -647,11 +667,13 @@ impl MacInjector {
                 //   toggle macOS HID CapsLock once on the initial Pressed edge.
                 if key == PhysicalKey::Code(KeyCode::CapsLock) {
                     if matches!(sender_os, Some(rimless_proto::OsKind::MacOS)) {
+                        let caps_on = state.is_pressed();
                         sync_lock_key_state(crate::LockKeyStates {
-                            caps_lock: state.is_pressed(),
+                            caps_lock: caps_on,
                             num_lock: false,
                             scroll_lock: false,
                         });
+                        self.post_caps_lock_flags_changed(caps_on);
                     } else if state.is_pressed() {
                         if self.held_keys.insert(key) {
                             let switched = unsafe {
@@ -659,7 +681,9 @@ impl MacInjector {
                                     && rimless_switch_macos_input_source(RIMLESS_MAGIC_TAG as i64)
                             };
                             if !switched {
-                                let _ = toggle_macos_caps_lock();
+                                if let Some(caps_on) = toggle_macos_caps_lock() {
+                                    self.post_caps_lock_flags_changed(caps_on);
+                                }
                             }
                         }
                     } else {

@@ -159,6 +159,7 @@ struct TapContext {
     caps_short_down: AtomicBool,
     caps_short_ms: AtomicU64,
     caps_f19_down_ms: AtomicU64,
+    caps_f19_long_fired: AtomicBool,
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -448,13 +449,39 @@ unsafe extern "C" fn raw_event_tap_callback(
                         != 0;
                 if !is_repeat {
                     ctx.caps_f19_down_ms.store(now_ms, Ordering::Release);
+                    ctx.caps_f19_long_fired.store(false, Ordering::Release);
+                } else if !ctx.caps_f19_long_fired.load(Ordering::Acquire) {
+                    let down_ms = ctx.caps_f19_down_ms.load(Ordering::Acquire);
+                    if down_ms > 0 && now_ms.saturating_sub(down_ms) >= 350 {
+                        ctx.caps_f19_long_fired.store(true, Ordering::Release);
+                        let next_on = !ctx.last_caps_alpha.load(Ordering::Acquire);
+                        ctx.last_caps_alpha.store(next_on, Ordering::Release);
+                        let mut captured = CapturedEvent::new(
+                            InputEvent::Key {
+                                key: PhysicalKey::Code(KeyCode::CapsLock),
+                                state: if next_on {
+                                    KeyState::Pressed
+                                } else {
+                                    KeyState::Released
+                                },
+                            },
+                            None,
+                        );
+                        captured.capture_epoch = ctx.safety.capture_epoch();
+                        ctx.safety.forward_capture(&ctx.tx, captured);
+                    }
                 }
             } else {
                 let down_ms = ctx.caps_f19_down_ms.swap(0, Ordering::AcqRel);
-                if down_ms > 0 {
+                let already_fired = ctx.caps_f19_long_fired.swap(false, Ordering::AcqRel);
+                if down_ms > 0 && !already_fired {
                     let held_ms = now_ms.saturating_sub(down_ms);
                     let epoch = ctx.safety.capture_epoch();
-                    if held_ms < 350 && rimless_caps_lock_switches_input_source() {
+                    let caps_currently_on = ctx.last_caps_alpha.load(Ordering::Acquire);
+                    if !caps_currently_on
+                        && held_ms < 350
+                        && rimless_caps_lock_switches_input_source()
+                    {
                         for state in [KeyState::Pressed, KeyState::Released] {
                             let mut captured = CapturedEvent::new(
                                 InputEvent::Key {
@@ -467,7 +494,7 @@ unsafe extern "C" fn raw_event_tap_callback(
                             ctx.safety.forward_capture(&ctx.tx, captured);
                         }
                     } else {
-                        let next_on = !ctx.last_caps_alpha.load(Ordering::Acquire);
+                        let next_on = !caps_currently_on;
                         ctx.last_caps_alpha.store(next_on, Ordering::Release);
                         let mut captured = CapturedEvent::new(
                             InputEvent::Key {
@@ -631,6 +658,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 caps_short_down: AtomicBool::new(false),
                 caps_short_ms: AtomicU64::new(0),
                 caps_f19_down_ms: AtomicU64::new(0),
+                caps_f19_long_fired: AtomicBool::new(false),
             });
             let ctx_ptr = Box::into_raw(ctx);
 
