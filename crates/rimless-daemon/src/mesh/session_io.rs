@@ -11,7 +11,6 @@ pub(super) fn spawn_peer_io(
     watchdog_ms: u64,
     swallowing: Arc<AtomicBool>,
     hb_notify: Arc<Notify>,
-    safety_cfg: &SafetyConfig,
     inbound_tx: mpsc::Sender<PeerInbound>,
 ) -> ActivePeer {
     let core = session.core;
@@ -277,8 +276,8 @@ pub(super) fn spawn_peer_io(
     };
 
     let hb_tx = tcp_tx.clone();
-    let active_hb = Duration::from_millis(safety_cfg.active_heartbeat_ms.max(50));
-    let idle_hb = Duration::from_millis(safety_cfg.idle_heartbeat_ms.max(250));
+    let active_hb = Duration::from_millis(crate::config::ACTIVE_HEARTBEAT_MS);
+    let idle_hb = Duration::from_millis(crate::config::IDLE_HEARTBEAT_MS);
     let hb_task = tokio::spawn(async move {
         loop {
             let step = if swallowing.load(Ordering::Acquire) {

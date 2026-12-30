@@ -1,5 +1,5 @@
 pub mod config;
-mod config_upgrade;
+mod config_migrate;
 mod diagnostics;
 pub mod ipc;
 mod kvm;
@@ -96,19 +96,19 @@ enum CliGestureMode {
     /// Disable managed 3-finger gestures (2-finger inertial scrolling & browser nav remain active).
     Off,
     /// User-space MultitouchSupport 3-finger swipes -> reliable `Ctrl + Arrow` shortcuts on active Mac.
-    #[value(alias = "shortcut")]
-    Multitouch,
+    #[value(alias = "multitouch")]
+    Shortcut,
     /// User-space MultitouchSupport 3-finger continuous progress -> synthesized `DockSwipe` frames on active Mac.
-    #[value(alias = "native")]
-    MultitouchDock,
+    #[value(alias = "multitouch-dock", alias = "native")]
+    Continuous,
 }
 
 impl From<CliGestureMode> for GestureMode {
     fn from(mode: CliGestureMode) -> Self {
         match mode {
             CliGestureMode::Off => GestureMode::Off,
-            CliGestureMode::Multitouch => GestureMode::Multitouch,
-            CliGestureMode::MultitouchDock => GestureMode::MultitouchDock,
+            CliGestureMode::Shortcut => GestureMode::Shortcut,
+            CliGestureMode::Continuous => GestureMode::Continuous,
         }
     }
 }
@@ -750,9 +750,9 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
 
 fn run_show_config(path: &std::path::Path) {
     match DaemonConfig::load_or_create(path, None) {
-        Ok(mut cfg) => {
-            cfg.static_private_hex = "<redacted>".into();
+        Ok(cfg) => {
             println!("# Config path: {}", path.display());
+            println!("# Host ID: {}", cfg.host_id);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&cfg).expect("serialize config")
@@ -1658,8 +1658,8 @@ fn run_install_service(
     };
     let gesture_str = gesture_mode.map(|mode| match mode {
         CliGestureMode::Off => "off",
-        CliGestureMode::Multitouch => "multitouch",
-        CliGestureMode::MultitouchDock => "multitouch-dock",
+        CliGestureMode::Shortcut => "shortcut",
+        CliGestureMode::Continuous => "continuous",
     });
     let gesture_xml = gesture_str
         .map(|mode| {

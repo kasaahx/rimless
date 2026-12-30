@@ -4,7 +4,7 @@ set -euo pipefail
 # Rimless one-command macOS installer & auto-start setup
 # Usage: ./scripts/setup-macos.sh [PAIR_CODE] [GESTURE_MODE]
 #   PAIR_CODE     default: saved or generated pairing code
-#   GESTURE_MODE  default: saved preference (off | multitouch | multitouch-dock)
+#   GESTURE_MODE  default: saved preference (off | shortcut | continuous)
 
 PAIR_CODE="${1:-}"
 GESTURE_MODE="${2:-}"

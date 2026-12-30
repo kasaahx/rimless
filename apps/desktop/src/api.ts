@@ -73,9 +73,8 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   interface_name: "en0",
   control_state: "local",
   cursor_locked: false,
-  gesture_mode: "multitouch",
+  gesture_mode: "shortcut",
   gesture_rules: DEFAULT_GESTURE_RULES,
-  direction: "bidirectional",
   edge_push_px: 120,
   normalize_pointer_speed: true,
   last_heartbeat_rtt_us: 1420,
@@ -99,6 +98,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   trackpad_scroll: { ...DEFAULT_SCROLL_PROFILE },
   clipboard_mode: "bidirectional",
   clipboard_max_mb: 16,
+  ui: { locale: null, theme: "auto", check_updates: false },
   awdl_enabled: false,
   manual_peers: [],
   peers: [
@@ -248,6 +248,20 @@ export function setSafety(opts: SafetyPatch): Promise<CommandReply> {
     sync_screen_lock: opts.syncScreenLock ?? null,
     start_minimized: opts.startMinimized ?? null,
     file_save_dir: opts.fileSaveDir ?? null,
+  });
+}
+
+export interface UiPrefsPatch {
+  locale?: string | null;
+  theme?: string | null;
+  checkUpdates?: boolean | null;
+}
+
+export function setUiPrefs(opts: UiPrefsPatch): Promise<CommandReply> {
+  return daemonRpc("set_ui_prefs", {
+    locale: opts.locale ?? null,
+    theme: opts.theme ?? null,
+    check_updates: opts.checkUpdates ?? null,
   });
 }
 

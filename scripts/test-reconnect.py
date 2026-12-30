@@ -174,7 +174,7 @@ def exercise(binary, root):
         sender = dial("--yes")
         first = wait_for(a, True)
         peer = first["peers"][0]["host_id"]
-        assert not first["auto_send_files"] and not first["auto_file_peers"]
+        assert not first["auto_file_peers"]
         # Manual transfers must still work without either clipboard switch.
         payload = a / "private-probe.bin"
         payload.write_bytes(secrets.token_bytes(260000))
@@ -200,9 +200,10 @@ def exercise(binary, root):
         else:
             raise TimeoutError("sender did not receive save confirmation")
         assert received.read_bytes() == payload.read_bytes()
-        rpc(a, "set_gesture_mode", mode="multitouch")
+        rpc(a, "set_gesture_mode", mode="shortcut")
         assert rpc(a, "set_gesture_mode", mode="off")["gesture_mode"] == "off"
         rpc(a, "set_safety", clipboard_mode="off", edge_push_px=11)
+        rpc(a, "set_ui_prefs", locale="en", theme="dark", check_updates=True)
         rpc(a, "set_file_sharing", host_id="unpaired", enabled=True, expect_error=True)
         rpc(a, "set_file_sharing", host_id=peer, enabled=True)
         rpc(a, "set_file_sharing", host_id=None, enabled=True)
@@ -211,14 +212,17 @@ def exercise(binary, root):
         rpc(a, "send_file", target_host_id=peer, path=str(payload), expect_error=True)
         assert rpc(a)["paused"]
         settings = json.loads((a / "rimless/config.json").read_text())
+        assert settings["schema_version"] == 1
+        assert "private_key_hex" not in settings and (a / "rimless/identity.json").exists()
         sender.kill()
         sender.wait(timeout=5)
         sender = dial()  # no --yes, trust must have survived the crash
         saved = wait_for(a, True)
         assert saved["host_id"] == first["host_id"] and saved["gesture_mode"] == "off"
         assert saved["paused"] and saved["edge_push_px"] == 11
-        assert saved["auto_file_peers"] == [peer] and saved["auto_send_files"]
+        assert saved["auto_file_peers"] == [peer]
         assert saved["clipboard_mode"] == "off"
+        assert saved["ui"] == {"locale": "en", "theme": "dark", "check_updates": True}
         assert settings == json.loads((a / "rimless/config.json").read_text())
         assert not rpc(a, "set_paused", paused=False)["paused"]
         # Refuse to drive old daemons that can warp the real cursor even with --no-kvm.

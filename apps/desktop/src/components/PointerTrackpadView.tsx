@@ -162,8 +162,8 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
                       }
                       options={[
                         { value: "off", label: t.keyboard.gestureOff },
-                        { value: "multitouch", label: t.keyboard.gestureShortcut },
-                        { value: "multitouch-dock", label: t.keyboard.gestureDock },
+                        { value: "shortcut", label: t.keyboard.gestureShortcut },
+                        { value: "continuous", label: t.keyboard.gestureDock },
                       ]}
                     />
                   }

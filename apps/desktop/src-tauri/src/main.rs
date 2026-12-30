@@ -59,7 +59,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use rimless_daemon::config::PeerDirection;
+use rimless_daemon::config::{DaemonConfig, PeerDirection};
 use rimless_daemon::ipc::{
     default_socket_path as default_ipc_path, send_ipc_request, DaemonStatusSnapshot, IpcRequest,
     IpcResponse,
@@ -1203,6 +1203,7 @@ async fn refresh_tray_with_menu(app: &AppHandle, force_menu: bool) {
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
     let daemon_snap = fetch_daemon_snapshot().await;
+    let snap_locale = daemon_snap.as_ref().and_then(|s| s.ui.locale.clone());
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.emit("daemon-status", daemon_snap.as_deref());
     }
@@ -1210,6 +1211,17 @@ async fn refresh_tray_with_menu(app: &AppHandle, force_menu: bool) {
         tokio::task::spawn_blocking(move || TraySnapshot::from_snapshot(daemon_snap.as_deref()))
             .await
             .unwrap_or_default();
+    let locale_changed = match snap_locale.as_deref() {
+        Some("en") => !app
+            .state::<TrayEnglish>()
+            .0
+            .swap(true, std::sync::atomic::Ordering::Relaxed),
+        Some("zh") => app
+            .state::<TrayEnglish>()
+            .0
+            .swap(false, std::sync::atomic::Ordering::Relaxed),
+        _ => false,
+    };
     let cleared_failure = snap.status == SharingStatus::Stopped
         && app
             .state::<TrayQuitFailed>()
@@ -1228,7 +1240,7 @@ async fn refresh_tray_with_menu(app: &AppHandle, force_menu: bool) {
             let _ = win.emit("open-section", "devices");
         }
     }
-    if changed || cleared_failure || force_menu {
+    if changed || cleared_failure || force_menu || locale_changed {
         let failed = app
             .state::<TrayQuitFailed>()
             .0
@@ -1364,7 +1376,12 @@ fn main() {
             uninstall_autostart,
         ])
         .setup(|app| {
-            let english = sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en"));
+            let saved_locale = DaemonConfig::read_ui_prefs(&DaemonConfig::default_path()).locale;
+            let english = match saved_locale.as_deref() {
+                Some("en") => true,
+                Some("zh") => false,
+                _ => sys_locale::get_locale().is_some_and(|lang| lang.starts_with("en")),
+            };
             app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
             app.manage(TrayQuitFailed(std::sync::atomic::AtomicBool::new(false)));
             let initial = TraySnapshot::default();
@@ -1634,7 +1651,6 @@ mod tests {
                 "cursor_locked": false,
                 "paused": paused,
                 "gesture_mode": "off",
-                "direction": "bidirectional",
                 "edge_push_px": 6.0,
                 "normalize_pointer_speed": true,
                 "udp_datagrams_sent": 0,

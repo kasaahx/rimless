@@ -58,6 +58,7 @@ import {
   setIncomingFileSharing,
   setKeyRules,
   setPairCode,
+  setUiPrefs,
   setPaused,
   setPeerDirection,
   setPeerDisabled,
@@ -341,6 +342,7 @@ export const App: React.FC = () => {
   }, [section]);
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
   const [theme, setTheme] = useState<ThemePref>(detectInitialTheme);
+  const uiHydratedRef = useRef(false);
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     const saved = detectInitialTheme();
@@ -387,6 +389,34 @@ export const App: React.FC = () => {
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
     if (inTauri) void setTrayLocale(locale).catch(console.error);
   }, [inTauri, locale]);
+
+  useEffect(() => {
+    if (!inTauri || !daemonOnline || uiHydratedRef.current || !snapshot.ui) return;
+    uiHydratedRef.current = true;
+    const ui = snapshot.ui;
+    const daemonHasCustom =
+      ui.locale != null || ui.theme !== "auto" || ui.check_updates;
+    if (daemonHasCustom) {
+      if (ui.locale === "zh" || ui.locale === "en") setLocale(ui.locale);
+      if (ui.theme === "auto" || ui.theme === "light" || ui.theme === "dark") {
+        setTheme(ui.theme);
+      }
+      setAutoCheck(ui.check_updates);
+      window.localStorage.setItem("rimless-auto-check", ui.check_updates ? "1" : "0");
+    } else {
+      // Promote any pre-v1 WebView localStorage preferences into config.json once.
+      const savedLocale = window.localStorage.getItem("rimless-locale");
+      const savedTheme = window.localStorage.getItem("rimless-theme");
+      const savedCheck = window.localStorage.getItem("rimless-auto-check") === "1";
+      const patch: { locale?: string; theme?: string; checkUpdates?: boolean } = {};
+      if (savedLocale === "zh" || savedLocale === "en") patch.locale = savedLocale;
+      if (savedTheme === "light" || savedTheme === "dark") patch.theme = savedTheme;
+      if (savedCheck) patch.checkUpdates = true;
+      if (Object.keys(patch).length > 0) {
+        void setUiPrefs(patch).catch(console.error);
+      }
+    }
+  }, [daemonOnline, inTauri, snapshot.ui]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -671,7 +701,12 @@ export const App: React.FC = () => {
   const handleFileSharing = (hostId: string | null, enabled: boolean) =>
     runDaemonAction(() => setFileSharing(hostId, enabled), {
       demo: (prev) => {
-        if (hostId === null) return { ...prev, auto_send_files: enabled };
+        if (hostId === null) {
+          return {
+            ...prev,
+            auto_file_peers: enabled ? prev.peers.map((p) => p.host_id) : [],
+          };
+        }
         const peers = new Set(prev.auto_file_peers);
         if (enabled) peers.add(hostId);
         else peers.delete(hostId);
@@ -1132,7 +1167,19 @@ export const App: React.FC = () => {
   const sectionLabel = (s: NavSection) => navItems.find((n) => n.id === s)?.label ?? "";
 
   const cycleTheme = () => {
-    setTheme((prev) => (prev === "auto" ? "light" : prev === "light" ? "dark" : "auto"));
+    const next: ThemePref = theme === "auto" ? "light" : theme === "light" ? "dark" : "auto";
+    setTheme(next);
+    if (inTauri && daemonOnline) {
+      void setUiPrefs({ theme: next }).catch(console.error);
+    }
+  };
+
+  const toggleLocale = () => {
+    const next: Locale = locale === "zh" ? "en" : "zh";
+    setLocale(next);
+    if (inTauri && daemonOnline) {
+      void setUiPrefs({ locale: next }).catch(console.error);
+    }
   };
 
   const statusDotClass = daemonOffline
@@ -1314,7 +1361,7 @@ export const App: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setLocale((l) => (l === "zh" ? "en" : "zh"))}
+              onClick={toggleLocale}
               title={locale === "zh" ? "切换为 English" : "Switch to 中文"}
               className="flex-1 inline-flex items-center justify-center rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
             >
@@ -1657,6 +1704,9 @@ export const App: React.FC = () => {
               onAutoCheck={(enabled) => {
                 localStorage.setItem("rimless-auto-check", enabled ? "1" : "0");
                 setAutoCheck(enabled);
+                if (inTauri && daemonOnline) {
+                  void setUiPrefs({ checkUpdates: enabled }).catch(console.error);
+                }
               }}
               locale={locale}
               snapshot={snapshot}

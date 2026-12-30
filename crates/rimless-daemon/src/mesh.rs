@@ -516,7 +516,7 @@ pub enum HubOutcome {
 }
 
 fn enabled_for_files(cfg: &DaemonConfig) -> bool {
-    cfg.safety.auto_send_files && cfg.trusted_peers.values().any(|p| p.allow_auto_files)
+    cfg.trusted_peers.values().any(|p| p.allow_auto_files)
 }
 
 fn build_known_peers(
@@ -1366,8 +1366,8 @@ pub async fn run_peer_hub(
             let target_changed = last_mt_target != current_target;
             if mode_changed || target_changed {
                 let out_mode = match desired_mode {
-                    GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
-                    GestureMode::Multitouch | GestureMode::Off => {
+                    GestureMode::Continuous => MultitouchOutputMode::ContinuousDockSwipe,
+                    GestureMode::Shortcut | GestureMode::Off => {
                         MultitouchOutputMode::DiscreteShortcut
                     }
                 };
@@ -1766,12 +1766,10 @@ pub async fn run_peer_hub(
                             control_state: eng.state_label().to_owned(),
                             cursor_locked: eng.cursor_locked(),
                             paused: eng.paused(),
-                            auto_send_files: cfg_ref.safety.auto_send_files,
                             auto_file_peers: cfg_ref.automatic_file_destinations(),
                             auto_accept_file_peers: cfg_ref.automatic_incoming_file_peers(),
                             pending_incoming_files: transfers.pending_summaries(),
                             gesture_mode: eng.gesture_mode(),
-                            direction: cfg_ref.direction,
                             edge_push_px: eng.edge_push_px(),
                             normalize_pointer_speed: eng.normalize_pointer_speed(),
                             udp_datagrams_sent: total_sent,
@@ -1816,6 +1814,7 @@ pub async fn run_peer_hub(
                             sync_lock_keys: cfg_ref.safety.sync_lock_keys,
                             sync_screen_lock: cfg_ref.safety.sync_screen_lock,
                             start_minimized: cfg_ref.safety.start_minimized,
+                            ui: cfg_ref.ui.clone(),
                             file_save_dir: cfg_ref
                                 .safety
                                 .resolved_file_save_dir()
@@ -2043,11 +2042,10 @@ pub async fn run_peer_hub(
                                     continue;
                                 };
                                 trusted.allow_auto_files = enabled;
-                                // Keep master switch in sync so toggling a single device works immediately.
-                                next.safety.auto_send_files =
-                                    next.trusted_peers.values().any(|p| p.allow_auto_files);
                             } else {
-                                next.safety.auto_send_files = enabled;
+                                for trusted in next.trusted_peers.values_mut() {
+                                    trusted.allow_auto_files = enabled;
+                                }
                             }
                             if let Err(err) = next.save(&opts.config_path) {
                                 let _ = cmd.reply.send(IpcResponse::Error {message: err.to_string()});
@@ -2747,6 +2745,55 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::ok(
                                 Some(Box::new(snap)),
                                 Some("updated safety settings".into()),
+                            ));
+                        }
+                        IpcRequest::SetUiPrefs {
+                            locale,
+                            theme,
+                            check_updates,
+                        } => {
+                            let mut next = cfg.clone();
+                            if let Some(raw_locale) = locale {
+                                let trimmed = raw_locale.trim();
+                                match trimmed {
+                                    "" => next.ui.locale = None,
+                                    "zh" | "en" => next.ui.locale = Some(trimmed.to_owned()),
+                                    _ => {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: format!("unsupported locale '{trimmed}'"),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(raw_theme) = theme {
+                                let trimmed = raw_theme.trim();
+                                match trimmed {
+                                    "auto" | "light" | "dark" => {
+                                        next.ui.theme = trimmed.to_owned();
+                                    }
+                                    _ => {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: format!("unsupported theme '{trimmed}'"),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(check) = check_updates {
+                                next.ui.check_updates = check;
+                            }
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some("updated UI preferences".into()),
                             ));
                         }
                         IpcRequest::SetHotkeys { hotkeys } => {
@@ -4404,7 +4451,7 @@ async fn admit_peer(
     let peer_dir = opts
         .direction_override
         .or_else(|| saved.as_ref().map(|p| p.direction))
-        .unwrap_or(cfg.direction);
+        .unwrap_or(PeerDirection::Bidirectional);
     cfg.remember_peer(
         &remote_id,
         &session.remote_info.host_name,
@@ -4478,13 +4525,9 @@ async fn admit_peer(
     connected_ids.lock().await.insert(remote_id.clone());
 
     let watchdog_ms = match session.transport {
-        TransportKind::Ip => opts
-            .safety
-            .heartbeat_timeout_ip_ms
-            .max(opts.safety.active_heartbeat_ms.saturating_mul(4))
-            .max(1_000),
+        TransportKind::Ip => crate::config::HEARTBEAT_TIMEOUT_IP_MS,
         #[cfg(target_os = "macos")]
-        TransportKind::Awdl => opts.safety.heartbeat_timeout_awdl_ms.max(1_500),
+        TransportKind::Awdl => crate::config::HEARTBEAT_TIMEOUT_AWDL_MS,
     };
 
     *next_conn_gen = next_conn_gen.wrapping_add(1);
@@ -4497,7 +4540,6 @@ async fn admit_peer(
         watchdog_ms,
         Arc::clone(swallowing),
         Arc::clone(hb_notify),
-        &opts.safety,
         inbound_tx.clone(),
     );
     if !initiated_locally && first_time_pairing {
@@ -4811,8 +4853,8 @@ fn spawn_multitouch_for_mode(
         return None;
     }
     let mt_mode = match mode {
-        GestureMode::MultitouchDock => MultitouchOutputMode::ContinuousDockSwipe,
-        GestureMode::Multitouch | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
+        GestureMode::Continuous => MultitouchOutputMode::ContinuousDockSwipe,
+        GestureMode::Shortcut | GestureMode::Off => MultitouchOutputMode::DiscreteShortcut,
     };
     let (mt_sync_tx, mt_sync_rx) = crossbeam_channel::bounded::<TrackpadGesture>(256);
     match start_multitouch_gestures(mt_sync_tx, mt_mode, Arc::clone(&safety.multitouch_active)) {

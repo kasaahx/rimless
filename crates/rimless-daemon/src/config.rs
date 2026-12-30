@@ -8,6 +8,13 @@ use rimless_proto::{Edge, KeyCode};
 use rimless_topology::{CanvasPointMm, SeamAlign};
 use serde::{Deserialize, Serialize};
 
+/// Internal protocol heartbeat & watchdog tuning constants (never persisted in `config.json`
+/// so future release improvements automatically apply to all users).
+pub const ACTIVE_HEARTBEAT_MS: u64 = 200;
+pub const IDLE_HEARTBEAT_MS: u64 = 1_000;
+pub const HEARTBEAT_TIMEOUT_IP_MS: u64 = 1_200;
+pub const HEARTBEAT_TIMEOUT_AWDL_MS: u64 = 1_500;
+
 /// Trackpad multi-finger gesture forwarding mode on macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -17,12 +24,12 @@ pub enum GestureMode {
     Off,
     /// User-space `MultitouchSupport` 3-finger capture -> reliable `Ctrl + Arrow` shortcuts
     /// routed to whichever Mac currently owns control (local or remote).
-    #[serde(alias = "shortcut")]
-    Multitouch,
+    #[serde(alias = "multitouch")]
+    Shortcut,
     /// User-space `MultitouchSupport` 3-finger continuous progress -> synthesized `DockSwipe`
     /// frames routed to whichever Mac currently owns control (local or remote).
-    #[serde(alias = "native")]
-    MultitouchDock,
+    #[serde(alias = "multitouch-dock", alias = "native")]
+    Continuous,
 }
 
 /// Control direction policy for a peer link.
@@ -113,20 +120,57 @@ impl ClipboardMode {
     }
 }
 
+fn default_schema_version() -> u32 {
+    crate::config_migrate::CURRENT_SCHEMA_VERSION
+}
+
+fn default_theme() -> String {
+    "auto".into()
+}
+
+/// Persistent desktop UI & tray preferences stored in `config.json` so tray menus and
+/// WebView settings always share a single source of truth across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    /// Explicit UI & tray language (`"zh"` or `"en"`); `None` follows OS locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// Color theme preference (`"auto"`, `"light"`, or `"dark"`).
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Whether to check GitHub releases once per day when settings open.
+    #[serde(default)]
+    pub check_updates: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            locale: None,
+            theme: default_theme(),
+            check_updates: false,
+        }
+    }
+}
+
+/// Isolated cryptographic device identity stored in `identity.json` (`0600`) separate from
+/// `config.json` so preferences can be backed up, edited, or reset without exposing private
+/// keys or forcing peers to re-pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdentityFile {
+    host_id: String,
+    private_key_hex: String,
+    public_key_hex: String,
+}
+
 /// Safety and ergonomics tuning parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
-    /// Active heartbeat interval in milliseconds while remote control is engaged.
-    pub active_heartbeat_ms: u64,
-    /// Idle heartbeat interval in milliseconds while control is local.
-    pub idle_heartbeat_ms: u64,
-    /// Heartbeat & hook-watchdog timeout in milliseconds over LAN IP.
-    pub heartbeat_timeout_ip_ms: u64,
-    /// Heartbeat & hook-watchdog timeout in milliseconds over macOS AWDL P2P.
-    pub heartbeat_timeout_awdl_ms: u64,
     /// Enable rapid horizontal mouse shake to snap control back to the local host.
+    #[serde(default = "default_true")]
     pub shake_to_recall: bool,
     /// Dead-corner margin (mm) suppressing accidental corner jumps.
+    #[serde(default = "default_dead_corner_mm")]
     pub dead_corner_mm: f32,
     /// Outward push distance (logical px) required at a screen seam before crossing
     /// (prevents accidental jumps when clicking the Dock or Menu Bar; `0` = instant).
@@ -146,9 +190,6 @@ pub struct SafetyConfig {
     /// Pause sharing across restarts without losing the individual feature preferences.
     #[serde(default)]
     pub paused: bool,
-    /// Copying a file requires both this switch and consent for the destination.
-    #[serde(default)]
-    pub auto_send_files: bool,
     /// Directional clipboard synchronization mode (`off`, `bidirectional`, `send-only`, `receive-only`).
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -169,21 +210,20 @@ pub struct SafetyConfig {
     pub file_save_dir: Option<String>,
 }
 
+fn default_dead_corner_mm() -> f32 {
+    8.0
+}
+
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            active_heartbeat_ms: 200,
-            idle_heartbeat_ms: 1_000,
-            heartbeat_timeout_ip_ms: 1_200,
-            heartbeat_timeout_awdl_ms: 1_500,
             shake_to_recall: true,
-            dead_corner_mm: 8.0,
+            dead_corner_mm: default_dead_corner_mm(),
             edge_push_px: default_edge_push_px(),
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed: true,
             prevent_fullscreen_crossing: false,
             paused: false,
-            auto_send_files: false,
             clipboard_mode: ClipboardMode::Bidirectional,
             clipboard_max_mb: default_clipboard_max_mb(),
             sync_lock_keys: true,
@@ -215,10 +255,6 @@ pub(crate) fn normalize_pair_code(raw: &str) -> std::result::Result<String, &'st
     } else {
         Err("Pairing code must contain six letters or digits (A-Z, a-z, 0-9)")
     }
-}
-
-fn default_pair_code() -> String {
-    "123456".into()
 }
 
 /// Generates an unpredictable 6-digit pairing code using fresh OS CSPRNG entropy
@@ -447,17 +483,25 @@ impl Default for HotkeysConfig {
 }
 
 /// Persistent Rimless daemon configuration stored at `~/.config/rimless/config.json`
-/// (or `%APPDATA%\rimless\config.json` on Windows).
+/// (or `%APPDATA%\rimless\config.json` on Windows). Cryptographic identity (`host_id` + X25519
+/// static keypair) is persisted separately in `identity.json` (`0600`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(skip)]
     pub host_id: String,
-    pub host_name: String,
+    #[serde(skip)]
     pub static_private_hex: String,
+    #[serde(skip)]
     pub static_public_hex: String,
-    #[serde(default = "default_pair_code")]
+    #[serde(skip)]
+    pub newer_schema_detected: bool,
+    pub host_name: String,
+    #[serde(default)]
     pub pair_code: String,
     #[serde(default)]
-    pub direction: PeerDirection,
+    pub ui: UiPrefs,
     #[serde(default)]
     pub gesture_mode: GestureMode,
     #[serde(default)]
@@ -478,6 +522,62 @@ pub struct DaemonConfig {
     pub local_display_origins_mm: HashMap<String, CanvasPointMm>,
     #[serde(default)]
     pub trusted_peers: HashMap<String, TrustedPeerConfig>,
+}
+
+/// Companion identity file path for a given `config_path`:
+/// - `.../config.json` -> `.../identity.json`
+/// - `.../custom.json` -> `.../custom.identity.json` (avoids collisions in shared temp dirs)
+pub fn identity_path_for(config_path: &Path) -> PathBuf {
+    if config_path.file_name().and_then(|n| n.to_str()) == Some("config.json") {
+        config_path.with_file_name("identity.json")
+    } else {
+        let stem = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rimless");
+        config_path.with_file_name(format!("{stem}.identity.json"))
+    }
+}
+
+fn backup_path_for(config_path: &Path, from_version: u32) -> PathBuf {
+    let stem = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    config_path.with_file_name(format!("{stem}.v{from_version}.bak.json"))
+}
+
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read-only configuration",
+        )
+        .into());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::warn!(%e, "file replaced but directory sync failed");
+    }
+    Ok(())
 }
 
 impl DaemonConfig {
@@ -501,8 +601,74 @@ impl DaemonConfig {
         base.join("rimless").join("config.json")
     }
 
-    /// Loads an existing config from `path` or initializes and persists a fresh identity.
+    /// Reads UI preferences directly from `config.json` without creating or mutating files.
+    pub fn read_ui_prefs(path: &Path) -> UiPrefs {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|val| val.get("ui").cloned())
+            .and_then(|ui| serde_json::from_value::<UiPrefs>(ui).ok())
+            .unwrap_or_default()
+    }
+
+    fn load_or_create_identity(
+        id_path: &Path,
+        host_name: &str,
+        legacy_value: Option<&serde_json::Value>,
+    ) -> Result<IdentityFile> {
+        if id_path.exists() {
+            let raw = fs::read_to_string(id_path)?;
+            let id: IdentityFile = serde_json::from_str(&raw).map_err(|e| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to parse {}: {e}", id_path.display()),
+                ))
+            })?;
+            // Validate keypair bytes eagerly so corrupt files fail fast.
+            let _ = decode_hex_32(&id.private_key_hex)?;
+            let _ = decode_hex_32(&id.public_key_hex)?;
+            return Ok(id);
+        }
+
+        // Smooth v0 -> v1 migration: extract embedded identity from legacy `config.json`.
+        if let Some(val) = legacy_value {
+            if let (Some(host_id), Some(priv_hex), Some(pub_hex)) = (
+                val.get("host_id").and_then(|v| v.as_str()),
+                val.get("static_private_hex").and_then(|v| v.as_str()),
+                val.get("static_public_hex").and_then(|v| v.as_str()),
+            ) {
+                if !host_id.is_empty()
+                    && decode_hex_32(priv_hex).is_ok()
+                    && decode_hex_32(pub_hex).is_ok()
+                {
+                    let id = IdentityFile {
+                        host_id: host_id.to_owned(),
+                        private_key_hex: priv_hex.to_owned(),
+                        public_key_hex: pub_hex.to_owned(),
+                    };
+                    let bytes = serde_json::to_vec_pretty(&id).map_err(std::io::Error::other)?;
+                    write_json_atomic(id_path, &bytes)?;
+                    return Ok(id);
+                }
+            }
+        }
+
+        let kp = StaticKeypair::generate()?;
+        let id = IdentityFile {
+            host_id: format!("{}-{}", sanitize_id(host_name), &kp.fingerprint_hex()[..8]),
+            private_key_hex: encode_hex(kp.private_key()),
+            public_key_hex: encode_hex(kp.public_key()),
+        };
+        let bytes = serde_json::to_vec_pretty(&id).map_err(std::io::Error::other)?;
+        write_json_atomic(id_path, &bytes)?;
+        Ok(id)
+    }
+
+    /// Loads an existing config from `path` (migrating older schemas with automatic backup)
+    /// or initializes and persists a fresh identity + v1 config.
     pub fn load_or_create(path: &Path, host_name_override: Option<&str>) -> Result<Self> {
+        let id_path = identity_path_for(path);
+
         if path.exists() {
             let raw = fs::read_to_string(path)?;
             let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
@@ -511,26 +677,63 @@ impl DaemonConfig {
                     format!("failed to parse {}: {e}", path.display()),
                 ))
             })?;
-            crate::config_upgrade::upgrade(&mut value);
+
+            let outcome = crate::config_migrate::migrate(&mut value);
             let mut cfg: DaemonConfig = serde_json::from_value(value.clone()).map_err(|e| {
                 NetError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("failed to parse {}: {e}", path.display()),
                 ))
             })?;
-            if value
-                .get("pair_code")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                cfg.pair_code = generate_random_pair_code()?;
-                cfg.save(path)?;
-            }
+
             if let Some(name) = host_name_override {
                 cfg.host_name = name.to_owned();
-            } else {
+            }
+
+            let identity = Self::load_or_create_identity(&id_path, &cfg.host_name, Some(&value))?;
+            cfg.host_id = identity.host_id;
+            cfg.static_private_hex = identity.private_key_hex;
+            cfg.static_public_hex = identity.public_key_hex;
+
+            match outcome {
+                crate::config_migrate::MigrateOutcome::NewerThanSupported { found, supported } => {
+                    cfg.newer_schema_detected = true;
+                    tracing::warn!(
+                        found,
+                        supported,
+                        path = %path.display(),
+                        "config.json uses a newer schema than this Rimless build supports; skipping writes to protect newer fields"
+                    );
+                    return Ok(cfg);
+                }
+                crate::config_migrate::MigrateOutcome::Upgraded { from, to } => {
+                    let backup = backup_path_for(path, from);
+                    if let Err(err) = write_json_atomic(&backup, raw.as_bytes()) {
+                        tracing::warn!(%err, backup = %backup.display(), "failed to write pre-migration config backup");
+                    } else {
+                        tracing::info!(
+                            from,
+                            to,
+                            backup = %backup.display(),
+                            "migrated config.json schema with backup"
+                        );
+                    }
+                    if cfg.pair_code.trim().is_empty() {
+                        cfg.pair_code = generate_random_pair_code()?;
+                    }
+                    cfg.schema_version = crate::config_migrate::CURRENT_SCHEMA_VERSION;
+                    cfg.save(path)?;
+                    return Ok(cfg);
+                }
+                crate::config_migrate::MigrateOutcome::Unchanged => {}
+            }
+
+            let mut dirty = false;
+            if cfg.pair_code.trim().is_empty() {
+                cfg.pair_code = generate_random_pair_code()?;
+                dirty = true;
+            }
+            if host_name_override.is_none() {
                 let is_fallback_user = std::env::var("USER")
                     .ok()
                     .is_some_and(|u| !u.is_empty() && cfg.host_name == u);
@@ -538,26 +741,30 @@ impl DaemonConfig {
                     let detected = default_host_name();
                     if detected != cfg.host_name {
                         cfg.host_name = detected;
-                        cfg.save(path)?;
+                        dirty = true;
                     }
                 }
+            }
+            if dirty {
+                cfg.save(path)?;
             }
             return Ok(cfg);
         }
 
-        let kp = StaticKeypair::generate()?;
         let host_name = host_name_override
             .map(str::to_owned)
             .unwrap_or_else(default_host_name);
-        let host_id = format!("{}-{}", sanitize_id(&host_name), &kp.fingerprint_hex()[..8]);
+        let identity = Self::load_or_create_identity(&id_path, &host_name, None)?;
 
         let cfg = Self {
-            host_id,
+            schema_version: crate::config_migrate::CURRENT_SCHEMA_VERSION,
+            host_id: identity.host_id,
+            static_private_hex: identity.private_key_hex,
+            static_public_hex: identity.public_key_hex,
+            newer_schema_detected: false,
             host_name,
-            static_private_hex: encode_hex(kp.private_key()),
-            static_public_hex: encode_hex(kp.public_key()),
             pair_code: generate_random_pair_code()?,
-            direction: PeerDirection::Bidirectional,
+            ui: UiPrefs::default(),
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
             safety: SafetyConfig::default(),
@@ -574,37 +781,19 @@ impl DaemonConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if !dir.exists() {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        // Atomic replacement must not silently bypass a read-only config.
-        if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        if self.newer_schema_detected {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "read-only configuration",
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "config.json uses newer schema v{} (this build supports up to v{}); update Rimless before saving changes",
+                    self.schema_version,
+                    crate::config_migrate::CURRENT_SCHEMA_VERSION
+                ),
             )
             .into());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut tmp, self).map_err(std::io::Error::other)?;
-        tmp.flush()?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
-            tracing::warn!(%e,"config replaced but directory sync failed");
-        }
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        write_json_atomic(path, &bytes)
     }
 
     /// Reconstructs the persisted X25519 [`StaticKeypair`].
@@ -647,8 +836,8 @@ impl DaemonConfig {
             .unwrap_or(fallback)
     }
 
-    /// Removes `peer_host_id` from `trusted_peers`, cleans up any remembered direct addresses
-    /// belonging exclusively to that peer, and keeps `safety.auto_send_files` in sync.
+    /// Removes `peer_host_id` from `trusted_peers` and cleans up any remembered direct addresses
+    /// belonging exclusively to that peer.
     pub fn revoke_peer(&mut self, peer_host_id: &str) -> bool {
         let Some(removed) = self.trusted_peers.remove(peer_host_id) else {
             return false;
@@ -663,7 +852,6 @@ impl DaemonConfig {
                 !removed.last_addrs.contains(addr) || still_used.contains(addr.as_str())
             });
         }
-        self.safety.auto_send_files = self.trusted_peers.values().any(|p| p.allow_auto_files);
         true
     }
 
@@ -686,7 +874,7 @@ impl DaemonConfig {
                 public_key_hex: new_pub_hex.clone(),
                 allow_auto_files: false,
                 allow_incoming_files: false,
-                direction: self.direction,
+                direction: PeerDirection::Bidirectional,
                 side: Some(side),
                 align,
                 display_origins_mm: HashMap::new(),
@@ -1033,7 +1221,6 @@ mod tests {
         assert!(!cfg.is_peer_trusted("peer-1", &key_b));
         assert!(cfg.has_changed_key("peer-1", &key_b));
 
-        assert!(!cfg.safety.auto_send_files);
         assert!(cfg.automatic_file_destinations().is_empty());
         cfg.trusted_peers
             .get_mut("peer-1")
@@ -1050,15 +1237,13 @@ mod tests {
         assert!(!cfg.revoke_peer("peer-1"));
 
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(identity_path_for(&tmp));
     }
 
     #[test]
     fn missing_pair_code_is_regenerated_instead_of_falling_back_to_123456() {
-        let tmp = std::env::temp_dir().join(format!(
-            "rimless-pair-code-migrate-{}.json",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&tmp);
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("config.json");
         let cfg = DaemonConfig::load_or_create(&tmp, Some("TestMac")).unwrap();
         let mut value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
@@ -1069,7 +1254,67 @@ mod tests {
         assert_eq!(reloaded.pair_code.len(), 6);
         assert_ne!(reloaded.pair_code, "123456");
         assert_eq!(reloaded.host_id, cfg.host_id);
-        let _ = fs::remove_file(&tmp);
+        // Private key is isolated in identity.json, never inside config.json.
+        let raw_cfg = fs::read_to_string(&tmp).unwrap();
+        assert!(!raw_cfg.contains("static_private_hex"));
+        assert!(dir.path().join("identity.json").exists());
+    }
+
+    #[test]
+    fn legacy_v0_config_migrates_with_backup_and_splits_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let kp = StaticKeypair::generate().unwrap();
+        let priv_hex = encode_hex(kp.private_key());
+        let pub_hex = encode_hex(kp.public_key());
+        let legacy = serde_json::json!({
+            "host_id": "OldMac-deadbeef",
+            "host_name": "OldMac",
+            "static_private_hex": priv_hex,
+            "static_public_hex": pub_hex,
+            "pair_code": "654321",
+            "direction": "bidirectional",
+            "gesture_mode": "multitouch-dock",
+            "safety": {
+                "heartbeat_timeout_ip_ms": 300,
+                "edge_push_px": 6.0,
+                "auto_send_files": true
+            }
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let cfg = DaemonConfig::load_or_create(&path, None).unwrap();
+        assert_eq!(
+            cfg.schema_version,
+            crate::config_migrate::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(cfg.host_id, "OldMac-deadbeef");
+        assert_eq!(cfg.gesture_mode, GestureMode::Continuous);
+        assert_eq!(cfg.safety.edge_push_px, 120.0);
+        assert!(dir.path().join("config.v0.bak.json").exists());
+        assert!(dir.path().join("identity.json").exists());
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("static_private_hex"));
+        assert!(!saved.contains("heartbeat_timeout_ip_ms"));
+    }
+
+    #[test]
+    fn newer_schema_config_is_not_overwritten_on_load_or_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let future = serde_json::json!({
+            "schema_version": 99,
+            "host_name": "FutureMac",
+            "pair_code": "998877",
+            "future_knob": "keep-me"
+        });
+        let raw = serde_json::to_string_pretty(&future).unwrap();
+        fs::write(&path, &raw).unwrap();
+
+        let cfg = DaemonConfig::load_or_create(&path, None).unwrap();
+        assert!(cfg.newer_schema_detected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        assert!(cfg.save(&path).is_err());
     }
 
     #[test]
@@ -1109,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn revoke_peer_prunes_direct_addrs_and_recomputes_auto_send_files() {
+    fn revoke_peer_prunes_direct_addrs_and_clears_auto_file_destination() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut cfg = DaemonConfig::load_or_create(&path, Some("Mac")).unwrap();
@@ -1118,7 +1363,6 @@ mod tests {
         cfg.add_direct_addr("192.168.1.50:24800".into());
         cfg.add_direct_addr("192.168.1.99:24800".into());
         cfg.trusted_peers.get_mut("win").unwrap().allow_auto_files = true;
-        cfg.safety.auto_send_files = true;
 
         assert!(cfg.revoke_peer("win"));
         assert!(!cfg
@@ -1129,7 +1373,7 @@ mod tests {
             .transport
             .direct_addrs
             .contains(&"192.168.1.99:24800".to_string()));
-        assert!(!cfg.safety.auto_send_files);
+        assert!(cfg.automatic_file_destinations().is_empty());
     }
 
     #[test]
@@ -1168,5 +1412,10 @@ fn atomic_save_preserves_previous_file_and_restricts_permissions() {
     cfg.host_name = "not saved".to_string();
     assert!(cfg.save(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), previous);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.json", "identity.json"]);
 }

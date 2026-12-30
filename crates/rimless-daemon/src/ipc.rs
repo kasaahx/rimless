@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::DaemonConfig;
 use crate::config::{
     ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride,
+    UiPrefs,
 };
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
@@ -241,15 +242,14 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
-    pub auto_send_files: bool,
-    #[serde(default)]
     pub auto_file_peers: Vec<String>,
     #[serde(default)]
     pub auto_accept_file_peers: Vec<String>,
     #[serde(default)]
     pub pending_incoming_files: Vec<FileTransferSummary>,
     pub gesture_mode: GestureMode,
-    pub direction: PeerDirection,
+    #[serde(default)]
+    pub ui: UiPrefs,
     pub edge_push_px: f32,
     pub normalize_pointer_speed: bool,
     pub last_heartbeat_rtt_us: Option<u64>,
@@ -426,6 +426,15 @@ pub enum IpcRequest {
         /// Custom directory for received files; pass empty string `""` to reset to default.
         #[serde(default)]
         file_save_dir: Option<String>,
+    },
+    /// Hot-update desktop UI & tray preferences (`locale`, `theme`, `check_updates`) in `config.json`.
+    SetUiPrefs {
+        #[serde(default)]
+        locale: Option<String>,
+        #[serde(default)]
+        theme: Option<String>,
+        #[serde(default)]
+        check_updates: Option<bool>,
     },
     /// Hot-update global switch-host and cursor-lock hotkeys and persist to config.
     SetHotkeys {

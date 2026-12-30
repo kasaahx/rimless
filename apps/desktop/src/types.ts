@@ -1,6 +1,12 @@
 export type OsKind = "MacOS" | "Windows" | "Linux";
-export type GestureMode = "off" | "multitouch" | "multitouch-dock";
+export type GestureMode = "off" | "shortcut" | "continuous";
 export type PeerDirection = "bidirectional" | "outgoing-only" | "incoming-only";
+
+export interface UiPrefs {
+  locale?: "zh" | "en" | null;
+  theme: "auto" | "light" | "dark";
+  check_updates: boolean;
+}
 
 export type GestureTrigger =
   | "swipe-left"
@@ -250,13 +256,11 @@ export interface DaemonStatusSnapshot {
   control_state: string;
   cursor_locked: boolean;
   paused?: boolean;
-  auto_send_files?: boolean;
   auto_file_peers?: string[];
   auto_accept_file_peers?: string[];
   pending_incoming_files?: FileTransferSummary[];
   gesture_mode: GestureMode;
   gesture_rules?: GestureRuleConfig;
-  direction: PeerDirection;
   edge_push_px: number;
   normalize_pointer_speed: boolean;
   last_heartbeat_rtt_us?: number | null;
@@ -284,6 +288,7 @@ export interface DaemonStatusSnapshot {
   sync_lock_keys?: boolean;
   sync_screen_lock?: boolean;
   start_minimized?: boolean;
+  ui?: UiPrefs;
   file_save_dir?: string;
   file_save_dir_custom?: boolean;
   awdl_enabled?: boolean;
