@@ -207,7 +207,7 @@ mod macos_impl {
                 TrackpadGesture::NotificationCenter,
             ))
             .map_err(|e| format!("inject notification center: {e}"))?;
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(450));
         }
 
         // 5. Native smooth MagnifyPhased (BeginGesture + Began/Changed/Ended + EndGesture)

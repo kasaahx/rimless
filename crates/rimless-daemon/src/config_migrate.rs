@@ -85,18 +85,17 @@ fn migrate_v0_to_v1(root: &mut Value) {
         }
 
         // Upgrade removed double-tap & old 0..24px slider values to the 0 / 120 / 300 px scale.
-        if let Some(legacy_dt) = safety.remove("double_tap_to_switch") {
-            let was_double_tap = legacy_dt.as_bool().unwrap_or(false);
-            if let Some(px) = safety.get("edge_push_px").and_then(Value::as_f64) {
-                if was_double_tap && px <= 0.0 {
-                    safety.insert("edge_push_px".into(), json!(120.0));
-                } else if px > 0.0 && px <= 24.0 {
-                    let upgraded = if px <= 12.0 { 120.0 } else { 300.0 };
-                    safety.insert("edge_push_px".into(), json!(upgraded));
-                }
+        let was_double_tap = safety
+            .remove("double_tap_to_switch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(px) = safety.get("edge_push_px").and_then(Value::as_f64) {
+            if was_double_tap && px <= 0.0 {
+                safety.insert("edge_push_px".into(), json!(120.0));
+            } else if px > 0.0 && px <= 24.0 {
+                let upgraded = if px <= 12.0 { 120.0 } else { 300.0 };
+                safety.insert("edge_push_px".into(), json!(upgraded));
             }
-        } else if safety.get("edge_push_px").and_then(Value::as_f64) == Some(6.0) {
-            safety.insert("edge_push_px".into(), json!(120.0));
         }
     }
 

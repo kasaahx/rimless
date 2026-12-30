@@ -192,10 +192,10 @@ enum Commands {
         /// Control direction policy override (`bidirectional`, `send-only`, or `receive-only`).
         #[arg(long, value_enum)]
         direction: Option<CliDirection>,
-        /// Trackpad multi-finger gesture forwarding mode (`off`, `multitouch`, or `multitouch-dock`).
+        /// Trackpad multi-finger gesture forwarding mode (`off`, `shortcut`, or `continuous`).
         #[arg(long, value_enum)]
         gesture_mode: Option<CliGestureMode>,
-        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `6`).
+        /// Outward push distance (px) at screen seam before crossing (`0` = instant; default `120`).
         #[arg(long)]
         edge_push_px: Option<f32>,
         /// Disable automatic physical mm/px pointer speed normalization across mixed-size monitors.
