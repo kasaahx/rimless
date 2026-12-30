@@ -218,6 +218,8 @@ extern "C" {
     fn rimless_post_sysdefined(key_type: i32, is_down: bool, magic_tag: i64) -> bool;
     fn rimless_caps_lock_switches_input_source() -> bool;
     fn rimless_switch_macos_input_source(magic_tag: i64) -> bool;
+    fn rimless_caps_lock_enter_ascii_if_needed();
+    fn rimless_caps_lock_restore_ime_if_needed();
 }
 
 fn keycode_to_nx_keytype(code: KeyCode) -> Option<i32> {
@@ -673,12 +675,18 @@ impl MacInjector {
                 if key == PhysicalKey::Code(KeyCode::CapsLock) {
                     if matches!(sender_os, Some(rimless_proto::OsKind::MacOS)) {
                         let caps_on = state.is_pressed();
+                        if caps_on {
+                            unsafe { rimless_caps_lock_enter_ascii_if_needed() };
+                        }
                         sync_lock_key_state(crate::LockKeyStates {
                             caps_lock: caps_on,
                             num_lock: false,
                             scroll_lock: false,
                         });
                         self.post_caps_lock_flags_changed(caps_on);
+                        if !caps_on {
+                            unsafe { rimless_caps_lock_restore_ime_if_needed() };
+                        }
                     } else if state.is_pressed() {
                         if self.held_keys.insert(key) {
                             let switched = unsafe {
@@ -687,7 +695,13 @@ impl MacInjector {
                             };
                             if !switched {
                                 if let Some(caps_on) = toggle_macos_caps_lock() {
+                                    if caps_on {
+                                        unsafe { rimless_caps_lock_enter_ascii_if_needed() };
+                                    }
                                     self.post_caps_lock_flags_changed(caps_on);
+                                    if !caps_on {
+                                        unsafe { rimless_caps_lock_restore_ime_if_needed() };
+                                    }
                                 }
                             }
                         }

@@ -21,6 +21,7 @@ static const uint64_t kRimlessHidCapsLock = 0x700000039ULL;
 static const uint64_t kRimlessHidF19      = 0x70000006EULL;
 
 static NSString *g_last_non_ascii_source_id = nil;
+static NSString *g_caps_saved_non_ascii_id = nil;
 static NSObject *g_ime_lock = nil;
 static _Atomic bool g_caps_remap_active = false;
 
@@ -152,21 +153,6 @@ void rimless_set_caps_lock_remap_async(bool enabled) {
 
 bool rimless_caps_lock_remap_is_active(void) {
     return g_caps_remap_active;
-}
-
-// Mirrors remote CapsLock lock state onto the local keyboard's physical CapsLock LED without
-// blocking the CGEventTap callback (runs on the ordered serial GCD queue).
-void rimless_set_caps_led_async(bool on) {
-    dispatch_async(remap_queue(), ^{
-        io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("IOHIDSystem"));
-        if (!service) return;
-        io_connect_t conn = 0;
-        if (IOServiceOpen(service, mach_task_self(), 1, &conn) == KERN_SUCCESS && conn) {
-            IOHIDSetModifierLockState(conn, 1, on);
-            IOServiceClose(conn);
-        }
-        IOObjectRelease(service);
-    });
 }
 
 // Parses a macOS `NSEventTypeSystemDefined` (CGEventType = 14) media/brightness key event.
@@ -329,5 +315,82 @@ bool rimless_toggle_input_source_roman(void) {
 // whereas `TISSelectInputSource` switches cleanly between ABC and CJK IMEs like WeType/Pinyin.)
 bool rimless_switch_macos_input_source(int64_t magic_tag) {
     (void)magic_tag;
+    @synchronized(ime_lock()) {
+        g_caps_saved_non_ascii_id = nil;
+    }
     return rimless_toggle_input_source_roman();
+}
+
+// When CapsLock turns ON while a CJK IME (e.g. WeType / Pinyin) is active, temporarily switch
+// to ABC so `AlphaShift` produces real uppercase Latin characters just like native macOS.
+void rimless_caps_lock_enter_ascii_if_needed(void) {
+    @autoreleasepool {
+        TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+        if (!current) return;
+        if (source_is_ascii(current)) {
+            CFRelease(current);
+            return;
+        }
+        NSString *cur_id = source_id(current);
+        NSDictionary *filter = @{
+            (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+            (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
+        };
+        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
+        if (list) {
+            TISInputSourceRef target = NULL;
+            TISInputSourceRef fallback = NULL;
+            CFIndex count = CFArrayGetCount(list);
+            for (CFIndex i = 0; i < count; ++i) {
+                TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+                if (!source_is_ascii(s)) continue;
+                NSString *sid = source_id(s);
+                if (!fallback) fallback = s;
+                if ([sid isEqualToString:@"com.apple.keylayout.ABC"] ||
+                    [sid isEqualToString:@"com.apple.keylayout.US"]) {
+                    target = s;
+                    break;
+                }
+            }
+            if (!target) target = fallback;
+            if (target && TISSelectInputSource(target) == noErr) {
+                @synchronized(ime_lock()) {
+                    if (cur_id.length) {
+                        g_caps_saved_non_ascii_id = [cur_id copy];
+                        g_last_non_ascii_source_id = [cur_id copy];
+                    }
+                }
+            }
+            CFRelease(list);
+        }
+        CFRelease(current);
+    }
+}
+
+// Restores the CJK IME that was active before CapsLock turned ON.
+void rimless_caps_lock_restore_ime_if_needed(void) {
+    @autoreleasepool {
+        NSString *saved_id = nil;
+        @synchronized(ime_lock()) {
+            saved_id = g_caps_saved_non_ascii_id;
+            g_caps_saved_non_ascii_id = nil;
+        }
+        if (!saved_id.length) return;
+        NSDictionary *filter = @{
+            (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
+            (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
+        };
+        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
+        if (!list) return;
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; ++i) {
+            TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+            NSString *sid = source_id(s);
+            if ([sid isEqualToString:saved_id]) {
+                TISSelectInputSource(s);
+                break;
+            }
+        }
+        CFRelease(list);
+    }
 }
