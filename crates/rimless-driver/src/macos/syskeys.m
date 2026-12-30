@@ -4,6 +4,7 @@
 #include <IOKit/hidsystem/IOHIDShared.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <unistd.h>
 
 // Private but stable IOKit HIDEventSystem client APIs used by `/usr/bin/hidutil`.
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -21,7 +22,7 @@ static const uint64_t kRimlessHidCapsLock = 0x700000039ULL;
 static const uint64_t kRimlessHidF19      = 0x70000006EULL;
 
 static NSString *g_last_non_ascii_source_id = nil;
-static NSString *g_caps_saved_non_ascii_id = nil;
+static _Atomic bool g_caps_switched_from_cjk = false;
 static NSObject *g_ime_lock = nil;
 static _Atomic bool g_caps_remap_active = false;
 
@@ -310,87 +311,144 @@ bool rimless_toggle_input_source_roman(void) {
     }
 }
 
-// Toggles the active macOS input source directly via Carbon `TISSelectInputSource`.
-// (Synthetic `CGEventPost(Ctrl+Space)` does not trigger WindowServer's SymbolicHotKey 60,
-// whereas `TISSelectInputSource` switches cleanly between ABC and CJK IMEs like WeType/Pinyin.)
+// Posts the complete modifier+key chord (`FlagsChanged(down)` -> `KeyDown` -> `KeyUp` ->
+// `FlagsChanged(up)`) for macOS's enabled SymbolicHotKey 60 ("Select the previous input source",
+// default Ctrl+Space) or 61. This invokes WindowServer's native input-source switcher directly,
+// completely avoiding macOS's `TISSelectInputSource` CJK engine-stall bug (WeType/Pinyin/Rime).
+static bool post_symbolic_input_switch(int64_t magic_tag) {
+    @autoreleasepool {
+        CFPropertyListRef allKeys = CFPreferencesCopyAppValue(
+            CFSTR("AppleSymbolicHotKeys"),
+            CFSTR("com.apple.symbolichotkeys")
+        );
+        int64_t keycode = -1;
+        uint64_t flags = 0;
+        if (allKeys && CFGetTypeID(allKeys) == CFDictionaryGetTypeID()) {
+            NSDictionary *dict = (__bridge NSDictionary *)allKeys;
+            for (NSString *hkId in @[@"60", @"61"]) {
+                NSDictionary *entry = dict[hkId];
+                if (![entry isKindOfClass:[NSDictionary class]]) {
+                    // Fresh macOS installs may omit key 60 from the plist while its default
+                    // Ctrl+Space ("Select the previous input source") is active.
+                    if ([hkId isEqualToString:@"60"]) {
+                        keycode = 49; // kVK_Space
+                        flags = kCGEventFlagMaskControl;
+                        break;
+                    }
+                    continue;
+                }
+                NSNumber *enabled = entry[@"enabled"];
+                if (!enabled || !enabled.boolValue) continue;
+                NSDictionary *val = entry[@"value"];
+                if (![val isKindOfClass:[NSDictionary class]]) continue;
+                NSArray *params = val[@"parameters"];
+                if (![params isKindOfClass:[NSArray class]] || params.count < 3) continue;
+                NSNumber *kc = params[1];
+                NSNumber *fl = params[2];
+                if ([kc isKindOfClass:[NSNumber class]] && [fl isKindOfClass:[NSNumber class]]) {
+                    keycode = kc.longLongValue;
+                    flags = fl.unsignedLongLongValue;
+                    break;
+                }
+            }
+        } else {
+            keycode = 49; // kVK_Space
+            flags = kCGEventFlagMaskControl;
+        }
+        if (allKeys) CFRelease(allKeys);
+        if (keycode < 0 || keycode > 0xFFFF) return false;
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) return false;
+
+        CGKeyCode mods[4];
+        CGEventFlags modMasks[4];
+        int modCount = 0;
+        if (flags & kCGEventFlagMaskControl)   { mods[modCount] = 0x3B; modMasks[modCount] = kCGEventFlagMaskControl;   modCount++; }
+        if (flags & kCGEventFlagMaskAlternate) { mods[modCount] = 0x3A; modMasks[modCount] = kCGEventFlagMaskAlternate; modCount++; }
+        if (flags & kCGEventFlagMaskShift)     { mods[modCount] = 0x38; modMasks[modCount] = kCGEventFlagMaskShift;     modCount++; }
+        if (flags & kCGEventFlagMaskCommand)   { mods[modCount] = 0x37; modMasks[modCount] = kCGEventFlagMaskCommand;   modCount++; }
+
+        CGEventFlags activeFlags = 0;
+        for (int i = 0; i < modCount; ++i) {
+            activeFlags |= modMasks[i];
+            CGEventRef md = CGEventCreateKeyboardEvent(src, mods[i], true);
+            if (md) {
+                CGEventSetType(md, kCGEventFlagsChanged);
+                CGEventSetFlags(md, activeFlags);
+                CGEventSetIntegerValueField(md, kCGEventSourceUserData, magic_tag);
+                CGEventPost(kCGHIDEventTap, md);
+                CFRelease(md);
+            }
+        }
+        if (modCount > 0) usleep(4000);
+
+        CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, false);
+        bool ok = (down && up);
+        if (ok) {
+            CGEventSetFlags(down, (CGEventFlags)flags);
+            CGEventSetFlags(up, (CGEventFlags)flags);
+            CGEventSetIntegerValueField(down, kCGEventSourceUserData, magic_tag);
+            CGEventSetIntegerValueField(up, kCGEventSourceUserData, magic_tag);
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(8000);
+            CGEventPost(kCGHIDEventTap, up);
+            usleep(4000);
+        }
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+
+        for (int i = modCount - 1; i >= 0; --i) {
+            activeFlags &= ~modMasks[i];
+            CGEventRef mu = CGEventCreateKeyboardEvent(src, mods[i], false);
+            if (mu) {
+                CGEventSetType(mu, kCGEventFlagsChanged);
+                CGEventSetFlags(mu, activeFlags);
+                CGEventSetIntegerValueField(mu, kCGEventSourceUserData, magic_tag);
+                CGEventPost(kCGHIDEventTap, mu);
+                CFRelease(mu);
+            }
+        }
+
+        CFRelease(src);
+        return ok;
+    }
+}
+
 bool rimless_switch_macos_input_source(int64_t magic_tag) {
-    (void)magic_tag;
-    @synchronized(ime_lock()) {
-        g_caps_saved_non_ascii_id = nil;
+    g_caps_switched_from_cjk = false;
+    if (post_symbolic_input_switch(magic_tag)) {
+        return true;
     }
     return rimless_toggle_input_source_roman();
 }
 
-// When CapsLock turns ON while a CJK IME (e.g. WeType / Pinyin) is active, temporarily switch
-// to ABC so `AlphaShift` produces real uppercase Latin characters just like native macOS.
-void rimless_caps_lock_enter_ascii_if_needed(void) {
+// When CapsLock turns ON while a CJK IME (e.g. WeType / Pinyin) is active, switch to ABC
+// using native SymbolicHotKey 60 (or ABC fallback) so `AlphaShift` produces real uppercase
+// letters and restoring CJK on CapsLock OFF never stalls the IME engine.
+void rimless_caps_lock_enter_ascii_if_needed(int64_t magic_tag) {
     @autoreleasepool {
         TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
         if (!current) return;
-        if (source_is_ascii(current)) {
-            CFRelease(current);
-            return;
-        }
-        NSString *cur_id = source_id(current);
-        NSDictionary *filter = @{
-            (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
-            (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
-        };
-        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
-        if (list) {
-            TISInputSourceRef target = NULL;
-            TISInputSourceRef fallback = NULL;
-            CFIndex count = CFArrayGetCount(list);
-            for (CFIndex i = 0; i < count; ++i) {
-                TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
-                if (!source_is_ascii(s)) continue;
-                NSString *sid = source_id(s);
-                if (!fallback) fallback = s;
-                if ([sid isEqualToString:@"com.apple.keylayout.ABC"] ||
-                    [sid isEqualToString:@"com.apple.keylayout.US"]) {
-                    target = s;
-                    break;
-                }
-            }
-            if (!target) target = fallback;
-            if (target && TISSelectInputSource(target) == noErr) {
-                @synchronized(ime_lock()) {
-                    if (cur_id.length) {
-                        g_caps_saved_non_ascii_id = [cur_id copy];
-                        g_last_non_ascii_source_id = [cur_id copy];
-                    }
-                }
-            }
-            CFRelease(list);
-        }
+        bool is_ascii = source_is_ascii(current);
         CFRelease(current);
+        if (is_ascii) return;
+        if (post_symbolic_input_switch(magic_tag)) {
+            g_caps_switched_from_cjk = true;
+        }
     }
 }
 
-// Restores the CJK IME that was active before CapsLock turned ON.
-void rimless_caps_lock_restore_ime_if_needed(void) {
+void rimless_caps_lock_restore_ime_if_needed(int64_t magic_tag) {
+    if (!g_caps_switched_from_cjk) return;
+    g_caps_switched_from_cjk = false;
     @autoreleasepool {
-        NSString *saved_id = nil;
-        @synchronized(ime_lock()) {
-            saved_id = g_caps_saved_non_ascii_id;
-            g_caps_saved_non_ascii_id = nil;
-        }
-        if (!saved_id.length) return;
-        NSDictionary *filter = @{
-            (__bridge NSString *)kTISPropertyInputSourceCategory: (__bridge NSString *)kTISCategoryKeyboardInputSource,
-            (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES,
-        };
-        CFArrayRef list = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
-        if (!list) return;
-        CFIndex count = CFArrayGetCount(list);
-        for (CFIndex i = 0; i < count; ++i) {
-            TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
-            NSString *sid = source_id(s);
-            if ([sid isEqualToString:saved_id]) {
-                TISSelectInputSource(s);
-                break;
-            }
-        }
-        CFRelease(list);
+        TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+        if (!current) return;
+        bool is_ascii = source_is_ascii(current);
+        CFRelease(current);
+        if (!is_ascii) return;
+        post_symbolic_input_switch(magic_tag);
     }
 }

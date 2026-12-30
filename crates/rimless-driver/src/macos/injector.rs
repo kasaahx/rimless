@@ -218,8 +218,8 @@ extern "C" {
     fn rimless_post_sysdefined(key_type: i32, is_down: bool, magic_tag: i64) -> bool;
     fn rimless_caps_lock_switches_input_source() -> bool;
     fn rimless_switch_macos_input_source(magic_tag: i64) -> bool;
-    fn rimless_caps_lock_enter_ascii_if_needed();
-    fn rimless_caps_lock_restore_ime_if_needed();
+    fn rimless_caps_lock_enter_ascii_if_needed(magic_tag: i64);
+    fn rimless_caps_lock_restore_ime_if_needed(magic_tag: i64);
 }
 
 fn keycode_to_nx_keytype(code: KeyCode) -> Option<i32> {
@@ -676,7 +676,9 @@ impl MacInjector {
                     if matches!(sender_os, Some(rimless_proto::OsKind::MacOS)) {
                         let caps_on = state.is_pressed();
                         if caps_on {
-                            unsafe { rimless_caps_lock_enter_ascii_if_needed() };
+                            unsafe {
+                                rimless_caps_lock_enter_ascii_if_needed(RIMLESS_MAGIC_TAG as i64)
+                            };
                         }
                         sync_lock_key_state(crate::LockKeyStates {
                             caps_lock: caps_on,
@@ -685,7 +687,9 @@ impl MacInjector {
                         });
                         self.post_caps_lock_flags_changed(caps_on);
                         if !caps_on {
-                            unsafe { rimless_caps_lock_restore_ime_if_needed() };
+                            unsafe {
+                                rimless_caps_lock_restore_ime_if_needed(RIMLESS_MAGIC_TAG as i64)
+                            };
                         }
                     } else if state.is_pressed() {
                         if self.held_keys.insert(key) {
@@ -696,11 +700,19 @@ impl MacInjector {
                             if !switched {
                                 if let Some(caps_on) = toggle_macos_caps_lock() {
                                     if caps_on {
-                                        unsafe { rimless_caps_lock_enter_ascii_if_needed() };
+                                        unsafe {
+                                            rimless_caps_lock_enter_ascii_if_needed(
+                                                RIMLESS_MAGIC_TAG as i64,
+                                            )
+                                        };
                                     }
                                     self.post_caps_lock_flags_changed(caps_on);
                                     if !caps_on {
-                                        unsafe { rimless_caps_lock_restore_ime_if_needed() };
+                                        unsafe {
+                                            rimless_caps_lock_restore_ime_if_needed(
+                                                RIMLESS_MAGIC_TAG as i64,
+                                            )
+                                        };
                                     }
                                 }
                             }
