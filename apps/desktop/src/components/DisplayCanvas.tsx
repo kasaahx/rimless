@@ -758,7 +758,14 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
 
           {peers.map((peer) => {
             const active = activeHostId === peer.host_id;
-            const disabled = peer.direction === "incoming-only";
+            const disabled =
+              peer.direction === "incoming-only" ||
+              Boolean(peer.remote_paused) ||
+              Boolean(peer.awaiting_approval);
+            const dotClass =
+              peer.remote_paused || peer.awaiting_approval
+                ? "bg-[var(--amber)]"
+                : "bg-[var(--green)]";
             return (
               <button
                 key={peer.host_id}
@@ -766,7 +773,15 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                 disabled={disabled}
                 onClick={() => onSwitchHost(peer.host_id)}
                 title={
-                  disabled
+                  peer.awaiting_approval
+                    ? zh
+                      ? "等待对方在设备上点击允许"
+                      : "Waiting for approval on the remote device"
+                    : peer.remote_paused
+                    ? zh
+                      ? "对方已暂停共享，暂不可切入"
+                      : "Paused by peer"
+                    : peer.direction === "incoming-only"
                     ? zh
                       ? "该设备设为「仅它控制本机」，无法从本机主动切入"
                       : "Receive-only peer cannot be controlled from this computer"
@@ -778,7 +793,7 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
                     : "bg-[var(--bg-input)] text-[var(--text-primary)] hover:opacity-85"
                 }`}
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--green)]" />
+                <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
                 {peer.host_name}
               </button>
             );

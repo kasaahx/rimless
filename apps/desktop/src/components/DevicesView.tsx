@@ -907,7 +907,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                 {stateBadge(dev)}
                                 {dev.hasOverride && (
                                   <span className="text-[10px] font-medium px-1.5 py-0.2 rounded bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-                                    {zh ? "独立键位" : "Custom Input"}
+                                    {zh ? "已自定义" : "Custom Input"}
                                   </span>
                                 )}
                               </div>

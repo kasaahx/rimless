@@ -875,6 +875,7 @@ struct TrayPeerItem {
     connected: bool,
     paused_locally: bool,
     remote_paused: bool,
+    awaiting_approval: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -913,10 +914,13 @@ impl TraySnapshot {
             .map(|p| TrayPeerItem {
                 host_id: p.host_id.clone(),
                 host_name: p.host_name.clone(),
-                can_focus: p.direction != PeerDirection::IncomingOnly && !p.remote_paused,
+                can_focus: p.direction != PeerDirection::IncomingOnly
+                    && !p.remote_paused
+                    && !p.awaiting_approval,
                 connected: true,
                 paused_locally: false,
                 remote_paused: p.remote_paused,
+                awaiting_approval: p.awaiting_approval,
             })
             .collect();
         for known in &s.known_peers {
@@ -930,6 +934,7 @@ impl TraySnapshot {
                 connected: false,
                 paused_locally: true,
                 remote_paused: false,
+                awaiting_approval: false,
             });
         }
 
@@ -986,7 +991,11 @@ fn tray_menu(
         item("quit", "退出 Rimless", "Quit Rimless")?
     };
 
-    let connected_count = snap.peers.iter().filter(|p| p.connected).count();
+    let connected_count = snap
+        .peers
+        .iter()
+        .filter(|p| p.connected && !p.awaiting_approval)
+        .count();
     let status_label = if state == SharingStatus::Connected && connected_count > 0 {
         if english {
             if connected_count == 1 {
@@ -1067,7 +1076,17 @@ fn tray_menu(
         )?)?;
         for peer in &snap.peers {
             let active = snap.active_target.as_deref() == Some(peer.host_id.as_str());
-            let title = if peer.paused_locally {
+            let title = if peer.awaiting_approval {
+                format!(
+                    "{} ({})",
+                    peer.host_name,
+                    if english {
+                        "Awaiting approval"
+                    } else {
+                        "等待对方确认"
+                    }
+                )
+            } else if peer.paused_locally {
                 format!(
                     "{} ({})",
                     peer.host_name,
@@ -1108,7 +1127,9 @@ fn tray_menu(
                     } else {
                         "发送文件…"
                     },
-                    state != SharingStatus::Paused && !peer.remote_paused,
+                    state != SharingStatus::Paused
+                        && !peer.remote_paused
+                        && !peer.awaiting_approval,
                     None::<&str>,
                 )?)?;
                 sub.append(&PredefinedMenuItem::separator(app)?)?;
@@ -1174,6 +1195,10 @@ struct TrayEnglish(std::sync::atomic::AtomicBool);
 struct TrayQuitFailed(std::sync::atomic::AtomicBool);
 
 async fn refresh_tray_now(app: &AppHandle) {
+    refresh_tray_with_menu(app, false).await;
+}
+
+async fn refresh_tray_with_menu(app: &AppHandle, force_menu: bool) {
     // Menu actions and the timer can overlap. Keep fetch, event and menu in the same order.
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
@@ -1203,7 +1228,7 @@ async fn refresh_tray_now(app: &AppHandle) {
             let _ = win.emit("open-section", "devices");
         }
     }
-    if changed || cleared_failure {
+    if changed || cleared_failure || force_menu {
         let failed = app
             .state::<TrayQuitFailed>()
             .0
@@ -1379,7 +1404,9 @@ fn main() {
                                 target_host_id: Some(target),
                             })
                             .await;
-                            refresh_tray_now(&app_handle).await;
+                            // Always rebuild native CheckMenuItem state so clicking the already-active
+                            // host does not leave its OS checkmark toggled off.
+                            refresh_tray_with_menu(&app_handle, true).await;
                         });
                         return;
                     }
@@ -1413,7 +1440,9 @@ fn main() {
                         let host_id = host_id.to_owned();
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = pick_and_send_file(Some(host_id)).await;
+                            if let Err(err) = pick_and_send_file(Some(host_id)).await {
+                                eprintln!("Tray send_file failed: {err}");
+                            }
                             refresh_tray_now(&app_handle).await;
                         });
                         return;
@@ -1442,7 +1471,7 @@ fn main() {
                             tauri::async_runtime::spawn(async move {
                                 let _ =
                                     call_daemon(IpcRequest::SetCursorLock { locked: None }).await;
-                                refresh_tray_now(&app_handle).await;
+                                refresh_tray_with_menu(&app_handle, true).await;
                             });
                         }
                         "pause" => {

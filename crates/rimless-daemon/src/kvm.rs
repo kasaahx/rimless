@@ -1878,7 +1878,7 @@ impl KvmEngine {
                         let can_reach_next = self
                             .peers
                             .get(&next_host_id)
-                            .is_some_and(|c| c.direction.allows_outgoing());
+                            .is_some_and(|c| c.direction.allows_outgoing() && !c.remote_paused);
                         if can_reach_next {
                             self.release_sending_peer(&cur_target, true, &mut actions);
 
@@ -2103,7 +2103,12 @@ impl KvmEngine {
                     offset_mm: crossing.display_offset_mm,
                 },
             });
-        } else if crossing.target_host_id != self.local_host_id {
+        } else if crossing.target_host_id != self.local_host_id
+            && self
+                .peers
+                .get(&crossing.target_host_id)
+                .is_none_or(|c| !c.remote_paused)
+        {
             // Crossed off B directly into a 3rd host C -> request A->C handoff!
             self.release_received_inputs(&source_host_id, &mut actions);
             self.state = ControlState::Local;

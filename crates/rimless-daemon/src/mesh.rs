@@ -3839,13 +3839,6 @@ pub async fn run_peer_hub(
                             }
                             if paused {
                                 remote_paused_peers.lock().unwrap().insert(host_id.clone());
-                                if let Some(ref ctx) = dial_ctx {
-                                    let mut mm = ctx.pair_code_mismatch.lock().await;
-                                    mm.insert(host_id.clone());
-                                    if let Some(ref addr) = remote_addr {
-                                        mm.insert(addr.clone());
-                                    }
-                                }
                             } else {
                                 remote_paused_peers.lock().unwrap().remove(&host_id);
                                 if let Some(ref ctx) = dial_ctx {

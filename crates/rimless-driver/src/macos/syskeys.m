@@ -356,7 +356,9 @@ static bool post_symbolic_input_switch(int64_t magic_tag) {
             flags = kCGEventFlagMaskControl;
         }
         if (allKeys) CFRelease(allKeys);
-        if (keycode < 0 || keycode > 0xFFFF) return false;
+        // Valid macOS virtual keycodes are 0x00..=0x7F; 0xFFFF (65535) is macOS's sentinel
+        // for an unassigned hotkey slot in `com.apple.symbolichotkeys.plist`.
+        if (keycode < 0 || keycode > 0x7F) return false;
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         if (!src) return false;
@@ -458,7 +460,7 @@ void rimless_caps_lock_enter_ascii_if_needed(int64_t magic_tag) {
         bool is_ascii = source_is_ascii(current);
         CFRelease(current);
         if (is_ascii) return;
-        if (post_symbolic_input_switch(magic_tag)) {
+        if (post_symbolic_input_switch(magic_tag) || rimless_toggle_input_source_roman()) {
             g_caps_switched_from_cjk = true;
         }
     }
@@ -473,6 +475,8 @@ void rimless_caps_lock_restore_ime_if_needed(int64_t magic_tag) {
         bool is_ascii = source_is_ascii(current);
         CFRelease(current);
         if (!is_ascii) return;
-        post_symbolic_input_switch(magic_tag);
+        if (!post_symbolic_input_switch(magic_tag)) {
+            rimless_toggle_input_source_roman();
+        }
     }
 }

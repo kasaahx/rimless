@@ -505,6 +505,9 @@ export const App: React.FC = () => {
   }, []);
 
   const jumpToSetting = (targetSection: NavSection, elementId: string) => {
+    if (elementId === "setting-shortcuts" || elementId === "setting-pointer-ergo") {
+      setInputScope("global");
+    }
     setSection(targetSection);
     setSearchQuery("");
     setHighlightId(elementId);
@@ -1386,8 +1389,8 @@ export const App: React.FC = () => {
                   {snapshot.os === "MacOS"
                     ? t.permissionBanner.desc
                     : locale === "zh"
-                    ? "Windows 输入钩子未启动，请在「系统」页重启后台服务或以管理员权限运行。"
-                    : "Windows input hooks are inactive. Restart the service or run Rimless as Administrator in System."}
+                    ? "Windows 输入钩子未启动，请在「通用设置」页重启后台服务或以管理员权限运行。"
+                    : "Windows input hooks are inactive. Restart the service or run Rimless as Administrator in General."}
                 </div>
               </div>
             </div>
@@ -1416,7 +1419,7 @@ export const App: React.FC = () => {
                   onClick={() => setSection("general")}
                   className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
                 >
-                  {locale === "zh" ? "前往系统页" : "Open System"}
+                  {locale === "zh" ? "前往通用设置" : "Open General"}
                 </button>
               )}
             </div>
@@ -1533,9 +1536,20 @@ export const App: React.FC = () => {
               activeHostId={activeHostId}
               cursorLocked={snapshot.cursor_locked}
               peers={snapshot.peers}
-              pausedHostIds={(snapshot.known_peers ?? [])
-                .filter((p) => p.disabled || p.presence === "paused")
-                .map((p) => p.host_id)}
+              pausedHostIds={[
+                ...(snapshot.known_peers ?? [])
+                  .filter(
+                    (p) =>
+                      p.disabled ||
+                      p.presence === "paused" ||
+                      p.remote_paused ||
+                      p.presence === "remote_paused"
+                  )
+                  .map((p) => p.host_id),
+                ...(snapshot.peers ?? [])
+                  .filter((p) => p.remote_paused)
+                  .map((p) => p.host_id),
+              ]}
               displays={[...snapshot.displays, ...(snapshot.offline_displays ?? [])]}
               hostMeta={hostMeta}
               onCommitBatchOrigins={handleCommitBatchOrigins}
@@ -1645,7 +1659,6 @@ export const App: React.FC = () => {
                 setAutoCheck(enabled);
               }}
               locale={locale}
-              inTauri={inTauri}
               snapshot={snapshot}
               daemonOnline={daemonOnline}
               autostartEnabled={autostartEnabled}

@@ -14,12 +14,12 @@ export function collectScopeDevices(snapshot: DaemonStatusSnapshot): ScopeDevice
   const seen = new Set<string>();
   const list: ScopeDevice[] = [];
   for (const p of snapshot.peers ?? []) {
-    if (seen.has(p.host_id)) continue;
+    if (p.awaiting_approval || seen.has(p.host_id)) continue;
     seen.add(p.host_id);
     list.push({ host_id: p.host_id, host_name: p.host_name, os: p.os, connected: true });
   }
   for (const k of snapshot.known_peers ?? []) {
-    if (seen.has(k.host_id)) continue;
+    if (!k.trusted || seen.has(k.host_id)) continue;
     seen.add(k.host_id);
     list.push({ host_id: k.host_id, host_name: k.host_name, os: k.os, connected: false });
   }

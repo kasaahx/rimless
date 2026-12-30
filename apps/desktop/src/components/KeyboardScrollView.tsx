@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Radio, RotateCcw } from "lucide-react";
 import { DEFAULT_HOTKEYS, DEFAULT_KEY_RULES } from "../api";
 import { COPY, type Locale } from "../i18n";
@@ -152,6 +152,18 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setQuickRulesOpen(null);
+    setRecordingHotkey(null);
+    setHotkeyError(null);
+  }, [effectiveScope]);
+
+  useEffect(() => {
+    if (highlightId === "setting-quick-rules") {
+      setQuickRulesOpen(true);
+    }
+  }, [highlightId]);
+
   const overrides = snapshot.peer_overrides ?? {};
   const peerOverride = isGlobal ? null : overrides[effectiveScope] ?? null;
   const isCustomized = !isGlobal && hasKeyboardOverride(peerOverride);
@@ -226,7 +238,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   }, [zh]);
 
   useKeyComboRecorder({
-    active: recordingHotkey !== null,
+    active: recordingHotkey !== null && isGlobal,
     onCapture: handleHotkeyCapture,
     onCancel: handleHotkeyCancel,
     onUnsupported: handleHotkeyUnsupported,
@@ -267,33 +279,24 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       />
 
       {/* 1. Unified Modifier Key Mapping */}
-      <section
-        id="setting-modifiers"
-        className={`space-y-2.5 ${hl("setting-modifiers")} ${
-          disabledPeerEdit ? "opacity-55 pointer-events-none" : ""
-        }`}
-      >
+      <section id="setting-modifiers" className={`space-y-2.5 ${hl("setting-modifiers")}`}>
         <h3 className="text-[12px] font-semibold text-[var(--text-secondary)] px-0.5">
           {t.keyboard.presetTitle}
         </h3>
         <KeymapPanel
-          key={effectiveScope}
+          key={`${effectiveScope}:${isCustomized}`}
           locale={locale}
           localOs={localOs}
           keyRules={activeKeyRules}
           showPresetSelector
+          readOnly={disabledPeerEdit}
           sections="modifiers"
           onUpdate={updateKeyRulesForScope}
         />
       </section>
 
       {/* 2. Collapsible Quick Cross-OS Shortcuts (auto-expanded only when cross-OS peer exists) */}
-      <div
-        id="setting-quick-rules"
-        className={`${hl("setting-quick-rules")} ${
-          disabledPeerEdit ? "opacity-55 pointer-events-none" : ""
-        }`}
-      >
+      <div id="setting-quick-rules" className={hl("setting-quick-rules")}>
         <SettingsGroup>
           <button
             type="button"
@@ -328,30 +331,32 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 (r) => r.id === def.rule.id && r.enabled
               );
               return (
-                <SettingsRow
-                  key={def.rule.id}
-                  title={
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span>{zh ? def.zhTitle : def.enTitle}</span>
-                      <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
-                        {def.shortcutPreview}
-                      </span>
-                    </div>
-                  }
-                  right={
-                    <AppleSwitch
-                      checked={active}
-                      onChange={(next) => toggleQuickRule(def, next)}
-                    />
-                  }
-                />
+                <div key={def.rule.id} className={disabledPeerEdit ? "opacity-60" : ""}>
+                  <SettingsRow
+                    title={
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span>{zh ? def.zhTitle : def.enTitle}</span>
+                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                          {def.shortcutPreview}
+                        </span>
+                      </div>
+                    }
+                    right={
+                      <AppleSwitch
+                        checked={active}
+                        disabled={disabledPeerEdit}
+                        onChange={(next) => toggleQuickRule(def, next)}
+                      />
+                    }
+                  />
+                </div>
               );
             })}
         </SettingsGroup>
       </div>
 
       {/* 3. Collapsible Custom Shortcut Chord Rules */}
-      <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>
+      <div>
         <SettingsGroup>
           <button
             type="button"
@@ -376,10 +381,11 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
           {advancedOpen && (
             <div className="p-4 bg-[var(--bg-card-subtle)]">
               <KeymapPanel
-                key={`${effectiveScope}-chords`}
+                key={`${effectiveScope}:${isCustomized}-chords`}
                 locale={locale}
                 localOs={localOs}
                 keyRules={activeKeyRules}
+                readOnly={disabledPeerEdit}
                 sections="chords"
                 onUpdate={updateKeyRulesForScope}
               />

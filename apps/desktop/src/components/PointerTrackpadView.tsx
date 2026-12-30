@@ -128,46 +128,47 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
       />
 
       {/* 1. Scroll & Trackpad Gestures (Global or Per-Device) */}
-      <div
-        id="setting-scroll"
-        className={`${hl("setting-scroll")} ${disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}`}
-      >
+      <div id="setting-scroll" className={hl("setting-scroll")}>
         <SettingsGroup title={t.keyboard.scrollTitle}>
-          <ScrollProfilesSection
-            locale={locale}
-            mouseWheel={activeMouse}
-            trackpad={activeTrackpad}
-            cancelToken={effectiveScope}
-            flushOnUnmount={false}
-            onChange={(mouse_wheel_scroll, trackpad_scroll) =>
-              isGlobal
-                ? onUpdateScroll(mouse_wheel_scroll, trackpad_scroll)
-                : patchPeerPointer({ mouse_wheel_scroll, trackpad_scroll })
-            }
-          />
+          <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>
+            <ScrollProfilesSection
+              locale={locale}
+              mouseWheel={activeMouse}
+              trackpad={activeTrackpad}
+              cancelToken={`${effectiveScope}:${isCustomized}`}
+              flushOnUnmount={false}
+              onChange={(mouse_wheel_scroll, trackpad_scroll) =>
+                isGlobal
+                  ? onUpdateScroll(mouse_wheel_scroll, trackpad_scroll)
+                  : !disabledPeerEdit && patchPeerPointer({ mouse_wheel_scroll, trackpad_scroll })
+              }
+            />
+          </div>
 
           {isMac && (
             <div id="setting-gestures" className={hl("setting-gestures")}>
-              <SettingsRow
-                title={t.keyboard.gesturesLabel}
-                description={t.keyboard.gesturesDesc}
-                right={
-                  <AppleSegmented<GestureMode>
-                    size="sm"
-                    value={activeGestureMode}
-                    onChange={(mode) =>
-                      isGlobal
-                        ? onGestureModeChange(mode)
-                        : patchPeerPointer({ gesture_mode: mode })
-                    }
-                    options={[
-                      { value: "off", label: t.keyboard.gestureOff },
-                      { value: "multitouch", label: t.keyboard.gestureShortcut },
-                      { value: "multitouch-dock", label: t.keyboard.gestureDock },
-                    ]}
-                  />
-                }
-              />
+              <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>
+                <SettingsRow
+                  title={t.keyboard.gesturesLabel}
+                  description={t.keyboard.gesturesDesc}
+                  right={
+                    <AppleSegmented<GestureMode>
+                      size="sm"
+                      value={activeGestureMode}
+                      onChange={(mode) =>
+                        isGlobal
+                          ? onGestureModeChange(mode)
+                          : !disabledPeerEdit && patchPeerPointer({ gesture_mode: mode })
+                      }
+                      options={[
+                        { value: "off", label: t.keyboard.gestureOff },
+                        { value: "multitouch", label: t.keyboard.gestureShortcut },
+                        { value: "multitouch-dock", label: t.keyboard.gestureDock },
+                      ]}
+                    />
+                  }
+                />
+              </div>
               {activeGestureMode !== "off" && (
                 <div className="border-t border-[var(--border-hairline)]">
                   <button
@@ -196,16 +197,20 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
                     )}
                   </button>
                   {gestureMapOpen && (
-                    <div className="bg-[var(--bg-card-subtle)] border-t border-[var(--border-hairline)]">
+                    <div
+                      className={`bg-[var(--bg-card-subtle)] border-t border-[var(--border-hairline)] ${
+                        disabledPeerEdit ? "opacity-55 pointer-events-none" : ""
+                      }`}
+                    >
                       <GestureRulesEditor
-                        key={effectiveScope}
+                        key={`${effectiveScope}:${isCustomized}`}
                         locale={locale}
                         localOs={snapshot.os}
                         rules={activeGestureRules}
                         onChange={(next) =>
                           isGlobal
                             ? onUpdateGestureRules(next)
-                            : patchPeerPointer({ gesture_rules: next })
+                            : !disabledPeerEdit && patchPeerPointer({ gesture_rules: next })
                         }
                       />
                     </div>

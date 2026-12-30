@@ -21,6 +21,9 @@ pub(super) fn upgrade(root: &mut Value) {
                         map.insert("edge_push_px".into(), json!(upgraded));
                     }
                 }
+            } else if map.get("edge_push_px").and_then(Value::as_f64) == Some(6.0) {
+                // Configs predating `double_tap_to_switch` used 6.0px as the default.
+                map.insert("edge_push_px".into(), json!(120.0));
             }
         }
     }

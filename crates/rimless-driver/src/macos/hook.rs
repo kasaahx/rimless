@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -165,6 +165,51 @@ struct TapContext {
     caps_f19_down_ms: AtomicU64,
     caps_f19_long_fired: AtomicBool,
     caps_last_switch_ms: AtomicU64,
+    caps_short_suppressed: AtomicBool,
+    /// Modifiers observed via real `EV_FLAGS_CHANGED` while swallowing.
+    swallow_phys_mods: AtomicU8,
+    /// Modifiers synthesized on `EV_KEY_DOWN` when third-party tools (e.g. Logi Options+)
+    /// stamp modifier flags directly onto a key event without preceding `FlagsChanged`.
+    swallow_synth_mods: AtomicU8,
+}
+
+fn cg_flags_to_mod_mask(raw_flags: u64) -> u8 {
+    let mut mask = 0u8;
+    if (raw_flags & 0x0004_0000) != 0 {
+        mask |= crate::MODIFIER_MASK_CTRL;
+    }
+    if (raw_flags & 0x0008_0000) != 0 {
+        mask |= crate::MODIFIER_MASK_ALT;
+    }
+    if (raw_flags & 0x0002_0000) != 0 {
+        mask |= crate::MODIFIER_MASK_SHIFT;
+    }
+    if (raw_flags & 0x0010_0000) != 0 {
+        mask |= crate::MODIFIER_MASK_SUPER;
+    }
+    mask
+}
+
+fn emit_synthetic_mod_mask(ctx: &TapContext, mask: u8, state: KeyState, epoch: u64) {
+    const MAP: [(u8, KeyCode); 4] = [
+        (crate::MODIFIER_MASK_CTRL, KeyCode::ControlLeft),
+        (crate::MODIFIER_MASK_ALT, KeyCode::AltLeft),
+        (crate::MODIFIER_MASK_SHIFT, KeyCode::ShiftLeft),
+        (crate::MODIFIER_MASK_SUPER, KeyCode::SuperLeft),
+    ];
+    for (bit, code) in MAP {
+        if (mask & bit) != 0 {
+            let mut ev = CapturedEvent::new(
+                InputEvent::Key {
+                    key: PhysicalKey::Code(code),
+                    state,
+                },
+                None,
+            );
+            ev.capture_epoch = epoch;
+            ctx.safety.forward_capture(&ctx.tx, ev);
+        }
+    }
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -354,21 +399,7 @@ unsafe fn convert_event(
         ev_type,
         EV_MOUSE_MOVED | EV_LEFT_MOUSE_DRAGGED | EV_RIGHT_MOUSE_DRAGGED | EV_OTHER_MOUSE_DRAGGED
     ) {
-        let raw_flags = CGEventGetFlags(raw_event);
-        let mut mask = 0u8;
-        if (raw_flags & 0x0004_0000) != 0 {
-            mask |= crate::MODIFIER_MASK_CTRL;
-        }
-        if (raw_flags & 0x0008_0000) != 0 {
-            mask |= crate::MODIFIER_MASK_ALT;
-        }
-        if (raw_flags & 0x0002_0000) != 0 {
-            mask |= crate::MODIFIER_MASK_SHIFT;
-        }
-        if (raw_flags & 0x0010_0000) != 0 {
-            mask |= crate::MODIFIER_MASK_SUPER;
-        }
-        captured.modifier_mask = Some(mask);
+        captured.modifier_mask = Some(cg_flags_to_mod_mask(CGEventGetFlags(raw_event)));
     }
     Some(captured)
 }
@@ -560,34 +591,60 @@ unsafe extern "C" fn raw_event_tap_callback(
                 let prev_ms = ctx.caps_short_ms.load(Ordering::Acquire);
                 let is_release = ctx.caps_short_down.load(Ordering::Acquire)
                     && now_ms.saturating_sub(prev_ms) < 300;
-                let state = if is_release {
+                if is_release {
                     ctx.caps_short_down.store(false, Ordering::Release);
-                    KeyState::Released
-                } else {
-                    let last_sw = ctx.caps_last_switch_ms.load(Ordering::Acquire);
-                    if now_ms.saturating_sub(last_sw) < 180 {
+                    if ctx.caps_short_suppressed.swap(false, Ordering::AcqRel) {
                         return std::ptr::null_mut();
                     }
-                    ctx.caps_last_switch_ms.store(now_ms, Ordering::Release);
+                    let mut captured = CapturedEvent::new(
+                        InputEvent::Key {
+                            key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
+                            state: KeyState::Released,
+                        },
+                        None,
+                    );
+                    captured.capture_epoch = ctx.safety.capture_epoch();
+                    ctx.safety.forward_capture(&ctx.tx, captured);
+                    return std::ptr::null_mut();
+                } else {
                     ctx.caps_short_down.store(true, Ordering::Release);
                     ctx.caps_short_ms.store(now_ms, Ordering::Release);
-                    KeyState::Pressed
-                };
-                let mut captured = CapturedEvent::new(
-                    InputEvent::Key {
-                        key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
-                        state,
-                    },
-                    None,
-                );
-                captured.capture_epoch = ctx.safety.capture_epoch();
-                ctx.safety.forward_capture(&ctx.tx, captured);
-                return std::ptr::null_mut();
+                    let last_sw = ctx.caps_last_switch_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(last_sw) < 180 {
+                        // Mark suppressed so the matching key-up resets `caps_short_down`
+                        // cleanly without inverting press/release phase.
+                        ctx.caps_short_suppressed.store(true, Ordering::Release);
+                        return std::ptr::null_mut();
+                    }
+                    ctx.caps_short_suppressed.store(false, Ordering::Release);
+                    ctx.caps_last_switch_ms.store(now_ms, Ordering::Release);
+                    let mut captured = CapturedEvent::new(
+                        InputEvent::Key {
+                            key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
+                            state: KeyState::Pressed,
+                        },
+                        None,
+                    );
+                    captured.capture_epoch = ctx.safety.capture_epoch();
+                    ctx.safety.forward_capture(&ctx.tx, captured);
+                    return std::ptr::null_mut();
+                }
             }
             if !swallowing_now {
                 ctx.caps_short_down.store(false, Ordering::Release);
+                ctx.caps_short_suppressed.store(false, Ordering::Release);
             }
         }
+    }
+
+    if !swallowing_now {
+        ctx.swallow_phys_mods.store(0, Ordering::Release);
+        ctx.swallow_synth_mods.store(0, Ordering::Release);
+    } else if ev_type == EV_FLAGS_CHANGED {
+        ctx.swallow_phys_mods.store(
+            cg_flags_to_mod_mask(CGEventGetFlags(raw_event)),
+            Ordering::Release,
+        );
     }
 
     let recently_warped = ctx.safety.recently_warped(now_ms, 40);
@@ -599,7 +656,8 @@ unsafe extern "C" fn raw_event_tap_callback(
         recently_warped,
         &ctx.last_local_pt,
     ) {
-        captured.capture_epoch = ctx.safety.capture_epoch();
+        let epoch = ctx.safety.capture_epoch();
+        captured.capture_epoch = epoch;
         // Layer 1: Synchronous zero-async emergency escape hotkey inside the OS hook.
         if let InputEvent::Key { key, state } = captured.event {
             let triggered = ctx
@@ -623,8 +681,35 @@ unsafe extern "C" fn raw_event_tap_callback(
             return std::ptr::null_mut();
         }
 
+        // Synthesize missing modifiers when third-party tools (Logi Options+, BetterTouchTool,
+        // macro pads) post shortcuts like Ctrl+Left with modifier flags stamped on `KeyDown`
+        // without preceding `FlagsChanged` events.
+        let mut release_synth_after: u8 = 0;
+        if swallowing_now && matches!(ev_type, EV_KEY_DOWN | EV_KEY_UP) {
+            let event_mods = cg_flags_to_mod_mask(CGEventGetFlags(raw_event));
+            let phys_mods = ctx.swallow_phys_mods.load(Ordering::Acquire);
+            if ev_type == EV_KEY_DOWN {
+                let extra = event_mods & !phys_mods;
+                let prev_synth = ctx.swallow_synth_mods.swap(extra, Ordering::AcqRel);
+                let stale = prev_synth & !extra;
+                if stale != 0 {
+                    emit_synthetic_mod_mask(ctx, stale, KeyState::Released, epoch);
+                }
+                let needed = extra & !prev_synth;
+                if needed != 0 {
+                    emit_synthetic_mod_mask(ctx, needed, KeyState::Pressed, epoch);
+                }
+            } else {
+                release_synth_after = ctx.swallow_synth_mods.swap(0, Ordering::AcqRel);
+            }
+        }
+
         // Strictly non-blocking send to keep EventTap callback < 10us.
         ctx.safety.forward_capture(&ctx.tx, captured);
+
+        if release_synth_after != 0 {
+            emit_synthetic_mod_mask(ctx, release_synth_after, KeyState::Released, epoch);
+        }
     }
 
     if ctx.safety.swallowing.load(Ordering::Acquire) {
@@ -697,6 +782,9 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 caps_f19_down_ms: AtomicU64::new(0),
                 caps_f19_long_fired: AtomicBool::new(false),
                 caps_last_switch_ms: AtomicU64::new(0),
+                caps_short_suppressed: AtomicBool::new(false),
+                swallow_phys_mods: AtomicU8::new(0),
+                swallow_synth_mods: AtomicU8::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);
 

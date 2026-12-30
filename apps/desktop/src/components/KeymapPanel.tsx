@@ -22,6 +22,7 @@ interface KeymapPanelProps {
   localOs?: OsKind;
   keyRules: KeyRuleConfig;
   showPresetSelector?: boolean;
+  readOnly?: boolean;
   sections?: "modifiers" | "chords" | "both";
   onUpdate: (next: KeyRuleConfig, toastMsg?: string) => void;
 }
@@ -82,6 +83,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   localOs = "MacOS",
   keyRules,
   showPresetSelector = false,
+  readOnly = false,
   sections = "both",
   onUpdate,
 }) => {
@@ -162,12 +164,13 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   const handleComboCancel = useCallback(() => setRecordingFor(null), []);
 
   useKeyComboRecorder({
-    active: recordingFor !== null,
+    active: recordingFor !== null && !readOnly,
     onCapture: handleComboCapture,
     onCancel: handleComboCancel,
   });
 
   const selectPreset = (mode: KeymapPresetMode) => {
+    if (readOnly) return;
     onUpdate({ ...keyRules, preset_mode: mode });
   };
 
@@ -178,6 +181,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
     sourceCode: string,
     targetCode: string
   ) => {
+    if (readOnly) return;
     const baseM2W: Record<string, string> =
       activePreset === "by-position"
         ? { ...POSITION_M2W }
@@ -205,13 +209,21 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
     );
   };
 
+  const directionOsPair = (dir: DirectionScope): [OsKind, OsKind] => {
+    if (dir === "mac-to-windows") return ["MacOS", "Windows"];
+    if (dir === "windows-to-mac") return ["Windows", "MacOS"];
+    return [localOs, localOs];
+  };
+
   const addCustomRule = () => {
+    if (readOnly) return;
     const id = `custom-${Date.now()}`;
     const trigger = { mods: trigMods, key: trigKey };
     const target = { mods: targMods, key: targKey };
+    const [srcOs, dstOs] = directionOsPair(newRuleDir);
     const name =
       newRuleName.trim() ||
-      `${directionLabels[newRuleDir]}: ${formatChord(trigger)} → ${formatChord(target)}`;
+      `${directionLabels[newRuleDir]}: ${formatChord(trigger, srcOs)} → ${formatChord(target, dstOs)}`;
     const app_filter = appFilterText
       .split(",")
       .map((s) => s.trim())
@@ -234,6 +246,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   };
 
   const toggleRule = (id: string) => {
+    if (readOnly) return;
     onUpdate({
       ...keyRules,
       chord_rules: keyRules.chord_rules.map((r) =>
@@ -243,6 +256,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
   };
 
   const removeRule = (id: string) => {
+    if (readOnly) return;
     onUpdate(
       {
         ...keyRules,
@@ -323,8 +337,9 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
               <button
                 key={card.id}
                 type="button"
+                disabled={readOnly}
                 onClick={() => selectPreset(card.id)}
-                className={`text-left rounded-xl border px-3 py-2.5 transition cursor-pointer bg-[var(--bg-card)] ${
+                className={`text-left rounded-xl border px-3 py-2.5 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed bg-[var(--bg-card)] ${
                   active
                     ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
                     : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
@@ -385,6 +400,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
             </div>
             <button
               type="button"
+              disabled={readOnly}
               onClick={() =>
                 onUpdate(
                   {
@@ -396,7 +412,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                   zh ? "已重置修饰键映射（已保留自定义组合键）" : "Reset modifier remaps (custom chords kept)"
                 )
               }
-              className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3 h-3" />
               {zh ? "重置修饰键" : "Reset Modifiers"}
@@ -425,9 +441,10 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                 </span>
                 <select
                   aria-label={sourceLabel}
+                  disabled={readOnly}
                   value={currentVal}
                   onChange={(e) => setDirectionalKey(dirTab, slot.code, e.target.value)}
-                  className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+                  className="rounded-md bg-[var(--bg-card)] border border-[var(--border-hairline)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {targetKeyOptions.map((opt) => (
                     <option key={opt.code} value={opt.code}>
@@ -474,17 +491,22 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] mt-0.5">
                     <span>{directionLabels[rule.direction]}</span>
-                    <Kbd>{formatChord(rule.trigger, localOs)}</Kbd>
+                    <Kbd>{formatChord(rule.trigger, directionOsPair(rule.direction)[0])}</Kbd>
                     <span>→</span>
-                    <Kbd active>{formatChord(rule.target, localOs)}</Kbd>
+                    <Kbd active>{formatChord(rule.target, directionOsPair(rule.direction)[1])}</Kbd>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <AppleSwitch checked={rule.enabled} onChange={() => toggleRule(rule.id)} />
+                  <AppleSwitch
+                    checked={rule.enabled}
+                    disabled={readOnly}
+                    onChange={() => toggleRule(rule.id)}
+                  />
                   <button
                     type="button"
+                    disabled={readOnly}
                     onClick={() => removeRule(rule.id)}
-                    className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--red)] cursor-pointer"
+                    className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--red)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -494,6 +516,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
           </div>
         )}
 
+        {!readOnly && (
         <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card-subtle)] p-3 space-y-2.5">
           <div className="grid grid-cols-2 gap-2">
             <input
@@ -616,6 +639,7 @@ export const KeymapPanel: React.FC<KeymapPanelProps> = ({
             </button>
           </div>
         </div>
+        )}
       </div>
       )}
     </div>

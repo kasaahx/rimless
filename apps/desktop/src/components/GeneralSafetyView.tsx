@@ -26,7 +26,6 @@ interface GeneralSafetyViewProps {
   autoCheck: boolean;
   onAutoCheck: (enabled: boolean) => void;
   locale: Locale;
-  inTauri: boolean;
   snapshot: DaemonStatusSnapshot;
   daemonOnline: boolean;
   autostartEnabled: boolean | null;

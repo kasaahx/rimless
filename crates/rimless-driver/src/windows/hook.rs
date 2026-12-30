@@ -25,6 +25,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
@@ -39,6 +42,27 @@ use crate::win_inject::is_windows_win_chord_companion;
 use crate::windows::display::enumerate_displays;
 use crate::windows::keymap::scancode_to_physical_key;
 use crate::{CaptureHandle, CapturedEvent, DriverError, Result};
+
+unsafe fn sample_windows_modifier_mask() -> u8 {
+    let mut mask = 0u8;
+    if (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 {
+        mask |= crate::MODIFIER_MASK_CTRL;
+    }
+    if (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 {
+        mask |= crate::MODIFIER_MASK_ALT;
+    }
+    if (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+        mask |= crate::MODIFIER_MASK_SHIFT;
+    }
+    if ((GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16
+        | GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16)
+        & 0x8000)
+        != 0
+    {
+        mask |= crate::MODIFIER_MASK_SUPER;
+    }
+    mask
+}
 
 #[link(name = "winmm")]
 extern "system" {
@@ -607,14 +631,15 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     };
 
     if let Some(ev) = event {
-        state.safety.forward_capture(
-            &state.tx,
-            CapturedEvent::with_epoch(
-                ev,
-                Some((mouse.pt.x, mouse.pt.y)),
-                state.safety.capture_epoch(),
-            ),
+        let mut captured = CapturedEvent::with_epoch(
+            ev,
+            Some((mouse.pt.x, mouse.pt.y)),
+            state.safety.capture_epoch(),
         );
+        if !swallowing_now && matches!(captured.event, InputEvent::MouseMoveRel { .. }) {
+            captured.modifier_mask = Some(sample_windows_modifier_mask());
+        }
+        state.safety.forward_capture(&state.tx, captured);
     }
 
     if swallowing_now {
