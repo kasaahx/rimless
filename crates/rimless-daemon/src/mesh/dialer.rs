@@ -77,7 +77,7 @@ pub fn should_replace_existing_peer(
 /// dynamic pair-code/name updates, and live direct-address list sync inside [`run_peer_hub`].
 #[derive(Clone)]
 pub struct ManualDialContext {
-    pub dial_issue: tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
+    pub feedback: ManualDialFeedback,
     pub keypair: StaticKeypair,
     pub auth: Arc<std::sync::RwLock<PairingAuth>>,
     pub local_info: Arc<std::sync::RwLock<PeerInfo>>,
@@ -93,15 +93,22 @@ pub struct ManualDialContext {
     pub pair_code_mismatch: Arc<Mutex<HashSet<String>>>,
 }
 
-pub(super) fn rebuild_live_direct_addrs(
+impl ManualDialContext {
+    pub(super) fn has_address(&self, address: &str) -> bool {
+        self.direct_addrs
+            .read()
+            .is_ok_and(|list| list.iter().any(|item| item == address))
+    }
+}
+
+pub(crate) fn rebuild_live_direct_addrs(
     cfg: &DaemonConfig,
     cli_direct_addrs: &[String],
 ) -> Vec<String> {
-    let mut merged = cli_direct_addrs.to_vec();
-    for addr in cfg
-        .transport
-        .direct_addrs
+    let mut merged = Vec::new();
+    for addr in cli_direct_addrs
         .iter()
+        .chain(&cfg.transport.direct_addrs)
         .cloned()
         .chain(cfg.remembered_peer_addrs())
     {
@@ -402,53 +409,144 @@ fn spawn_awdl_peer_dial(
     });
 }
 
-// Older listeners close the socket on a version mismatch. In that case the
-// actual remote version is unknown and the UI must not claim a confirmed mismatch.
-pub(super) fn record_dial_result(
-    issue: &tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
-    address: &str,
-    error: Option<&rimless_net::NetError>,
-) {
-    issue.send_if_modified(|slot| {
-        if let Some(err) = error {
-            let remote_version = match err {
-                rimless_net::NetError::Proto(rimless_proto::ProtoError::UnsupportedVersion(v)) => {
-                    Some(*v)
-                }
-                _ => None,
-            };
-            *slot = Some(crate::ipc::ManualDialIssue {
-                address: address.to_owned(),
-                remote_version,
-                needs_pair_code: false,
-            });
-            true
-        } else if slot.as_ref().is_some_and(|s| s.address == address) {
-            *slot = None;
-            true
-        } else {
-            false
+/// The UI shows one prompt. Older attempts can still connect, but their
+/// delayed errors must not overwrite the latest user's result.
+#[derive(Clone, Default)]
+pub struct ManualDialFeedback(Arc<std::sync::Mutex<DialAttempt>>);
+
+#[derive(Default)]
+struct DialAttempt {
+    serial: u64,
+    address: String,
+    issue: Option<crate::ipc::ManualDialIssue>,
+}
+
+impl ManualDialFeedback {
+    pub(super) fn begin(&self, address: &str) -> u64 {
+        let mut current = self.0.lock().unwrap();
+        current.serial = current.serial.wrapping_add(1);
+        current.address = address.to_owned();
+        current.issue = None;
+        current.serial
+    }
+
+    pub(super) fn issue(&self) -> Option<crate::ipc::ManualDialIssue> {
+        self.0.lock().unwrap().issue.clone()
+    }
+
+    pub(super) fn remove(&self, address: &str) {
+        let mut current = self.0.lock().unwrap();
+        if current.address == address {
+            current.address.clear();
+            current.issue = None;
         }
-    });
+    }
+
+    pub(super) fn request_code_for(&self, address: &str) {
+        let mut current = self.0.lock().unwrap();
+        if current.address == address {
+            current.issue = Some(crate::ipc::ManualDialIssue {
+                address: address.to_owned(),
+                remote_version: Some(rimless_proto::PROTOCOL_VERSION),
+                needs_pair_code: true,
+            });
+        }
+    }
+
+    pub(super) fn report(&self, serial: u64, remote_version: Option<u16>, needs_pair_code: bool) {
+        let mut current = self.0.lock().unwrap();
+        if current.serial == serial && !current.address.is_empty() {
+            current.issue = Some(crate::ipc::ManualDialIssue {
+                address: current.address.clone(),
+                remote_version,
+                needs_pair_code,
+            });
+        }
+    }
+}
+
+#[test]
+fn late_dial_errors_cannot_replace_newer_feedback_or_restore_removed_addresses() {
+    let feedback = ManualDialFeedback::default();
+    let first = feedback.begin("desktop");
+    let second = feedback.begin("laptop");
+    feedback.report(first, None, false);
+    assert!(feedback.issue().is_none());
+    feedback.report(second, Some(5), true);
+    assert_eq!(feedback.issue().unwrap().address, "laptop");
+    feedback.remove("laptop");
+    feedback.report(second, None, false);
+    assert!(feedback.issue().is_none());
 }
 
 /// Normalizes a user-entered peer endpoint (`"192.0.2.29"`, `"[::1]:24820"`, `"my-pc:24820"`)
 /// into a dialable `host:port` string, defaulting to Rimless's standard port `24820`.
 pub fn normalize_peer_addr(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return None;
+    let addr = raw.trim();
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return (sock.port() != 0).then(|| sock.to_string());
     }
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return Some(sock.to_string());
-    }
-    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, 24820).to_string());
     }
-    if trimmed.contains(':') {
-        Some(trimmed.to_owned())
-    } else {
-        Some(format!("{trimmed}:24820"))
+    if let Some(inner) = addr.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return normalize_peer_addr(&format!("[{inner}]:24820"));
+    }
+    let (host, port) = match addr.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+        None => (addr, 24820),
+    };
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if port == 0
+        || name.len() > 253
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+        || (name.contains('.')
+            && name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && name.parse::<std::net::Ipv4Addr>().is_err())
+    {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+#[test]
+fn peer_endpoint_validation_precedes_persistence() {
+    for (raw, expected) in [
+        (" desk.local ", "desk.local:24820"),
+        ("desk:99", "desk:99"),
+        ("::1", "[::1]:24820"),
+        ("[::1]", "[::1]:24820"),
+        ("[::1]:99", "[::1]:99"),
+        ("127.0.0.1", "127.0.0.1:24820"),
+    ] {
+        assert_eq!(normalize_peer_addr(raw).as_deref(), Some(expected));
+    }
+    for raw in [
+        "",
+        ":123",
+        "desk:0",
+        "desk:65536",
+        "desk:abc",
+        "desk:",
+        "bad host",
+        "https://desk",
+        "127.0.0.999",
+        "a..b",
+        "[bad]",
+        "desk:2:3",
+    ] {
+        assert_eq!(normalize_peer_addr(raw), None, "{raw}");
     }
 }
 
@@ -816,18 +914,17 @@ pub async fn spawn_symmetric_mesh_workers(
                 let current_addrs = direct_r.read().map(|g| g.clone()).unwrap_or_default();
                 if current_addrs.is_empty() {
                     retries.clear();
+                    addr_to_host.clear();
                     continue;
                 }
                 retries.retain(|k, _| current_addrs.contains(k));
                 let live_info = read_live_info(&info_r);
                 let live_auth = read_live_auth(&auth_r);
+                addr_to_host.retain(|addr, _| current_addrs.contains(addr));
+                let mut candidates = Vec::new();
                 for addr in &current_addrs {
                     let known_id = addr_to_host.get(addr);
-                    let online = known_id
-                        .is_some_and(|id| conn_ids.try_lock().is_ok_and(|g| g.contains(id)));
-                    let online = if online {
-                        true
-                    } else if let Some(id) = known_id {
+                    let online = if let Some(id) = known_id {
                         conn_ids.lock().await.contains(id)
                     } else {
                         false
@@ -843,19 +940,52 @@ pub async fn spawn_symmetric_mesh_workers(
                     if !retry.ready(online, Instant::now()) {
                         continue;
                     }
-                    // Background failures must never replace an interactive dial result.
-                    let result =
-                        connect_peer(addr, &kp, &live_auth, &dial_cfg, live_info.clone()).await;
-                    if let Err(err) = &result {
-                        retry.failed(Instant::now());
-                        tracing::debug!(%addr, %err, "background reconnect failed");
+                    candidates.push(addr.clone());
+                }
+                // A sleeping machine must not hold up other saved endpoints.
+                let mut pending = candidates.into_iter();
+                let mut jobs = tokio::task::JoinSet::new();
+                loop {
+                    while jobs.len() < 4 {
+                        let Some(addr) = pending.next() else { break };
+                        if !direct_r.read().is_ok_and(|list| list.contains(&addr)) {
+                            continue;
+                        }
+                        let (key, auth, config, info) = (
+                            kp.clone(),
+                            live_auth.clone(),
+                            dial_cfg.clone(),
+                            live_info.clone(),
+                        );
+                        jobs.spawn(async move {
+                            let result = connect_peer(&addr, &key, &auth, &config, info).await;
+                            (addr, result)
+                        });
                     }
-                    if let Ok(sess) = result {
-                        *retry = DirectRetry::default();
-                        let remote_id = sess.remote_info.host_id.clone();
-                        addr_to_host.insert(addr.clone(), remote_id.clone());
-                        if !conn_ids.lock().await.contains(&remote_id) {
-                            let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                    let Some(joined) = jobs.join_next().await else {
+                        break;
+                    };
+                    let Ok((addr, result)) = joined else { continue };
+                    if !direct_r.read().is_ok_and(|list| list.contains(&addr)) {
+                        continue;
+                    }
+                    match result {
+                        Err(err) => {
+                            retries
+                                .entry(addr.clone())
+                                .or_default()
+                                .failed(Instant::now());
+                            tracing::debug!(%addr,%err,"background reconnect failed");
+                        }
+                        Ok(sess) => {
+                            retries.remove(&addr);
+                            let remote_id = sess.remote_info.host_id.clone();
+                            addr_to_host.insert(addr.clone(), remote_id.clone());
+                            if !conn_ids.lock().await.contains(&remote_id) {
+                                let mut incoming = IncomingSession::auto_outbound(sess);
+                                incoming.dial_target_addr = Some(addr);
+                                let _ = tx.send(incoming).await;
+                            }
                         }
                     }
                 }

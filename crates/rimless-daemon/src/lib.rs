@@ -1,4 +1,5 @@
 pub mod config;
+mod config_upgrade;
 mod diagnostics;
 pub mod ipc;
 mod kvm;
@@ -151,18 +152,23 @@ struct Cli {
     command: Commands,
 }
 
+fn parse_peer_address(raw: &str) -> Result<String, &'static str> {
+    normalize_peer_addr(raw)
+        .ok_or("expected a hostname or IP address with an optional port (1–65535)")
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Start the symmetric peer-to-peer Rimless mesh daemon (supports 2, 3, or N Macs & Windows PCs).
     Start {
-        /// 6-digit pairing code shared across all machines (persisted in `config.json` when provided).
-        #[arg(long)]
+        /// Six-character alphanumeric pairing code shared across all machines (persisted in `config.json` when provided).
+        #[arg(long, value_parser = config::normalize_pair_code)]
         pair_code: Option<String>,
         /// Local TCP listen address for LAN IP peers (macOS & Windows; defaults to 24820 to avoid Deskflow/Synergy 24800).
         #[arg(long, default_value = "0.0.0.0:24820")]
         bind: String,
         /// Optional explicit remote IP peers (`<ip:port>`) to dial directly alongside mDNS/AWDL.
-        #[arg(long = "peer")]
+        #[arg(long = "peer", value_parser = parse_peer_address)]
         peers: Vec<String>,
         /// Enable macOS AWDL P2P discovery & listener (`_rimless-awdl._tcp`) for router-less Mac-to-Mac setups.
         /// Disabled by default because active AWDL discovery triggers ~60ms/500ms Wi-Fi channel-hop spikes on shared LANs.
@@ -309,8 +315,8 @@ enum Commands {
         /// Transport backend (`auto`, `ip`, or `awdl`).
         #[arg(long, value_enum, default_value_t = CliTransport::Auto)]
         transport: CliTransport,
-        /// 6-digit pairing code (defaults to `pair_code` saved in `config.json`).
-        #[arg(long)]
+        /// Six-character alphanumeric pairing code (defaults to `pair_code` saved in `config.json`).
+        #[arg(long, value_parser = config::normalize_pair_code)]
         pair_code: Option<String>,
         /// Physical side where the remote peer sits.
         #[arg(long, value_enum, default_value_t = CliSide::Right)]
@@ -367,8 +373,8 @@ enum Commands {
         /// Discovery timeout in milliseconds when using `--transport awdl --connect auto`.
         #[arg(long, default_value_t = 5000)]
         discover_timeout_ms: u64,
-        /// 6-digit pairing code used for `Noise_XXpsk3` authentication.
-        #[arg(long, default_value = "123456")]
+        /// Six-character alphanumeric pairing code used for pairing.
+        #[arg(long, default_value = "123456", value_parser = config::normalize_pair_code)]
         pair_code: String,
         /// Number of TCP `Ping`/`Pong` RTT probes.
         #[arg(long, default_value_t = 100)]
@@ -663,14 +669,15 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
                 );
                 return 1;
             }
-            if let Ok(mut cfg) = DaemonConfig::load_or_create(&config_path, None) {
-                if let Some(code) = pair_code
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
+            if let Some(code) = pair_code {
+                if let Err(err) =
+                    DaemonConfig::load_or_create(&config_path, None).and_then(|mut cfg| {
+                        cfg.pair_code = code;
+                        cfg.save(&config_path)
+                    })
                 {
-                    cfg.pair_code = code.to_owned();
-                    let _ = cfg.save(&config_path);
+                    eprintln!("Could not save pairing settings: {err}");
+                    return 1;
                 }
             }
             run_install_service(transport, side, align, gesture_mode, desktop, apply);
@@ -1042,28 +1049,14 @@ async fn run_start(
         let trimmed = code.trim();
         if !trimmed.is_empty() && cfg.pair_code != trimmed {
             cfg.pair_code = trimmed.to_owned();
-            let _ = cfg.save(config_path);
+            cfg.save(config_path)?;
         }
     }
     let effective_pair_code = cfg.pair_code.clone();
     // Normalize CLI `--peer` arguments (`192.168.1.5` -> `192.168.1.5:24820`) and merge
     // persisted manual peers + remembered peer IP endpoints so restarts reconnect seamlessly.
-    let cli_direct_addrs: Vec<String> = direct_peers
-        .into_iter()
-        .filter_map(|p| normalize_peer_addr(&p))
-        .collect();
-    let mut direct_peers = cli_direct_addrs.clone();
-    for addr in cfg
-        .transport
-        .direct_addrs
-        .iter()
-        .cloned()
-        .chain(cfg.remembered_peer_addrs())
-    {
-        if !direct_peers.contains(&addr) {
-            direct_peers.push(addr);
-        }
-    }
+    let cli_direct_addrs = direct_peers;
+    let direct_peers = mesh::rebuild_live_direct_addrs(&cfg, &cli_direct_addrs);
 
     let keypair = cfg.keypair()?;
     let fingerprint = keypair.fingerprint_hex();
@@ -1110,13 +1103,12 @@ async fn run_start(
         .collect();
     let discovered_peers = Arc::new(Mutex::new(HashMap::new()));
     let in_flight_dials = Arc::new(Mutex::new(HashSet::new()));
-    let dial_issue = tokio::sync::watch::Sender::new(None);
     let enable_awdl = should_enable_mesh_awdl(explicit_awdl, no_awdl, &cfg.transport);
     let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
     let awdl_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let pair_code_mismatch = Arc::new(Mutex::new(HashSet::new()));
     let dial_ctx = ManualDialContext {
-        dial_issue,
+        feedback: Default::default(),
         keypair: keypair.clone(),
         auth: Arc::clone(&shared_auth),
         local_info: Arc::clone(&shared_local_info),

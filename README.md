@@ -20,7 +20,7 @@ Arrange display groups on the millimeter canvas in **Desk Layout**. Orange lines
 
 1. Install **Rimless** on each computer and open it. On macOS, drag the app from the DMG to Applications first. On Windows, choose either the MSI or the setup EXE. For a source build, see [Building and checking releases](docs/RELEASING.md).
 2. Connect both computers to the same local network. Check **System** for permissions. On macOS, allow Accessibility, Input Monitoring and local network access when prompted. On Windows, allow Rimless through the firewall on your trusted network.
-3. In **Devices & Links**, either match the 6-digit pairing code for automatic LAN discovery or connect by IP (entering the remote device's pairing code once if they differ). Verify the device names and security codes, then approve the request. Once paired, trusted peers reconnect automatically via their pinned X25519 static keys even if you later change or randomize your pairing code.
+3. In **Devices & Links**, either match the six-character pairing code for automatic LAN discovery or connect by IP (entering the remote device's pairing code once if they differ). Verify the device names and security codes, then approve the request. Once paired, trusted peers reconnect automatically via their pinned X25519 static keys even if you later change or randomize your pairing code.
 4. Open **Desk Layout** and drag each computer's display group into its real physical position, preview the orange crossing seams, and click **Save & Sync**. Press Esc three times to recall control.
 
 Press **Ctrl+Alt+P** (Control+Option+P on Mac) or use the sidebar or tray menu to pause and resume sharing on this computer. Pausing returns control locally, cancels transfers and stops clipboard sync while keeping connections open. The pause setting survives restarts. Change the shortcut under **Keyboard & Input**.
@@ -95,7 +95,7 @@ rimless diagnostics
 rimless stop
 ```
 
-Use the desktop pairing screen or `start --pair-code` with your own six-digit code on each machine. A code passed on the command line may remain in shell history. Avoid posting raw status output, which includes the pairing code.
+Use the desktop pairing screen or `start --pair-code` with six case-sensitive ASCII letters or digits on each machine. A code passed on the command line may remain in shell history. Avoid posting raw status output, which includes the pairing code.
 
 For a public bug report, use **System & Help → Copy Redacted Diagnostics** or `rimless diagnostics` with the updated daemon. Keep raw logs, status and configuration private. If you posted a report from an earlier version, [review the security guidance](SECURITY.md).
 

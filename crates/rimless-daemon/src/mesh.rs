@@ -113,7 +113,7 @@ use session_io::spawn_peer_io;
 pub struct IncomingSession {
     pub session: PeerSession,
     pub initiated_locally: bool,
-    pub is_manual_dial: bool,
+    pub manual_attempt: Option<u64>,
     pub expected_pair_code: Option<String>,
     pub dial_target_addr: Option<String>,
 }
@@ -123,7 +123,7 @@ impl IncomingSession {
         Self {
             session,
             initiated_locally: false,
-            is_manual_dial: false,
+            manual_attempt: None,
             expected_pair_code: None,
             dial_target_addr: None,
         }
@@ -133,7 +133,7 @@ impl IncomingSession {
         Self {
             session,
             initiated_locally: true,
-            is_manual_dial: false,
+            manual_attempt: None,
             expected_pair_code: None,
             dial_target_addr: None,
         }
@@ -143,11 +143,12 @@ impl IncomingSession {
         session: PeerSession,
         expected_pair_code: Option<String>,
         dial_target_addr: String,
+        attempt: u64,
     ) -> Self {
         Self {
             session,
             initiated_locally: true,
-            is_manual_dial: true,
+            manual_attempt: Some(attempt),
             expected_pair_code,
             dial_target_addr: Some(dial_target_addr),
         }
@@ -1403,13 +1404,17 @@ pub async fn run_peer_hub(
                 let Some(IncomingSession {
                     session,
                     initiated_locally,
-                    is_manual_dial,
+                    manual_attempt,
                     expected_pair_code,
                     dial_target_addr,
                 }) = maybe_session else {
                     session_channel_open = false;
                     continue;
                 };
+                // An address can be removed while TCP/Noise is in progress or queued.
+                if let (Some(ctx), Some(addr)) = (&dial_ctx, &dial_target_addr) {
+                    if !ctx.has_address(addr) { continue; }
+                }
                 let remote_id = session.remote_info.host_id.clone();
 
                 // Silently reject sessions from temporarily paused/disabled trusted peers while
@@ -1495,7 +1500,7 @@ pub async fn run_peer_hub(
                                 )
                                 .await;
                             });
-                        } else if is_manual_dial {
+                        } else if let Some(attempt) = manual_attempt {
                             if let Some(ref ctx) = dial_ctx {
                                 let addr = dial_target_addr
                                     .unwrap_or_else(|| session.peer_tcp_addr.to_string());
@@ -1505,11 +1510,7 @@ pub async fn run_peer_hub(
                                     mm.insert(addr.clone());
                                     mm.insert(session.peer_tcp_addr.to_string());
                                 }
-                                ctx.dial_issue.send_replace(Some(crate::ipc::ManualDialIssue {
-                                    address: addr,
-                                    remote_version: Some(rimless_proto::PROTOCOL_VERSION),
-                                    needs_pair_code: true,
-                                }));
+                                ctx.feedback.report(attempt,Some(rimless_proto::PROTOCOL_VERSION),true);
                             }
                         } else {
                             if let Some(ref ctx) = dial_ctx {
@@ -1678,7 +1679,7 @@ pub async fn run_peer_hub(
 
                         DaemonStatusSnapshot {
                             kvm_enabled: Some(opts.enable_kvm),
-                            manual_dial_issue: dial_ctx.as_ref().and_then(|ctx| ctx.dial_issue.borrow().clone()),
+                            manual_dial_issue: dial_ctx.as_ref().and_then(|ctx| ctx.feedback.issue()),
                             protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             host_id: local_info.host_id.clone(),
@@ -2673,12 +2674,15 @@ pub async fn run_peer_hub(
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("updated global hotkeys".into())));
                         }
                         IpcRequest::SetPairCode { pair_code } => {
-                            let trimmed = pair_code.trim();
-                            if trimmed.is_empty() {
-                                let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: "pair code cannot be empty".into(),
-                                });
-                            } else {
+                            let code = match crate::config::normalize_pair_code(&pair_code) {
+                                Ok(code) => code,
+                                Err(message) => {
+                                    let _ = cmd.reply.send(IpcResponse::Error { message: message.into() });
+                                    continue;
+                                }
+                            };
+                            {
+                                let trimmed = code.as_str();
                                 let mut next = cfg.clone();
                                 next.pair_code = trimmed.to_owned();
                                 if let Err(err) = next.save(&opts.config_path) {
@@ -2758,9 +2762,16 @@ pub async fn run_peer_hub(
                         IpcRequest::ConnectPeer { addr, pair_code } => {
                             let Some(normalized) = normalize_peer_addr(&addr) else {
                                 let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: "peer address cannot be empty".into(),
+                                    message: "Invalid host or port. Use a hostname or IP address and an optional port (1–65535).".into(),
                                 });
                                 continue;
+                            };
+                            let explicit_code = match pair_code.as_deref().map(crate::config::normalize_pair_code).transpose() {
+                                Ok(code) => code,
+                                Err(message) => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {message:message.into()});
+                                    continue;
+                                }
                             };
                             let mut next = cfg.clone();
                             next.add_direct_addr(normalized.clone());
@@ -2777,18 +2788,10 @@ pub async fn run_peer_hub(
                                 }
                             }
                             if let Some(ctx) = dial_ctx.clone() {
-                                ctx.dial_issue.send_replace(None);
+                                let attempt = ctx.feedback.begin(&normalized);
                                 let info = local_info.clone();
                                 let conn_ids = Arc::clone(&connected_ids);
                                 let target = normalized.clone();
-                                let explicit_code: Option<String> = pair_code
-                                    .as_deref()
-                                    .map(|s| {
-                                        s.chars()
-                                            .filter(|c| !c.is_whitespace() && *c != '-')
-                                            .collect::<String>()
-                                    })
-                                    .filter(|s| !s.is_empty());
                                 tokio::spawn(async move {
                                     let auth = match explicit_code.as_deref() {
                                         Some(code) => PairingAuth::mesh_code(code),
@@ -2803,7 +2806,7 @@ pub async fn run_peer_hub(
                                         ..Default::default()
                                     };
                                     let result = connect_peer(&target, &ctx.keypair, &auth, &dial_cfg, info).await;
-                                    record_dial_result(&ctx.dial_issue, &target, result.as_ref().err());
+                                    if !ctx.has_address(&target) { return; }
                                     match result {
                                         Ok(sess) => {
                                             let rid = sess.remote_info.host_id.clone();
@@ -2814,11 +2817,17 @@ pub async fn run_peer_hub(
                                                         sess,
                                                         explicit_code,
                                                         target,
+                                                        attempt,
                                                     ))
                                                     .await;
                                             }
                                         }
                                         Err(err) => {
+                                            let version = match &err {
+                                                rimless_net::NetError::Proto(rimless_proto::ProtoError::UnsupportedVersion(v)) => Some(*v),
+                                                _ => None,
+                                            };
+                                            ctx.feedback.report(attempt,version,false);
                                             eprintln!(
                                                 "[Mesh] Manual dial to '{target}' failed: {err}"
                                             );
@@ -2851,18 +2860,8 @@ pub async fn run_peer_hub(
                                     if let Ok(mut guard) = ctx.direct_addrs.write() {
                                         *guard = rebuild_live_direct_addrs(&cfg, &ctx.cli_direct_addrs);
                                     }
-                                    ctx.dial_issue.send_if_modified(|slot| {
-                                        let matches = slot.as_ref().is_some_and(|issue| {
-                                            issue.address == raw_trimmed
-                                                || normalized
-                                                    .as_deref()
-                                                    .is_some_and(|n| issue.address == n)
-                                        });
-                                        if matches {
-                                            *slot = None;
-                                        }
-                                        matches
-                                    });
+                                    ctx.pair_code_mismatch.lock().await.remove(normalized.as_deref().unwrap_or(&raw_trimmed));
+                                    ctx.feedback.remove(normalized.as_deref().unwrap_or(&raw_trimmed));
                                 }
                             }
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -3477,11 +3476,7 @@ pub async fn run_peer_hub(
                         ControlFrame::PairingCodeRequired => {
                             if let Some(ref ctx) = dial_ctx {
                                 if let Some(addr) = peer.remote_addr.clone() {
-                                    ctx.dial_issue.send_replace(Some(crate::ipc::ManualDialIssue {
-                                        address: addr,
-                                        remote_version: Some(rimless_proto::PROTOCOL_VERSION),
-                                        needs_pair_code: true,
-                                    }));
+                                    ctx.feedback.request_code_for(&addr);
                                 }
                             }
                         }

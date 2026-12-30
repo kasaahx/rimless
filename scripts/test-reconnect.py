@@ -131,7 +131,45 @@ def exercise(binary, root):
     def dial(*args):
         return launch(a, "start", "--no-lan", "--no-awdl", "--peer", address, *args)
 
+    def check_manual_dial():
+        # Use separate identities so this exercise cannot pre-trust the main test pair.
+        client, server = root / "manual-client", root / "manual-server"
+        left = launch(client, "start", "--no-lan", "--no-awdl", "--yes")
+        right = launch(server, "start", "--no-awdl", "--bind", address, "--yes")
+        try:
+            wait_for(client, False)
+            wait_for(server, False)
+            settings = client / "rimless/config.json"
+            before = settings.read_bytes()
+            rpc(client, "connect_peer", addr="host:70000", expect_error=True)
+            rpc(client, "connect_peer", addr=address, pair_code="invalid!", expect_error=True)
+            assert settings.read_bytes() == before
+            remote_code = "Ab" + code[:4]
+            rpc(server, "set_pair_code", pair_code=remote_code)
+            with socket.socket() as stalled:
+                stalled.bind(("127.0.0.1", 0))
+                stalled.listen()
+                stalled.settimeout(5)
+                slow = f"127.0.0.1:{stalled.getsockname()[1]}"
+                rpc(client, "connect_peer", addr=slow)
+                with stalled.accept()[0]:
+                    rpc(client, "connect_peer", addr=address,
+                        pair_code=remote_code[:2] + "-" + remote_code[2:4] + " " + remote_code[4:])
+                    wait_for(client, True)
+                # The old handshake now fails after the second one succeeded.
+                time.sleep(.3)
+                assert not rpc(client).get("manual_dial_issue")
+                rpc(client, "remove_direct_addr", addr=slow)
+                assert slow not in rpc(client)["manual_peers"]
+            print("PASS: invalid input rollback, mixed-case pairing and out-of-order dials")
+        finally:
+            for child in [left, right]:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
     try:
+        check_manual_dial()
         receiver = listen()
         sender = dial("--yes")
         first = wait_for(a, True)

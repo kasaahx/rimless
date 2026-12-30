@@ -209,6 +209,18 @@ impl SafetyConfig {
     }
 }
 
+pub(crate) fn normalize_pair_code(raw: &str) -> std::result::Result<String, &'static str> {
+    let code: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if code.len() == 6 && code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        Ok(code)
+    } else {
+        Err("Pairing code must contain six letters or digits (A-Z, a-z, 0-9)")
+    }
+}
+
 fn default_pair_code() -> String {
     "123456".into()
 }
@@ -497,12 +509,13 @@ impl DaemonConfig {
     pub fn load_or_create(path: &Path, host_name_override: Option<&str>) -> Result<Self> {
         if path.exists() {
             let raw = fs::read_to_string(path)?;
-            let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 NetError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("failed to parse {}: {e}", path.display()),
                 ))
             })?;
+            crate::config_upgrade::upgrade(&mut value);
             let mut cfg: DaemonConfig = serde_json::from_value(value.clone()).map_err(|e| {
                 NetError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
