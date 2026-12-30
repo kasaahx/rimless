@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -15,7 +15,8 @@ use core_graphics::event::{
 };
 use crossbeam_channel::Sender;
 use rimless_proto::{
-    InputEvent, KeyState, MouseButton, ScrollDelta, ScrollSource, RIMLESS_MAGIC_TAG,
+    InputEvent, KeyCode, KeyState, MouseButton, PhysicalKey, ScrollDelta, ScrollSource,
+    RIMLESS_MAGIC_TAG,
 };
 use tracing::{debug, warn};
 
@@ -47,6 +48,7 @@ const EV_RIGHT_MOUSE_DRAGGED: u32 = CGEventType::RightMouseDragged as u32;
 const EV_KEY_DOWN: u32 = CGEventType::KeyDown as u32;
 const EV_KEY_UP: u32 = CGEventType::KeyUp as u32;
 const EV_FLAGS_CHANGED: u32 = CGEventType::FlagsChanged as u32;
+const EV_SYSTEM_DEFINED: u32 = 14;
 const EV_SCROLL_WHEEL: u32 = CGEventType::ScrollWheel as u32;
 const EV_OTHER_MOUSE_DOWN: u32 = CGEventType::OtherMouseDown as u32;
 const EV_OTHER_MOUSE_UP: u32 = CGEventType::OtherMouseUp as u32;
@@ -99,6 +101,28 @@ extern "C" {
     fn CFRetain(cf: *const c_void) -> *const c_void;
 }
 
+extern "C" {
+    fn rimless_parse_sysdefined(
+        cg_event: RawCGEventRef,
+        out_key_type: *mut i32,
+        out_is_down: *mut bool,
+    ) -> bool;
+}
+
+fn nx_keytype_to_keycode(key_type: i32) -> Option<KeyCode> {
+    match key_type {
+        0 => Some(KeyCode::AudioVolumeUp),
+        1 => Some(KeyCode::AudioVolumeDown),
+        2 => Some(KeyCode::BrightnessUp),
+        3 => Some(KeyCode::BrightnessDown),
+        7 => Some(KeyCode::AudioVolumeMute),
+        16 => Some(KeyCode::MediaPlayPause),
+        17 | 19 => Some(KeyCode::MediaTrackNext),
+        18 | 20 => Some(KeyCode::MediaTrackPrevious),
+        _ => None,
+    }
+}
+
 struct TapContext {
     tx: Sender<CapturedEvent>,
     safety: CaptureSafety,
@@ -106,6 +130,9 @@ struct TapContext {
     session_tap_port_ptr: Arc<AtomicUsize>,
     escape_tracker: Mutex<EmergencyEscapeTracker>,
     last_local_pt: Mutex<Option<(f64, f64)>>,
+    last_caps_alpha: AtomicBool,
+    caps_short_down: AtomicBool,
+    caps_short_ms: AtomicU64,
 }
 
 unsafe fn other_mouse_button(raw_event: RawCGEventRef) -> MouseButton {
@@ -351,6 +378,72 @@ unsafe extern "C" fn raw_event_tap_callback(
         return std::ptr::null_mut();
     }
 
+    // macOS media & brightness keys (`NSEventTypeSystemDefined`, subtype 8) are delivered
+    // outside normal `KeyDown`/`KeyUp`. Pass through locally, forward & swallow when remote.
+    if ev_type == EV_SYSTEM_DEFINED {
+        if !swallowing_now {
+            return raw_event;
+        }
+        let mut key_type: i32 = 0;
+        let mut is_down = false;
+        if rimless_parse_sysdefined(raw_event, &mut key_type, &mut is_down) {
+            if let Some(code) = nx_keytype_to_keycode(key_type) {
+                let mut captured = CapturedEvent::new(
+                    InputEvent::Key {
+                        key: PhysicalKey::Code(code),
+                        state: if is_down {
+                            KeyState::Pressed
+                        } else {
+                            KeyState::Released
+                        },
+                    },
+                    None,
+                );
+                captured.capture_epoch = ctx.safety.capture_epoch();
+                ctx.safety.forward_capture(&ctx.tx, captured);
+                return std::ptr::null_mut();
+            }
+        }
+        return raw_event;
+    }
+
+    // macOS CapsLock short-press with "Use Caps Lock to switch ABC/IME" leaves `AlphaShift`
+    // unset on `FlagsChanged (0x39)`. Detect that tap and emit `InputSourceSwitch` instead of
+    // dropping it as a duplicate `CapsLock::Released`.
+    if ev_type == EV_FLAGS_CHANGED {
+        let sc = CGEventGetIntegerValueField(raw_event, EventField::KEYBOARD_EVENT_KEYCODE) as u32;
+        if sc == 0x39 {
+            let alpha_on = (CGEventGetFlags(raw_event) & 0x0001_0000) != 0;
+            let prev_alpha = ctx.last_caps_alpha.swap(alpha_on, Ordering::AcqRel);
+            if swallowing_now && !alpha_on && !prev_alpha {
+                let prev_ms = ctx.caps_short_ms.load(Ordering::Acquire);
+                let is_release = ctx.caps_short_down.load(Ordering::Acquire)
+                    && now_ms.saturating_sub(prev_ms) < 300;
+                let state = if is_release {
+                    ctx.caps_short_down.store(false, Ordering::Release);
+                    KeyState::Released
+                } else {
+                    ctx.caps_short_down.store(true, Ordering::Release);
+                    ctx.caps_short_ms.store(now_ms, Ordering::Release);
+                    KeyState::Pressed
+                };
+                let mut captured = CapturedEvent::new(
+                    InputEvent::Key {
+                        key: PhysicalKey::Code(KeyCode::InputSourceSwitch),
+                        state,
+                    },
+                    None,
+                );
+                captured.capture_epoch = ctx.safety.capture_epoch();
+                ctx.safety.forward_capture(&ctx.tx, captured);
+                return std::ptr::null_mut();
+            }
+            if !swallowing_now {
+                ctx.caps_short_down.store(false, Ordering::Release);
+            }
+        }
+    }
+
     let recently_warped = ctx.safety.recently_warped(now_ms, 40);
 
     if let Some(mut captured) = convert_event(
@@ -419,7 +512,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
     thread::Builder::new()
         .name("rimless-macos-tap".into())
         .spawn(move || {
-            let interests: [u32; 14] = [
+            let interests: [u32; 15] = [
                 EV_LEFT_MOUSE_DOWN,
                 EV_LEFT_MOUSE_UP,
                 EV_RIGHT_MOUSE_DOWN,
@@ -430,6 +523,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 EV_KEY_DOWN,
                 EV_KEY_UP,
                 EV_FLAGS_CHANGED,
+                EV_SYSTEM_DEFINED,
                 EV_SCROLL_WHEEL,
                 EV_OTHER_MOUSE_DOWN,
                 EV_OTHER_MOUSE_UP,
@@ -449,6 +543,11 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 session_tap_port_ptr: Arc::clone(&session_tap_port_ptr),
                 escape_tracker: Mutex::new(EmergencyEscapeTracker::new()),
                 last_local_pt: Mutex::new(None),
+                last_caps_alpha: AtomicBool::new(
+                    crate::macos::injector::get_lock_key_state().caps_lock,
+                ),
+                caps_short_down: AtomicBool::new(false),
+                caps_short_ms: AtomicU64::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);
 

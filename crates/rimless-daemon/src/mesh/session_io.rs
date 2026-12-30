@@ -318,6 +318,8 @@ pub(super) fn spawn_peer_io(
         last_rx_ms: monotonic_now_ms(),
         admitted_at: Instant::now(),
         first_time_pairing,
+        awaiting_remote_approval: initiated_locally && first_time_pairing,
+        remote_paused: false,
         received_any_frame: false,
         #[cfg(target_os = "macos")]
         _awdl_udp_listener: awdl_udp_listener,

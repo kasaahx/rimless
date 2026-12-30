@@ -431,6 +431,7 @@ export const App: React.FC = () => {
     if (!inTauri) return;
     const retry = window.setTimeout(() => void refresh(), 250);
     let unlisten: (() => void) | null = null;
+    let unlistenSection: (() => void) | null = null;
     let cancelled = false;
     void listen<DaemonStatusSnapshot | null>("daemon-status", (event) => {
       if (cancelled || inFlightMutationsRef.current > 0 || statusRefreshInFlightRef.current) return;
@@ -444,12 +445,43 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlisten = fn;
     });
+    void listen<NavSection>("open-section", (event) => {
+      if (!cancelled && event.payload) {
+        setSection(event.payload);
+        void refresh();
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenSection = fn;
+    });
     return () => {
       cancelled = true;
       window.clearTimeout(retry);
       unlisten?.();
+      unlistenSection?.();
     };
   }, [inTauri, refresh]);
+
+  // Suppress the default browser/WebView context menu ("Reload") everywhere except
+  // editable fields or active text selections so right-clicking UI controls feels native.
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.isContentEditable ||
+            el.closest("input, textarea, [contenteditable='true']"))
+      );
+      const hasSelection = Boolean(window.getSelection()?.toString().trim());
+      if (!isEditable && !hasSelection) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
 
   const jumpToSetting = (targetSection: NavSection, elementId: string) => {
     setSection(targetSection);

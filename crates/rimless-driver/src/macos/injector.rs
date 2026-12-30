@@ -212,6 +212,23 @@ extern "C" {
 
 extern "C" {
     fn mach_task_self() -> u32;
+    fn rimless_post_sysdefined(key_type: i32, is_down: bool, magic_tag: i64) -> bool;
+    fn rimless_caps_lock_switches_input_source() -> bool;
+    fn rimless_toggle_input_source_roman() -> bool;
+}
+
+fn keycode_to_nx_keytype(code: KeyCode) -> Option<i32> {
+    match code {
+        KeyCode::AudioVolumeUp => Some(0),
+        KeyCode::AudioVolumeDown => Some(1),
+        KeyCode::BrightnessUp => Some(2),
+        KeyCode::BrightnessDown => Some(3),
+        KeyCode::AudioVolumeMute => Some(7),
+        KeyCode::MediaPlayPause => Some(16),
+        KeyCode::MediaTrackNext => Some(17),
+        KeyCode::MediaTrackPrevious => Some(18),
+        _ => None,
+    }
 }
 
 /// Reads the real macOS HID CapsLock state via IOKit `IOHIDGetModifierLockState`.
@@ -598,11 +615,34 @@ impl MacInjector {
                 self.inject_semantic_gesture(gesture)?;
             }
             InputEvent::Key { key, state } => {
+                // macOS media & brightness keys (`NX_SYSDEFINED`, subtype 8).
+                if let PhysicalKey::Code(code) = key {
+                    if let Some(nx_type) = keycode_to_nx_keytype(code) {
+                        unsafe {
+                            let _ = rimless_post_sysdefined(
+                                nx_type,
+                                state.is_pressed(),
+                                RIMLESS_MAGIC_TAG as i64,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if code == KeyCode::InputSourceSwitch {
+                        if state.is_pressed() {
+                            let switched = unsafe { rimless_toggle_input_source_roman() };
+                            if !switched {
+                                let _ = toggle_macos_caps_lock();
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 // CapsLock parity:
                 // - macOS senders emit `FlagsChanged` with Pressed = Caps ON, Released = Caps OFF.
                 //   Mirror the exact target state so Mac -> Mac never gets stuck/inverted.
                 // - Windows senders emit momentary Pressed + Released per physical tap.
-                //   Toggle macOS HID CapsLock once on the initial Pressed edge (ignoring key repeat).
+                //   If macOS uses CapsLock for ABC/IME switching, toggle input source; otherwise
+                //   toggle macOS HID CapsLock once on the initial Pressed edge.
                 if key == PhysicalKey::Code(KeyCode::CapsLock) {
                     if matches!(sender_os, Some(rimless_proto::OsKind::MacOS)) {
                         sync_lock_key_state(crate::LockKeyStates {
@@ -612,7 +652,13 @@ impl MacInjector {
                         });
                     } else if state.is_pressed() {
                         if self.held_keys.insert(key) {
-                            let _ = toggle_macos_caps_lock();
+                            let switched = unsafe {
+                                rimless_caps_lock_switches_input_source()
+                                    && rimless_toggle_input_source_roman()
+                            };
+                            if !switched {
+                                let _ = toggle_macos_caps_lock();
+                            }
                         }
                     } else {
                         self.held_keys.remove(&key);

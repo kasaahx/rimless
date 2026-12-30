@@ -285,4 +285,7 @@ pub enum KeyCode {
     F33,
     F34,
     F35,
+    BrightnessUp,
+    BrightnessDown,
+    InputSourceSwitch,
 }

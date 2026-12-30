@@ -471,6 +471,8 @@ struct ActivePeer {
     last_rx_ms: u64,
     admitted_at: Instant,
     first_time_pairing: bool,
+    awaiting_remote_approval: bool,
+    remote_paused: bool,
     received_any_frame: bool,
     #[cfg(target_os = "macos")]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
@@ -495,6 +497,8 @@ impl ActivePeer {
             remote_addr: self.remote_addr.clone(),
             direction: self.direction,
             has_input_override,
+            awaiting_approval: self.awaiting_remote_approval,
+            remote_paused: self.remote_paused,
             last_heartbeat_rtt_us: self.last_rtt_us,
             udp_datagrams_sent: self.udp_sender_metrics.stats().datagrams_sent,
             udp_datagrams_received: self.rx_dgrams.load(Ordering::Relaxed),
@@ -521,6 +525,7 @@ fn build_known_peers(
     pending: &HashMap<String, PendingPeer>,
     discovered: &HashMap<String, DiscoveredPeerRecord>,
     connecting: &HashSet<String>,
+    remote_paused_peers: &HashSet<String>,
 ) -> Vec<KnownPeerSummary> {
     let mut ids: HashSet<String> = HashSet::new();
     ids.extend(peers.keys().cloned());
@@ -559,6 +564,10 @@ fn build_known_peers(
             discovered_peer.and_then(|peer| peer.protocol_version)
         };
         let is_disabled = trusted.is_some_and(|p| p.disabled);
+        let is_remote_paused = connected.map_or_else(
+            || remote_paused_peers.contains(&host_id),
+            |p| p.remote_paused,
+        );
         let presence = if is_disabled {
             "paused"
         } else if protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
@@ -567,6 +576,8 @@ fn build_known_peers(
             "pending"
         } else if connected.is_some() {
             "connected"
+        } else if is_remote_paused {
+            "remote_paused"
         } else if connecting.contains(&host_id) {
             "connecting"
         } else if discovered_peer.is_some() {
@@ -591,6 +602,7 @@ fn build_known_peers(
             presence: presence.to_owned(),
             trusted: trusted.is_some(),
             disabled: is_disabled,
+            remote_paused: is_remote_paused,
             last_addr,
             awdl_available,
             key_changed: pending_peer.is_some_and(|peer| peer.key_changed),
@@ -887,8 +899,11 @@ pub async fn run_peer_hub(
     let (pending_dead_tx, mut pending_dead_rx) = mpsc::channel::<(String, u64)>(32);
     let mut next_pending_token: u64 = 0;
     let mut rejected_cooldowns: HashMap<String, Instant> = HashMap::new();
-    let mut pair_proof_failures: HashMap<(std::net::IpAddr, String), (u32, Instant)> =
-        HashMap::new();
+    let remote_paused_peers: std::sync::Mutex<HashSet<String>> =
+        std::sync::Mutex::new(HashSet::new());
+    // Rate-limit failed pairing proofs per source IP (independent of self-reported `host_id`)
+    // so an attacker on shared Wi-Fi cannot rotate `host_id` to bypass backoff.
+    let mut pair_proof_failures: HashMap<std::net::IpAddr, (u32, Instant)> = HashMap::new();
     let mut last_foreground_app: Option<String> = None;
     // Seed disabled peer IDs into `connected_ids` so outbound mDNS/AWDL/IP dialers skip them.
     {
@@ -1396,6 +1411,9 @@ pub async fn run_peer_hub(
                 Ordering::Release,
             );
             clip_generation.fetch_add(1, Ordering::AcqRel);
+            for peer in peers.values() {
+                let _ = peer.tcp_tx.try_send(ControlFrame::PeerPaused { paused });
+            }
             if paused {
                 drain_completed_receivers(
                     &peers,
@@ -1467,14 +1485,14 @@ pub async fn run_peer_hub(
                     //   one-time `pair_proof` matching `expected_code` (`cfg.pair_code` by default,
                     //   or the explicit remote code entered in manual `ConnectPeer`). This defeats
                     //   rogue LAN mDNS/AWDL spoofers even with `--auto-approve`, with zero 180ms peek.
-                    let fail_key = (session.peer_tcp_addr.ip(), remote_id.clone());
+                    let fail_key = session.peer_tcp_addr.ip();
                     if !initiated_locally {
                         if let Some(&(fails, last_at)) = pair_proof_failures.get(&fail_key) {
                             let backoff = accept_failure_backoff(fails);
                             if fails >= 3 && last_at.elapsed() < backoff {
                                 tracing::warn!(
                                     peer = %remote_id,
-                                    ip = %fail_key.0,
+                                    ip = %fail_key,
                                     failures = fails,
                                     "throttling repeated untrusted pairing attempts"
                                 );
@@ -1498,14 +1516,14 @@ pub async fn run_peer_hub(
                                     .retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(60));
                             }
                             let entry = pair_proof_failures
-                                .entry(fail_key.clone())
+                                .entry(fail_key)
                                 .or_insert((0, Instant::now()));
                             entry.0 = entry.0.saturating_add(1);
                             entry.1 = Instant::now();
                             if entry.0 == 5 {
                                 tracing::warn!(
                                     peer = %remote_id,
-                                    ip = %fail_key.0,
+                                    ip = %fail_key,
                                     failures = entry.0,
                                     "repeated invalid pair_proof attempts; engaging anti-brute-force backoff"
                                 );
@@ -1600,6 +1618,7 @@ pub async fn run_peer_hub(
                     pending_peers.remove(&remote_id);
                 }
 
+                remote_paused_peers.lock().unwrap().remove(&remote_id);
                 if let Err(err) = admit_peer(
                     AdmitSessionParts::from_session(session),
                     initiated_locally,
@@ -1686,12 +1705,17 @@ pub async fn run_peer_hub(
                             .try_lock()
                             .map(|guard| guard.clone())
                             .unwrap_or_default();
+                        let remote_paused = remote_paused_peers
+                            .lock()
+                            .map(|guard| guard.clone())
+                            .unwrap_or_default();
                         let known_peers = build_known_peers(
                             cfg_ref,
                             peers_map,
                             pending_map,
                             &discovered,
                             &connecting,
+                            &remote_paused,
                         );
                         let offline_displays = build_offline_displays(cfg_ref, peers_map);
                         let primary_peer = eng
@@ -1857,6 +1881,11 @@ pub async fn run_peer_hub(
                                     Ordering::Release,
                                 );
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
+                                for peer in peers.values() {
+                                    let _ = peer
+                                        .tcp_tx
+                                        .try_send(ControlFrame::PeerPaused { paused: false });
+                                }
                                 if let Some(ref app_id) = last_foreground_app {
                                     for peer in peers.values() {
                                         let _ = peer.tcp_tx.try_send(
@@ -1905,6 +1934,11 @@ pub async fn run_peer_hub(
                                     &clip_apply_tx,
                                 );
                                 cancel_peer_transfers(&peers, &mut file_transfers, None, "paused");
+                                for peer in peers.values() {
+                                    let _ = peer
+                                        .tcp_tx
+                                        .try_send(ControlFrame::PeerPaused { paused: true });
+                                }
                                 if let Err(err) = cfg.save(&opts.config_path) {
                                     config_save_retry = Some(Instant::now());
                                     let _ = cmd.reply.send(IpcResponse::Error {
@@ -2398,6 +2432,10 @@ pub async fn run_peer_hub(
                                     "paused",
                                 );
                                 if let Some(mut old) = peers.remove(&host_id) {
+                                    let _ = old
+                                        .tcp_tx
+                                        .try_send(ControlFrame::PeerPaused { paused: true });
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
                                     clip_generation.fetch_add(1, Ordering::AcqRel);
                                     old.abort_tasks();
                                     let sender_os = engine.active_receiving_os();
@@ -2875,6 +2913,7 @@ pub async fn run_peer_hub(
                                     continue;
                                 };
                                 rejected_cooldowns.remove(&peer_id);
+                                remote_paused_peers.lock().unwrap().remove(&peer_id);
                                 let display_label = cfg
                                     .effective_peer_name(&peer_id, &record.host_name)
                                     .to_owned();
@@ -3130,6 +3169,7 @@ pub async fn run_peer_hub(
                             let initiated = pending.initiated_locally;
                             let parts = pending.into_parts();
                             let name = parts.remote_info.host_name.clone();
+                            remote_paused_peers.lock().unwrap().remove(&id);
                             if let Err(err) = admit_peer(
                                 parts.into_admit_parts(),
                                 initiated,
@@ -3221,6 +3261,8 @@ pub async fn run_peer_hub(
                             );
                             let mut disconnected = false;
                             if let Some(mut old) = peers.remove(&host_id) {
+                                let _ = old.tcp_tx.try_send(ControlFrame::PeerRevoked);
+                                tokio::time::sleep(Duration::from_millis(30)).await;
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
                                 old.abort_tasks();
                                 connected_ids.lock().await.remove(&host_id);
@@ -3242,9 +3284,9 @@ pub async fn run_peer_hub(
                                 connected_ids.lock().await.remove(&host_id);
                                 disconnected = true;
                             }
+                            remote_paused_peers.lock().unwrap().remove(&host_id);
                             if removed_trust || disconnected {
                                 connected_ids.lock().await.remove(&host_id);
-                                rejected_cooldowns.insert(host_id.clone(), Instant::now());
                                 if let Err(err) = cfg.save(&opts.config_path) {
                                     config_save_retry = Some(Instant::now());
                                     let _ = cmd.reply.send(IpcResponse::Error {
@@ -3724,7 +3766,29 @@ pub async fn run_peer_hub(
                         };
                         peer.last_rx_ms = now;
                         peer.received_any_frame = true;
+                        peer.awaiting_remote_approval = false;
                         match frame {
+                        ControlFrame::PairingApproved => {
+                            peer.awaiting_remote_approval = false;
+                        }
+                        ControlFrame::PeerPaused { paused } => {
+                            peer.remote_paused = paused;
+                            if paused {
+                                remote_paused_peers.lock().unwrap().insert(host_id.clone());
+                            } else {
+                                remote_paused_peers.lock().unwrap().remove(&host_id);
+                            }
+                        }
+                        ControlFrame::PeerRevoked => {
+                            remote_paused_peers.lock().unwrap().remove(&host_id);
+                            if let Some(ref ctx) = dial_ctx {
+                                let mut mm = ctx.pair_code_mismatch.lock().await;
+                                mm.insert(host_id.clone());
+                                if let Some(ref addr) = peer.remote_addr {
+                                    mm.insert(addr.clone());
+                                }
+                            }
+                        }
                         ControlFrame::FileTransferStart { transfer_id, .. } if engine.paused() => {
                             peer.output.send_control(ControlFrame::FileTransferReject { transfer_id, reason: "paused".into() });
                         }
@@ -4040,7 +4104,13 @@ pub async fn run_peer_hub(
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&host_id);
                             println!("[Mesh] Peer left: {host_id} ({reason})");
-                            persist_graph_origins(&mut cfg, &engine);
+                            // If the remote side closed or rejected our first-time pairing request
+                            // before ever approving it, do not retain a half-paired trust entry.
+                            if old.awaiting_remote_approval {
+                                cfg.revoke_peer(&host_id);
+                            } else {
+                                persist_graph_origins(&mut cfg, &engine);
+                            }
                             let _ = cfg.save(&opts.config_path);
                             let sender_os = engine.active_receiving_os();
                             let actions = engine.remove_peer(&host_id, now);
@@ -4305,6 +4375,14 @@ async fn admit_peer(
         &opts.safety,
         inbound_tx.clone(),
     );
+    if !initiated_locally && first_time_pairing {
+        let _ = active_peer.tcp_tx.try_send(ControlFrame::PairingApproved);
+    }
+    if engine.paused() {
+        let _ = active_peer
+            .tcp_tx
+            .try_send(ControlFrame::PeerPaused { paused: true });
+    }
     if !engine.paused() {
         if let Some(app_id) = last_foreground_app {
             let _ = active_peer
@@ -4840,6 +4918,7 @@ mod tests {
                 &HashMap::new(),
                 &discovered,
                 &HashSet::from(["pc".into()]),
+                &HashSet::new(),
             );
             assert_eq!(known[0].presence, expected);
             assert_eq!(known[0].protocol_version, Some(version));
@@ -4864,6 +4943,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &awdl_only,
+            &HashSet::new(),
             &HashSet::new(),
         );
         assert_eq!(known_awdl[0].presence, "available");
@@ -5910,4 +5990,368 @@ async fn manual_discovered_connect_prompts_for_code_and_auto_admits_initiator_wi
             let _ = server_b.await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn pairing_approval_remote_paused_and_immediate_repair_after_revoke() {
+    use rimless_net::{accept_peer, connect_peer};
+
+    let dir =
+        std::env::temp_dir().join(format!("rimless-pair-pause-revoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_a = dir.join("a.json");
+    let path_b = dir.join("b.json");
+
+    let mut cfg_a = DaemonConfig::load_or_create(&path_a, Some("MacA")).unwrap();
+    cfg_a.pair_code = "111222".into();
+    cfg_a.save(&path_a).unwrap();
+    let kp_a = cfg_a.keypair().unwrap();
+
+    let mut cfg_b = DaemonConfig::load_or_create(&path_b, Some("MacB")).unwrap();
+    cfg_b.pair_code = "333444".into();
+    cfg_b.save(&path_b).unwrap();
+    let kp_b = cfg_b.keypair().unwrap();
+
+    let make_disp = |id: &str| rimless_proto::DisplayDescriptor {
+        display_id: id.into(),
+        name: id.into(),
+        primary: true,
+        logical_rect: rimless_proto::LogicalRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        dpi_scale: 1.0,
+        physical_mm: rimless_proto::PhysicalSizeMm {
+            width_mm: 520.0,
+            height_mm: 290.0,
+        },
+    };
+    let info_a = PeerInfo {
+        host_id: cfg_a.host_id.clone(),
+        host_name: cfg_a.host_name.clone(),
+        os: rimless_proto::OsKind::MacOS,
+        displays: vec![make_disp("a-disp")],
+    };
+    let info_b = PeerInfo {
+        host_id: cfg_b.host_id.clone(),
+        host_name: cfg_b.host_name.clone(),
+        os: rimless_proto::OsKind::MacOS,
+        displays: vec![make_disp("b-disp")],
+    };
+
+    let make_opts = |path: PathBuf| HubOptions {
+        config_path: path,
+        key_fingerprint: "test-fp".into(),
+        daemon_started_at: Instant::now(),
+        enable_kvm: false,
+        enable_clipboard: false,
+        auto_approve: false,
+        exit_on_last_disconnect: false,
+        default_side: Edge::Right,
+        default_align: SeamAlign::Center,
+        direction_override: None,
+        gesture_mode: GestureMode::Off,
+        safety: SafetyConfig::default(),
+        auto_release_secs: 0,
+        clipboard_poll_interval: Duration::from_millis(500),
+    };
+
+    let (sess_tx_a, sess_rx_a) = mpsc::channel::<IncomingSession>(16);
+    let (sess_tx_b, sess_rx_b) = mpsc::channel::<IncomingSession>(16);
+    let (ipc_tx_a, mut ipc_rx_a) = mpsc::channel::<IpcCommand>(32);
+    let (ipc_tx_b, mut ipc_rx_b) = mpsc::channel::<IpcCommand>(32);
+
+    let listener_b = TcpControlListener::bind(
+        "127.0.0.1:0",
+        kp_b.clone(),
+        PairingAuth::mesh_code("333444"),
+        TcpControlConfig {
+            handshake_timeout: Duration::from_secs(4),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let b_sock = listener_b.local_addr().unwrap();
+    let b_addr = b_sock.to_string();
+    let b_id = info_b.host_id.clone();
+    let a_id = info_a.host_id.clone();
+
+    let disc_a = Arc::new(Mutex::new(HashMap::from([(
+        b_id.clone(),
+        DiscoveredPeerRecord {
+            protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
+            host_id: b_id.clone(),
+            host_name: info_b.host_name.clone(),
+            os: info_b.os,
+            addresses: vec!["127.0.0.1".into()],
+            tcp_port: b_sock.port(),
+            fullname: format!("rimless-{b_id}._rimless._tcp.local."),
+            awdl_service: None,
+        },
+    )])));
+    let disc_b = Arc::new(Mutex::new(HashMap::new()));
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let hub_a = tokio::task::spawn_local(async move {
+                run_peer_hub(
+                    cfg_a,
+                    info_a.clone(),
+                    make_opts(path_a),
+                    Arc::new(Mutex::new(HashSet::new())),
+                    sess_rx_a,
+                    &mut ipc_rx_a,
+                    None,
+                    disc_a,
+                    Arc::new(Mutex::new(HashSet::new())),
+                )
+                .await
+            });
+            let hub_b = tokio::task::spawn_local(async move {
+                run_peer_hub(
+                    cfg_b,
+                    info_b.clone(),
+                    make_opts(path_b),
+                    Arc::new(Mutex::new(HashSet::new())),
+                    sess_rx_b,
+                    &mut ipc_rx_b,
+                    None,
+                    disc_b,
+                    Arc::new(Mutex::new(HashSet::new())),
+                )
+                .await
+            });
+
+            let call = |tx: mpsc::Sender<IpcCommand>, req: IpcRequest| async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(IpcCommand {
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                    request: req,
+                    reply: reply_tx,
+                })
+                .await
+                .unwrap();
+                reply_rx.await.unwrap()
+            };
+
+            async fn dial_once(
+                b_addr: String,
+                kp_a: StaticKeypair,
+                info_a: PeerInfo,
+                info_b: PeerInfo,
+                sess_tx_a: mpsc::Sender<IncomingSession>,
+                sess_tx_b: mpsc::Sender<IncomingSession>,
+                listener: &TcpControlListener,
+            ) {
+                let auth = PairingAuth::mesh_code("333444");
+                let dial_cfg = TcpControlConfig {
+                    handshake_timeout: Duration::from_secs(4),
+                    ..Default::default()
+                };
+                let (res_b, res_a) = tokio::join!(
+                    accept_peer(listener, info_b),
+                    connect_peer(&b_addr, &kp_a, &auth, &dial_cfg, info_a),
+                );
+                let feedback = ManualDialFeedback::default();
+                let attempt = feedback.begin("MacB");
+                sess_tx_b
+                    .send(IncomingSession::inbound(res_b.unwrap()))
+                    .await
+                    .unwrap();
+                sess_tx_a
+                    .send(IncomingSession::manual_discovered_outbound(
+                        res_a.unwrap(),
+                        Some("333444".into()),
+                        "MacB".into(),
+                        attempt,
+                    ))
+                    .await
+                    .unwrap();
+            }
+
+            let info_a_dial = PeerInfo {
+                host_id: a_id.clone(),
+                host_name: "MacA".into(),
+                os: rimless_proto::OsKind::MacOS,
+                displays: vec![make_disp("a-disp")],
+            };
+            let info_b_dial = PeerInfo {
+                host_id: b_id.clone(),
+                host_name: "MacB".into(),
+                os: rimless_proto::OsKind::MacOS,
+                displays: vec![make_disp("b-disp")],
+            };
+
+            // 1. First pairing: A enters B's code -> A shows `awaiting_approval = true`, B has A in `pending_peers`.
+            dial_once(
+                b_addr.clone(),
+                kp_a.clone(),
+                info_a_dial.clone(),
+                info_b_dial.clone(),
+                sess_tx_a.clone(),
+                sess_tx_b.clone(),
+                &listener_b,
+            )
+            .await;
+
+            let mut saw_awaiting = false;
+            let mut saw_pending = false;
+            for _ in 0..40 {
+                if let IpcResponse::Ok {
+                    snapshot: Some(sa), ..
+                } = call(ipc_tx_a.clone(), IpcRequest::Status).await
+                {
+                    saw_awaiting = sa
+                        .peers
+                        .iter()
+                        .any(|p| p.host_id == b_id && p.awaiting_approval);
+                }
+                if let IpcResponse::Ok {
+                    snapshot: Some(sb), ..
+                } = call(ipc_tx_b.clone(), IpcRequest::Status).await
+                {
+                    saw_pending = sb.pending_peers.iter().any(|p| p.host_id == a_id);
+                }
+                if saw_awaiting && saw_pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                saw_awaiting,
+                "initiator must show awaiting_approval before responder approves"
+            );
+            assert!(
+                saw_pending,
+                "responder must surface pending peer with SAS code"
+            );
+
+            // 2. Responder approves -> initiator clears `awaiting_approval` via `PairingApproved`.
+            assert!(matches!(
+                call(
+                    ipc_tx_b.clone(),
+                    IpcRequest::ApprovePeer {
+                        host_id: Some(a_id.clone())
+                    }
+                )
+                .await,
+                IpcResponse::Ok { .. }
+            ));
+            let mut cleared = false;
+            for _ in 0..40 {
+                if let IpcResponse::Ok {
+                    snapshot: Some(sa), ..
+                } = call(ipc_tx_a.clone(), IpcRequest::Status).await
+                {
+                    if sa
+                        .peers
+                        .iter()
+                        .any(|p| p.host_id == b_id && !p.awaiting_approval)
+                    {
+                        cleared = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                cleared,
+                "initiator should exit awaiting_approval once responder approves"
+            );
+
+            // 3. Responder pauses peer A -> A shows `presence == "remote_paused"` instead of `"available"`.
+            assert!(matches!(
+                call(
+                    ipc_tx_b.clone(),
+                    IpcRequest::SetPeerDisabled {
+                        host_id: a_id.clone(),
+                        disabled: true,
+                    }
+                )
+                .await,
+                IpcResponse::Ok { .. }
+            ));
+            let mut saw_remote_paused = false;
+            for _ in 0..40 {
+                if let IpcResponse::Ok {
+                    snapshot: Some(sa), ..
+                } = call(ipc_tx_a.clone(), IpcRequest::Status).await
+                {
+                    if sa.known_peers.iter().any(|k| {
+                        k.host_id == b_id && k.presence == "remote_paused" && k.remote_paused
+                    }) {
+                        saw_remote_paused = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                saw_remote_paused,
+                "remote peer must display remote_paused when paused by peer"
+            );
+
+            // 4. Both sides revoke trust -> immediate re-pair with B's code MUST NOT hit a 60s cooldown!
+            assert!(matches!(
+                call(
+                    ipc_tx_b.clone(),
+                    IpcRequest::RevokePeer {
+                        host_id: a_id.clone()
+                    }
+                )
+                .await,
+                IpcResponse::Ok { .. }
+            ));
+            assert!(matches!(
+                call(
+                    ipc_tx_a.clone(),
+                    IpcRequest::RevokePeer {
+                        host_id: b_id.clone()
+                    }
+                )
+                .await,
+                IpcResponse::Ok { .. }
+            ));
+
+            dial_once(
+                b_addr,
+                kp_a,
+                info_a_dial,
+                info_b_dial,
+                sess_tx_a,
+                sess_tx_b,
+                &listener_b,
+            )
+            .await;
+
+            let mut repaired_pending = false;
+            for _ in 0..40 {
+                if let IpcResponse::Ok {
+                    snapshot: Some(sb), ..
+                } = call(ipc_tx_b.clone(), IpcRequest::Status).await
+                {
+                    if sb.pending_peers.iter().any(|p| p.host_id == a_id) {
+                        repaired_pending = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                repaired_pending,
+                "revoking a peer must not silently drop an immediate re-pairing attempt"
+            );
+
+            let _ = call(ipc_tx_a, IpcRequest::Shutdown).await;
+            let _ = call(ipc_tx_b, IpcRequest::Shutdown).await;
+            let _ = hub_a.await;
+            let _ = hub_b.await;
+        })
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

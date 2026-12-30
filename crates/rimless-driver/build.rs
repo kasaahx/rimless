@@ -20,7 +20,7 @@ fn main() {
     };
 
     let mut objects = Vec::new();
-    for name in ["cursor_shield", "pasteboard"] {
+    for name in ["cursor_shield", "pasteboard", "syskeys"] {
         let src = manifest_dir.join(format!("src/macos/{name}.m"));
         let obj = out_dir.join(format!("{name}.o"));
         println!("cargo:rerun-if-changed={}", src.display());
@@ -66,6 +66,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=rmls_cursor_shield");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Carbon");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=Foundation");
 }

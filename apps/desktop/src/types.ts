@@ -66,6 +66,7 @@ export type PeerPresence =
   | "connecting"
   | "available"
   | "paused"
+  | "remote_paused"
   | "offline";
 
 export interface KnownPeerSummary {
@@ -76,6 +77,7 @@ export interface KnownPeerSummary {
   presence: PeerPresence | string;
   trusted: boolean;
   disabled?: boolean;
+  remote_paused?: boolean;
   last_addr?: string | null;
   awdl_available?: boolean;
   key_changed?: boolean;
@@ -91,6 +93,8 @@ export interface RemotePeerSummary {
   remote_addr?: string | null;
   direction: PeerDirection;
   has_input_override?: boolean;
+  awaiting_approval?: boolean;
+  remote_paused?: boolean;
   last_heartbeat_rtt_us?: number | null;
   udp_datagrams_sent: number;
   udp_datagrams_received: number;

@@ -1095,11 +1095,19 @@ async fn refresh_tray_now(app: &AppHandle) {
             .state::<TrayQuitFailed>()
             .0
             .swap(false, std::sync::atomic::Ordering::Relaxed);
-    let changed = {
+    let (changed, new_pending_peer) = {
         let state = app.state::<std::sync::Mutex<TraySnapshot>>();
         let mut previous = state.lock().unwrap();
-        std::mem::replace(&mut *previous, snap.clone()) != snap
+        let prev_pending = previous.pending_peers;
+        let diff = std::mem::replace(&mut *previous, snap.clone()) != snap;
+        (diff, snap.pending_peers > prev_pending)
     };
+    if new_pending_peer {
+        open_or_focus_settings(app);
+        if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.emit("open-section", "devices");
+        }
+    }
     if changed || cleared_failure {
         let failed = app
             .state::<TrayQuitFailed>()
@@ -1143,6 +1151,54 @@ fn update_tray(app: &AppHandle, failed: bool) -> tauri::Result<()> {
 }
 
 #[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing file path".into());
+    }
+    let target = PathBuf::from(trimmed);
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|_| format!("File no longer exists: {}", target.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if canonical.is_dir() {
+            cmd.arg(&canonical);
+        } else {
+            cmd.arg("-R").arg(&canonical);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open Finder ({e})"))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("explorer");
+        if canonical.is_dir() {
+            cmd.arg(&canonical);
+        } else {
+            cmd.arg(format!("/select,{}", canonical.display()));
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open Explorer ({e})"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let dir = if canonical.is_dir() {
+            canonical
+        } else {
+            canonical.parent().unwrap_or(&canonical).to_path_buf()
+        };
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder ({e})"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
     app.state::<TrayEnglish>()
         .0
@@ -1176,6 +1232,7 @@ fn main() {
             set_tray_locale,
             pick_and_send_file,
             pick_file_save_dir,
+            reveal_in_folder,
             open_releases,
             release_platform,
             start_daemon,
@@ -1232,7 +1289,13 @@ fn main() {
                         return;
                     }
                     match id {
-                        "open" | "open_pending" => open_or_focus_settings(app),
+                        "open" => open_or_focus_settings(app),
+                        "open_pending" => {
+                            open_or_focus_settings(app);
+                            if let Some(win) = app.get_webview_window("settings") {
+                                let _ = win.emit("open-section", "devices");
+                            }
+                        }
                         "copy_pair_code" => {
                             let code = app
                                 .state::<std::sync::Mutex<TraySnapshot>>()

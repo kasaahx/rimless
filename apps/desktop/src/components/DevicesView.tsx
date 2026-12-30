@@ -8,6 +8,7 @@ import {
   Copy,
   Edit3,
   FileUp,
+  FolderOpen,
   Globe,
   Keyboard,
   Laptop,
@@ -24,7 +25,12 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { DEFAULT_GESTURE_RULES, DEFAULT_KEY_RULES, DEFAULT_SCROLL_PROFILE } from "../api";
+import {
+  DEFAULT_GESTURE_RULES,
+  DEFAULT_KEY_RULES,
+  DEFAULT_SCROLL_PROFILE,
+  revealInFolder,
+} from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
   DaemonStatusSnapshot,
@@ -83,10 +89,12 @@ interface DevicesViewProps {
 type UnifiedDeviceState =
   | "active"
   | "connected"
+  | "awaiting_approval"
   | "pending"
   | "connecting"
   | "available"
   | "paused"
+  | "remote_paused"
   | "offline"
   | "incompatible";
 
@@ -135,8 +143,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const zh = locale === "zh";
   const pendingPeers: PendingPeerSummary[] = snapshot.pending_peers ?? [];
   const knownPeers: KnownPeerSummary[] = snapshot.known_peers ?? [];
-  const recentTransfers: FileTransferSummary[] = snapshot.recent_transfers ?? [];
   const pendingIncoming: FileTransferSummary[] = snapshot.pending_incoming_files ?? [];
+  const pendingIncomingKeys = useMemo(
+    () => new Set(pendingIncoming.map((xf) => `${xf.peer_host_id}:${xf.transfer_id}`)),
+    [pendingIncoming]
+  );
+  const recentTransfers: FileTransferSummary[] = useMemo(
+    () =>
+      (snapshot.recent_transfers ?? []).filter(
+        (xf) =>
+          !(
+            xf.direction === "receive" &&
+            xf.status === "awaiting_approval" &&
+            pendingIncomingKeys.has(`${xf.peer_host_id}:${xf.transfer_id}`)
+          )
+      ),
+    [snapshot.recent_transfers, pendingIncomingKeys]
+  );
   const dialIssue = snapshot.manual_dial_issue;
 
   const autoFileOut = useMemo(
@@ -175,16 +198,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       const isFocused =
         snapshot.active_target_host_id === peer.host_id ||
         snapshot.active_source_host_id === peer.host_id;
+      const state: UnifiedDeviceState = peer.awaiting_approval
+        ? "awaiting_approval"
+        : peer.remote_paused
+        ? "remote_paused"
+        : isFocused
+        ? "active"
+        : "connected";
       list.push({
         host_id: peer.host_id,
         host_name: peer.host_name,
         os: peer.os,
-        state: isFocused ? "active" : "connected",
+        state,
         direction: peer.direction ?? directions[peer.host_id] ?? "bidirectional",
         remote: peer,
         known: knownPeers.find((k) => k.host_id === peer.host_id),
         hasOverride: Boolean(peer.has_input_override || overrides[peer.host_id]),
-        selectable: true,
+        selectable: !peer.awaiting_approval,
       });
     }
 
@@ -193,6 +223,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       seen.add(k.host_id);
       let state: UnifiedDeviceState = "offline";
       if (k.disabled || k.presence === "paused") state = "paused";
+      else if (k.remote_paused || k.presence === "remote_paused") state = "remote_paused";
       else if (k.presence === "incompatible") state = "incompatible";
       else if (k.presence === "connecting") state = "connecting";
       else if (k.presence === "available") state = "available";
@@ -394,6 +425,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         return `bg-blue-500/12 dark:bg-blue-500/20 border-blue-500/45 ${ring}`;
       case "connected":
         return `bg-emerald-500/10 dark:bg-emerald-500/16 border-emerald-500/35 ${ring}`;
+      case "awaiting_approval":
       case "pending":
         return `bg-amber-500/10 dark:bg-amber-500/16 border-amber-500/40 ${ring}`;
       case "incompatible":
@@ -402,6 +434,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       case "available":
         return `bg-[var(--bg-card)] border-[var(--border-strong)] ${ring}`;
       case "paused":
+      case "remote_paused":
         return `bg-amber-500/7 dark:bg-amber-500/12 border-amber-500/30 ${ring}`;
       case "offline":
       default:
@@ -433,6 +466,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             {zh ? "待确认" : "Pending"}
           </span>
         );
+      case "awaiting_approval":
+        return (
+          <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-full bg-amber-600/15 dark:bg-amber-400/20 text-amber-700 dark:text-amber-300">
+            {zh ? "等待对方确认" : "Awaiting Approval"}
+          </span>
+        );
       case "connecting":
         return (
           <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -455,6 +494,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         return (
           <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-amber-600/15 dark:bg-amber-400/20 text-amber-700 dark:text-amber-300">
             {zh ? "已暂停" : "Paused"}
+          </span>
+        );
+      case "remote_paused":
+        return (
+          <span className="text-[10.5px] font-medium px-2 py-0.5 rounded-full bg-amber-600/15 dark:bg-amber-400/20 text-amber-700 dark:text-amber-300">
+            {zh ? "对方已暂停" : "Paused by Peer"}
           </span>
         );
       case "offline":
@@ -751,31 +796,40 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       dev.remote?.last_heartbeat_rtt_us != null
                         ? dev.remote.last_heartbeat_rtt_us / 1000
                         : null;
-                    const linkLabel = dev.remote
-                      ? dev.remote.transport.toLowerCase().includes("awdl")
+                    const linkLabel =
+                      dev.state === "awaiting_approval"
+                        ? zh
+                          ? "等待确认"
+                          : "Awaiting"
+                        : dev.state === "remote_paused"
+                        ? zh
+                          ? "对方已暂停"
+                          : "Remote Paused"
+                        : dev.remote
+                        ? dev.remote.transport.toLowerCase().includes("awdl")
+                          ? t.devices.linkAwdl
+                          : t.devices.linkLan
+                        : dev.state === "pending"
+                        ? zh
+                          ? "请求配对"
+                          : "Pairing"
+                        : dev.state === "paused"
+                        ? zh
+                          ? "已暂停"
+                          : "Paused"
+                        : dev.state === "offline"
+                        ? zh
+                          ? "离线"
+                          : "Offline"
+                        : dev.state === "connecting"
+                        ? zh
+                          ? "连接中"
+                          : "Linking"
+                        : dev.known?.awdl_available && !dev.known?.last_addr
                         ? t.devices.linkAwdl
-                        : t.devices.linkLan
-                      : dev.state === "pending"
-                      ? zh
-                        ? "请求配对"
-                        : "Pairing"
-                      : dev.state === "paused"
-                      ? zh
-                        ? "已暂停"
-                        : "Paused"
-                      : dev.state === "offline"
-                      ? zh
-                        ? "离线"
-                        : "Offline"
-                      : dev.state === "connecting"
-                      ? zh
-                        ? "连接中"
-                        : "Linking"
-                      : dev.known?.awdl_available && !dev.known?.last_addr
-                      ? t.devices.linkAwdl
-                      : zh
-                      ? "局域网"
-                      : "LAN";
+                        : zh
+                        ? "局域网"
+                        : "LAN";
 
                     const isOnline = dev.state === "active" || dev.state === "connected";
 
@@ -870,6 +924,26 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                         {t.devices.keyChangedWarn}
                                       </span>
                                     )}
+                                  </>
+                                )}
+                                {dev.state === "awaiting_approval" && dev.remote && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="font-mono font-medium text-[var(--text-primary)]">
+                                      {t.devices.securityCodeLabel}{" "}
+                                      {formatPairCode(dev.remote.sas_code)}
+                                    </span>
+                                    <span>
+                                      {zh ? "请在对方设备上点击允许" : "Approve on that computer"}
+                                    </span>
+                                  </>
+                                )}
+                                {dev.state === "remote_paused" && (
+                                  <>
+                                    <span>·</span>
+                                    <span>
+                                      {zh ? "对方已暂停与本机共享" : "Sharing paused on that computer"}
+                                    </span>
                                   </>
                                 )}
                                 {dev.state === "incompatible" && (
@@ -1385,11 +1459,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 }
                 description={xf.saved_path ?? peerNameMap[xf.peer_host_id] ?? xf.peer_host_id}
                 right={
-                  <span
-                    className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${badge.tone}`}
-                  >
-                    {badge.label}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {xf.status === "completed" && xf.saved_path && (
+                      <button
+                        type="button"
+                        onClick={() => void revealInFolder(xf.saved_path!)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2 py-0.5 text-[11px] font-medium cursor-pointer transition"
+                      >
+                        <FolderOpen className="w-3 h-3 text-[var(--text-secondary)]" />
+                        {zh ? "打开目录" : "Show"}
+                      </button>
+                    )}
+                    <span
+                      className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${badge.tone}`}
+                    >
+                      {badge.label}
+                    </span>
+                  </div>
                 }
               />
             );

@@ -227,6 +227,15 @@ pub enum ControlFrame {
     HostNameChanged {
         host_name: String,
     },
+    /// Notifies a peer that the sender paused or resumed sharing with it.
+    PeerPaused {
+        paused: bool,
+    },
+    /// Notifies a peer that the sender revoked trust so it stops background redialing.
+    PeerRevoked,
+    /// Sent by a responder right after approving a pending pairing request so the initiator
+    /// exits its "awaiting approval" state and activates KVM/topology immediately.
+    PairingApproved,
 }
 
 impl ControlFrame {

@@ -277,10 +277,11 @@ impl ThreeFingerSwipeEngine {
     /// Minimum milliseconds between consecutive `Changed` frames (~100Hz responsive pacing).
     const CHANGED_PACING_MS: u64 = 10;
     /// Right-edge zone where a 2-finger left swipe triggers Notification Center:
-    /// at least one finger near the right rim (`>= 0.84`) and centroid in the right zone (`>= 0.78`).
-    const RIGHT_EDGE_RIM_X: f32 = 0.84;
-    const RIGHT_EDGE_CENTROID_X: f32 = 0.78;
-    const RIGHT_EDGE_SWIPE_DX: f32 = -0.052;
+    /// requires one finger truly on the right rim (`>= 0.92`) and centroid near the edge (`>= 0.85`)
+    /// so normal horizontal two-finger swipes never accidentally open Notification Center.
+    const RIGHT_EDGE_RIM_X: f32 = 0.92;
+    const RIGHT_EDGE_CENTROID_X: f32 = 0.85;
+    const RIGHT_EDGE_SWIPE_DX: f32 = -0.070;
     const RIGHT_EDGE_STAGGER_WINDOW_MS: u64 = 90;
     /// Two-finger pinch lock threshold (normalized finger distance delta) and native zoom gain.
     const PINCH_LOCK_DELTA: f32 = 0.024;
@@ -1287,16 +1288,25 @@ mod tests {
         let mut eng = ThreeFingerSwipeEngine::new(MultitouchOutputMode::ContinuousDockSwipe);
         let mut out = Vec::new();
 
-        // 2 fingers start near right edge and swipe left
-        eng.feed_frame(&[(0.90, 0.45), (0.94, 0.55)], 10, &mut out);
+        // 2 fingers start truly on the right rim and swipe left deliberately
+        eng.feed_frame(&[(0.91, 0.45), (0.95, 0.55)], 10, &mut out);
         eng.feed_frame(&[(0.87, 0.45), (0.91, 0.55)], 25, &mut out);
         assert!(out.is_empty());
-        eng.feed_frame(&[(0.84, 0.45), (0.88, 0.55)], 40, &mut out);
+        eng.feed_frame(&[(0.82, 0.45), (0.86, 0.55)], 40, &mut out);
         assert_eq!(out, vec![TrackpadGesture::NotificationCenter]);
 
         // Further movement in same swipe must not double-fire
         out.clear();
         eng.feed_frame(&[(0.70, 0.45), (0.74, 0.55)], 55, &mut out);
+        assert!(out.is_empty());
+
+        // Normal 2-finger horizontal swipe starting in the right quarter (not the rim)
+        // must NOT trigger Notification Center.
+        eng.feed_frame(&[], 70, &mut out);
+        out.clear();
+        eng.feed_frame(&[(0.78, 0.45), (0.86, 0.55)], 90, &mut out);
+        eng.feed_frame(&[(0.68, 0.45), (0.76, 0.55)], 110, &mut out);
+        eng.feed_frame(&[(0.58, 0.45), (0.66, 0.55)], 130, &mut out);
         assert!(out.is_empty());
     }
 

@@ -19,8 +19,12 @@ CFDataRef rimless_pb_read(CFStringRef format) {
             for (NSPasteboardItem *item in pb.pasteboardItems) {
                 NSString *value = [item stringForType:type];
                 NSURL *url = value ? [NSURL URLWithString:value] : nil;
-                if (!url.isFileURL || !url.path.length) continue;
-                const char *path = url.fileSystemRepresentation;
+                if (!url.isFileURL) continue;
+                // Finder writes file-reference URLs (`file:///.file/id=...`) whose raw `.path`
+                // is not an on-disk path until resolved through `.filePathURL`.
+                NSURL *resolved = url.filePathURL ?: url;
+                if (!resolved.path.length) continue;
+                const char *path = resolved.fileSystemRepresentation;
                 if (path) [paths appendBytes:path length:strlen(path)+1];
             }
             data = paths;

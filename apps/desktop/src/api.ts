@@ -398,6 +398,10 @@ export function pickFileSaveDir(): Promise<CommandReply> {
   return invoke<CommandReply>("pick_file_save_dir");
 }
 
+export function revealInFolder(path: string): Promise<void> {
+  return invoke<void>("reveal_in_folder", { path });
+}
+
 export function startMeshDaemon(): Promise<string> {
   return invoke<string>("start_daemon");
 }

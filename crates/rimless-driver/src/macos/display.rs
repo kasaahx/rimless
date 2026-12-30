@@ -206,7 +206,12 @@ pub fn has_tall_onscreen_window(pid: i32, min_height: f64) -> bool {
     if pid <= 0 {
         return false;
     }
-    let list = unsafe { CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, 0) };
+    let list = unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    };
     if list.is_null() {
         return false;
     }
@@ -221,6 +226,11 @@ pub fn has_tall_onscreen_window(pid: i32, min_height: f64) -> bool {
             continue;
         }
         if cf_dict_get_i64(dict, "kCGWindowOwnerPID") != Some(pid as i64) {
+            continue;
+        }
+        // Desktop widgets also belong to `NotificationCenter` at negative desktop layers
+        // (e.g. `kCGDesktopWindowLevel`); ignore anything below normal window layer `0`.
+        if cf_dict_get_i64(dict, "kCGWindowLayer").unwrap_or(-1) < 0 {
             continue;
         }
         let alpha_val =

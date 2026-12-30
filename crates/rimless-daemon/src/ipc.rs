@@ -28,6 +28,10 @@ pub struct RemotePeerSummary {
     pub direction: PeerDirection,
     #[serde(default)]
     pub has_input_override: bool,
+    #[serde(default)]
+    pub awaiting_approval: bool,
+    #[serde(default)]
+    pub remote_paused: bool,
     pub last_heartbeat_rtt_us: Option<u64>,
     pub udp_datagrams_sent: u64,
     pub udp_datagrams_received: u64,
@@ -71,11 +75,13 @@ pub struct KnownPeerSummary {
     pub host_id: String,
     pub host_name: String,
     pub os: OsKind,
-    /// `incompatible`, `connected`, `pending`, `connecting`, `available`, `paused`, or `offline`.
+    /// `incompatible`, `connected`, `pending`, `connecting`, `available`, `paused`, `remote_paused`, or `offline`.
     pub presence: String,
     pub trusted: bool,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub remote_paused: bool,
     #[serde(default)]
     pub last_addr: Option<String>,
     #[serde(default)]
