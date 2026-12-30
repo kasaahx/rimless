@@ -77,6 +77,7 @@ export interface KnownPeerSummary {
   trusted: boolean;
   disabled?: boolean;
   last_addr?: string | null;
+  awdl_available?: boolean;
   key_changed?: boolean;
 }
 
@@ -218,6 +219,7 @@ export interface DaemonStatusSnapshot {
   protocol_version?: number | null;
   manual_dial_issue?: {
     address: string;
+    host_id?: string | null;
     remote_version: number | null;
     needs_pair_code?: boolean;
   } | null;

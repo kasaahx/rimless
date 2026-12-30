@@ -711,56 +711,6 @@ export const DisplayCanvas: React.FC<DisplayCanvasProps> = ({
               </g>
             );
           })}
-
-          {/* Subtle ghost placeholder ONLY when no other computer (online OR remembered offline) exists on the canvas */}
-          {peers.length === 0 &&
-            effectiveDisplays.length > 0 &&
-            effectiveDisplays.every((d) => d.host_id === localHostId) &&
-            (() => {
-              const anchor = effectiveDisplays[effectiveDisplays.length - 1];
-              const gx = anchor.canvas_origin_mm.x + anchor.physical_mm.width_mm + 24;
-              const gy = anchor.canvas_origin_mm.y;
-              const gw = Math.max(260, Math.min(380, anchor.physical_mm.width_mm));
-              const gh = anchor.physical_mm.height_mm;
-              return (
-                <g
-                  transform={`translate(${gx}, ${gy})`}
-                  onClick={onGoToDevices}
-                  className="cursor-pointer"
-                >
-                  <rect
-                    x={0}
-                    y={0}
-                    width={gw}
-                    height={gh}
-                    rx={12}
-                    fill="none"
-                    stroke="var(--border-strong)"
-                    strokeWidth={2}
-                    strokeDasharray="10 8"
-                  />
-                  <text
-                    x={gw / 2}
-                    y={gh / 2 - 4}
-                    textAnchor="middle"
-                    fill="var(--text-secondary)"
-                    fontSize="16"
-                    fontWeight="600"
-                  >
-                    {zh ? "+ 连接另一台电脑" : "+ Connect another computer"}
-                  </text>
-                  <text
-                    x={gw / 2}
-                    y={gh / 2 + 20}
-                    textAnchor="middle"
-                    fill="var(--text-tertiary)"
-                    fontSize="12"
-                  >
-                    {zh ? "点击前往「设备与连接」" : "Open Devices & Links"}
-                  </text>
-                </g>
-              );
-            })()}
         </svg>
 
         <div className="px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 text-[11.5px]">

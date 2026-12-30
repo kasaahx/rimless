@@ -790,11 +790,19 @@ export const App: React.FC = () => {
       toast: locale === "zh" ? "已更新设备名称" : "Updated device name",
     });
 
-  const handleConnectPeer = (addr: string, pairCode?: string | null) =>
-    runDaemonAction(() => connectPeer(addr, pairCode), {
+  const handleConnectPeer = (
+    addr: string,
+    pairCode?: string | null,
+    hostId?: string | null,
+    label?: string
+  ) =>
+    runDaemonAction(() => connectPeer(addr, pairCode, hostId), {
       optimistic: (prev) => ({ ...prev, manual_dial_issue: null }),
-      demo: (prev) => ({ ...prev, manual_peers: [...(prev.manual_peers ?? []), addr] }),
-      toast: locale === "zh" ? `正在连接 ${addr}` : `Dialing ${addr}`,
+      demo: (prev) => ({
+        ...prev,
+        manual_peers: addr ? [...(prev.manual_peers ?? []), addr] : prev.manual_peers,
+      }),
+      toast: locale === "zh" ? `正在连接 ${label || addr}` : `Dialing ${label || addr}`,
       rollbackOnError: false,
       refreshAfterMs: 1200,
     });

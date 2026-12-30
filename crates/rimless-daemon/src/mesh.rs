@@ -562,6 +562,7 @@ fn build_known_peers(
                     .map(|ip| SocketAddr::new(ip, peer.tcp_port).to_string())
             })
             .or_else(|| trusted.and_then(|peer| peer.last_addrs.first().cloned()));
+        let awdl_available = discovered_peer.is_some_and(|peer| peer.awdl_service.is_some());
         out.push(KnownPeerSummary {
             protocol_version,
             host_id,
@@ -571,6 +572,7 @@ fn build_known_peers(
             trusted: trusted.is_some(),
             disabled: is_disabled,
             last_addr,
+            awdl_available,
             key_changed: pending_peer.is_some_and(|peer| peer.key_changed),
         });
     }
@@ -2741,6 +2743,58 @@ pub async fn run_peer_hub(
                                         guard.retain(|_, rec| !rec.addresses.is_empty());
                                     }
                                 }
+                                if !enabled {
+                                    let awdl_active_ids: Vec<String> = peers
+                                        .iter()
+                                        .filter(|(_, p)| p.transport == TransportKind::Awdl)
+                                        .map(|(id, _)| id.clone())
+                                        .collect();
+                                    if !awdl_active_ids.is_empty() {
+                                        drain_completed_receivers(
+                                            &peers,
+                                            &mut file_transfers,
+                                            &clip_recv_flag,
+                                            &clip_generation,
+                                            &clip_apply_tx,
+                                        );
+                                        for host_id in awdl_active_ids {
+                                            cancel_peer_transfers(
+                                                &peers,
+                                                &mut file_transfers,
+                                                Some(&host_id),
+                                                "awdl disabled",
+                                            );
+                                            if let Some(mut old) = peers.remove(&host_id) {
+                                                old.abort_tasks();
+                                                connected_ids.lock().await.remove(&host_id);
+                                                let sender_os = engine.active_receiving_os();
+                                                let actions = engine.remove_peer(&host_id, now);
+                                                execute_hub_actions_with_sender(
+                                                    actions,
+                                                    &peers,
+                                                    &safety,
+                                                    &hb_notify,
+                                                    &opts,
+                                                    &mut injector,
+                                                    sender_os,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        clip_generation.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    let awdl_pending_ids: Vec<String> = pending_peers
+                                        .iter()
+                                        .filter(|(_, p)| {
+                                            p.parts_ref().transport == TransportKind::Awdl
+                                        })
+                                        .map(|(id, _)| id.clone())
+                                        .collect();
+                                    for host_id in awdl_pending_ids {
+                                        pending_peers.remove(&host_id);
+                                        connected_ids.lock().await.remove(&host_id);
+                                    }
+                                }
                                 let snap = make_snapshot(
                                     &engine,
                                     &peers,
@@ -2759,20 +2813,177 @@ pub async fn run_peer_hub(
                                 ));
                             }
                         }
-                        IpcRequest::ConnectPeer { addr, pair_code } => {
+                        IpcRequest::ConnectPeer {
+                            addr,
+                            host_id,
+                            pair_code,
+                        } => {
+                            let explicit_code = match pair_code
+                                .as_deref()
+                                .map(crate::config::normalize_pair_code)
+                                .transpose()
+                            {
+                                Ok(code) => code,
+                                Err(message) => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: message.into(),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let target_host_id = host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            if addr.trim().is_empty() {
+                                let Some(peer_id) = target_host_id else {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: "Invalid host or port. Use a hostname or IP address and an optional port (1–65535).".into(),
+                                    });
+                                    continue;
+                                };
+                                let record = discovered_peers.lock().await.get(&peer_id).cloned();
+                                let Some(record) = record else {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: "Device is no longer nearby; refresh or connect by IP.".into(),
+                                    });
+                                    continue;
+                                };
+                                rejected_cooldowns.remove(&peer_id);
+                                let display_label = cfg
+                                    .effective_peer_name(&peer_id, &record.host_name)
+                                    .to_owned();
+                                let lan_target = record
+                                    .addresses
+                                    .first()
+                                    .and_then(|a| a.parse().ok())
+                                    .map(|ip| SocketAddr::new(ip, record.tcp_port).to_string());
+                                let awdl_svc = record.awdl_service.clone();
+                                if let Some(ctx) = dial_ctx.clone() {
+                                    ctx.pair_code_mismatch.lock().await.remove(&peer_id);
+                                    if let Some(ref lan) = lan_target {
+                                        ctx.pair_code_mismatch.lock().await.remove(lan);
+                                    }
+                                    let attempt =
+                                        ctx.feedback.begin_target(&display_label, Some(peer_id.clone()));
+                                    let info = local_info.clone();
+                                    let conn_ids = Arc::clone(&connected_ids);
+                                    let target_label = display_label.clone();
+                                    let peer_id_task = peer_id.clone();
+                                    tokio::spawn(async move {
+                                        let auth = match explicit_code.as_deref() {
+                                            Some(code) => PairingAuth::mesh_code(code),
+                                            None => ctx
+                                                .auth
+                                                .read()
+                                                .map(|g| g.clone())
+                                                .unwrap_or(PairingAuth::Unauthenticated),
+                                        };
+                                        let dial_cfg = TcpControlConfig {
+                                            handshake_timeout: Duration::from_secs(5),
+                                            ..Default::default()
+                                        };
+                                        #[cfg(target_os = "macos")]
+                                        let result = if let Some(svc) =
+                                            awdl_svc.filter(|_| ctx.awdl_enabled.load(Ordering::Acquire))
+                                        {
+                                            connect_peer_awdl_service(
+                                                &svc,
+                                                &ctx.keypair,
+                                                &auth,
+                                                &dial_cfg,
+                                                info,
+                                            )
+                                            .await
+                                        } else if let Some(lan) = lan_target {
+                                            connect_peer(&lan, &ctx.keypair, &auth, &dial_cfg, info)
+                                                .await
+                                        } else {
+                                            Err(rimless_net::NetError::Io(std::io::Error::new(
+                                                std::io::ErrorKind::NotConnected,
+                                                "AWDL is disabled and no LAN address is available",
+                                            )))
+                                        };
+                                        #[cfg(not(target_os = "macos"))]
+                                        let result = {
+                                            let _ = awdl_svc;
+                                            if let Some(lan) = lan_target {
+                                                connect_peer(&lan, &ctx.keypair, &auth, &dial_cfg, info)
+                                                    .await
+                                            } else {
+                                                Err(rimless_net::NetError::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::NotConnected,
+                                                    "No reachable address for discovered peer",
+                                                )))
+                                            }
+                                        };
+                                        match result {
+                                            Ok(sess) => {
+                                                let rid = sess.remote_info.host_id.clone();
+                                                if !conn_ids.lock().await.contains(&rid) {
+                                                    let _ = ctx
+                                                        .session_tx
+                                                        .send(IncomingSession::manual_outbound(
+                                                            sess,
+                                                            explicit_code,
+                                                            target_label,
+                                                            attempt,
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let version = match &err {
+                                                    rimless_net::NetError::Proto(
+                                                        rimless_proto::ProtoError::UnsupportedVersion(v),
+                                                    ) => Some(*v),
+                                                    _ => None,
+                                                };
+                                                ctx.feedback.report(attempt, version, false);
+                                                eprintln!(
+                                                    "[Mesh] Manual discovered dial to '{peer_id_task}' failed: {err}"
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                let snap = make_snapshot(
+                                    &engine,
+                                    &peers,
+                                    &pending_peers,
+                                    &file_transfers,
+                                    &cfg,
+                                );
+                                let _ = cmd.reply.send(IpcResponse::ok(
+                                    Some(Box::new(snap)),
+                                    Some(format!("dialing {display_label}")),
+                                ));
+                                continue;
+                            }
                             let Some(normalized) = normalize_peer_addr(&addr) else {
                                 let _ = cmd.reply.send(IpcResponse::Error {
                                     message: "Invalid host or port. Use a hostname or IP address and an optional port (1–65535).".into(),
                                 });
                                 continue;
                             };
-                            let explicit_code = match pair_code.as_deref().map(crate::config::normalize_pair_code).transpose() {
-                                Ok(code) => code,
-                                Err(message) => {
-                                    let _ = cmd.reply.send(IpcResponse::Error {message:message.into()});
-                                    continue;
+                            if let Some(ref peer_id) = target_host_id {
+                                rejected_cooldowns.remove(peer_id);
+                            }
+                            {
+                                let disc = discovered_peers.lock().await;
+                                for (hid, rec) in disc.iter() {
+                                    if rec.addresses.iter().any(|a| {
+                                        a.parse()
+                                            .ok()
+                                            .map(|ip| SocketAddr::new(ip, rec.tcp_port).to_string())
+                                            .as_deref()
+                                            == Some(normalized.as_str())
+                                    }) {
+                                        rejected_cooldowns.remove(hid);
+                                    }
                                 }
-                            };
+                            }
                             let mut next = cfg.clone();
                             next.add_direct_addr(normalized.clone());
                             if let Err(err) = next.save(&opts.config_path) {
@@ -4566,6 +4777,31 @@ mod tests {
             assert_eq!(known[0].presence, expected);
             assert_eq!(known[0].protocol_version, Some(version));
         }
+
+        // AWDL-only nearby peers have no static IP `last_addr`, so `awdl_available` must be set.
+        let awdl_only = HashMap::from([(
+            "mac-air".to_owned(),
+            DiscoveredPeerRecord {
+                protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
+                host_id: "mac-air".into(),
+                host_name: "MacBook Air".into(),
+                os: rimless_proto::OsKind::MacOS,
+                addresses: vec![],
+                tcp_port: 24820,
+                fullname: "rimless-mac-air".into(),
+                awdl_service: Some("rimless-mac-air".into()),
+            },
+        )]);
+        let known_awdl = build_known_peers(
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &awdl_only,
+            &HashSet::new(),
+        );
+        assert_eq!(known_awdl[0].presence, "available");
+        assert!(known_awdl[0].last_addr.is_none());
+        assert!(known_awdl[0].awdl_available);
     }
 
     #[tokio::test]
@@ -4846,6 +5082,7 @@ mod tests {
                 assert!(matches!(
                     call_ipc(IpcRequest::ConnectPeer {
                         addr: "127.0.0.1:19999".into(),
+                        host_id: None,
                         pair_code: None,
                     })
                     .await,

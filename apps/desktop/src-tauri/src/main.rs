@@ -241,21 +241,15 @@ async fn start_daemon() -> Result<String, String> {
     Err("Timed out starting Rimless".into())
 }
 
-/// Triggers the native macOS Accessibility prompt and opens Privacy -> Accessibility settings.
+/// Triggers the native macOS Accessibility prompt in-process (so TCC registers `Rimless.app`)
+/// and opens Privacy -> Accessibility settings.
 #[tauri::command]
 async fn request_accessibility() -> Result<String, String> {
-    let bin = resolve_daemon_binary();
-    let out = tokio::task::spawn_blocking(move || {
-        daemon_command()
-            .arg("prompt-accessibility")
-            .output()
-            .map_err(|err| format!("Failed to invoke '{}' ({err})", bin.display()))
-    })
-    .await
-    .map_err(|err| format!("Failed to join accessibility check ({err})"))??;
-
     #[cfg(target_os = "macos")]
     {
+        let trusted = tokio::task::spawn_blocking(rimless_driver::prompt_accessibility_permission)
+            .await
+            .map_err(|err| format!("Failed to join accessibility check ({err})"))?;
         if let Ok(mut child) = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn()
@@ -264,14 +258,16 @@ async fn request_accessibility() -> Result<String, String> {
                 let _ = child.wait();
             });
         }
+        Ok(if trusted {
+            "Accessibility permission already granted".into()
+        } else {
+            "Opened macOS Accessibility settings".into()
+        })
     }
-
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    Ok(if text.is_empty() {
-        "Opened OS Accessibility settings".into()
-    } else {
-        text
-    })
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("Accessibility permission is only required on macOS".into())
+    }
 }
 
 #[tauri::command]
@@ -309,16 +305,15 @@ fn open_releases() -> Result<(), String> {
     Ok(())
 }
 
-/// Opens macOS Privacy & Security -> Input Monitoring directly (no-op on Windows).
+/// Registers `Rimless.app` in macOS Input Monitoring in-process and opens Privacy -> Input Monitoring.
 #[tauri::command]
 async fn open_input_monitoring_settings() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(mut child) = daemon_command().arg("prompt-accessibility").spawn() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        let granted =
+            tokio::task::spawn_blocking(rimless_driver::prompt_input_monitoring_permission)
+                .await
+                .map_err(|err| format!("Failed to join input monitoring check ({err})"))?;
         if let Ok(mut child) = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
             .spawn()
@@ -327,7 +322,11 @@ async fn open_input_monitoring_settings() -> Result<String, String> {
                 let _ = child.wait();
             });
         }
-        Ok("Opened macOS Input Monitoring settings".into())
+        Ok(if granted {
+            "Input Monitoring permission already granted".into()
+        } else {
+            "Opened macOS Input Monitoring settings".into()
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {

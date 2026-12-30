@@ -418,14 +418,20 @@ pub struct ManualDialFeedback(Arc<std::sync::Mutex<DialAttempt>>);
 struct DialAttempt {
     serial: u64,
     address: String,
+    host_id: Option<String>,
     issue: Option<crate::ipc::ManualDialIssue>,
 }
 
 impl ManualDialFeedback {
     pub(super) fn begin(&self, address: &str) -> u64 {
+        self.begin_target(address, None)
+    }
+
+    pub(super) fn begin_target(&self, address: &str, host_id: Option<String>) -> u64 {
         let mut current = self.0.lock().unwrap();
         current.serial = current.serial.wrapping_add(1);
         current.address = address.to_owned();
+        current.host_id = host_id;
         current.issue = None;
         current.serial
     }
@@ -438,6 +444,7 @@ impl ManualDialFeedback {
         let mut current = self.0.lock().unwrap();
         if current.address == address {
             current.address.clear();
+            current.host_id = None;
             current.issue = None;
         }
     }
@@ -447,6 +454,7 @@ impl ManualDialFeedback {
         if current.address == address {
             current.issue = Some(crate::ipc::ManualDialIssue {
                 address: address.to_owned(),
+                host_id: current.host_id.clone(),
                 remote_version: Some(rimless_proto::PROTOCOL_VERSION),
                 needs_pair_code: true,
             });
@@ -458,6 +466,7 @@ impl ManualDialFeedback {
         if current.serial == serial && !current.address.is_empty() {
             current.issue = Some(crate::ipc::ManualDialIssue {
                 address: current.address.clone(),
+                host_id: current.host_id.clone(),
                 remote_version,
                 needs_pair_code,
             });

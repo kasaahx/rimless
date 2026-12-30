@@ -306,8 +306,16 @@ export function setAwdl(enabled: boolean): Promise<CommandReply> {
   return daemonRpc("set_awdl", { enabled });
 }
 
-export function connectPeer(addr: string, pairCode?: string | null): Promise<CommandReply> {
-  return daemonRpc("connect_peer", { addr, pair_code: pairCode ?? null });
+export function connectPeer(
+  addr: string,
+  pairCode?: string | null,
+  hostId?: string | null
+): Promise<CommandReply> {
+  return daemonRpc("connect_peer", {
+    addr,
+    host_id: hostId ?? null,
+    pair_code: pairCode ?? null,
+  });
 }
 
 export function removeDirectAddr(addr: string): Promise<CommandReply> {

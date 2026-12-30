@@ -59,7 +59,12 @@ interface DevicesViewProps {
   onSwitchHost: (targetHostId: string) => void;
   onSavePairCode: (code: string) => Promise<boolean>;
   onToggleAwdl: (enabled: boolean) => void;
-  onConnectPeer: (addr: string, pairCode?: string | null) => Promise<boolean>;
+  onConnectPeer: (
+    addr: string,
+    pairCode?: string | null,
+    hostId?: string | null,
+    label?: string
+  ) => Promise<boolean>;
   onRemoveDirectAddr: (addr: string) => void;
   onApprovePeer: (hostId: string) => void;
   onRejectPeer: (hostId: string) => void;
@@ -238,9 +243,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [editingCode, setEditingCode] = useState(false);
   const [draftCode, setDraftCode] = useState(currentCode);
   const [manualIp, setManualIp] = useState("");
-  const [remoteCodeModalAddr, setRemoteCodeModalAddr] = useState<string | null>(null);
+  const [remoteCodeTarget, setRemoteCodeTarget] = useState<{
+    addr: string;
+    hostId?: string | null;
+    label: string;
+  } | null>(null);
   const [remoteCodeInput, setRemoteCodeInput] = useState("");
-  const [dismissedDialAddr, setDismissedDialAddr] = useState<string | null>(null);
+  const [dismissedDialKey, setDismissedDialKey] = useState<string | null>(null);
   const [renamingTarget, setRenamingTarget] = useState<string | null>(null); // "local" or peer host_id
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
@@ -253,10 +262,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     [snapshot]
   );
 
-  const activePairPromptAddr =
-    remoteCodeModalAddr ??
-    (dialIssue?.needs_pair_code && dialIssue.address !== dismissedDialAddr
-      ? dialIssue.address
+  const dialIssueKey = dialIssue ? dialIssue.host_id ?? dialIssue.address : null;
+  const activePairPrompt =
+    remoteCodeTarget ??
+    (dialIssue?.needs_pair_code && dialIssueKey && dialIssueKey !== dismissedDialKey
+      ? {
+          addr: dialIssue.host_id ? "" : dialIssue.address,
+          hostId: dialIssue.host_id ?? null,
+          label: dialIssue.address,
+        }
       : null);
 
   const handleRandomizeCode = () => {
@@ -269,13 +283,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const handleSubmitRemotePairCode = (e: React.FormEvent) => {
     e.preventDefault();
     const code = normalizePairCode(remoteCodeInput);
-    if (!activePairPromptAddr || !code) return;
-    const addr = activePairPromptAddr;
-    setRemoteCodeModalAddr(null);
-    // Keep dismissedDialAddr clear so a mistyped code re-prompts cleanly when dial_issue updates.
-    setDismissedDialAddr(null);
+    if (!activePairPrompt || !code) return;
+    const { addr, hostId, label } = activePairPrompt;
+    setRemoteCodeTarget(null);
+    // Keep dismissedDialKey clear so a mistyped code re-prompts cleanly when dial_issue updates.
+    setDismissedDialKey(null);
     setRemoteCodeInput("");
-    void onConnectPeer(addr, code);
+    void onConnectPeer(addr, code, hostId, label);
   };
 
   const startRename = (target: "local" | string, currentName: string) => {
@@ -310,7 +324,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     e.preventDefault();
     const trimmed = manualIp.trim();
     if (!trimmed) return;
-    setDismissedDialAddr(null);
+    setDismissedDialKey(null);
     if (await onConnectPeer(trimmed)) setManualIp((value) => value.trim() === trimmed ? "" : value);
   };
 
@@ -600,7 +614,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setDismissedDialAddr(null);
+                        setDismissedDialKey(null);
                         onConnectPeer(addr);
                       }}
                       className="font-mono px-1.5 py-0.5 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] text-[var(--text-primary)] transition cursor-pointer"
@@ -750,6 +764,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       ? zh
                         ? "连接中"
                         : "Linking"
+                      : dev.known?.awdl_available && !dev.known?.last_addr
+                      ? t.devices.linkAwdl
                       : zh
                       ? "局域网"
                       : "LAN";
@@ -895,32 +911,46 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                 </button>
                               </>
                             )}
-                            {dev.state === "available" && dev.known?.last_addr && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setRemoteCodeInput("");
-                                    setRemoteCodeModalAddr(dev.known?.last_addr ?? "");
-                                  }}
-                                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
-                                >
-                                  {zh ? "输码连接" : "Pair Code"}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDismissedDialAddr(null);
-                                    onConnectPeer(dev.known?.last_addr ?? "");
-                                  }}
-                                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
-                                >
-                                  {t.devices.connectKnownBtn}
-                                </button>
-                              </>
-                            )}
+                            {dev.state === "available" &&
+                              (dev.known?.last_addr || dev.known?.awdl_available) && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRemoteCodeInput("");
+                                      setRemoteCodeTarget({
+                                        addr: dev.known?.last_addr ?? "",
+                                        hostId: dev.known?.last_addr ? null : dev.host_id,
+                                        label: dev.host_name,
+                                      });
+                                    }}
+                                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 cursor-pointer"
+                                  >
+                                    {zh ? "输码连接" : "Pair Code"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setDismissedDialKey(null);
+                                      if (dev.known?.last_addr) {
+                                        void onConnectPeer(
+                                          dev.known.last_addr,
+                                          null,
+                                          dev.host_id,
+                                          dev.host_name
+                                        );
+                                      } else {
+                                        void onConnectPeer("", null, dev.host_id, dev.host_name);
+                                      }
+                                    }}
+                                    className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer"
+                                  >
+                                    {t.devices.connectKnownBtn}
+                                  </button>
+                                </>
+                              )}
                             {dev.selectable && (
                               <span className="text-[11px] font-medium text-[var(--text-secondary)]">
                                 {selected ? (zh ? "已选中" : "Selected") : zh ? "详情" : "Details"}
@@ -1079,7 +1109,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setDismissedDialAddr(null);
+                    setDismissedDialKey(null);
                     onConnectPeer(selectedPeer.known?.last_addr ?? "");
                   }}
                   className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
@@ -1385,8 +1415,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       )}
 
-      {/* Remote Pair-Code Prompt Modal when IP connect hits mismatched pairing code */}
-      {activePairPromptAddr && (
+      {/* Remote Pair-Code Prompt Modal when connect hits mismatched pairing code */}
+      {activePairPrompt && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-[380px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-5 space-y-4 shadow-xl">
             <div className="flex items-start justify-between gap-3">
@@ -1396,16 +1426,16 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 </h3>
                 <p className="text-[12px] text-[var(--text-secondary)] mt-1 leading-relaxed">
                   {zh
-                    ? `目标设备 ${activePairPromptAddr} 与本机配对码不一致。请输入对方电脑上显示的 6 位配对码完成一次性信任，之后将通过密钥自动重连。`
-                    : `${activePairPromptAddr} uses a different pairing code. Enter the 6-character code shown on that computer once to establish trusted key pairing.`}
+                    ? `目标设备 ${activePairPrompt.label} 与本机配对码不一致。请输入对方电脑上显示的 6 位配对码完成一次性信任，之后将通过密钥自动重连。`
+                    : `${activePairPrompt.label} uses a different pairing code. Enter the 6-character code shown on that computer once to establish trusted key pairing.`}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  setRemoteCodeModalAddr(null);
+                  setRemoteCodeTarget(null);
                   setRemoteCodeInput("");
-                  setDismissedDialAddr(activePairPromptAddr);
+                  setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
                 }}
                 className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
@@ -1428,9 +1458,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setRemoteCodeModalAddr(null);
+                    setRemoteCodeTarget(null);
                     setRemoteCodeInput("");
-                    setDismissedDialAddr(activePairPromptAddr);
+                    setDismissedDialKey(activePairPrompt.hostId ?? activePairPrompt.addr);
                   }}
                   className="rounded-lg bg-[var(--bg-input)] text-[var(--text-secondary)] text-[12px] font-medium px-3.5 py-1.5 cursor-pointer"
                 >

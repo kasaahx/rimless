@@ -79,6 +79,8 @@ pub struct KnownPeerSummary {
     #[serde(default)]
     pub last_addr: Option<String>,
     #[serde(default)]
+    pub awdl_available: bool,
+    #[serde(default)]
     pub key_changed: bool,
 }
 
@@ -172,6 +174,8 @@ pub struct FileTransferSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManualDialIssue {
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub remote_version: Option<u16>,
     #[serde(default)]
     pub needs_pair_code: bool,
@@ -433,10 +437,14 @@ pub enum IpcRequest {
     SetAwdl {
         enabled: bool,
     },
-    /// Manually dial and remember a peer IP address (`ip` or `ip:port`, defaulting to `:24820`),
-    /// optionally presenting a one-time remote `pair_code` when the peer uses a different code.
+    /// Manually dial a peer IP address (`ip` or `ip:port`, defaulting to `:24820`) or a nearby
+    /// discovered peer by `host_id` (e.g. macOS AWDL), optionally presenting a one-time remote
+    /// `pair_code` when the peer uses a different code.
     ConnectPeer {
+        #[serde(default)]
         addr: String,
+        #[serde(default)]
+        host_id: Option<String>,
         #[serde(default)]
         pair_code: Option<String>,
     },
