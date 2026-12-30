@@ -108,7 +108,7 @@ Linux and Wayland support are outside the current v0.x scope.
 - `crates/rimless-proto` — Cross-platform input events, `bincode` wire framing, and 64-slot anti-replay window.
 - `crates/rimless-topology` — Physical millimeter display graph, edge projection, `StuckKeyGuard`, and `ShakeDetector`.
 - `crates/rimless-pipeline` — Source-aware scroll pipeline and 4-stage cross-OS keymap & IME chord engine.
-- `crates/rimless-net` — `Noise_XXpsk3` encryption, TCP control/clipboard transport, 1ms coalesced UDP input channel, LAN mDNS, macOS AWDL P2P C shim, and benchmark suite.
+- `crates/rimless-net` — `Noise_XX` encryption, TCP control/clipboard transport, 1ms coalesced UDP input channel, LAN mDNS, macOS AWDL P2P C shim, and benchmark suite.
 - `crates/rimless-driver` — Native macOS (`CGEventTap`, `MultitouchSupport`, `NSPasteboard`, EDID) and Windows (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`, `SendInput`, EDID registry, cursor hiding, PNG clipboard) drivers.
 - `crates/rimless-daemon` — Headless daemon, symmetric P2P `PeerHub`, local IPC (Unix socket / Windows Named Pipe), and CLI.
 - `apps/desktop` — Tauri v2 lightweight system tray + on-demand React/TypeScript/SVG desk layout & Keymap/IME Studio.

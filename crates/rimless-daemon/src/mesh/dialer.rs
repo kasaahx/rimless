@@ -1,0 +1,888 @@
+//! LAN, AWDL and direct-address discovery and connection workers.
+use super::*;
+
+/// Discovery wakes just the changed peer. A tick retries the whole cache after
+/// sleep or link loss, even if the browser has closed without a new Found event.
+struct DiscoverySchedule {
+    retry: tokio::time::Interval,
+    browsing: bool,
+}
+
+impl DiscoverySchedule {
+    fn new() -> Self {
+        let mut retry = tokio::time::interval(Duration::from_secs(3));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            retry,
+            browsing: true,
+        }
+    }
+
+    async fn next<T>(
+        &mut self,
+        discovery: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        tokio::select! {
+            _ = self.retry.tick() => None,
+            event = discovery, if self.browsing => {
+                if event.is_none() {
+                    self.browsing = false;
+                    self.retry.tick().await;
+                }
+                event
+            }
+        }
+    }
+}
+
+/// Deterministic P2P tie-breaker preventing simultaneous duplicate dial races:
+/// when two peers discover each other, only the lexicographically smaller `host_id` dials first.
+pub fn should_initiate_dial(local_host_id: &str, remote_host_id: &str) -> bool {
+    local_host_id != remote_host_id && local_host_id < remote_host_id
+}
+
+/// Extracts the canonical peer `host_id` from an AWDL Bonjour discovery record,
+/// stripping the `"rimless-"` service-name prefix whenever TXT `host_id` is not yet resolved.
+#[allow(dead_code)]
+pub fn extract_awdl_host_id(txt_host_id: Option<&str>, service_name: &str) -> String {
+    if let Some(id) = txt_host_id.filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    service_name
+        .strip_prefix("rimless-")
+        .unwrap_or(service_name)
+        .to_owned()
+}
+
+/// Deterministic simultaneous-open tie-breaker for an already-connected peer:
+/// when both sides dial each other at the exact same time, BOTH hosts keep the single
+/// canonical session initiated by `min(local_host_id, remote_host_id)` and silently drop
+/// the duplicate without aborting the live canonical session.
+pub fn should_replace_existing_peer(
+    local_host_id: &str,
+    remote_host_id: &str,
+    existing_initiated_locally: bool,
+    incoming_initiated_locally: bool,
+) -> bool {
+    if existing_initiated_locally == incoming_initiated_locally {
+        // Same-direction reconnect (e.g. peer restarted before old TCP EOF arrived): accept new.
+        return true;
+    }
+    // Simultaneous mutual dial race: keep the connection initiated by the smaller host_id.
+    let canonical_is_local = local_host_id < remote_host_id;
+    incoming_initiated_locally == canonical_is_local
+}
+
+/// Context enabling live on-demand manual IP peer dialing (`IpcRequest::ConnectPeer`),
+/// dynamic pair-code/name updates, and live direct-address list sync inside [`run_peer_hub`].
+#[derive(Clone)]
+pub struct ManualDialContext {
+    pub dial_issue: tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
+    pub keypair: StaticKeypair,
+    pub auth: Arc<std::sync::RwLock<PairingAuth>>,
+    pub local_info: Arc<std::sync::RwLock<PeerInfo>>,
+    pub direct_addrs: Arc<std::sync::RwLock<Vec<String>>>,
+    pub cli_direct_addrs: Vec<String>,
+    pub session_tx: mpsc::Sender<IncomingSession>,
+    pub awdl_enabled: Arc<AtomicBool>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub awdl_generation: Arc<AtomicU64>,
+    /// Untrusted peer IDs and addresses whose last outbound auto-dial had a mismatched
+    /// pairing code. Background 3s dialers skip these until `SetPairCode` or a successful
+    /// manual `ConnectPeer` clears them, preventing self-triggered anti-brute-force throttling.
+    pub pair_code_mismatch: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(super) fn rebuild_live_direct_addrs(
+    cfg: &DaemonConfig,
+    cli_direct_addrs: &[String],
+) -> Vec<String> {
+    let mut merged = cli_direct_addrs.to_vec();
+    for addr in cfg
+        .transport
+        .direct_addrs
+        .iter()
+        .cloned()
+        .chain(cfg.remembered_peer_addrs())
+    {
+        if !merged.contains(&addr) {
+            merged.push(addr);
+        }
+    }
+    merged
+}
+
+fn read_live_auth(shared: &Arc<std::sync::RwLock<PairingAuth>>) -> PairingAuth {
+    shared
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or(PairingAuth::Unauthenticated)
+}
+
+fn read_live_info(shared: &Arc<std::sync::RwLock<PeerInfo>>) -> PeerInfo {
+    shared
+        .read()
+        .map(|g| g.clone())
+        .expect("local_info lock poisoned")
+}
+
+/// Spawns macOS AWDL P2P listener + browser + reconnect watchdog tasks (`_rimless-awdl._tcp`).
+#[cfg(target_os = "macos")]
+pub(super) async fn spawn_awdl_mesh_workers(
+    local_info: &PeerInfo,
+    dial_ctx: &ManualDialContext,
+    connected_ids: &Arc<Mutex<HashSet<String>>>,
+    discovered_peers: &Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
+) -> Vec<JoinHandle<()>> {
+    let mut workers = Vec::new();
+    // Per-generation AWDL in-flight dial set so toggling AWDL off/on can never leak or
+    // interfere with LAN `in_flight_dials` or a newer AWDL worker generation.
+    let awdl_dials: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let initial_auth = read_live_auth(&dial_ctx.auth);
+    let svc_name = format!("rimless-{}", local_info.host_id);
+    match AwdlControlListener::bind(
+        0,
+        Some(&svc_name),
+        local_info,
+        dial_ctx.keypair.clone(),
+        initial_auth,
+        TcpControlConfig::default(),
+    )
+    .await
+    {
+        Ok(listener) => {
+            println!(
+                "Mesh AWDL listener ready advertising '{}' on port {} (_rimless-awdl._tcp)",
+                svc_name,
+                listener.local_port()
+            );
+            let tx = dial_ctx.session_tx.clone();
+            let shared_info = Arc::clone(&dial_ctx.local_info);
+            let shared_auth = Arc::clone(&dial_ctx.auth);
+            let accept_slots = Arc::new(Semaphore::new(32));
+            workers.push(tokio::spawn(async move {
+                loop {
+                    let Ok(permit) = accept_slots.clone().acquire_owned().await else {
+                        break;
+                    };
+                    match accept_pending_awdl(&listener).await {
+                        Ok(pending) => {
+                            let tx2 = tx.clone();
+                            let info_r = Arc::clone(&shared_info);
+                            let auth_r = Arc::clone(&shared_auth);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let info = read_live_info(&info_r);
+                                let auth = read_live_auth(&auth_r);
+                                match pending.complete(info, auth).await {
+                                    Ok(sess) => {
+                                        let _ = tx2.send(IncomingSession::inbound(sess)).await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(%err, "mesh AWDL handshake failed");
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            drop(permit);
+                            tracing::debug!(%err, "mesh AWDL accept failed");
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        Err(err) => {
+            tracing::warn!(%err, "mesh AWDL listener failed to bind");
+        }
+    }
+
+    if let Ok(browser) = AwdlBrowser::start(Some(local_info.host_id.clone())).await {
+        let tx = dial_ctx.session_tx.clone();
+        let shared_info = Arc::clone(&dial_ctx.local_info);
+        let kp = dial_ctx.keypair.clone();
+        let shared_auth = Arc::clone(&dial_ctx.auth);
+        let awdl_flag = Arc::clone(&dial_ctx.awdl_enabled);
+        let awdl_gen = Arc::clone(&dial_ctx.awdl_generation);
+        let expected_gen = awdl_gen.load(Ordering::Acquire);
+        let conn_ids = Arc::clone(connected_ids);
+        let dials = Arc::clone(&awdl_dials);
+        let discovered_awdl = Arc::clone(discovered_peers);
+        let pair_mismatch_b = Arc::clone(&dial_ctx.pair_code_mismatch);
+        workers.push(tokio::spawn(async move {
+            let mut known_awdl = HashMap::<String, String>::new();
+            let mut schedule = DiscoverySchedule::new();
+            loop {
+                let changed = if let Some(ev) = schedule.next(browser.next_event()).await {
+                    if !awdl_flag.load(Ordering::Acquire)
+                        || awdl_gen.load(Ordering::Acquire) != expected_gen
+                    {
+                        break;
+                    }
+                    let peer = match ev {
+                        AwdlDiscoveryEvent::Found(p) => p,
+                        AwdlDiscoveryEvent::Removed { service_name } => {
+                            let fallback_rid = extract_awdl_host_id(None, &service_name);
+                            known_awdl
+                                .retain(|rid, svc| svc != &service_name && rid != &fallback_rid);
+                            // Clear AWDL presence by exact `awdl_service` (handling Bonjour collision
+                            // suffixes like ` (2)`) or fallback host_id; preserve LAN records.
+                            let mut guard = discovered_awdl.lock().await;
+                            let mut to_remove = Vec::new();
+                            for (rid, rec) in guard.iter_mut() {
+                                if rec.awdl_service.as_deref() == Some(service_name.as_str())
+                                    || rid == &fallback_rid
+                                {
+                                    rec.awdl_service = None;
+                                    if rec.addresses.is_empty() {
+                                        to_remove.push(rid.clone());
+                                    }
+                                }
+                            }
+                            for rid in to_remove {
+                                guard.remove(&rid);
+                            }
+                            continue;
+                        }
+                    };
+                    let remote_id =
+                        extract_awdl_host_id(peer.host_id.as_deref(), &peer.service_name);
+                    let local_host_id = read_live_info(&shared_info).host_id;
+                    if remote_id == local_host_id {
+                        continue;
+                    }
+                    {
+                        // Merge without clobbering existing LAN mDNS addresses/port for dual-discovered peers.
+                        let mut guard = discovered_awdl.lock().await;
+                        if let Some(existing) = guard.get_mut(&remote_id) {
+                            existing.awdl_service = Some(peer.service_name.clone());
+                            if existing.addresses.is_empty() {
+                                existing.protocol_version = peer.protocol_version;
+                                if let Some(name) = peer.host_name.clone() {
+                                    existing.host_name = name;
+                                }
+                                if let Some(os) = peer.os {
+                                    existing.os = os;
+                                }
+                                existing.fullname = peer.service_name.clone();
+                            }
+                        } else {
+                            guard.insert(
+                                remote_id.clone(),
+                                DiscoveredPeerRecord {
+                                    protocol_version: peer.protocol_version,
+                                    host_id: remote_id.clone(),
+                                    host_name: peer
+                                        .host_name
+                                        .clone()
+                                        .unwrap_or_else(|| remote_id.clone()),
+                                    os: peer.os.unwrap_or(rimless_proto::OsKind::MacOS),
+                                    addresses: Vec::new(),
+                                    tcp_port: 0,
+                                    fullname: peer.service_name.clone(),
+                                    awdl_service: Some(peer.service_name.clone()),
+                                },
+                            );
+                        }
+                    }
+                    if peer
+                        .protocol_version
+                        .is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION)
+                    {
+                        known_awdl.remove(&remote_id);
+                        continue;
+                    }
+
+                    known_awdl.insert(remote_id.clone(), peer.service_name);
+                    Some(remote_id)
+                } else {
+                    None
+                };
+                let local_host_id = read_live_info(&shared_info).host_id;
+                for (id, service) in &known_awdl {
+                    if changed.as_ref().is_some_and(|target| target != id) {
+                        continue;
+                    }
+                    let remote_id = id.clone();
+                    if !awdl_flag.load(Ordering::Acquire)
+                        || awdl_gen.load(Ordering::Acquire) != expected_gen
+                        || conn_ids.lock().await.contains(&remote_id)
+                        || pair_mismatch_b.lock().await.contains(&remote_id)
+                    {
+                        continue;
+                    }
+                    if !dials.lock().await.insert(remote_id.clone()) {
+                        continue;
+                    }
+                    let primary_dialer = should_initiate_dial(&local_host_id, &remote_id);
+                    spawn_awdl_peer_dial(
+                        remote_id,
+                        service.clone(),
+                        primary_dialer,
+                        if changed.is_some() { 3 } else { 1 },
+                        expected_gen,
+                        tx.clone(),
+                        Arc::clone(&shared_info),
+                        kp.clone(),
+                        Arc::clone(&shared_auth),
+                        Arc::clone(&awdl_flag),
+                        Arc::clone(&awdl_gen),
+                        Arc::clone(&conn_ids),
+                        Arc::clone(&dials),
+                    );
+                }
+            }
+        }));
+    }
+
+    workers
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_awdl_peer_dial(
+    remote_id: String,
+    svc: String,
+    primary_dialer: bool,
+    max_attempts: usize,
+    expected_gen: u64,
+    tx: mpsc::Sender<IncomingSession>,
+    shared_info: Arc<std::sync::RwLock<PeerInfo>>,
+    kp: StaticKeypair,
+    shared_auth: Arc<std::sync::RwLock<PairingAuth>>,
+    awdl_flag: Arc<AtomicBool>,
+    awdl_gen: Arc<AtomicU64>,
+    conn_ids: Arc<Mutex<HashSet<String>>>,
+    dials: Arc<Mutex<HashSet<String>>>,
+) {
+    tokio::spawn(async move {
+        let still_active = || {
+            awdl_flag.load(Ordering::Acquire) && awdl_gen.load(Ordering::Acquire) == expected_gen
+        };
+        if !primary_dialer {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            if !still_active() || conn_ids.lock().await.contains(&remote_id) {
+                dials.lock().await.remove(&remote_id);
+                return;
+            }
+        }
+        for attempt in 1..=max_attempts.max(1) {
+            if !still_active() || conn_ids.lock().await.contains(&remote_id) {
+                break;
+            }
+            let info = read_live_info(&shared_info);
+            let auth = read_live_auth(&shared_auth);
+            match connect_peer_awdl_service(&svc, &kp, &auth, &TcpControlConfig::default(), info)
+                .await
+            {
+                Ok(sess) => {
+                    if still_active() && !conn_ids.lock().await.contains(&remote_id) {
+                        let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                        // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        service = %svc,
+                        attempt,
+                        max_attempts,
+                        "AWDL dial attempt failed"
+                    );
+                    if attempt < max_attempts {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        dials.lock().await.remove(&remote_id);
+    });
+}
+
+// Older listeners close the socket on a version mismatch. In that case the
+// actual remote version is unknown and the UI must not claim a confirmed mismatch.
+pub(super) fn record_dial_result(
+    issue: &tokio::sync::watch::Sender<Option<crate::ipc::ManualDialIssue>>,
+    address: &str,
+    error: Option<&rimless_net::NetError>,
+) {
+    issue.send_if_modified(|slot| {
+        if let Some(err) = error {
+            let remote_version = match err {
+                rimless_net::NetError::Proto(rimless_proto::ProtoError::UnsupportedVersion(v)) => {
+                    Some(*v)
+                }
+                _ => None,
+            };
+            *slot = Some(crate::ipc::ManualDialIssue {
+                address: address.to_owned(),
+                remote_version,
+                needs_pair_code: false,
+            });
+            true
+        } else if slot.as_ref().is_some_and(|s| s.address == address) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Normalizes a user-entered peer endpoint (`"192.0.2.29"`, `"[::1]:24820"`, `"my-pc:24820"`)
+/// into a dialable `host:port` string, defaulting to Rimless's standard port `24820`.
+pub fn normalize_peer_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, 24820).to_string());
+    }
+    if trimmed.contains(':') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{trimmed}:24820"))
+    }
+}
+
+#[derive(Default)]
+struct DirectRetry {
+    failures: u32,
+    next: Option<Instant>,
+}
+
+impl DirectRetry {
+    fn ready(&mut self, online: bool, now: Instant) -> bool {
+        if online {
+            *self = Self::default();
+            return false;
+        }
+        self.next.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let seconds = (3_u64 << self.failures.min(5)).min(60);
+        self.next = Some(now + Duration::from_secs(seconds));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
+#[test]
+fn reconnect_backs_off_and_resets_when_peer_connects_elsewhere() {
+    let mut retry = DirectRetry::default();
+    let mut now = Instant::now();
+    for delay in [3, 6, 12, 24, 48, 60, 60] {
+        assert!(retry.ready(false, now));
+        retry.failed(now);
+        now += Duration::from_secs(delay);
+        assert!(!retry.ready(false, now - Duration::from_millis(1)));
+    }
+    retry.failed(now);
+    assert!(!retry.ready(true, now));
+    assert!(retry.ready(false, now));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lan_peer_dial(
+    pid: String,
+    addrs: Vec<std::net::IpAddr>,
+    tcp_port: u16,
+    prefer_awdl_delay: bool,
+    primary_dialer: bool,
+    tx: mpsc::Sender<IncomingSession>,
+    info_r: Arc<std::sync::RwLock<PeerInfo>>,
+    kp: StaticKeypair,
+    auth_r: Arc<std::sync::RwLock<PairingAuth>>,
+    conn_ids: Arc<Mutex<HashSet<String>>>,
+    dials: Arc<Mutex<HashSet<String>>>,
+) {
+    tokio::spawn(async move {
+        let delay_ms = match (prefer_awdl_delay, primary_dialer) {
+            (true, true) => 3_000,
+            (true, false) => 5_500,
+            (false, true) => 0,
+            (false, false) => 2_500,
+        };
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if conn_ids.lock().await.contains(&pid) {
+                dials.lock().await.remove(&pid);
+                return;
+            }
+        }
+        let dial_cfg = TcpControlConfig {
+            handshake_timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let info = read_live_info(&info_r);
+        let auth = read_live_auth(&auth_r);
+        for ip in addrs {
+            if ip.is_loopback() || conn_ids.lock().await.contains(&pid) {
+                continue;
+            }
+            let target = SocketAddr::new(ip, tcp_port);
+            if let Ok(sess) = connect_peer(target, &kp, &auth, &dial_cfg, info.clone()).await {
+                let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                break;
+            }
+        }
+        dials.lock().await.remove(&pid);
+    });
+}
+
+/// Spawns fully symmetric dual-stack P2P listeners (macOS AWDL `_rimless-awdl._tcp` + LAN IP
+/// `_rimless._tcp.local.`) and continuous discovery browsers feeding accepted & dialed
+/// [`PeerSession`]s into `session_tx`.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_symmetric_mesh_workers(
+    shared_local_info: Arc<std::sync::RwLock<PeerInfo>>,
+    keypair: StaticKeypair,
+    shared_auth: Arc<std::sync::RwLock<PairingAuth>>,
+    ip_bind_addr: String,
+    awdl_enabled: Arc<AtomicBool>,
+    enable_lan: bool,
+    shared_direct_addrs: Arc<std::sync::RwLock<Vec<String>>>,
+    mut addr_to_host: HashMap<String, String>,
+    connected_ids: Arc<Mutex<HashSet<String>>>,
+    session_tx: mpsc::Sender<IncomingSession>,
+    discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
+    in_flight_dials: Arc<Mutex<HashSet<String>>>,
+    pair_code_mismatch: Arc<Mutex<HashSet<String>>>,
+) -> rimless_net::Result<Vec<JoinHandle<()>>> {
+    let mut workers = Vec::new();
+    let initial_info = read_live_info(&shared_local_info);
+    let initial_auth = read_live_auth(&shared_auth);
+
+    // 1. LAN IP TCP listener + mDNS advertiser (`_rimless._tcp.local.`) — works across macOS & Windows!
+    if enable_lan {
+        // A loopback-only mesh must neither discover LAN peers nor fall back to a public bind.
+        let loopback = ip_bind_addr
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback());
+        let listener_res = match TcpControlListener::bind(
+            &ip_bind_addr,
+            keypair.clone(),
+            initial_auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        {
+            Ok(l) => Ok(l),
+            Err(err) if loopback => return Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    bind = %ip_bind_addr,
+                    "preferred mesh IP port unavailable (e.g. Deskflow/Synergy conflict); falling back to ephemeral port"
+                );
+                TcpControlListener::bind(
+                    "0.0.0.0:0",
+                    keypair.clone(),
+                    initial_auth,
+                    TcpControlConfig::default(),
+                )
+                .await
+            }
+        };
+        match listener_res {
+            Ok(listener) => {
+                let local_addr = listener.local_addr()?;
+                let ad = PeerAdvertisement::new(
+                    &initial_info.host_id,
+                    &initial_info.host_name,
+                    initial_info.os,
+                    local_addr.port(),
+                );
+                let advertiser = if loopback {
+                    None
+                } else {
+                    MdnsAdvertiser::register(&ad).ok()
+                };
+                println!(
+                    "Mesh IP listener ready on {} (mDNS: {})",
+                    local_addr,
+                    advertiser
+                        .as_ref()
+                        .map(|a| a.fullname())
+                        .unwrap_or("unavailable")
+                );
+                let tx = session_tx.clone();
+                let info_r = Arc::clone(&shared_local_info);
+                let auth_r = Arc::clone(&shared_auth);
+                let accept_slots = Arc::new(Semaphore::new(32));
+                workers.push(tokio::spawn(async move {
+                    let _keep_adv = advertiser;
+                    loop {
+                        let Ok(permit) = accept_slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        match accept_pending_ip(&listener).await {
+                            Ok(pending) => {
+                                let tx2 = tx.clone();
+                                let info_r2 = Arc::clone(&info_r);
+                                let auth_r2 = Arc::clone(&auth_r);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let info = read_live_info(&info_r2);
+                                    let auth = read_live_auth(&auth_r2);
+                                    match pending.complete(info, auth).await {
+                                        Ok(sess) => {
+                                            let _ = tx2.send(IncomingSession::inbound(sess)).await;
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(%err, "mesh IP handshake failed");
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                drop(permit);
+                                tracing::debug!(%err, "mesh IP accept failed");
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                    }
+                }));
+            }
+            Err(err) => {
+                tracing::warn!(%err, bind = %ip_bind_addr, "mesh IP listener failed to bind");
+            }
+        }
+
+        // Continuous LAN mDNS browser + post-sleep reconnect cache
+        let browser = if loopback {
+            None
+        } else {
+            MdnsBrowser::start(Some(initial_info.host_id.clone())).ok()
+        };
+        if let Some(browser) = browser {
+            type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind, String);
+            let tx = session_tx.clone();
+            let info_r = Arc::clone(&shared_local_info);
+            let kp = keypair.clone();
+            let auth_r = Arc::clone(&shared_auth);
+            let conn_ids = Arc::clone(&connected_ids);
+            let dials = Arc::clone(&in_flight_dials);
+            let discovered_b = Arc::clone(&discovered_peers);
+            let awdl_flag_b = Arc::clone(&awdl_enabled);
+            let pair_mismatch_b = Arc::clone(&pair_code_mismatch);
+            workers.push(tokio::spawn(async move {
+                let mut known_lan = HashMap::<String, KnownLanPeerEntry>::new();
+                let mut schedule = DiscoverySchedule::new();
+                loop {
+                    let changed = if let Some(ev) = schedule.next(browser.next_event()).await {
+                        let peer = match ev {
+                            DiscoveryEvent::Removed { fullname } => {
+                                let mut guard = discovered_b.lock().await;
+                                let mut to_remove = Vec::new();
+                                for (host_id, peer) in guard.iter_mut() {
+                                    if discovery_removal_matches(
+                                        &peer.fullname,
+                                        &peer.host_id,
+                                        &fullname,
+                                    ) {
+                                        peer.addresses.clear();
+                                        peer.tcp_port = 0;
+                                        if let Some(ref svc) = peer.awdl_service {
+                                            peer.fullname = svc.clone();
+                                        } else {
+                                            to_remove.push(host_id.clone());
+                                        }
+                                    }
+                                }
+                                for id in to_remove {
+                                    guard.remove(&id);
+                                }
+                                known_lan.retain(|host_id, (_, _, _, peer_fullname)| {
+                                    !discovery_removal_matches(peer_fullname, host_id, &fullname)
+                                });
+                                continue;
+                            }
+                            DiscoveryEvent::Found(peer) => peer,
+                        };
+                        let local_host_id = read_live_info(&info_r).host_id;
+                        if peer.host_id == local_host_id {
+                            continue;
+                        }
+                        {
+                            let mut guard = discovered_b.lock().await;
+                            let existing_awdl = guard
+                                .get(&peer.host_id)
+                                .and_then(|r| r.awdl_service.clone());
+                            guard.insert(
+                                peer.host_id.clone(),
+                                DiscoveredPeerRecord {
+                                    protocol_version: Some(peer.protocol_version),
+                                    host_id: peer.host_id.clone(),
+                                    host_name: peer.host_name.clone(),
+                                    os: peer.os,
+                                    addresses: peer
+                                        .addresses
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect(),
+                                    tcp_port: peer.tcp_port,
+                                    fullname: peer.fullname.clone(),
+                                    awdl_service: existing_awdl,
+                                },
+                            );
+                        }
+                        if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
+                            known_lan.remove(&peer.host_id);
+                            continue;
+                        }
+
+                        known_lan.insert(
+                            peer.host_id.clone(),
+                            (peer.addresses, peer.tcp_port, peer.os, peer.fullname),
+                        );
+                        Some(peer.host_id)
+                    } else {
+                        None
+                    };
+                    let local_host_id = read_live_info(&info_r).host_id;
+                    for (id, (addrs, tcp_port, os, _)) in &known_lan {
+                        if changed.as_ref().is_some_and(|target| target != id) {
+                            continue;
+                        }
+                        let pid = id.clone();
+                        if conn_ids.lock().await.contains(&pid)
+                            || pair_mismatch_b.lock().await.contains(&pid)
+                        {
+                            continue;
+                        }
+                        if !dials.lock().await.insert(pid.clone()) {
+                            continue;
+                        }
+                        #[cfg(target_os = "macos")]
+                        let prefer_awdl_delay = awdl_flag_b.load(Ordering::Relaxed)
+                            && *os == rimless_proto::OsKind::MacOS;
+                        #[cfg(not(target_os = "macos"))]
+                        let prefer_awdl_delay = {
+                            let _ = (&awdl_flag_b, os);
+                            false
+                        };
+                        let primary_dialer = should_initiate_dial(&local_host_id, &pid);
+                        spawn_lan_peer_dial(
+                            pid,
+                            addrs.clone(),
+                            *tcp_port,
+                            prefer_awdl_delay,
+                            primary_dialer,
+                            tx.clone(),
+                            Arc::clone(&info_r),
+                            kp.clone(),
+                            Arc::clone(&auth_r),
+                            Arc::clone(&conn_ids),
+                            Arc::clone(&dials),
+                        );
+                    }
+                }
+            }));
+        }
+    }
+
+    // 2. macOS AWDL P2P workers are managed inside `run_peer_hub` so they can be hot-toggled
+    //    from the UI without restarting the daemon.
+    let _ = awdl_enabled;
+
+    // 3. Live static direct IP peer dialer (for routed VLANs / Tailscale / non-multicast links)
+    {
+        let tx = session_tx.clone();
+        let info_r = Arc::clone(&shared_local_info);
+        let kp = keypair;
+        let auth_r = Arc::clone(&shared_auth);
+        let direct_r = Arc::clone(&shared_direct_addrs);
+        let conn_ids = Arc::clone(&connected_ids);
+        let pair_mismatch_d = Arc::clone(&pair_code_mismatch);
+        workers.push(tokio::spawn(async move {
+            let mut retries = HashMap::<String, DirectRetry>::new();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let dial_cfg = TcpControlConfig {
+                handshake_timeout: Duration::from_secs(4),
+                ..Default::default()
+            };
+            loop {
+                ticker.tick().await;
+                let current_addrs = direct_r.read().map(|g| g.clone()).unwrap_or_default();
+                if current_addrs.is_empty() {
+                    retries.clear();
+                    continue;
+                }
+                retries.retain(|k, _| current_addrs.contains(k));
+                let live_info = read_live_info(&info_r);
+                let live_auth = read_live_auth(&auth_r);
+                for addr in &current_addrs {
+                    let known_id = addr_to_host.get(addr);
+                    let online = known_id
+                        .is_some_and(|id| conn_ids.try_lock().is_ok_and(|g| g.contains(id)));
+                    let online = if online {
+                        true
+                    } else if let Some(id) = known_id {
+                        conn_ids.lock().await.contains(id)
+                    } else {
+                        false
+                    };
+                    let mismatched = {
+                        let mm = pair_mismatch_d.lock().await;
+                        mm.contains(addr) || known_id.is_some_and(|id| mm.contains(id))
+                    };
+                    if mismatched {
+                        continue;
+                    }
+                    let retry = retries.entry(addr.clone()).or_default();
+                    if !retry.ready(online, Instant::now()) {
+                        continue;
+                    }
+                    // Background failures must never replace an interactive dial result.
+                    let result =
+                        connect_peer(addr, &kp, &live_auth, &dial_cfg, live_info.clone()).await;
+                    if let Err(err) = &result {
+                        retry.failed(Instant::now());
+                        tracing::debug!(%addr, %err, "background reconnect failed");
+                    }
+                    if let Ok(sess) = result {
+                        *retry = DirectRetry::default();
+                        let remote_id = sess.remote_info.host_id.clone();
+                        addr_to_host.insert(addr.clone(), remote_id.clone());
+                        if !conn_ids.lock().await.contains(&remote_id) {
+                            let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    Ok(workers)
+}
+
+#[tokio::test]
+async fn discovery_wakes_immediately_and_closed_browser_keeps_retry_ticks() {
+    use std::future::{pending, ready};
+    let mut schedule = DiscoverySchedule::new();
+    schedule.retry.reset();
+    assert_eq!(schedule.next(ready(Some("peer"))).await, Some("peer"));
+    schedule.retry.reset_immediately();
+    assert_eq!(schedule.next(pending::<Option<&str>>()).await, None);
+    // Closing the stream must not create a busy retry loop.
+    schedule.retry.reset();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(20),
+        schedule.next(ready(None::<&str>))
+    )
+    .await
+    .is_err());
+    assert!(!schedule.browsing);
+    schedule.retry.reset_immediately();
+    assert_eq!(schedule.next(ready(Some("closed"))).await, None);
+}

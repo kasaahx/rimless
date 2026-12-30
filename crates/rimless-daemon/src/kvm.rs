@@ -244,6 +244,88 @@ struct PeerKvmContext {
     received_guard: StuckKeyGuard,
 }
 
+/// Only one physical edge can be armed at a time. The receiving path always
+/// uses push distance so a deliberate reversal can immediately return control.
+#[derive(Default)]
+enum CrossingGate {
+    #[default]
+    Idle,
+    Push {
+        edge: Edge,
+        last: u64,
+        distance: f32,
+    },
+    Tap {
+        edge: Edge,
+        first: u64,
+        last: u64,
+        gap: bool,
+    },
+}
+
+impl CrossingGate {
+    fn leave_edge(&mut self) {
+        match self {
+            Self::Tap { gap, .. } => *gap = true,
+            _ => *self = Self::Idle,
+        }
+    }
+
+    fn allows(
+        &mut self,
+        edge: Edge,
+        now: u64,
+        outward: f32,
+        double_tap: bool,
+        threshold: f32,
+    ) -> bool {
+        if double_tap {
+            match self {
+                Self::Tap {
+                    edge: armed,
+                    first,
+                    last,
+                    gap,
+                } if *armed == edge && now.saturating_sub(*first) <= 600 => {
+                    if !*gap && now.saturating_sub(*last) < 60 {
+                        *last = now;
+                        return false;
+                    }
+                }
+                _ => {
+                    *self = Self::Tap {
+                        edge,
+                        first: now,
+                        last: now,
+                        gap: false,
+                    };
+                    return false;
+                }
+            }
+        } else if threshold > 0.0 {
+            let distance = outward
+                + match self {
+                    Self::Push {
+                        edge: armed,
+                        last,
+                        distance,
+                    } if *armed == edge && now.saturating_sub(*last) <= 400 => *distance,
+                    _ => 0.0,
+                };
+            if distance < threshold {
+                *self = Self::Push {
+                    edge,
+                    last: now,
+                    distance,
+                };
+                return false;
+            }
+        }
+        *self = Self::Idle;
+        true
+    }
+}
+
 /// Pure, deterministic N-host bidirectional KVM routing engine combining multi-monitor
 /// physical millimeter topology, simultaneous-crossing epoch tie-breaking, A->B->C relay
 /// handoff, stuck-key guard, shake-to-recall, global hotkeys, and per-peer pipelines.
@@ -265,13 +347,8 @@ pub struct KvmEngine {
     local_return_edge: Option<Edge>,
     last_exit_pos: Option<(i32, i32)>,
     edge_push_px: f32,
-    edge_push_accum: f32,
-    edge_push_last_ms: u64,
-    edge_push_edge: Option<Edge>,
+    gate: CrossingGate,
     double_tap_to_switch: bool,
-    double_tap_armed_ms: Option<u64>,
-    double_tap_edge: Option<Edge>,
-    double_tap_seen_gap: bool,
     crossing_modifier: CrossingModifier,
     normalize_pointer_speed: bool,
     prevent_fullscreen_crossing: bool,
@@ -326,13 +403,8 @@ impl KvmEngine {
             local_return_edge: None,
             last_exit_pos: None,
             edge_push_px: edge_push_px.max(0.0),
-            edge_push_accum: 0.0,
-            edge_push_last_ms: 0,
-            edge_push_edge: None,
+            gate: CrossingGate::Idle,
             double_tap_to_switch: false,
-            double_tap_armed_ms: None,
-            double_tap_edge: None,
-            double_tap_seen_gap: false,
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed,
             prevent_fullscreen_crossing: false,
@@ -679,13 +751,8 @@ impl KvmEngine {
         &self.graph
     }
 
-    /// Sets or toggles Cursor Lock (used by both `Ctrl+Option+L` and IPC `SetCursorLock`).
     fn clear_crossing_gates(&mut self) {
-        self.edge_push_accum = 0.0;
-        self.edge_push_edge = None;
-        self.double_tap_armed_ms = None;
-        self.double_tap_edge = None;
-        self.double_tap_seen_gap = false;
+        self.gate = CrossingGate::Idle;
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -706,7 +773,7 @@ impl KvmEngine {
     /// Live hot-updates `edge_push_px` without restarting the session.
     pub fn set_edge_push_px(&mut self, px: f32) {
         self.edge_push_px = px.max(0.0);
-        self.edge_push_accum = 0.0;
+        self.clear_crossing_gates();
     }
 
     pub fn dead_corner_mm(&self) -> f32 {
@@ -723,9 +790,7 @@ impl KvmEngine {
 
     pub fn set_double_tap_to_switch(&mut self, enabled: bool) {
         self.double_tap_to_switch = enabled;
-        self.double_tap_armed_ms = None;
-        self.double_tap_edge = None;
-        self.double_tap_seen_gap = false;
+        self.clear_crossing_gates();
     }
 
     pub fn crossing_modifier(&self) -> CrossingModifier {
@@ -1334,11 +1399,7 @@ impl KvmEngine {
                     self.graph
                         .check_crossing(&self.local_host_id, px, py, EDGE_THRESHOLD_PX)
                 else {
-                    self.edge_push_accum = 0.0;
-                    self.edge_push_edge = None;
-                    if self.double_tap_armed_ms.is_some() {
-                        self.double_tap_seen_gap = true;
-                    }
+                    self.gate.leave_edge();
                     return actions;
                 };
                 if now_ms.saturating_sub(self.last_transition_ms) < CROSSING_COOLDOWN_MS
@@ -1347,13 +1408,11 @@ impl KvmEngine {
                     return actions;
                 }
                 let Some(peer_ctx) = self.peers.get(&crossing.target_host_id) else {
-                    self.edge_push_accum = 0.0;
-                    self.edge_push_edge = None;
+                    self.clear_crossing_gates();
                     return actions;
                 };
                 if !peer_ctx.direction.allows_outgoing() || !self.crossing_modifier_satisfied() {
-                    self.edge_push_accum = 0.0;
-                    self.edge_push_edge = None;
+                    self.clear_crossing_gates();
                     return actions;
                 }
                 let outward = outward_delta(crossing.exit_edge, dx, dy);
@@ -1362,56 +1421,20 @@ impl KvmEngine {
                     // pure tangential jitter along the seam (e.g. `dx=1, dy=0` on a Top/Bottom seam)
                     // should not wipe out an in-progress push within the 400ms window.
                     if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
-                        self.edge_push_accum = 0.0;
-                        self.edge_push_edge = None;
-                        if self.double_tap_armed_ms.is_some() {
-                            self.double_tap_seen_gap = true;
-                        }
+                        self.gate.leave_edge();
                     }
                     return actions;
                 }
 
-                // Crossing trigger gates:
-                // 1. Double-tap mode: first outward tap arms; second tap after a brief gap crosses.
-                // 2. Edge push mode (`edge_push_px > 0`): accumulates outward push within 400ms.
-                if self.double_tap_to_switch {
-                    let armed_same_edge = self.double_tap_edge == Some(crossing.exit_edge);
-                    let elapsed = self
-                        .double_tap_armed_ms
-                        .map(|t0| now_ms.saturating_sub(t0))
-                        .unwrap_or(u64::MAX);
-                    if armed_same_edge
-                        && elapsed <= 600
-                        && (self.double_tap_seen_gap
-                            || now_ms.saturating_sub(self.edge_push_last_ms) >= 60)
-                    {
-                        self.double_tap_armed_ms = None;
-                        self.double_tap_edge = None;
-                        self.double_tap_seen_gap = false;
-                    } else {
-                        if !armed_same_edge || elapsed > 600 {
-                            self.double_tap_armed_ms = Some(now_ms);
-                            self.double_tap_edge = Some(crossing.exit_edge);
-                            self.double_tap_seen_gap = false;
-                        }
-                        self.edge_push_last_ms = now_ms;
-                        return actions;
-                    }
-                } else if self.edge_push_px > 0.0 {
-                    if self.edge_push_edge != Some(crossing.exit_edge)
-                        || now_ms.saturating_sub(self.edge_push_last_ms) > 400
-                    {
-                        self.edge_push_accum = 0.0;
-                    }
-                    self.edge_push_edge = Some(crossing.exit_edge);
-                    self.edge_push_last_ms = now_ms;
-                    self.edge_push_accum += outward;
-                    if self.edge_push_accum < self.edge_push_px {
-                        return actions;
-                    }
+                if !self.gate.allows(
+                    crossing.exit_edge,
+                    now_ms,
+                    outward,
+                    self.double_tap_to_switch,
+                    self.edge_push_px,
+                ) {
+                    return actions;
                 }
-                self.edge_push_accum = 0.0;
-                self.edge_push_edge = None;
 
                 let epoch = self.allocate_epoch();
                 let target_host_id = crossing.target_host_id.clone();
@@ -2008,8 +2031,7 @@ impl KvmEngine {
             return actions;
         };
         if self.prevent_fullscreen_crossing && self.fullscreen_active {
-            self.edge_push_accum = 0.0;
-            self.edge_push_edge = None;
+            self.clear_crossing_gates();
             return actions;
         }
         let (cx, cy) = cursor_pos;
@@ -2017,8 +2039,7 @@ impl KvmEngine {
             self.graph
                 .check_crossing(&self.local_host_id, cx, cy, EDGE_THRESHOLD_PX)
         else {
-            self.edge_push_accum = 0.0;
-            self.edge_push_edge = None;
+            self.clear_crossing_gates();
             return actions;
         };
         // During the guard period, only an outward push back across the
@@ -2027,33 +2048,25 @@ impl KvmEngine {
             && (crossing.target_host_id != source_host_id
                 || self.last_entry_edge != Some(crossing.exit_edge))
         {
-            self.edge_push_accum = 0.0;
-            self.edge_push_edge = None;
+            self.clear_crossing_gates();
             return actions;
         }
         let outward = outward_delta(crossing.exit_edge, dx, dy);
         if outward <= 0.0 {
             if outward_delta(crossing.exit_edge.opposite(), dx, dy) > 0.0 {
-                self.edge_push_accum = 0.0;
-                self.edge_push_edge = None;
+                self.clear_crossing_gates();
             }
             return actions;
         }
-        if self.edge_push_px > 0.0 {
-            if self.edge_push_edge != Some(crossing.exit_edge)
-                || now_ms.saturating_sub(self.edge_push_last_ms) > 400
-            {
-                self.edge_push_accum = 0.0;
-            }
-            self.edge_push_edge = Some(crossing.exit_edge);
-            self.edge_push_last_ms = now_ms;
-            self.edge_push_accum += outward;
-            if self.edge_push_accum < self.edge_push_px {
-                return actions;
-            }
+        if !self.gate.allows(
+            crossing.exit_edge,
+            now_ms,
+            outward,
+            false,
+            self.edge_push_px,
+        ) {
+            return actions;
         }
-        self.edge_push_accum = 0.0;
-        self.edge_push_edge = None;
 
         if crossing.target_host_id == source_host_id {
             self.release_received_inputs(&source_host_id, &mut actions);
@@ -3351,6 +3364,22 @@ mod tests {
             (1920, 1080),
             "Windows return must not reuse the hidden center park position"
         );
+    }
+
+    #[test]
+    fn crossing_gate_expires_and_never_combines_edges_or_modes() {
+        let mut gate = CrossingGate::Idle;
+        assert!(!gate.allows(Edge::Left, 0, 7.0, false, 10.0));
+        assert!(!gate.allows(Edge::Right, 1, 7.0, false, 10.0));
+        assert!(!gate.allows(Edge::Right, 402, 7.0, false, 10.0));
+        assert!(gate.allows(Edge::Right, 802, 3.0, false, 10.0));
+        assert!(!gate.allows(Edge::Left, 900, 1.0, true, 0.0));
+        assert!(!gate.allows(Edge::Left, 1501, 1.0, true, 0.0));
+        assert!(!gate.allows(Edge::Left, 1560, 1.0, true, 0.0));
+        assert!(gate.allows(Edge::Left, 1620, 1.0, true, 0.0));
+        assert!(!gate.allows(Edge::Left, 1621, 1.0, true, 0.0));
+        gate.leave_edge();
+        assert!(gate.allows(Edge::Left, 1622, 1.0, true, 0.0));
     }
 
     #[test]
