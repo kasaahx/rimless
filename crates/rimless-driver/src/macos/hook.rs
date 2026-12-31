@@ -857,10 +857,13 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
             });
             let ctx_ptr = Box::into_raw(ctx);
 
+            // Insert at the tail of `kCGHIDEventTap` so third-party HID remappers (Logi Options+,
+            // BetterTouchTool, Karabiner, LinearMouse) finish rewriting keycodes/modifier flags
+            // before Rimless captures and swallows them ahead of WindowServer / Dock / apps.
             let mach_port_ref = unsafe {
                 CGEventTapCreate(
                     CGEventTapLocation::HID,
-                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapPlacement::TailAppendEventTap,
                     CGEventTapOptions::Default,
                     event_mask,
                     raw_event_tap_callback,
