@@ -4124,3 +4124,6 @@ mod tests {
         )));
     }
 }
+
+#[cfg(all(test, feature = "virtual-driver"))]
+mod virtual_desk;
