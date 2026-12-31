@@ -50,3 +50,53 @@ class Relay:
     def close(self):
         self.closed.set()
         self.worker.join(timeout=3)
+
+
+class DatagramRelay:
+    """One socket per sender. Forward opaque datagrams to the opposite loopback peer."""
+
+    def __init__(self):
+        self.sockets = [
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)
+        ]
+        for sock in self.sockets:
+            sock.bind(("127.0.0.1", 0))
+        self.modes = ["pass", "pass"]
+        self.dropped = [0, 0]
+        self.forwarded = [0, 0]
+        self.pending = [None, None]
+        self.closed = threading.Event()
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def port(self, i):
+        return self.sockets[i].getsockname()[1]
+
+    def run(self):
+        peers = [None, None]
+        while not self.closed.is_set():
+            ready, _, _ = select.select(self.sockets, [], [], 0.05)
+            for sock in ready:
+                src = self.sockets.index(sock)
+                dst = 1 - src
+                data, peers[src] = sock.recvfrom(65535)
+                mode = self.modes[src]
+                if mode == "drop" or peers[dst] is None:
+                    self.dropped[src] += 1
+                    continue
+                if mode == "swap" and self.pending[src] is None:
+                    self.pending[src] = data
+                    continue
+                packets = [data]
+                if self.pending[src] is not None:
+                    packets.append(self.pending[src])
+                    self.pending[src] = None
+                for packet in packets:
+                    self.sockets[dst].sendto(packet, peers[dst])
+                    self.forwarded[src] += 1
+
+    def close(self):
+        self.closed.set()
+        self.worker.join(timeout=2)
+        for sock in self.sockets:
+            sock.close()

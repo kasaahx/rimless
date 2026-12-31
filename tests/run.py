@@ -17,9 +17,10 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 from integration.reconnect import WINDOWS, expect_control, launch_peer, rpc, wait_for
-from integration.relay import Relay
+from integration.relay import DatagramRelay, Relay
 
 ROOT = Path(__file__).resolve().parents[1]
+UDP_ACTIONS = ("udp_loss", "udp_reorder", "udp_fallback")
 ACTIONS = (
     "return",
     "pause_source",
@@ -52,7 +53,7 @@ def expect_event(events, expected, held):
 
 
 class Lab:
-    def __init__(self, root, binary):
+    def __init__(self, root, binary, udp=False):
         self.homes = [root / name for name in ("mac", "win")]
         self.binary = binary
         self.code = str(100000 + secrets.randbelow(900000))
@@ -64,6 +65,7 @@ class Lab:
             sock.bind(("127.0.0.1", 0))
             target = sock.getsockname()
             self.address = f"127.0.0.1:{sock.getsockname()[1]}"
+        self.udp = DatagramRelay() if udp else None
         self.relay = Relay(target)
         self.phase = "startup"
 
@@ -85,6 +87,7 @@ class Lab:
                 "start",
                 "--no-awdl",
                 *args,
+                udp_port=self.udp.port(i) if self.udp else None,
                 virtual_os=("macos", "windows")[i],
             )
             self.peers[i] = child
@@ -113,6 +116,8 @@ class Lab:
             for i in list(self.peers):
                 self.stop(i)
         self.relay.close()
+        if self.udp:
+            self.udp.close()
 
     def pause(self, victim, paused):
         # Local IPC completion precedes delivery of PeerPaused over TCP.
@@ -140,7 +145,85 @@ class Lab:
         for home in self.homes:
             expect_control(home, "local")
 
+    def send(self, src, event):
+        stream = self.peers[src].stdin
+        stream.write(json.dumps([event, None]).encode() + b"\n")
+        stream.flush()
+
+    def udp_step(self, src, action):
+        dst = 1 - src
+        relay = self.udp
+        self.phase = action
+        start = time.monotonic()
+        initial_drops = relay.dropped[src]
+        if action == "udp_fallback":
+            initial_drops = 0
+            # Force a fresh probe round, blocking only the chosen direction.
+            self.stop(0)
+            self.stop(1)
+            relay.close()
+            self.udp = relay = DatagramRelay()
+            relay.modes[src] = "drop"
+            self.launch(1)
+            wait_for(self.homes[1], False)
+            self.launch(0)
+            assert self.connected() == self.ids
+            assert relay.dropped[src] > 0
+        self.switch(src, dst)
+        self.phase = action
+
+        def move(dx):
+            return {"MouseMoveRel": {"dx": dx, "dy": 0.0}}
+
+        def receive(dx):
+            expect_event(self.outputs[dst], move(dx), (0, 0))
+
+        def until(predicate):
+            deadline = time.monotonic() + 3
+            while not predicate():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(action)
+                time.sleep(0.005)
+
+        before = relay.forwarded[src]
+        self.send(src, move(5))
+        receive(5)
+        if action == "udp_fallback":
+            assert relay.forwarded[src] == 0
+        else:
+            until(lambda: relay.forwarded[src] > before)
+            if action == "udp_loss":
+                dropped = relay.dropped[src]
+                relay.modes[src] = "drop"
+                self.send(src, move(9))
+                until(lambda: relay.dropped[src] > dropped)
+                # A discrete event must still arrive on TCP while UDP is blocked.
+                for state, count in [("Pressed", 1), ("Released", 0)]:
+                    key = {"Key": {"key": {"Code": "KeyJ"}, "state": state}}
+                    self.send(src, key)
+                    expect_event(self.outputs[dst], key, (count, 0))
+            else:
+                relay.modes[src] = "swap"
+                self.send(src, move(7))
+                until(lambda: relay.pending[src] is not None)
+                self.send(src, move(11))
+                receive(11)
+                receive(7)
+            relay.modes[src] = "pass"
+            self.send(src, move(13))
+            receive(13)
+        self.recall(src)
+        return {
+            "action": action,
+            "source": src,
+            "forwarded": relay.forwarded[src] - before,
+            "dropped": relay.dropped[src] - initial_drops,
+            "elapsed": time.monotonic() - start,
+        }
+
     def step(self, src, action):
+        if action in UDP_ACTIONS:
+            return self.udp_step(src, action)
         dst = 1 - src
         before = self.relay.forwarded
         self.switch(src, dst)
@@ -148,9 +231,7 @@ class Lab:
         key = {"Key": {"key": {"Code": "ShiftLeft"}, "state": "Pressed"}}
         button = {"MouseButton": {"button": "Left", "state": "Pressed"}}
         for event, held in [(key, (1, 0)), (button, (1, 1))]:
-            stream = self.peers[src].stdin
-            stream.write(json.dumps([event, None]).encode() + b"\n")
-            stream.flush()
+            self.send(src, event)
             sender = expect_event(self.outputs[dst], event, held)
             assert sender == ("MacOS", "Windows")[src]
         assert self.relay.forwarded > before, "control bypassed relay"
@@ -219,6 +300,7 @@ def main():
     length.add_argument("--steps", type=int)
     length.add_argument("--duration", type=int, help="minimum wall time in seconds")
     length.add_argument("--replay", type=Path)
+    length.add_argument("--udp", action="store_true")
     parser.add_argument(
         "--timeout", type=int, default=60, help="deadline per operation in seconds"
     )
@@ -229,8 +311,8 @@ def main():
         help="keep both processes alive without network faults",
     )
     args = parser.parse_args()
-    if args.steady and args.replay:
-        parser.error("--replay uses the recorded faults, omit --steady")
+    if args.steady and (args.udp or args.replay):
+        parser.error("--steady cannot be combined with a probe or replay")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     if (
         not __debug__
@@ -246,12 +328,18 @@ def main():
     if b"--virtual-input" not in help_text:
         parser.error("build with --no-default-features --features virtual-driver")
     rng = random.Random(args.seed)
-    if args.replay:
+    if args.udp:
+        actions = [(src, action) for action in UDP_ACTIONS for src in range(2)]
+    elif args.replay:
         actions = [json.loads(line) for line in args.replay.read_text().splitlines()]
         if not actions or any(
-            src not in (0, 1) or action not in ACTIONS for src, action in actions
+            src not in (0, 1) or action not in ACTIONS + UDP_ACTIONS
+            for src, action in actions
         ):
             parser.error("invalid action sequence")
+        args.udp = actions[0][1] in UDP_ACTIONS
+        if any((a in UDP_ACTIONS) != args.udp for _, a in actions):
+            parser.error("mixed UDP and TCP traces")
     else:
 
         def generate():
@@ -285,7 +373,7 @@ def main():
         "result": "ERROR",
     }
     with tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as root:
-        lab = Lab(Path(root), binary)
+        lab = Lab(Path(root), binary, args.udp)
         done = queue.Queue()
 
         def work():

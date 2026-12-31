@@ -28,7 +28,7 @@ python3 tests/run.py --binary target/virtual/debug/rimless --steps 7
 
 On Windows use Python 3.12 and append `.exe`. Without `--binary` the runner expects a virtual-only executable in target/debug. It verifies the test-only CLI flag before launching either peer. A build with no features has neither a physical nor a simulated display and cannot exercise real handoffs.
 
-Each step holds Shift and the left mouse button across a handoff. The first seven actions cover normal return, pausing each end, killing each end, a TCP stall in both directions and a one-way stall. Later actions use `--seed` (default 42). A killed receiver has no surviving input state to inspect. After crashes and stalls the peers must reconnect with the same identities and switch again. The relay handles TCP only. The roles emulate macOS and Windows inside two processes on the current OS. Native clipboard and hooks are disabled.
+Each step holds Shift and the left mouse button across a handoff. The first seven actions cover normal return, pausing each end, killing each end, a TCP stall in both directions and a one-way stall. Later actions use `--seed` (default 42). A killed receiver has no surviving input state to inspect. After crashes and stalls the peers must reconnect with the same identities and switch again. The default run relays TCP only. The roles emulate macOS and Windows inside two processes on the current OS. Native clipboard and hooks are disabled.
 
 - For a sustained run replace `--steps 7` with `--duration 28800` (seconds). Add `--steady` to use only normal return and pauses so memory samples cover the same two processes. The current action runs to completion. The watchdog allows 60 seconds per step by default.
 - Add `--metrics` with psutil installed, for example via `uv run --with psutil python tests/run.py --metrics --steps 7`. Metrics include RSS in bytes, cumulative CPU seconds, thread count and handles or file descriptors per PID. New PIDs mark new process lifetimes.
@@ -36,3 +36,9 @@ Each step holds Shift and the left mouse button across a handoff. The first seve
 - summary.json records the binary hash, outcome and completed count. events.jsonl records completed steps and optional metrics. Local confirmation time includes disconnection polling. Recovery time includes reconnection and a fresh control cycle where applicable. Neither is end-to-end input latency.
 
 See the [coverage and release checklist](docs/COVERAGE.md).
+
+## UDP probes
+
+Use `--udp` instead of `--steps` to run six cases in both directions. The virtual build directs outbound loopback datagrams to separate test sockets. The relay forwards opaque bytes, learns both endpoints during the normal session probes and records actual packet counts. No system routing changes are needed.
+
+Check one dropped movement while a key press and release still arrive over TCP, then verify the next movement. Reverse two distinct datagrams and check arrival order. Finally restart both processes with one UDP direction blocked during negotiation and verify movement still arrives despite zero forwarded packets in that direction. This checks negotiation-time TCP fallback. It does not require a live UDP session to renegotiate after a lost packet.

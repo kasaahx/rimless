@@ -25,6 +25,10 @@ use crate::tcp::{
 };
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::udp::split_awdl_udp;
+/// Loopback-only outbound test relay. Each daemon owns one endpoint for its lifetime.
+#[cfg(feature = "test-relay")]
+pub static TEST_RELAY: std::sync::OnceLock<std::num::NonZeroU16> = std::sync::OnceLock::new();
+
 use crate::udp::{validate_udp_port, UdpInputChannel, UdpInputReceiver, UdpInputSender};
 
 /// Active transport backend carrying a [`PeerSession`].
@@ -260,7 +264,17 @@ async fn negotiate_session(
         recv_remote_udp_port(&mut tcp_reader, noise.session_id(), handshake_timeout).await?;
 
     let peer_udp_addr = SocketAddr::new(peer_tcp_addr.ip(), remote_udp_port);
-    let (udp_sender, mut udp_receiver) = udp_channel.split(peer_udp_addr);
+    // Only virtual test processes opt in. Keep the negotiated address for diagnostics.
+    #[cfg(feature = "test-relay")]
+    let destination = match TEST_RELAY.get() {
+        Some(port) if peer_tcp_addr.ip().is_loopback() => {
+            SocketAddr::new(peer_tcp_addr.ip(), port.get())
+        }
+        _ => peer_udp_addr,
+    };
+    #[cfg(not(feature = "test-relay"))]
+    let destination = peer_udp_addr;
+    let (udp_sender, mut udp_receiver) = udp_channel.split(destination);
 
     // Symmetric UDP hole-punch + reachability verification:
     // 1. Both peers send empty authenticated UDP probes immediately so stateful OS firewalls

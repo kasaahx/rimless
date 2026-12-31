@@ -102,13 +102,17 @@ def expect_control(home, expected):
     raise TimeoutError(f"{home.name} did not enter {expected}")
 
 
-def launch_peer(binary, code, home, *args, virtual_os=None):
+def launch_peer(binary, code, home, *args, virtual_os=None, udp_port=None):
     home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), APPDATA=str(home),
+               XDG_CONFIG_HOME=str(home), RIMLESS_TEST_OS=virtual_os or "macos")
+    env.pop("RIMLESS_TEST_UDP_PORT", None)
+    if udp_port:
+        env["RIMLESS_TEST_UDP_PORT"] = str(udp_port)
     return subprocess.Popen(
         [binary, "--socket", endpoint(home), "--config", home / "rimless/config.json",
          *args, "--virtual-input" if virtual_os else "--no-kvm", "--no-clipboard", "--pair-code", code],
-        env=dict(os.environ, HOME=str(home), USERPROFILE=str(home), APPDATA=str(home),
-                 XDG_CONFIG_HOME=str(home), RIMLESS_TEST_OS=virtual_os or "macos"),
+        env=env,
         stdin=subprocess.PIPE if virtual_os else subprocess.DEVNULL,
         stdout=subprocess.PIPE if virtual_os else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

@@ -10,6 +10,10 @@ use tokio::sync::mpsc;
 const _: () = assert!(!rimless_driver::virtual_driver::NATIVE_LINKED);
 
 pub fn profile() -> (OsKind, Vec<DisplayDescriptor>) {
+    if let Ok(port) = std::env::var("RIMLESS_TEST_UDP_PORT") {
+        rimless_net::session::TEST_RELAY
+            .get_or_init(|| port.parse().expect("invalid test relay port"));
+    }
     let os = match std::env::var("RIMLESS_TEST_OS").as_deref() {
         Ok("windows") => OsKind::Windows,
         _ => OsKind::MacOS,

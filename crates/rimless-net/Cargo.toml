@@ -9,6 +9,7 @@ rust-version.workspace = true
 [features]
 default = ["awdl"]
 awdl = []
+test-relay = []
 
 [dependencies]
 mdns-sd.workspace = true

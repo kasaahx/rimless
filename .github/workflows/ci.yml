@@ -47,6 +47,7 @@ jobs:
           cargo test --locked -p rimless-daemon --no-default-features --features virtual-driver virtual_desk
           cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver
           python3 tests/run.py --steps 7
+          python3 tests/run.py --udp
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
