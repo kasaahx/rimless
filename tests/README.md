@@ -16,3 +16,23 @@ For an isolated build use `cargo test --workspace --no-default-features`. This a
 Run `cargo test -p rimless-daemon --no-default-features --features virtual-driver virtual_desk`. Set RIMLESS_TEST_SEED (default 42) and RIMLESS_TEST_STEPS (default 128) to replay a sequence with the same source revision. Each round switches between two of three devices, holds a key and mouse button, then pauses, disconnects or returns. It checks release events as well as final state. The mixed-DPI test drives a physical seam in both directions and checks Unicode clipboard echo suppression.
 
 These tests use the private engine and synchronous in-memory messages. They do not measure transport latency or OS delivery. The virtual driver rounds relative motion to logical pixels and does not model native acceleration.
+
+## Two-process virtual input
+
+Use a separate target directory if you also build the native app. From the repository root:
+
+```sh
+cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver --target-dir target/virtual
+python3 tests/run.py --binary target/virtual/debug/rimless --steps 7
+```
+
+On Windows use Python 3.12 and append `.exe`. Without `--binary` the runner expects a virtual-only executable in target/debug. It verifies the test-only CLI flag before launching either peer. A build with no features has neither a physical nor a simulated display and cannot exercise real handoffs.
+
+Each step holds Shift and the left mouse button across a handoff. The first seven actions cover normal return, pausing each end, killing each end, a TCP stall in both directions and a one-way stall. Later actions use `--seed` (default 42). A killed receiver has no surviving input state to inspect. After crashes and stalls the peers must reconnect with the same identities and switch again. The relay handles TCP only. The roles emulate macOS and Windows inside two processes on the current OS. Native clipboard and hooks are disabled.
+
+- For a sustained run replace `--steps 7` with `--duration 28800` (seconds). Add `--steady` to use only normal return and pauses so memory samples cover the same two processes. The current action runs to completion. The watchdog allows 60 seconds per step by default.
+- Add `--metrics` with psutil installed, for example via `uv run --with psutil python tests/run.py --metrics --steps 7`. Metrics include RSS in bytes, cumulative CPU seconds, thread count and handles or file descriptors per PID. New PIDs mark new process lifetimes.
+- Each run prints its directory under target/stability. Use `--replay target/stability/RUN_ID/actions.jsonl` in place of the length option. The trace records role and action before execution. Replaying it does not reproduce networking or OS scheduling. Startup failures may have no trace.
+- summary.json records the binary hash, outcome and completed count. events.jsonl records completed steps and optional metrics. Local confirmation time includes disconnection polling. Recovery time includes reconnection and a fresh control cycle where applicable. Neither is end-to-end input latency.
+
+See the [coverage and release checklist](docs/COVERAGE.md).

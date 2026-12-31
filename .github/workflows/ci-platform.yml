@@ -34,6 +34,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Exercise two virtual daemons with synthetic input and TCP faults
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver
+          python tests/run.py --steps 7
+      - name: Save virtual input failure trace
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-${{ inputs.runner }}
+          path: target/stability/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Check isolated peers, diagnostics, approvals and recovery
         shell: bash
         run: |

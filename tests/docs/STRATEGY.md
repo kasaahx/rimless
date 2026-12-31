@@ -1,6 +1,6 @@
 # Stability test plan
 
-Proposed work for the beta.4 baseline. Only the existing checks in the next section are available today.
+Design and acceptance goals. See [current commands](../README.md) and [coverage](COVERAGE.md) for the implemented subset.
 
 ## Baseline
 
@@ -24,16 +24,17 @@ Deliver in three independently reviewable changes. Use Python and real daemon bi
 
 Initial deadlines follow the current script where applicable. Record separately the time from fault to local control, from restart or resume to reconnection, and from reconnection to successful control. Use a single monotonic observer per interval. Report sample counts and timeouts alongside percentiles. Do not treat daemon state transitions as input latency.
 
-### Proposed invocation
+### Virtual-only invocation
 
-Keep the original CI entry point. Add an opt-in runner with these example commands after milestone 1.
+The original CLI regression remains separate from the virtual input runner.
 
 ```sh
-python3 tests/run.py --preset stress --seed 42 --steps 1000
+cargo build -p rimless-daemon --no-default-features --features virtual-driver
+python3 tests/run.py --seed 42 --steps 7
 python3 tests/run.py --replay target/stability/RUN_ID/actions.jsonl
 ```
 
-Replace the run ID with the failing run's directory name. Write artifacts outside temporary homes under target/stability. Include summary.json (version, commit when known, binary hash, OS, preset, seed, elapsed time, counts and first failure), actions.jsonl and events.jsonl (step, relative time, role, expected and observed states). Use an allowlist. Exclude raw RPC payloads, private keys, pairing codes, personal paths, clipboard contents and transferred data. Test redaction with sentinel values. Preserve reports on failure before removing test homes.
+Replace the run ID with the failing run's directory name. Target reporting contract for future work. Write artifacts outside temporary homes under target/stability. Include summary.json (version, commit when known, binary hash, OS, preset, seed, elapsed time, counts and first failure), actions.jsonl and events.jsonl (step, relative time, role, expected and observed states). Use an allowlist. Exclude raw RPC payloads, private keys, pairing codes, personal paths, clipboard contents and transferred data. Test redaction with sentinel values. Preserve reports on failure before removing test homes.
 
 ## Milestone 2 — sustained load and network faults
 

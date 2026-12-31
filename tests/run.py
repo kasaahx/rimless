@@ -1,0 +1,383 @@
+"""Run synthetic input through isolated real daemons. No OS input or clipboard."""
+
+import argparse
+import hashlib
+import json
+import queue
+import random
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from integration.reconnect import WINDOWS, expect_control, launch_peer, rpc, wait_for
+from integration.relay import Relay
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTIONS = (
+    "return",
+    "pause_source",
+    "pause_target",
+    "kill_source",
+    "kill_target",
+    "tcp_stall",
+    "tcp_one_way",
+)
+
+
+def observe(stream, events):
+    with stream:
+        for line in stream:
+            if line.startswith(b"RIMLESS_OUTPUT "):
+                events.put(json.loads(line.split(b" ", 1)[1]))
+
+
+def expect_event(events, expected, held):
+    deadline = time.monotonic() + 5
+    while True:
+        event, sender, keys, buttons = events.get(
+            timeout=max(0, deadline - time.monotonic())
+        )
+        if "MouseMoveAbs" in event:
+            continue
+        assert event == expected, (expected, event)
+        assert (keys, buttons) == held, (held, keys, buttons)
+        return sender
+
+
+class Lab:
+    def __init__(self, root, binary):
+        self.homes = [root / name for name in ("mac", "win")]
+        self.binary = binary
+        self.code = str(100000 + secrets.randbelow(900000))
+        self.lock = threading.Lock()
+        self.closed = False
+        self.peers = {}
+        self.outputs = {}
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            target = sock.getsockname()
+            self.address = f"127.0.0.1:{sock.getsockname()[1]}"
+        self.relay = Relay(target)
+        self.phase = "startup"
+
+    def launch(self, i, initial=False):
+        args = (
+            ["--bind", self.address]
+            if i
+            else ["--no-lan", "--peer", self.relay.address]
+        )
+        if initial:
+            args.append("--yes")
+        with self.lock:
+            if self.closed:
+                raise InterruptedError
+            child = launch_peer(
+                self.binary,
+                self.code,
+                self.homes[i],
+                "start",
+                "--no-awdl",
+                *args,
+                virtual_os=("macos", "windows")[i],
+            )
+            self.peers[i] = child
+            self.outputs[i] = events = queue.Queue()
+            threading.Thread(
+                target=observe, args=(child.stdout, events), daemon=True
+            ).start()
+
+    def connected(self):
+        states = [wait_for(home, True, 25) for home in self.homes]
+        assert [s["os"] for s in states] == ["MacOS", "Windows"]
+        for s in states:
+            assert s["capture_active"] and s["kvm_enabled"]
+        return [s["host_id"] for s in states]
+
+    def stop(self, i):
+        child = self.peers[i]
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        child.stdin.close()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            for i in list(self.peers):
+                self.stop(i)
+        self.relay.close()
+
+    def pause(self, victim, paused):
+        # Local IPC completion precedes delivery of PeerPaused over TCP.
+        state = rpc(self.homes[victim], "set_paused", paused=paused)
+        assert state["paused"] == paused
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            peers = rpc(self.homes[1 - victim])["peers"]
+            if any(
+                p["host_id"] == self.ids[victim] and p["remote_paused"] == paused
+                for p in peers
+            ):
+                return
+            time.sleep(0.01)
+        raise TimeoutError(f"remote_paused did not reach {paused}")
+
+    def switch(self, src, dst):
+        self.phase = "switch"
+        rpc(self.homes[src], "switch_host", target_host_id=self.ids[dst])
+        expect_control(self.homes[src], "sending")
+        expect_control(self.homes[dst], "receiving")
+
+    def recall(self, src):
+        rpc(self.homes[src], "switch_host", target_host_id=self.ids[src])
+        for home in self.homes:
+            expect_control(home, "local")
+
+    def step(self, src, action):
+        dst = 1 - src
+        before = self.relay.forwarded
+        self.switch(src, dst)
+        self.phase = "input"
+        key = {"Key": {"key": {"Code": "ShiftLeft"}, "state": "Pressed"}}
+        button = {"MouseButton": {"button": "Left", "state": "Pressed"}}
+        for event, held in [(key, (1, 0)), (button, (1, 1))]:
+            stream = self.peers[src].stdin
+            stream.write(json.dumps([event, None]).encode() + b"\n")
+            stream.flush()
+            sender = expect_event(self.outputs[dst], event, held)
+            assert sender == ("MacOS", "Windows")[src]
+        assert self.relay.forwarded > before, "control bypassed relay"
+        self.phase = action
+        started = time.monotonic()
+        victim = src if action.endswith("source") else dst
+        crashed = action.startswith("kill")
+        if action.startswith("tcp_"):
+            self.relay.blocked = (
+                frozenset([src]) if action == "tcp_one_way" else frozenset([0, 1])
+            )
+            try:
+                for home in self.homes:
+                    wait_for(home, False)
+                    expect_control(home, "local")
+            finally:
+                self.relay.blocked = frozenset()
+        elif crashed:
+            self.stop(victim)
+            wait_for(self.homes[1 - victim], False)
+            expect_control(self.homes[1 - victim], "local")
+        elif action.startswith("pause"):
+            self.pause(victim, True)
+            for home in self.homes:
+                expect_control(home, "local")
+            self.pause(victim, False)
+        else:
+            self.recall(src)
+        recalled = time.monotonic()
+        if action != "kill_target":
+            self.phase = "release"
+            pending = {"Key": key["Key"], "MouseButton": button["MouseButton"]}
+            while pending:
+                event, _, keys, buttons = self.outputs[dst].get(timeout=5)
+                if "MouseMoveAbs" in event:
+                    continue
+                kind = next(iter(event))
+                assert kind in pending
+                pressed = pending.pop(kind)
+                assert event[kind] == dict(pressed, state="Released")
+            assert (keys, buttons) == (0, 0)
+        if crashed or action.startswith("tcp_"):
+            self.phase = "restart"
+            if crashed:
+                self.launch(victim)
+            assert self.connected() == self.ids
+            self.switch(src, dst)
+            self.recall(src)
+        return {
+            "action": action,
+            "source": src,
+            "local_confirmed_s": recalled - started,
+            "recovery_s": time.monotonic() - started,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=ROOT / "target/debug" / ("rimless.exe" if WINDOWS else "rimless"),
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--steps", type=int)
+    length.add_argument("--duration", type=int, help="minimum wall time in seconds")
+    length.add_argument("--replay", type=Path)
+    parser.add_argument(
+        "--timeout", type=int, default=60, help="deadline per operation in seconds"
+    )
+    parser.add_argument("--metrics", action="store_true")
+    parser.add_argument(
+        "--steady",
+        action="store_true",
+        help="keep both processes alive without network faults",
+    )
+    args = parser.parse_args()
+    if args.steady and args.replay:
+        parser.error("--replay uses the recorded faults, omit --steady")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if (
+        not __debug__
+        or args.timeout < 1
+        or (args.steps is not None and args.steps < 1)
+        or (args.duration is not None and args.duration < 1)
+    ):
+        parser.error("requires assertions, positive timeout and steps")
+    if args.metrics:
+        import psutil
+    binary = args.binary.resolve()
+    help_text = subprocess.check_output([binary, "start", "--help"], timeout=10)
+    if b"--virtual-input" not in help_text:
+        parser.error("build with --no-default-features --features virtual-driver")
+    rng = random.Random(args.seed)
+    if args.replay:
+        actions = [json.loads(line) for line in args.replay.read_text().splitlines()]
+        if not actions or any(
+            src not in (0, 1) or action not in ACTIONS for src, action in actions
+        ):
+            parser.error("invalid action sequence")
+    else:
+
+        def generate():
+            choices = ACTIONS[:3] if args.steady else ACTIONS
+            run_start = time.monotonic()
+            i = 0
+            while args.duration or i < (args.steps or 10):
+                yield (
+                    rng.randrange(2),
+                    choices[i] if i < len(choices) else rng.choice(choices),
+                )
+                i += 1
+                if args.duration and time.monotonic() - run_start >= args.duration:
+                    return
+
+        actions = generate()
+    out = ROOT / "target/stability" / secrets.token_hex(6)
+    out.mkdir(parents=True)
+    print(out, flush=True)
+    start = time.monotonic()
+    version = subprocess.check_output(
+        [binary, "--version"], text=True, timeout=10
+    ).strip()
+    report = {
+        "version": version,
+        "seed": None if args.replay else args.seed,
+        "platform": sys.platform,
+        "metrics": args.metrics,
+        "completed": 0,
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "result": "ERROR",
+    }
+    with tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as root:
+        lab = Lab(Path(root), binary)
+        done = queue.Queue()
+
+        def work():
+            try:
+                lab.launch(1, True)
+                wait_for(lab.homes[1], False)
+                lab.launch(0, True)
+                lab.ids = lab.connected()
+                with (out / "actions.jsonl").open("w") as trace:
+                    for i, (src, action) in enumerate(actions):
+                        print(json.dumps([src, action]), file=trace, flush=True)
+                        result = lab.step(src, action)
+                        done.put((i + 1, result))
+                done.put(None)
+            except BaseException as exc:  # noqa: BLE001 - relay worker errors to the supervisor
+                done.put(exc)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        deadline = start + args.timeout
+        next_sample = start + 1
+        try:
+            with (out / "events.jsonl").open("w") as log:
+                while True:
+                    now = time.monotonic()
+                    if now > deadline:
+                        raise TimeoutError(lab.phase)
+                    if args.metrics and now >= next_sample:
+                        with lab.lock:
+                            for role, child in lab.peers.items():
+                                if child.poll() is not None:
+                                    continue
+                                try:
+                                    proc = psutil.Process(child.pid)
+                                    print(
+                                        json.dumps(
+                                            {
+                                                "t": now - start,
+                                                "role": role,
+                                                "pid": child.pid,
+                                                "rss": proc.memory_info().rss,
+                                                "cpu": proc.cpu_times()[:2],
+                                                "threads": proc.num_threads(),
+                                                "handles": proc.num_handles()
+                                                if WINDOWS
+                                                else proc.num_fds(),
+                                            }
+                                        ),
+                                        file=log,
+                                        flush=True,
+                                    )
+                                except psutil.NoSuchProcess:
+                                    pass
+                        next_sample = now + 10
+                    try:
+                        value = done.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if value is None:
+                        break
+                    if isinstance(value, BaseException):
+                        raise value
+                    completed, result = value
+                    report["completed"] = completed
+                    deadline = time.monotonic() + args.timeout
+                    print(
+                        json.dumps(
+                            dict(
+                                t=time.monotonic() - start,
+                                completed=completed,
+                                **result,
+                            )
+                        ),
+                        file=log,
+                        flush=True,
+                    )
+            report["result"] = "PASS"
+        except BaseException as exc:
+            report["phase"] = lab.phase
+            report["error"] = type(exc).__name__
+            if isinstance(exc, (TimeoutError, queue.Empty)):
+                report["result"] = "TIMEOUT"
+            elif isinstance(exc, AssertionError):
+                report["result"] = "FAIL"
+            raise
+        finally:
+            lab.close()
+            thread.join(timeout=3)
+            report["elapsed"] = time.monotonic() - start
+            (out / "summary.json").write_text(json.dumps(report, indent=2))
+            print(report)
+
+
+if __name__ == "__main__":
+    main()

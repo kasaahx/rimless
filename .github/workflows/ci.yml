@@ -31,3 +31,26 @@ jobs:
     uses: ./.github/workflows/ci-platform.yml
     with:
       runner: windows-latest
+
+  virtual-linux:
+    name: Headless virtual devices
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Simulate mixed-platform devices
+        env:
+          RIMLESS_TEST_STEPS: "10000"
+        run: |
+          cargo test --locked -p rimless-daemon --no-default-features --features virtual-driver virtual_desk
+          cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver
+          python3 tests/run.py --steps 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: stability-linux
+          path: target/stability/
+          if-no-files-found: ignore
+          retention-days: 7
