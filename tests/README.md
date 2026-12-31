@@ -48,3 +48,15 @@ Check one dropped movement while a key press and release still arrive over TCP, 
 Run `python3 tests/run.py --clipboard` against the virtual-only build. Each daemon keeps a private clipboard. The normal poller, policy checks, network transfer and apply queue remain active. Ten cases check both directions with Unicode text, HTML plus plain text, a PNG spanning four chunks, policy changes and file transfer. The probe checks digests, rejects unexpected writes and compares the saved file byte for byte in the temporary recipient profile.
 
 The policy probe blocks writes while paused, disabled, receive-only at the source or send-only at the destination. After restoring both directions it explicitly copies the same text again. Platforms without a clipboard change counter retain digest-only suppression. Native clipboard formats and pasting into applications still need OS tests.
+
+## Paced endurance run
+
+After building the virtual-only daemon, use the same command on each host with Python and psutil installed.
+
+```sh
+python3 tests/run.py --steady --metrics --duration 28800 --interval-ms 1000
+```
+
+Use 1800 seconds for a 30-minute check, 28800 for eight hours or 86400 for a full day. With this setting the runner waits one second between operations. The delay counts toward the requested duration and is excluded from the operation timeout. Leave it out for an unpaced run. Keep the host awake and the session active.
+
+With metrics enabled, progress.json is replaced after the first sample and roughly every ten seconds. For each role it tracks the latest PID, sample count, first and latest readings and peak sampled RSS for that PID. Check that the same two PIDs remain alive and inspect events.jsonl for growth after warm-up. A PASS in summary.json means the action assertions passed. It does not impose a memory or CPU budget. A RUNNING snapshot can become stale if the supervisor is killed.

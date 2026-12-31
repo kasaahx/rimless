@@ -313,6 +313,9 @@ def main():
     parser.add_argument(
         "--timeout", type=int, default=60, help="deadline per operation in seconds"
     )
+    parser.add_argument(
+        "--interval-ms", type=int, default=0, help="pause between generated actions"
+    )
     parser.add_argument("--metrics", action="store_true")
     parser.add_argument(
         "--steady",
@@ -320,6 +323,11 @@ def main():
         help="keep both processes alive without network faults",
     )
     args = parser.parse_args()
+    if args.interval_ms < 0 or (
+        args.interval_ms and (args.udp or args.clipboard or args.replay)
+    ):
+        parser.error("--interval-ms requires generated actions and a nonnegative delay")
+    interval = args.interval_ms / 1000
     if args.steady and (args.udp or args.clipboard or args.replay):
         parser.error("--steady cannot be combined with a probe or replay")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -367,8 +375,16 @@ def main():
                     choices[i] if i < len(choices) else rng.choice(choices),
                 )
                 i += 1
-                if args.duration and time.monotonic() - run_start >= args.duration:
-                    return
+                if args.duration:
+                    remaining = args.duration - (time.monotonic() - run_start)
+                    if remaining <= 0:
+                        return
+                    if interval:
+                        time.sleep(min(interval, remaining))
+                        if time.monotonic() - run_start >= args.duration:
+                            return
+                elif interval and i < (args.steps or 10):
+                    time.sleep(interval)
 
         actions = generate()
     out = ROOT / "target/stability" / secrets.token_hex(6)
@@ -383,10 +399,25 @@ def main():
         "seed": None if args.replay else args.seed,
         "platform": sys.platform,
         "metrics": args.metrics,
+        "steady": args.steady,
+        "duration": args.duration,
+        "interval_ms": args.interval_ms,
+        "resources": {},
         "completed": 0,
         "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "result": "ERROR",
     }
+
+    def snapshot(status):
+        temp = out / "progress.tmp"
+        temp.write_text(
+            json.dumps(
+                {**report, "result": status, "elapsed": time.monotonic() - start},
+                indent=2,
+            )
+        )
+        temp.replace(out / "progress.json")
+
     with tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as root:
         lab = Lab(Path(root), binary, args.udp, args.clipboard)
         done = queue.Queue()
@@ -423,25 +454,34 @@ def main():
                                     continue
                                 try:
                                     proc = psutil.Process(child.pid)
-                                    print(
-                                        json.dumps(
-                                            {
-                                                "t": now - start,
-                                                "role": role,
-                                                "pid": child.pid,
-                                                "rss": proc.memory_info().rss,
-                                                "cpu": proc.cpu_times()[:2],
-                                                "threads": proc.num_threads(),
-                                                "handles": proc.num_handles()
-                                                if WINDOWS
-                                                else proc.num_fds(),
-                                            }
-                                        ),
-                                        file=log,
-                                        flush=True,
+                                    sample = {
+                                        "t": now - start,
+                                        "role": role,
+                                        "pid": child.pid,
+                                        "rss": proc.memory_info().rss,
+                                        "cpu": proc.cpu_times()[:2],
+                                        "threads": proc.num_threads(),
+                                        "handles": proc.num_handles()
+                                        if WINDOWS
+                                        else proc.num_fds(),
+                                    }
+                                    print(json.dumps(sample), file=log, flush=True)
+                                    resources = report["resources"]
+                                    if resources.get(role, {}).get("pid") != child.pid:
+                                        resources[role] = {
+                                            "pid": child.pid,
+                                            "samples": 0,
+                                            "first": sample,
+                                        }
+                                    stats = resources[role]
+                                    stats["samples"] += 1
+                                    stats["latest"] = sample
+                                    stats["peak_rss"] = max(
+                                        stats.get("peak_rss", 0), sample["rss"]
                                     )
                                 except psutil.NoSuchProcess:
                                     pass
+                        snapshot("RUNNING")
                         next_sample = now + 10
                     try:
                         value = done.get(timeout=0.25)
@@ -453,7 +493,7 @@ def main():
                         raise value
                     completed, result = value
                     report["completed"] = completed
-                    deadline = time.monotonic() + args.timeout
+                    deadline = time.monotonic() + args.timeout + interval
                     print(
                         json.dumps(
                             dict(
@@ -479,6 +519,7 @@ def main():
             thread.join(timeout=3)
             report["elapsed"] = time.monotonic() - start
             (out / "summary.json").write_text(json.dumps(report, indent=2))
+            snapshot(report["result"])
             print(report)
 
 
