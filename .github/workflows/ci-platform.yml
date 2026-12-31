@@ -37,7 +37,7 @@ jobs:
           cargo build --locked -p rimless-daemon
           binary=target/debug/rimless
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
-          python scripts/test-reconnect.py "$binary"
+          python tests/integration/reconnect.py "$binary"
 
   desktop:
     name: Desktop UI & Tauri (${{ inputs.runner }})

@@ -42,7 +42,7 @@ The macOS script uses the native machine architecture and `hdiutil`. On Windows,
 
 ## Check reconnects and settings
 
-Run `python3 scripts/test-reconnect.py` on macOS or `py -3 scripts/test-reconnect.py` on Windows after building the release CLI. An optional first argument selects the packaged desktop executable. Two loopback peers use temporary profiles and separate IPC endpoints. The script checks both diagnostic commands while a file is pending, rejects an offer, approves a second offer, compares bytes and waits for the sender’s save confirmation. It verifies 500 control handoffs, 100 pause returns, process crashes on both sides, trust and settings persistence, and recovery after process suspension on macOS. It verifies that both peers disabled KVM before switching control. No real keyboard or mouse is needed.
+Run `python3 tests/integration/reconnect.py` on macOS or `py -3 tests/integration/reconnect.py` on Windows after building the release CLI. An optional first argument selects the packaged desktop executable. Two loopback peers use temporary profiles and separate IPC endpoints. The script checks both diagnostic commands while a file is pending, rejects an offer, approves a second offer, compares bytes and waits for the sender’s save confirmation. It verifies 500 control handoffs, 100 pause returns, process crashes on both sides, trust and settings persistence, and recovery after process suspension on macOS. It verifies that both peers disabled KVM before switching control. No real keyboard or mouse is needed.
 
 ### Two-computer acceptance
 

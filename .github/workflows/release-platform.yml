@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           mkdir release-assets
           cli="rimless-${{ inputs.target }}${{ inputs.ext }}"
-          python scripts/test-reconnect.py "target/${{ inputs.target }}/release/rimless${{ inputs.ext }}"
+          python tests/integration/reconnect.py "target/${{ inputs.target }}/release/rimless${{ inputs.ext }}"
           cp "target/${{ inputs.target }}/release/rimless${{ inputs.ext }}" "release-assets/$cli"
           bundle=apps/desktop/src-tauri/target/release/bundle
           version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
