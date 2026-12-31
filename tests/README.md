@@ -68,3 +68,24 @@ Use `python3 tests/run.py --complex` with the virtual-only build. The five cases
 - Transfer a 16 MiB file in each direction through a paced TCP relay. After at least 1 MiB of traffic, press Shift and the left mouse button, recall control and verify both releases before the file finishes. Check the sender's completion acknowledgement and compare the saved bytes. The relay counter includes protocol overhead and both directions.
 - Repeat five control cycles per direction with varying delays of 1 to 80 ms per relay read. Check actual delayed reads, event order and final held state. This models TCP delivery jitter at the application boundary. Read sizes and scheduling vary between runs.
 - Connect two macOS profiles to a Windows profile. Check 20 round trips, then switch directly between targets in both directions while holding input. Finally let each client take over the hub while the other client holds input. Verify the displaced device returns to local control, held inputs are released and the new controller can send fresh input. These profiles run on the same host OS.
+
+## Two physical hosts
+
+Run `tests/cross_host.py` on macOS with a trusted Windows machine reachable via noninteractive SSH. The remote shell must be PowerShell with `uv python find --offline 3.13` available. Use the same source revision on both hosts. From the repository root on the Mac and from a fresh source tree under the Windows user's TEMP directory, build the test executable on each host.
+
+```sh
+cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver
+```
+
+For example, with SSH alias `windows-host` and the Windows tree under `$env:TEMP/rimless-test`, run on macOS
+
+```sh
+python3 tests/cross_host.py windows-host rimless-test --windows-listen --cycles 50
+python3 tests/cross_host.py windows-host rimless-test --tunnel
+```
+
+The first command uses SSH for orchestration. Rimless connects directly over the private IPv4 addresses seen by SSH. Use `--addresses MAC_IP WINDOWS_IP` for another private route. Omit `--windows-listen` to listen on macOS. Use a trusted network because the direct listener enables discovery and automatically accepts peers with the ephemeral pairing code. The second command uses loopback listeners and SSH reverse forwarding for TCP. It exercises fallback without carrying UDP over the tunnel. Neither command changes firewall rules.
+
+Each cycle drives both directions. The runner checks the peer addresses, reciprocal identities, OS profiles, mouse movement, ordered key and button presses, and release on recall. It checks both directions of text, HTML, PNG and file copying. It then kills each controlling test process in turn, verifies release on the survivor, restarts with the same profile and checks a fresh handoff. The source PNG digest is authoritative because zlib versions can emit different streams for identical pixels.
+
+The printed directory contains events.jsonl. Source 0 is macOS and 1 is Windows. Check the final PASS record and the per-action udp_sent deltas to distinguish direct UDP delivery tests from TCP fallback. The runner allows fallback on either route. A failed SSH connection or interrupted run may leave an incomplete trace. The temporary profiles are separate from the installed desktop. Native hooks, physical cursor capture, OS clipboard formats and AWDL are outside this test.

@@ -18,3 +18,9 @@ Follow [the commands](../README.md) and record commit, OS, build features, elaps
 - [ ] Check real gestures, sleep/wake, display unplug and two-Mac AWDL separately. Verify default macOS packaging includes AWDL even when disabled in preferences.
 
 The UDP probe additionally checks loss, reordering and one-way negotiation failure. Future coverage includes automated VM reset, Windows native application probes and latency measurement. Do not infer these from virtual test passes.
+
+## Cross-host run on 2027-01-01
+
+Daemon revision `bb9d4eb`, debug builds with only virtual-driver on macOS and Windows 11 x64. Windows listened on the Tailscale interface. In 17.59 seconds the direct run completed 50 cycles per direction, eight clipboard checks, two forced sender restarts and two post-restart handoffs. Each of 104 input sequences recorded one outgoing UDP datagram and matching remote motion. The SSH reverse tunnel run completed five cycles per direction and the same clipboard and restart checks in 11.27 seconds with zero outgoing UDP datagrams across 14 sequences.
+
+Initial connection attempts timed out with macOS listening over Tailscale and with either host listening over local Wi-Fi. The cause was not established. The passing routes do not establish LAN reachability or incoming firewall behavior on a fresh install.
