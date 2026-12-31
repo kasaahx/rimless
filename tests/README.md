@@ -42,3 +42,9 @@ See the [coverage and release checklist](docs/COVERAGE.md).
 Use `--udp` instead of `--steps` to run six cases in both directions. The virtual build directs outbound loopback datagrams to separate test sockets. The relay forwards opaque bytes, learns both endpoints during the normal session probes and records actual packet counts. No system routing changes are needed.
 
 Check one dropped movement while a key press and release still arrive over TCP, then verify the next movement. Reverse two distinct datagrams and check arrival order. Finally restart both processes with one UDP direction blocked during negotiation and verify movement still arrives despite zero forwarded packets in that direction. This checks negotiation-time TCP fallback. It does not require a live UDP session to renegotiate after a lost packet.
+
+## Clipboard probes
+
+Run `python3 tests/run.py --clipboard` against the virtual-only build. Each daemon keeps a private clipboard. The normal poller, policy checks, network transfer and apply queue remain active. Ten cases check both directions with Unicode text, HTML plus plain text, a PNG spanning four chunks, policy changes and file transfer. The probe checks digests, rejects unexpected writes and compares the saved file byte for byte in the temporary recipient profile.
+
+The policy probe blocks writes while paused, disabled, receive-only at the source or send-only at the destination. After restoring both directions it explicitly copies the same text again. Platforms without a clipboard change counter retain digest-only suppression. Native clipboard formats and pasting into applications still need OS tests.

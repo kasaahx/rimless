@@ -2,7 +2,6 @@
 
 import json
 import os
-from pathlib import Path
 import secrets
 import signal
 import socket
@@ -10,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-
+from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
 
@@ -69,7 +68,7 @@ def verify_reports(binary, home, code):
         forbidden = {"pair_code", "host_id", "host_name", "peer_host_id", "fingerprint",
                      "key_fingerprint", "sas_code", "config_path", "socket_path", "logs",
                      "file_name", "saved_path", "manual_peers", "display_id", "interface_name"}
-        def check(value):
+        def check(value, forbidden=forbidden):
             if isinstance(value, dict):
                 assert not forbidden.intersection(value), "private field in report"
                 for item in value.values():
@@ -88,7 +87,7 @@ def wait_for_offer(home):
         offers = rpc(home)["pending_incoming_files"]
         if offers:
             assert len(offers) == 1
-            return dict(peer_host_id=offers[0]["peer_host_id"], transfer_id=offers[0]["transfer_id"])
+            return {"peer_host_id": offers[0]["peer_host_id"], "transfer_id": offers[0]["transfer_id"]}
         time.sleep(.05)
     raise TimeoutError("no file offer")
 
@@ -102,8 +101,9 @@ def expect_control(home, expected):
     raise TimeoutError(f"{home.name} did not enter {expected}")
 
 
-def launch_peer(binary, code, home, *args, virtual_os=None, udp_port=None):
+def launch_peer(binary, code, home, *args, virtual_os=None, udp_port=None, clipboard=False):
     home.mkdir(exist_ok=True)
+    clip_args = ["--clipboard-poll-ms", "100"] if clipboard and virtual_os else ["--no-clipboard"]
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), APPDATA=str(home),
                XDG_CONFIG_HOME=str(home), RIMLESS_TEST_OS=virtual_os or "macos")
     env.pop("RIMLESS_TEST_UDP_PORT", None)
@@ -111,7 +111,7 @@ def launch_peer(binary, code, home, *args, virtual_os=None, udp_port=None):
         env["RIMLESS_TEST_UDP_PORT"] = str(udp_port)
     return subprocess.Popen(
         [binary, "--socket", endpoint(home), "--config", home / "rimless/config.json",
-         *args, "--virtual-input" if virtual_os else "--no-kvm", "--no-clipboard", "--pair-code", code],
+         *args, "--virtual-input" if virtual_os else "--no-kvm", *clip_args, "--pair-code", code],
         env=env,
         stdin=subprocess.PIPE if virtual_os else subprocess.DEVNULL,
         stdout=subprocess.PIPE if virtual_os else subprocess.DEVNULL,
@@ -284,7 +284,7 @@ def exercise(binary, root):
         assert not rpc(a, "set_file_sharing", host_id=peer, enabled=False)["auto_file_peers"]
         assert len(list(received.parent.iterdir())) == 1
         rpc(a, "set_display_origins", expect_error=True, origins=[
-            dict(host_id=peer, display_id="unplugged", origin_mm=dict(x=0, y=0))
+            {"host_id": peer, "display_id": "unplugged", "origin_mm": {"x": 0, "y": 0}}
         ])
         if not WINDOWS:
             config = a / "rimless/config.json"

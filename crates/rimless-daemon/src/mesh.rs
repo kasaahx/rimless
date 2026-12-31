@@ -106,6 +106,8 @@ impl PeerOutput {
     }
 }
 
+mod clipboard;
+use clipboard::Clipboard;
 mod dialer;
 mod session_io;
 
@@ -782,6 +784,7 @@ pub async fn run_peer_hub(
         install_cursor_panic_hook();
     }
 
+    let clipboard = Clipboard::default();
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
     let safety = CaptureSafety::new(Arc::clone(&swallowing));
@@ -823,7 +826,7 @@ pub async fn run_peer_hub(
                 local_info.displays.clone(),
             ),
         ));
-        crate::virtual_io::start(cap_async_tx, safety.clone());
+        crate::virtual_io::start(cap_async_tx, safety.clone(), clipboard.clone());
     }
     #[cfg(virtual_only)]
     let _ = &mt_async_tx;
@@ -966,24 +969,19 @@ pub async fn run_peer_hub(
     let (clip_files_tx, mut clip_files_rx) = mpsc::channel::<(u64, Vec<PathBuf>)>(8);
     let last_applied_clip_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     if opts.enable_clipboard {
-        if let Ok(Ok(Some(initial))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
-        {
+        if let Ok(Ok(Some(initial))) = clipboard.read(Clipboard::text).await {
             clipboard_sync.lock().await.seed_initial(&initial);
         }
-        if let Ok(Ok(Some(initial_html))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await
-        {
+        if let Ok(Ok(Some(initial_html))) = clipboard.read(Clipboard::html).await {
             clipboard_sync.lock().await.seed_initial_html(&initial_html);
         }
-        if let Ok(Ok(Some(initial_png))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
-        {
+        if let Ok(Ok(Some(initial_png))) = clipboard.read(Clipboard::image_png).await {
             clipboard_sync.lock().await.seed_initial_image(&initial_png);
         }
     }
 
     let clip_task = if opts.enable_clipboard {
+        let clipboard = clipboard.clone();
         let clip_state = Arc::clone(&clipboard_sync);
         let clip_on = Arc::clone(&clip_send_flag);
         let files_on = Arc::clone(&files_enabled);
@@ -994,7 +992,7 @@ pub async fn run_peer_hub(
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         let interval = opts.clipboard_poll_interval.max(Duration::from_millis(100));
         Some(tokio::spawn(async move {
-            let mut last_cc = rimless_driver::clipboard_change_count();
+            let mut last_cc = clipboard.change_count();
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
@@ -1009,21 +1007,20 @@ pub async fn run_peer_hub(
                         clip_state.lock().await.sync_epoch(epoch);
                         previous = epoch;
                     }
-                    last_cc = rimless_driver::clipboard_change_count();
+                    last_cc = clipboard.change_count();
                     continue;
                 }
-                let cur_cc = rimless_driver::clipboard_change_count();
+                let cur_cc = clipboard.change_count();
                 if cur_cc.is_some() && cur_cc == last_cc {
                     continue;
                 }
                 tracing::debug!(prev = ?last_cc, cur = ?cur_cc, "local clipboard change detected");
+                let new_revision = last_cc.is_some() && cur_cc.is_some();
                 last_cc = cur_cc;
 
                 // Check copied files first (up to configured clipboard_max_mb) so Cmd/Ctrl+C on
                 // a small file in Finder/Explorer automatically streams to connected peers.
-                if let Ok(Ok(files)) =
-                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_files).await
-                {
+                if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
                         // A file URL may also expose a text fallback. Never forward that path.
                         if !files_on.load(Ordering::Acquire) {
@@ -1060,7 +1057,7 @@ pub async fn run_peer_hub(
 
                 // Check image formats first so copying an image from browsers/WeChat (which also
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await {
+                match clipboard.read(Clipboard::image_png).await {
                     Ok(Ok(Some(png))) => {
                         let prepared = {
                             let mut guard = clip_state.lock().await;
@@ -1086,9 +1083,10 @@ pub async fn run_peer_hub(
                     }
                     _ => {}
                 }
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await {
+                match clipboard.read(Clipboard::html).await {
                     Ok(Ok(Some(html))) => {
-                        let plain = tokio::task::spawn_blocking(rimless_driver::get_clipboard_text)
+                        let plain = clipboard
+                            .read(Clipboard::text)
                             .await
                             .ok()
                             .and_then(|r| r.ok())
@@ -1115,12 +1113,12 @@ pub async fn run_peer_hub(
                     }
                     _ => {}
                 }
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
+                match clipboard.read(Clipboard::text).await {
                     Ok(Ok(Some(text))) => {
                         let prepared = {
                             let mut guard = clip_state.lock().await;
                             guard.sync_epoch(epoch);
-                            guard.on_local_change(&text)
+                            guard.on_text_observed(&text, new_revision)
                         };
                         if let Some(frame) = prepared {
                             tracing::debug!(bytes = text.len(), "sending local clipboard text");
@@ -1155,6 +1153,7 @@ pub async fn run_peer_hub(
                 next_clipboard_job(&mut clip_apply_rx, &generation, &clip_on, &clip_state).await
             {
                 let current = generation.clone();
+                let clipboard = clipboard.clone();
                 match job {
                     ClipboardApplyJob::Files { host_id, paths } => {
                         if let Some(first) = paths.first() {
@@ -1165,7 +1164,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_files(&paths).map(|()| true)
+                            clipboard.set_files(&paths).map(|()| true)
                         })
                         .await
                         {
@@ -1189,7 +1188,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_text(&text).map(|()| true)
+                            clipboard.set_text(&text).map(|()| true)
                         })
                         .await
                         {
@@ -1218,7 +1217,8 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_html(&html, plain_text.as_deref())
+                            clipboard
+                                .set_html(&html, plain_text.as_deref())
                                 .map(|()| true)
                         })
                         .await
@@ -1245,7 +1245,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_image_png(&png).map(|()| true)
+                            clipboard.set_image_png(&png).map(|()| true)
                         })
                         .await
                         {

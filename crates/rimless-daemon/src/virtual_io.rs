@@ -39,13 +39,18 @@ pub fn profile() -> (OsKind, Vec<DisplayDescriptor>) {
     )
 }
 
-pub fn start(tx: mpsc::Sender<CapturedEvent>, safety: CaptureSafety) {
+pub fn start(tx: mpsc::Sender<CapturedEvent>, safety: CaptureSafety, board: Board) {
     std::thread::spawn(move || {
         for line in std::io::stdin()
             .lock()
             .lines()
             .map_while(std::result::Result::ok)
         {
+            if let Some(raw) = line.strip_prefix("COPY ") {
+                let value = serde_json::from_str::<CopyRequest>(raw).expect("invalid virtual copy");
+                board.copy(value);
+                continue;
+            }
             let Ok((event, pos)) = serde_json::from_str::<(InputEvent, Option<(i32, i32)>)>(&line)
             else {
                 eprintln!("Invalid virtual input");
@@ -94,6 +99,123 @@ impl InputSink for Injector {
         println!(
             "RIMLESS_OUTPUT {}",
             serde_json::to_string(&observation).unwrap()
+        );
+        Ok(())
+    }
+}
+
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(serde::Deserialize)]
+enum CopyRequest {
+    Text(String),
+    Html(String, Option<String>),
+    Png(Vec<u8>),
+    File,
+}
+
+#[derive(Default)]
+struct Contents {
+    text: Option<String>,
+    html: Option<String>,
+    png: Option<Vec<u8>>,
+    files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub struct Board(Arc<Mutex<(i64, Contents)>>);
+
+impl Board {
+    fn copy(&self, request: CopyRequest) {
+        let mut value = Contents::default();
+        match request {
+            CopyRequest::Text(t) => value.text = Some(t),
+            CopyRequest::Html(h, t) => {
+                value.html = Some(h);
+                value.text = t;
+            }
+            CopyRequest::Png(p) => value.png = Some(p),
+            CopyRequest::File => value.files.push(
+                PathBuf::from(std::env::var_os("HOME").expect("isolated home"))
+                    .join("测试-file.bin"),
+            ),
+        }
+        self.store(value, "local");
+    }
+
+    fn store(&self, value: Contents, origin: &str) {
+        fn digest(data: &[u8]) -> String {
+            format!("{:x}", Sha256::digest(data))
+        }
+        let mut state = self.0.lock().unwrap();
+        state.0 += 1;
+        state.1 = value;
+        let stored = &state.1;
+        let summary = serde_json::json!({
+            "origin":origin,
+            "text":stored.text.as_ref().map(|v|digest(v.as_bytes())),
+            "html":stored.html.as_ref().map(|v|digest(v.as_bytes())),
+            "png":stored.png.as_deref().map(digest),
+            "files":stored.files.len()
+        });
+        println!("RIMLESS_CLIPBOARD {summary}");
+    }
+
+    pub fn change_count(&self) -> Option<i64> {
+        Some(self.0.lock().unwrap().0)
+    }
+    pub fn text(&self) -> Result<Option<String>> {
+        Ok(self.0.lock().unwrap().1.text.clone())
+    }
+    pub fn html(&self) -> Result<Option<String>> {
+        Ok(self.0.lock().unwrap().1.html.clone())
+    }
+    pub fn image_png(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().1.png.clone())
+    }
+    pub fn files(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.0.lock().unwrap().1.files.clone())
+    }
+    pub fn set_text(&self, text: &str) -> Result<()> {
+        self.store(
+            Contents {
+                text: Some(text.to_owned()),
+                ..Default::default()
+            },
+            "remote",
+        );
+        Ok(())
+    }
+    pub fn set_html(&self, html: &str, plain: Option<&str>) -> Result<()> {
+        self.store(
+            Contents {
+                html: Some(html.to_owned()),
+                text: plain.map(str::to_owned),
+                ..Default::default()
+            },
+            "remote",
+        );
+        Ok(())
+    }
+    pub fn set_image_png(&self, png: &[u8]) -> Result<()> {
+        self.store(
+            Contents {
+                png: Some(png.to_vec()),
+                ..Default::default()
+            },
+            "remote",
+        );
+        Ok(())
+    }
+    pub fn set_files(&self, paths: &[PathBuf]) -> Result<()> {
+        self.store(
+            Contents {
+                files: paths.to_vec(),
+                ..Default::default()
+            },
+            "remote",
         );
         Ok(())
     }

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+from integration import clipboard
 from integration.reconnect import WINDOWS, expect_control, launch_peer, rpc, wait_for
 from integration.relay import DatagramRelay, Relay
 
@@ -32,9 +33,11 @@ ACTIONS = (
 )
 
 
-def observe(stream, events):
+def observe(stream, events, board):
     with stream:
         for line in stream:
+            if line.startswith(b"RIMLESS_CLIPBOARD "):
+                board.put(json.loads(line.split(b" ", 1)[1]))
             if line.startswith(b"RIMLESS_OUTPUT "):
                 events.put(json.loads(line.split(b" ", 1)[1]))
 
@@ -53,7 +56,7 @@ def expect_event(events, expected, held):
 
 
 class Lab:
-    def __init__(self, root, binary, udp=False):
+    def __init__(self, root, binary, udp=False, clip=False):
         self.homes = [root / name for name in ("mac", "win")]
         self.binary = binary
         self.code = str(100000 + secrets.randbelow(900000))
@@ -61,6 +64,8 @@ class Lab:
         self.closed = False
         self.peers = {}
         self.outputs = {}
+        self.clip = clip
+        self.boards = [queue.Queue(), queue.Queue()]
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             target = sock.getsockname()
@@ -87,13 +92,14 @@ class Lab:
                 "start",
                 "--no-awdl",
                 *args,
+                clipboard=self.clip,
                 udp_port=self.udp.port(i) if self.udp else None,
                 virtual_os=("macos", "windows")[i],
             )
             self.peers[i] = child
             self.outputs[i] = events = queue.Queue()
             threading.Thread(
-                target=observe, args=(child.stdout, events), daemon=True
+                target=observe, args=(child.stdout, events, self.boards[i]), daemon=True
             ).start()
 
     def connected(self):
@@ -222,6 +228,8 @@ class Lab:
         }
 
     def step(self, src, action):
+        if action in clipboard.ACTIONS:
+            return clipboard.probe(self, src, action)
         if action in UDP_ACTIONS:
             return self.udp_step(src, action)
         dst = 1 - src
@@ -301,6 +309,7 @@ def main():
     length.add_argument("--duration", type=int, help="minimum wall time in seconds")
     length.add_argument("--replay", type=Path)
     length.add_argument("--udp", action="store_true")
+    length.add_argument("--clipboard", action="store_true")
     parser.add_argument(
         "--timeout", type=int, default=60, help="deadline per operation in seconds"
     )
@@ -311,7 +320,7 @@ def main():
         help="keep both processes alive without network faults",
     )
     args = parser.parse_args()
-    if args.steady and (args.udp or args.replay):
+    if args.steady and (args.udp or args.clipboard or args.replay):
         parser.error("--steady cannot be combined with a probe or replay")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     if (
@@ -328,18 +337,24 @@ def main():
     if b"--virtual-input" not in help_text:
         parser.error("build with --no-default-features --features virtual-driver")
     rng = random.Random(args.seed)
-    if args.udp:
+    if args.clipboard:
+        actions = [(src, action) for action in clipboard.ACTIONS for src in range(2)]
+    elif args.udp:
         actions = [(src, action) for action in UDP_ACTIONS for src in range(2)]
     elif args.replay:
         actions = [json.loads(line) for line in args.replay.read_text().splitlines()]
         if not actions or any(
-            src not in (0, 1) or action not in ACTIONS + UDP_ACTIONS
+            src not in (0, 1) or action not in ACTIONS + UDP_ACTIONS + clipboard.ACTIONS
             for src, action in actions
         ):
             parser.error("invalid action sequence")
         args.udp = actions[0][1] in UDP_ACTIONS
-        if any((a in UDP_ACTIONS) != args.udp for _, a in actions):
-            parser.error("mixed UDP and TCP traces")
+        args.clipboard = actions[0][1] in clipboard.ACTIONS
+        if any(
+            (a in UDP_ACTIONS) != args.udp or (a in clipboard.ACTIONS) != args.clipboard
+            for _, a in actions
+        ):
+            parser.error("mixed probe types in replay")
     else:
 
         def generate():
@@ -373,7 +388,7 @@ def main():
         "result": "ERROR",
     }
     with tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as root:
-        lab = Lab(Path(root), binary, args.udp)
+        lab = Lab(Path(root), binary, args.udp, args.clipboard)
         done = queue.Queue()
 
         def work():

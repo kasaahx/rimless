@@ -30,6 +30,7 @@ pub struct ClipboardSync {
     max_html_bytes: usize,
     max_image_bytes: usize,
     last_digest: Option<[u8; 32]>,
+    last_text_sent_locally: bool,
     last_html_digest: Option<[u8; 32]>,
     last_image_digest: Option<[u8; 32]>,
     next_transfer_id: u32,
@@ -53,6 +54,7 @@ impl ClipboardSync {
             max_html_bytes: DEFAULT_MAX_CLIPBOARD_HTML_BYTES,
             max_image_bytes: DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES,
             last_digest: None,
+            last_text_sent_locally: false,
             last_html_digest: None,
             last_image_digest: None,
             next_transfer_id: 1,
@@ -100,6 +102,7 @@ impl ClipboardSync {
     pub fn sync_epoch(&mut self, epoch: u64) {
         if self.epoch != epoch {
             self.epoch = epoch;
+            self.last_text_sent_locally = false;
             self.last_digest = None;
             self.last_html_digest = None;
             self.last_image_digest = None;
@@ -110,6 +113,7 @@ impl ClipboardSync {
     /// Clears the text digest only if no newer clipboard generation has superseded it.
     pub fn clear_text_digest_for_epoch(&mut self, epoch: u64) {
         if self.epoch == epoch {
+            self.last_text_sent_locally = false;
             self.last_digest = None;
         }
     }
@@ -118,6 +122,7 @@ impl ClipboardSync {
     pub fn clear_html_digest_for_epoch(&mut self, epoch: u64) {
         if self.epoch == epoch {
             self.last_html_digest = None;
+            self.last_text_sent_locally = false;
             self.last_digest = None;
         }
     }
@@ -132,6 +137,7 @@ impl ClipboardSync {
     /// Seeds the initial local clipboard text without emitting a sync frame.
     pub fn seed_initial(&mut self, text: &str) {
         if !text.is_empty() && text.len() <= self.max_bytes {
+            self.last_text_sent_locally = false;
             self.last_digest = Some(digest_bytes(text.as_bytes()));
         }
     }
@@ -152,15 +158,23 @@ impl ClipboardSync {
 
     /// Processes a newly observed local OS clipboard text value.
     pub fn on_local_change(&mut self, text: &str) -> Option<ControlFrame> {
+        self.on_text_observed(text, false)
+    }
+
+    /// Only a confirmed new clipboard revision can repeat locally sent text.
+    /// Remote writes and HTML fallbacks also advance the OS revision, so keep
+    /// suppressing those even when the platform provides a change counter.
+    pub fn on_text_observed(&mut self, text: &str, new_revision: bool) -> Option<ControlFrame> {
         if text.is_empty() || text.len() > self.max_bytes {
             self.suppressed_count += 1;
             return None;
         }
         let digest = digest_bytes(text.as_bytes());
-        if self.last_digest == Some(digest) {
+        if self.last_digest == Some(digest) && !(new_revision && self.last_text_sent_locally) {
             self.suppressed_count += 1;
             return None;
         }
+        self.last_text_sent_locally = true;
         self.last_digest = Some(digest);
         self.last_html_digest = None;
         self.last_image_digest = None;
@@ -179,6 +193,7 @@ impl ClipboardSync {
             self.suppressed_count += 1;
             return None;
         }
+        self.last_text_sent_locally = false;
         self.last_digest = Some(digest);
         self.last_html_digest = None;
         self.last_image_digest = None;
@@ -198,6 +213,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_html_digest = Some(digest);
+        self.last_text_sent_locally = false;
         self.last_digest = plain_text
             .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
             .map(|t| digest_bytes(t.as_bytes()));
@@ -227,6 +243,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_html_digest = Some(digest);
+        self.last_text_sent_locally = false;
         self.last_digest = plain_text
             .filter(|t| !t.is_empty() && t.len() <= self.max_bytes)
             .map(|t| digest_bytes(t.as_bytes()));
@@ -252,6 +269,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_image_digest = Some(digest);
+        self.last_text_sent_locally = false;
         self.last_digest = None;
         self.last_html_digest = None;
         self.sent_count += 1;
@@ -345,6 +363,7 @@ impl ClipboardSync {
             return None;
         }
         self.last_image_digest = Some(digest);
+        self.last_text_sent_locally = false;
         self.last_digest = None;
         self.last_html_digest = None;
         self.received_count += 1;
@@ -359,6 +378,18 @@ fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_only_local_text_on_a_new_revision() {
+        let mut sync = ClipboardSync::new(64);
+        sync.seed_initial("seed");
+        assert!(sync.on_text_observed("seed", true).is_none());
+        assert!(sync.on_local_change("copy").is_some());
+        assert!(sync.on_local_change("copy").is_none());
+        assert!(sync.on_text_observed("copy", true).is_some());
+        assert!(sync.on_remote_text("remote").is_some());
+        assert!(sync.on_text_observed("remote", true).is_none());
+    }
 
     #[test]
     fn suppresses_echo_loops_and_enforces_size_limit() {
@@ -460,7 +491,7 @@ mod tests {
         let applied = host_b.on_remote_html(html, Some(plain)).unwrap();
         assert_eq!(applied, (html.into(), Some(plain.into())));
         assert!(host_b.on_local_html(html, Some(plain)).is_none());
-        assert!(host_b.on_local_change(plain).is_none());
+        assert!(host_b.on_text_observed(plain, true).is_none());
 
         // Rollback after OS write failure allows re-delivery
         host_b.clear_html_digest_for_epoch(0);

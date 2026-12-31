@@ -5,6 +5,7 @@
 | Private KVM engine and virtual endpoints | Mixed-DPI round trip, Unicode clipboard echo, seeded three-device held-input recovery | No OS, real time or network |
 | Isolated CLI regression | 500 handoffs, persistence, file bytes, pause, restart, stale session | Capture and clipboard disabled, suspension only on macOS |
 | Virtual daemon pair | Real hub, loopback sessions, Shift and click delivery, release, TCP faults, same-ID recovery | Simulated OS profiles, no physical capture |
+| Virtual clipboard pair | Unicode, HTML fallback, chunked PNG, file bytes, pause, direction policies, text recopy | No OS format conversion, paste or permission dialogs |
 | macOS driver suite | WindowServer, AppKit and event-tap observations | Locked sessions exclude live desktop and system gestures |
 
 Follow [the commands](../README.md) and record commit, OS, build features, elapsed time, sample count, first failure and skipped checks. A skip leaves required coverage open.
