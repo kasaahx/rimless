@@ -613,7 +613,6 @@ impl DaemonConfig {
 
     fn load_or_create_identity(
         id_path: &Path,
-        host_name: &str,
         legacy_value: Option<&serde_json::Value>,
     ) -> Result<IdentityFile> {
         if id_path.exists() {
@@ -655,13 +654,93 @@ impl DaemonConfig {
 
         let kp = StaticKeypair::generate()?;
         let id = IdentityFile {
-            host_id: format!("{}-{}", sanitize_id(host_name), &kp.fingerprint_hex()[..8]),
+            host_id: kp.fingerprint_hex(),
             private_key_hex: encode_hex(kp.private_key()),
             public_key_hex: encode_hex(kp.public_key()),
         };
         let bytes = serde_json::to_vec_pretty(&id).map_err(std::io::Error::other)?;
         write_json_atomic(id_path, &bytes)?;
         Ok(id)
+    }
+
+    /// Resets all global and per-peer preferences in `path` back to factory defaults while
+    /// preserving the device's cryptographic identity, pairing code, UI language, and trusted
+    /// peer relationships so no re-pairing is required.
+    pub fn reset_preferences_at(path: &Path) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut cfg = Self::load_or_create(path, None)?;
+        let saved_locale = cfg.ui.locale.clone();
+        cfg.ui = UiPrefs {
+            locale: saved_locale,
+            ..UiPrefs::default()
+        };
+        cfg.gesture_mode = GestureMode::Off;
+        cfg.transport = TransportPolicy::default();
+        cfg.safety = SafetyConfig::default();
+        cfg.hotkeys = HotkeysConfig::default();
+        cfg.mouse_wheel_scroll = ScrollProfile::default();
+        cfg.trackpad_scroll = ScrollProfile::default();
+        cfg.key_rules = KeyRuleConfig::default();
+        cfg.gesture_rules = GestureRuleConfig::default();
+        cfg.local_display_origins_mm.clear();
+        for peer in cfg.trusted_peers.values_mut() {
+            peer.allow_auto_files = false;
+            peer.allow_incoming_files = false;
+            peer.direction = PeerDirection::Bidirectional;
+            peer.display_origins_mm.clear();
+            peer.input_override = None;
+            peer.disabled = false;
+        }
+        cfg.newer_schema_detected = false;
+        cfg.schema_version = crate::config_migrate::CURRENT_SCHEMA_VERSION;
+        cfg.save(path)
+    }
+
+    /// Removes Rimless-owned runtime data files alongside `path` using a strict allowlist
+    /// (config, identity, schema backups, IPC sockets, and Rimless logs). Unrelated user files
+    /// in the same directory are never touched, and the parent directory is removed only if empty.
+    pub fn clear_local_data_at(path: &Path) -> Result<Vec<PathBuf>> {
+        let mut removed = Vec::new();
+        let id_path = identity_path_for(path);
+        for target in [path.to_path_buf(), id_path] {
+            if target.exists() {
+                fs::remove_file(&target)?;
+                removed.push(target);
+            }
+        }
+
+        let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Ok(removed);
+        };
+        if !dir.exists() {
+            return Ok(removed);
+        }
+
+        let cfg_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config");
+        let backup_prefix = format!("{cfg_stem}.v");
+
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let entry_path = entry.path();
+            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_backup = name.starts_with(&backup_prefix) && name.ends_with(".bak.json");
+            let is_socket = matches!(name, "rimless.sock" | "desktop-ui.sock");
+            let is_log = name.starts_with("rimless") && name.ends_with(".log");
+            if (is_backup || is_socket || is_log) && fs::remove_file(&entry_path).is_ok() {
+                removed.push(entry_path);
+            }
+        }
+
+        // Remove the directory only when completely empty (never deletes unrelated files).
+        let _ = fs::remove_dir(dir);
+        Ok(removed)
     }
 
     /// Loads an existing config from `path` (migrating older schemas with automatic backup)
@@ -690,7 +769,7 @@ impl DaemonConfig {
                 cfg.host_name = name.to_owned();
             }
 
-            let identity = Self::load_or_create_identity(&id_path, &cfg.host_name, Some(&value))?;
+            let identity = Self::load_or_create_identity(&id_path, Some(&value))?;
             cfg.host_id = identity.host_id;
             cfg.static_private_hex = identity.private_key_hex;
             cfg.static_public_hex = identity.public_key_hex;
@@ -754,7 +833,7 @@ impl DaemonConfig {
         let host_name = host_name_override
             .map(str::to_owned)
             .unwrap_or_else(default_host_name);
-        let identity = Self::load_or_create_identity(&id_path, &host_name, None)?;
+        let identity = Self::load_or_create_identity(&id_path, None)?;
 
         let cfg = Self {
             schema_version: crate::config_migrate::CURRENT_SCHEMA_VERSION,
@@ -1071,25 +1150,6 @@ pub fn default_host_name() -> String {
         .unwrap_or_else(|_| "rimless-host".into())
 }
 
-fn sanitize_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "host".into()
-    } else {
-        trimmed.chars().take(20).collect()
-    }
-}
-
 pub fn encode_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1389,6 +1449,109 @@ mod tests {
             resolved
         );
         assert!(resolved.ends_with("Downloads/Rimless"));
+    }
+
+    #[test]
+    fn fresh_identity_uses_16_char_public_key_fingerprint_as_host_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = DaemonConfig::load_or_create(&path, Some("中文 MacBook Pro")).unwrap();
+        let fp = cfg.keypair().unwrap().fingerprint_hex();
+        assert_eq!(fp.len(), 16);
+        assert_eq!(cfg.host_id, fp);
+        assert!(cfg
+            .host_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn reset_preferences_restores_defaults_while_preserving_identity_and_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = DaemonConfig::load_or_create(&path, Some("WorkMac")).unwrap();
+        let orig_host_id = cfg.host_id.clone();
+        let orig_pub = cfg.static_public_hex.clone();
+        let orig_pair = cfg.pair_code.clone();
+
+        cfg.ui.locale = Some("zh".into());
+        cfg.ui.theme = "dark".into();
+        cfg.ui.check_updates = true;
+        cfg.gesture_mode = GestureMode::Continuous;
+        cfg.transport.awdl_enabled = true;
+        cfg.safety.edge_push_px = 42.0;
+        cfg.safety.clipboard_mode = ClipboardMode::Off;
+        cfg.remember_peer(
+            "peer-1",
+            "OfficePC",
+            &[0x55; 32],
+            Edge::Right,
+            SeamAlign::Center,
+        );
+        let peer = cfg.trusted_peers.get_mut("peer-1").unwrap();
+        peer.display_name = Some("主力 PC".into());
+        peer.allow_auto_files = true;
+        peer.allow_incoming_files = true;
+        peer.disabled = true;
+        peer.direction = PeerDirection::OutgoingOnly;
+        peer.input_override = Some(PeerInputOverride {
+            gesture_mode: Some(GestureMode::Shortcut),
+            ..Default::default()
+        });
+        cfg.save(&path).unwrap();
+
+        DaemonConfig::reset_preferences_at(&path).unwrap();
+
+        let reloaded = DaemonConfig::load_or_create(&path, None).unwrap();
+        assert_eq!(reloaded.host_id, orig_host_id);
+        assert_eq!(reloaded.static_public_hex, orig_pub);
+        assert_eq!(reloaded.pair_code, orig_pair);
+        assert_eq!(reloaded.ui.locale.as_deref(), Some("zh"));
+        assert_eq!(reloaded.ui.theme, "auto");
+        assert!(!reloaded.ui.check_updates);
+        assert_eq!(reloaded.gesture_mode, GestureMode::Off);
+        assert!(!reloaded.transport.awdl_enabled);
+        assert_eq!(
+            reloaded.safety.edge_push_px,
+            SafetyConfig::default().edge_push_px
+        );
+        assert_eq!(reloaded.safety.clipboard_mode, ClipboardMode::Bidirectional);
+
+        assert!(reloaded.is_peer_trusted("peer-1", &[0x55; 32]));
+        let rpeer = &reloaded.trusted_peers["peer-1"];
+        assert_eq!(rpeer.display_name.as_deref(), Some("主力 PC"));
+        assert!(!rpeer.allow_auto_files);
+        assert!(!rpeer.allow_incoming_files);
+        assert!(!rpeer.disabled);
+        assert_eq!(rpeer.direction, PeerDirection::Bidirectional);
+        assert!(rpeer.input_override.is_none());
+    }
+
+    #[test]
+    fn clear_local_data_deletes_only_allowlisted_rimless_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("rimless");
+        let path = nested.join("config.json");
+        let _cfg = DaemonConfig::load_or_create(&path, Some("DevMac")).unwrap();
+        fs::write(nested.join("config.v0.bak.json"), "{}").unwrap();
+        fs::write(nested.join("rimless.log"), "log").unwrap();
+        fs::write(nested.join("dev-codesign.keychain-db"), "keep").unwrap();
+
+        let removed = DaemonConfig::clear_local_data_at(&path).unwrap();
+        assert!(removed.iter().any(|p| p.ends_with("config.json")));
+        assert!(removed.iter().any(|p| p.ends_with("identity.json")));
+        assert!(removed.iter().any(|p| p.ends_with("config.v0.bak.json")));
+        assert!(removed.iter().any(|p| p.ends_with("rimless.log")));
+        assert!(!path.exists());
+        assert!(!nested.join("identity.json").exists());
+        // Unrelated files in the same folder are strictly preserved.
+        assert!(nested.join("dev-codesign.keychain-db").exists());
+
+        // When no unrelated files remain, clearing also removes the empty directory.
+        fs::remove_file(nested.join("dev-codesign.keychain-db")).unwrap();
+        let _ = DaemonConfig::load_or_create(&path, Some("DevMac")).unwrap();
+        DaemonConfig::clear_local_data_at(&path).unwrap();
+        assert!(!nested.exists());
     }
 }
 

@@ -1331,6 +1331,246 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_config_dir() -> Result<(), String> {
+    let cfg_path = DaemonConfig::default_path();
+    let dir = cfg_path
+        .parent()
+        .ok_or_else(|| "Unable to resolve Rimless config directory".to_string())?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to prepare config directory ({e})"))?;
+    reveal_in_folder(dir.display().to_string())
+}
+
+async fn stop_daemon_unlocked() {
+    let _ = tokio::time::timeout(Duration::from_secs(4), shutdown_at(&default_ipc_path())).await;
+}
+
+async fn start_daemon_unlocked() -> Result<String, String> {
+    if fetch_daemon_snapshot().await.is_some() {
+        return Ok("Rimless is already running".into());
+    }
+
+    #[cfg(windows)]
+    {
+        // Prefer restarting via the elevated scheduled task if installed so UIPI crossing stays active.
+        let mut q = Command::new("schtasks.exe");
+        q.creation_flags(CREATE_NO_WINDOW)
+            .args(["/Query", "/TN", "RimlessMeshDaemon"]);
+        if q.output().is_ok_and(|o| o.status.success()) {
+            let mut run = Command::new("schtasks.exe");
+            run.creation_flags(CREATE_NO_WINDOW)
+                .args(["/Run", "/TN", "RimlessMeshDaemon"]);
+            if run.output().is_ok_and(|o| o.status.success())
+                && wait_for_daemon(Duration::from_secs(4), Duration::from_millis(75)).await
+            {
+                return Ok("Rimless started".into());
+            }
+        }
+    }
+
+    let bin = resolve_daemon_binary();
+    let mut cmd = daemon_command();
+    cmd.arg("start");
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to spawn '{}' ({err})", bin.display()))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    if wait_for_daemon(Duration::from_secs(5), Duration::from_millis(50)).await {
+        return Ok("Rimless started".into());
+    }
+    Err("Timed out starting Rimless".into())
+}
+
+fn clear_os_app_caches(include_logs: bool) {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let _ = std::fs::remove_dir_all(home.join("Library/Caches/io.github.kasaahx.rimless.desktop"));
+        let _ = std::fs::remove_dir_all(home.join("Library/WebKit/io.github.kasaahx.rimless.desktop"));
+        if include_logs {
+            let _ = std::fs::remove_dir_all(home.join("Library/Logs/Rimless"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = include_logs;
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let _ = std::fs::remove_dir_all(local.join("io.github.kasaahx.rimless.desktop"));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = include_logs;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle(exe: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = exe.parent()?;
+    while let Some(parent) = cur.parent() {
+        if cur
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            && cur.join("Contents/MacOS").is_dir()
+        {
+            return Some(cur.to_path_buf());
+        }
+        cur = parent;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn remove_windows_auxiliary_entries() {
+    let _ = set_login_ui(false);
+    for task in ["RimlessRestartDesktop", "RimlessLaunchUI"] {
+        let mut cmd = Command::new("schtasks.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["/Delete", "/TN", task, "/F"]);
+        let _ = cmd.output();
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let _ = std::fs::remove_file(
+            appdata.join(r"Microsoft\Windows\Start Menu\Programs\Rimless.lnk"),
+        );
+    }
+}
+
+fn schedule_app_removal_after_exit() -> &'static str {
+    let exe = resolve_daemon_binary();
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = find_macos_app_bundle(&exe) {
+            let _ = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"sleep 0.6; /usr/bin/osascript -e 'on run argv' -e 'tell application "Finder" to delete POSIX file (item 1 of argv)' -e 'end run' "$1""#,
+                    "rimless-uninstall",
+                    &bundle.display().to_string(),
+                ])
+                .spawn();
+            return "trashed-bundle";
+        }
+        "cleared-only"
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(dir) = exe.parent() {
+            let uninstaller = dir.join("uninstall.exe");
+            if uninstaller.is_file() {
+                let _ = Command::new(&uninstaller).spawn();
+                return "launched-uninstaller";
+            }
+            let is_dedicated_install_dir = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("rimless"));
+            if is_dedicated_install_dir {
+                let exe_s = exe.display().to_string();
+                let bak_s = format!("{exe_s}.bak");
+                let dir_s = dir.display().to_string();
+                let cache_s = std::env::var_os("LOCALAPPDATA")
+                    .map(|l| {
+                        PathBuf::from(l)
+                            .join("io.github.kasaahx.rimless.desktop")
+                            .display()
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let mut cmdline = format!(
+                    "ping -n 3 127.0.0.1 >nul & del /f /q \"{exe_s}\" & del /f /q \"{bak_s}\""
+                );
+                if !cache_s.is_empty() {
+                    cmdline.push_str(&format!(" & rmdir /s /q \"{cache_s}\""));
+                }
+                cmdline.push_str(&format!(" & rmdir /q \"{dir_s}\""));
+                let mut cmd = Command::new("cmd.exe");
+                cmd.creation_flags(CREATE_NO_WINDOW)
+                    .args(["/C", &cmdline]);
+                let _ = cmd.spawn();
+                return "scheduled-self-delete";
+            }
+        }
+        "cleared-only"
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = exe;
+        "cleared-only"
+    }
+}
+
+/// Tier 1: Reset all global and per-peer preferences to defaults while keeping device identity
+/// and trusted peer pairings intact.
+#[tauri::command]
+async fn reset_settings(app: AppHandle) -> Result<String, String> {
+    let _guard = DAEMON_ACTION.lock().await;
+    stop_daemon_unlocked().await;
+    tokio::task::spawn_blocking(|| DaemonConfig::reset_preferences_at(&DaemonConfig::default_path()))
+        .await
+        .map_err(|e| format!("Failed to join reset_settings ({e})"))?
+        .map_err(|e| format!("Failed to reset settings ({e})"))?;
+    start_daemon_unlocked().await?;
+    refresh_tray_now(&app).await;
+    Ok("Settings reset to defaults".into())
+}
+
+/// Tier 2: Clear all Rimless local data (config, cryptographic identity, pairings, caches)
+/// and reinitialize cleanly with a fresh device identity.
+#[tauri::command]
+async fn reset_local_data(app: AppHandle) -> Result<String, String> {
+    let _guard = DAEMON_ACTION.lock().await;
+    stop_daemon_unlocked().await;
+    tokio::task::spawn_blocking(|| {
+        DaemonConfig::clear_local_data_at(&DaemonConfig::default_path())
+            .map_err(|e| format!("Failed to clear local data ({e})"))?;
+        clear_os_app_caches(false);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Failed to join reset_local_data ({e})"))??;
+    start_daemon_unlocked().await?;
+    refresh_tray_now(&app).await;
+    Ok("Local data cleared and reinitialized".into())
+}
+
+/// Tier 3: Remove OS auto-start & firewall rules, clear all Rimless local data & caches,
+/// schedule removal of the application bundle/binary, and exit cleanly.
+#[tauri::command]
+async fn clear_data_and_uninstall(app: AppHandle) -> Result<String, String> {
+    let _guard = DAEMON_ACTION.lock().await;
+    stop_daemon_unlocked().await;
+
+    tokio::task::spawn_blocking(|| {
+        let _ = daemon_command().arg("uninstall-service").output();
+        #[cfg(windows)]
+        remove_windows_auxiliary_entries();
+        DaemonConfig::clear_local_data_at(&DaemonConfig::default_path())
+            .map_err(|e| format!("Failed to clear local data ({e})"))?;
+        clear_os_app_caches(true);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Failed to join uninstall cleanup ({e})"))??;
+
+    let mode = schedule_app_removal_after_exit();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        handle.exit(0);
+    });
+    Ok(mode.into())
+}
+
+#[tauri::command]
 fn set_tray_locale(app: AppHandle, locale: String) -> Result<(), String> {
     app.state::<TrayEnglish>()
         .0
@@ -1365,6 +1605,10 @@ fn main() {
             pick_and_send_file,
             pick_file_save_dir,
             reveal_in_folder,
+            open_config_dir,
+            reset_settings,
+            reset_local_data,
+            clear_data_and_uninstall,
             open_releases,
             release_platform,
             start_daemon,

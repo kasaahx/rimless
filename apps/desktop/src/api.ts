@@ -437,3 +437,19 @@ export function installAutostart(): Promise<string> {
 export function uninstallAutostart(): Promise<string> {
   return invoke<string>("uninstall_autostart");
 }
+
+export function openConfigDir(): Promise<void> {
+  return invoke<void>("open_config_dir");
+}
+
+export function resetSettings(): Promise<string> {
+  return invoke<string>("reset_settings");
+}
+
+export function resetLocalData(): Promise<string> {
+  return invoke<string>("reset_local_data");
+}
+
+export function clearDataAndUninstall(): Promise<string> {
+  return invoke<string>("clear_data_and_uninstall");
+}

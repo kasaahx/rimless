@@ -24,6 +24,7 @@ import {
 import {
   acceptIncomingFile,
   approvePeer,
+  clearDataAndUninstall,
   clearLogs,
   connectPeer,
   DEFAULT_HOTKEYS,
@@ -35,6 +36,7 @@ import {
   getAutostartStatus,
   installAutostart,
   isTauriRuntime,
+  openConfigDir,
   openReleases,
   releasePlatform,
   openInputMonitoringSettings,
@@ -45,6 +47,8 @@ import {
   removeDirectAddr,
   requestAccessibility,
   resetLayout,
+  resetLocalData,
+  resetSettings,
   revokePeer,
   type SafetyPatch,
   setAwdl,
@@ -241,6 +245,13 @@ const SEARCH_INDEX: SearchableSetting[] = [
     zhLabel: "开机自启与后台服务",
     enLabel: "Auto-Start & Service",
     keywords: "开机 自启 托盘 重启 停止 autostart tray",
+  },
+  {
+    id: "setting-maintenance",
+    section: "general",
+    zhLabel: "数据清理、重置与卸载",
+    enLabel: "Reset, Clear Data & Uninstall",
+    keywords: "重置 清理 卸载 配置目录 删除数据 reset clear uninstall factory",
   },
 ];
 
@@ -1121,6 +1132,101 @@ export const App: React.FC = () => {
     }
   }, [inTauri, showToast, t.general.diagCopiedToast]);
 
+  const handleOpenConfigDir = useCallback(async () => {
+    if (!inTauri) {
+      showToast(locale === "zh" ? "预览模式：将打开本机配置目录" : "Preview: opens config folder");
+      return;
+    }
+    try {
+      await openConfigDir();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, locale, showToast]);
+
+  const handleResetSettings = useCallback(async () => {
+    if (!inTauri) {
+      setTheme("auto");
+      setAutoCheck(false);
+      showToast(locale === "zh" ? "已恢复默认设置（保留已配对设备）" : "Settings reset to defaults");
+      return;
+    }
+    try {
+      await resetSettings();
+      localStorage.removeItem("rimless-theme");
+      localStorage.removeItem("rimless-auto-check");
+      setTheme("auto");
+      setAutoCheck(false);
+      setInputScope("global");
+      const fresh = await fetchStatus().catch(() => null);
+      if (fresh?.snapshot) {
+        setSnapshot(fresh.snapshot);
+        setDaemonStatus({ link: "online", failures: 0 });
+      }
+      showToast(
+        locale === "zh"
+          ? "已恢复默认设置，已配对设备均已保留"
+          : "Settings reset to defaults; paired devices kept"
+      );
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, locale, showToast]);
+
+  const handleResetLocalData = useCallback(async () => {
+    if (!inTauri) {
+      setTheme("auto");
+      setAutoCheck(false);
+      showToast(locale === "zh" ? "已重置本机数据并生成新身份" : "Local data reset");
+      return;
+    }
+    try {
+      await resetLocalData();
+      localStorage.removeItem("rimless-theme");
+      localStorage.removeItem("rimless-auto-check");
+      localStorage.removeItem("rimless-locale");
+      setTheme("auto");
+      setAutoCheck(false);
+      setInputScope("global");
+      const fresh = await fetchStatus().catch(() => null);
+      if (fresh?.snapshot) {
+        setSnapshot(fresh.snapshot);
+        setDaemonStatus({ link: "online", failures: 0 });
+      }
+      showToast(
+        locale === "zh"
+          ? "已清空本机数据并生成新设备 ID"
+          : "Local data cleared and reinitialized"
+      );
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, locale, showToast]);
+
+  const handleClearDataAndUninstall = useCallback(async () => {
+    if (!inTauri) {
+      showToast(
+        locale === "zh"
+          ? "预览模式：将清理本机数据并卸载应用"
+          : "Preview: clears local data and uninstalls Rimless"
+      );
+      return;
+    }
+    try {
+      localStorage.removeItem("rimless-theme");
+      localStorage.removeItem("rimless-auto-check");
+      localStorage.removeItem("rimless-locale");
+      await clearDataAndUninstall();
+      showToast(
+        locale === "zh"
+          ? "已清理本机数据，正在卸载并退出…"
+          : "Local data cleared. Uninstalling and quitting…"
+      );
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [inTauri, locale, showToast]);
+
   const pendingPeers = snapshot.pending_peers ?? [];
 
   const permissionsOk =
@@ -1722,6 +1828,10 @@ export const App: React.FC = () => {
               onToggleAutostart={handleToggleAutostart}
               onInstallAutostart={handleInstallAutostart}
               onExportDiagnostics={handleExportDiagnostics}
+              onOpenConfigDir={handleOpenConfigDir}
+              onResetSettings={handleResetSettings}
+              onResetLocalData={handleResetLocalData}
+              onClearDataAndUninstall={handleClearDataAndUninstall}
             />
           )}
         </div>
