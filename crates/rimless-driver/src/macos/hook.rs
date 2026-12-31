@@ -166,11 +166,44 @@ struct TapContext {
     caps_f19_long_fired: AtomicBool,
     caps_last_switch_ms: AtomicU64,
     caps_short_suppressed: AtomicBool,
-    /// Modifiers observed via real `EV_FLAGS_CHANGED` while swallowing.
+    /// Exact 8-bit bitmask of individual modifier keys actually forwarded while swallowing.
     swallow_phys_mods: AtomicU8,
-    /// Modifiers synthesized on `EV_KEY_DOWN` when third-party tools (e.g. Logi Options+)
+    /// 4-bit family mask synthesized from keycode-less `EV_FLAGS_CHANGED` while swallowing.
+    swallow_flags_mods: AtomicU8,
+    /// 4-bit family mask synthesized on `EV_KEY_DOWN` when third-party tools (e.g. Logi Options+)
     /// stamp modifier flags directly onto a key event without preceding `FlagsChanged`.
     swallow_synth_mods: AtomicU8,
+}
+
+fn mod_key_bit(code: KeyCode) -> Option<u8> {
+    match code {
+        KeyCode::ControlLeft => Some(1 << 0),
+        KeyCode::ControlRight => Some(1 << 1),
+        KeyCode::AltLeft => Some(1 << 2),
+        KeyCode::AltRight => Some(1 << 3),
+        KeyCode::ShiftLeft => Some(1 << 4),
+        KeyCode::ShiftRight => Some(1 << 5),
+        KeyCode::SuperLeft => Some(1 << 6),
+        KeyCode::SuperRight => Some(1 << 7),
+        _ => None,
+    }
+}
+
+fn phys_mods_to_family_mask(bits: u8) -> u8 {
+    let mut mask = 0u8;
+    if (bits & ((1 << 0) | (1 << 1))) != 0 {
+        mask |= crate::MODIFIER_MASK_CTRL;
+    }
+    if (bits & ((1 << 2) | (1 << 3))) != 0 {
+        mask |= crate::MODIFIER_MASK_ALT;
+    }
+    if (bits & ((1 << 4) | (1 << 5))) != 0 {
+        mask |= crate::MODIFIER_MASK_SHIFT;
+    }
+    if (bits & ((1 << 6) | (1 << 7))) != 0 {
+        mask |= crate::MODIFIER_MASK_SUPER;
+    }
+    mask
 }
 
 fn cg_flags_to_mod_mask(raw_flags: u64) -> u8 {
@@ -639,12 +672,8 @@ unsafe extern "C" fn raw_event_tap_callback(
 
     if !swallowing_now {
         ctx.swallow_phys_mods.store(0, Ordering::Release);
+        ctx.swallow_flags_mods.store(0, Ordering::Release);
         ctx.swallow_synth_mods.store(0, Ordering::Release);
-    } else if ev_type == EV_FLAGS_CHANGED {
-        ctx.swallow_phys_mods.store(
-            cg_flags_to_mod_mask(CGEventGetFlags(raw_event)),
-            Ordering::Release,
-        );
     }
 
     let recently_warped = ctx.safety.recently_warped(now_ms, 40);
@@ -681,15 +710,37 @@ unsafe extern "C" fn raw_event_tap_callback(
             return std::ptr::null_mut();
         }
 
+        // Track individual modifier keys we actually forward so synthetic flag synthesis
+        // never gets suppressed by dropped/malformed `EV_FLAGS_CHANGED` events.
+        let mut is_forwarded_mod = false;
+        if swallowing_now {
+            if let InputEvent::Key {
+                key: PhysicalKey::Code(code),
+                state,
+            } = captured.event
+            {
+                if let Some(bit) = mod_key_bit(code) {
+                    is_forwarded_mod = true;
+                    if state.is_pressed() {
+                        ctx.swallow_phys_mods.fetch_or(bit, Ordering::AcqRel);
+                    } else {
+                        ctx.swallow_phys_mods.fetch_and(!bit, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
+
         // Synthesize missing modifiers when third-party tools (Logi Options+, BetterTouchTool,
         // macro pads) post shortcuts like Ctrl+Left with modifier flags stamped on `KeyDown`
         // without preceding `FlagsChanged` events.
         let mut release_synth_after: u8 = 0;
-        if swallowing_now && matches!(ev_type, EV_KEY_DOWN | EV_KEY_UP) {
+        if swallowing_now && !is_forwarded_mod && matches!(ev_type, EV_KEY_DOWN | EV_KEY_UP) {
             let event_mods = cg_flags_to_mod_mask(CGEventGetFlags(raw_event));
-            let phys_mods = ctx.swallow_phys_mods.load(Ordering::Acquire);
+            let held_family =
+                phys_mods_to_family_mask(ctx.swallow_phys_mods.load(Ordering::Acquire))
+                    | ctx.swallow_flags_mods.load(Ordering::Acquire);
             if ev_type == EV_KEY_DOWN {
-                let extra = event_mods & !phys_mods;
+                let extra = event_mods & !held_family;
                 let prev_synth = ctx.swallow_synth_mods.swap(extra, Ordering::AcqRel);
                 let stale = prev_synth & !extra;
                 if stale != 0 {
@@ -709,6 +760,23 @@ unsafe extern "C" fn raw_event_tap_callback(
 
         if release_synth_after != 0 {
             emit_synthetic_mod_mask(ctx, release_synth_after, KeyState::Released, epoch);
+        }
+    } else if swallowing_now && ev_type == EV_FLAGS_CHANGED {
+        // Synthetic `FlagsChanged` with a dummy/non-modifier keycode (e.g. 0x00 or 0xFFFF):
+        // diff device-independent modifier flags and synthesize Press/Release so subsequent
+        // chord keys inherit the modifier even though macOS never saw the swallowed event.
+        let epoch = ctx.safety.capture_epoch();
+        let event_mods = cg_flags_to_mod_mask(CGEventGetFlags(raw_event));
+        let phys_family = phys_mods_to_family_mask(ctx.swallow_phys_mods.load(Ordering::Acquire));
+        let desired = event_mods & !phys_family;
+        let prev = ctx.swallow_flags_mods.swap(desired, Ordering::AcqRel);
+        let released = prev & !desired;
+        if released != 0 {
+            emit_synthetic_mod_mask(ctx, released, KeyState::Released, epoch);
+        }
+        let pressed = desired & !prev;
+        if pressed != 0 {
+            emit_synthetic_mod_mask(ctx, pressed, KeyState::Pressed, epoch);
         }
     }
 
@@ -784,6 +852,7 @@ pub fn start_capture(tx: Sender<CapturedEvent>, safety: CaptureSafety) -> Result
                 caps_last_switch_ms: AtomicU64::new(0),
                 caps_short_suppressed: AtomicBool::new(false),
                 swallow_phys_mods: AtomicU8::new(0),
+                swallow_flags_mods: AtomicU8::new(0),
                 swallow_synth_mods: AtomicU8::new(0),
             });
             let ctx_ptr = Box::into_raw(ctx);

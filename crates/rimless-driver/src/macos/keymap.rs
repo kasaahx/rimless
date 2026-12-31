@@ -12,28 +12,83 @@ const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
 const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
 const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 const CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+const CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 const CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 /// Resolves exact press/release state for a macOS `FlagsChanged` event using the
-/// key's dedicated device-dependent flag bit (fixing whole-bitmask comparison bugs).
+/// key's dedicated device-dependent flag bit, falling back to the device-independent
+/// CGEventFlag bit for synthetic `FlagsChanged` events (e.g. Logi Options+) that omit
+/// low-16-bit hardware side masks.
 pub fn modifier_state_from_flags(key: PhysicalKey, raw_flags: u64) -> Option<KeyState> {
     let PhysicalKey::Code(code) = key else {
         return None;
     };
-    let mask = match code {
-        KeyCode::ControlLeft => NX_DEVICELCTLKEYMASK,
-        KeyCode::ControlRight => NX_DEVICERCTLKEYMASK,
-        KeyCode::ShiftLeft => NX_DEVICELSHIFTKEYMASK,
-        KeyCode::ShiftRight => NX_DEVICERSHIFTKEYMASK,
-        KeyCode::SuperLeft => NX_DEVICELCMDKEYMASK,
-        KeyCode::SuperRight => NX_DEVICERCMDKEYMASK,
-        KeyCode::AltLeft => NX_DEVICELALTKEYMASK,
-        KeyCode::AltRight => NX_DEVICERALTKEYMASK,
-        KeyCode::CapsLock => CG_EVENT_FLAG_ALPHA_SHIFT,
-        KeyCode::Fn => CG_EVENT_FLAG_SECONDARY_FN,
+    let (side_mask, family_side_mask, generic_mask) = match code {
+        KeyCode::ControlLeft => (
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            CG_EVENT_FLAG_CONTROL,
+        ),
+        KeyCode::ControlRight => (
+            NX_DEVICERCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+            CG_EVENT_FLAG_CONTROL,
+        ),
+        KeyCode::ShiftLeft => (
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            CG_EVENT_FLAG_SHIFT,
+        ),
+        KeyCode::ShiftRight => (
+            NX_DEVICERSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+            CG_EVENT_FLAG_SHIFT,
+        ),
+        KeyCode::SuperLeft => (
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            CG_EVENT_FLAG_COMMAND,
+        ),
+        KeyCode::SuperRight => (
+            NX_DEVICERCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+            CG_EVENT_FLAG_COMMAND,
+        ),
+        KeyCode::AltLeft => (
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            CG_EVENT_FLAG_ALTERNATE,
+        ),
+        KeyCode::AltRight => (
+            NX_DEVICERALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+            CG_EVENT_FLAG_ALTERNATE,
+        ),
+        KeyCode::CapsLock => {
+            return Some(if (raw_flags & CG_EVENT_FLAG_ALPHA_SHIFT) != 0 {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            });
+        }
+        KeyCode::Fn => {
+            return Some(if (raw_flags & CG_EVENT_FLAG_SECONDARY_FN) != 0 {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            });
+        }
         _ => return None,
     };
-    Some(if (raw_flags & mask) != 0 {
+    let pressed = if (raw_flags & family_side_mask) != 0 {
+        (raw_flags & side_mask) != 0
+    } else {
+        (raw_flags & generic_mask) != 0
+    };
+    Some(if pressed {
         KeyState::Pressed
     } else {
         KeyState::Released
@@ -315,13 +370,29 @@ mod tests {
     #[test]
     fn modifier_state_distinguishes_left_and_right_keys() {
         // Right Command pressed while Left Shift is already held:
-        let flags = NX_DEVICELSHIFTKEYMASK | NX_DEVICERCMDKEYMASK;
+        let flags = NX_DEVICELSHIFTKEYMASK | NX_DEVICERCMDKEYMASK | CG_EVENT_FLAG_COMMAND;
         assert_eq!(
             modifier_state_from_flags(PhysicalKey::Code(KeyCode::SuperRight), flags),
             Some(KeyState::Pressed)
         );
         assert_eq!(
             modifier_state_from_flags(PhysicalKey::Code(KeyCode::SuperLeft), flags),
+            Some(KeyState::Released)
+        );
+    }
+
+    #[test]
+    fn modifier_state_handles_synthetic_flags_without_hardware_side_bits() {
+        // Synthetic FlagsChanged from Logi Options+ sets only kCGEventFlagMaskControl (0x40000).
+        assert_eq!(
+            modifier_state_from_flags(
+                PhysicalKey::Code(KeyCode::ControlLeft),
+                CG_EVENT_FLAG_CONTROL
+            ),
+            Some(KeyState::Pressed)
+        );
+        assert_eq!(
+            modifier_state_from_flags(PhysicalKey::Code(KeyCode::ControlLeft), 0),
             Some(KeyState::Released)
         );
     }
