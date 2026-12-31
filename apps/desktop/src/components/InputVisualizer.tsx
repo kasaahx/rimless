@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Eye, EyeOff, Keyboard, MousePointer2 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, InputActivitySummary } from "../types";
+import type { DaemonStatusSnapshot, InputActivitySummary, OsKind } from "../types";
 import { displayKeyLabel, isPlainTypingKey } from "../utils/keys";
 import { Kbd } from "./AppleControls";
 
@@ -32,6 +32,16 @@ export const InputVisualizer: React.FC<InputVisualizerProps> = ({
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
+  const peerOsMap = useMemo(() => {
+    const map: Record<string, OsKind> = {};
+    for (const k of snapshot.known_peers ?? []) map[k.host_id] = k.os;
+    for (const p of snapshot.peers) map[p.host_id] = p.os;
+    return map;
+  }, [snapshot.known_peers, snapshot.peers]);
+  const peerOsRef = useRef(peerOsMap);
+  peerOsRef.current = peerOsMap;
+  const localOsRef = useRef(snapshot.os);
+  localOsRef.current = snapshot.os;
 
   const [showKeyUp, setShowKeyUp] = useState(false);
   const [activity, setActivity] = useState<InputActivitySummary[]>([]);
@@ -105,10 +115,16 @@ export const InputVisualizer: React.FC<InputVisualizerProps> = ({
             ts: now,
           });
         } else if (item.kind === "key" && item.raw_key) {
+          const srcOs =
+            item.direction === "incoming"
+              ? item.peer_host_id
+                ? peerOsRef.current[item.peer_host_id]
+                : undefined
+              : localOsRef.current;
           const label =
             privacyMaskRef.current && isPlainTypingKey(item.raw_key) && !item.rule_name
               ? "•"
-              : displayKeyLabel(item.raw_key);
+              : displayKeyLabel(item.raw_key, srcOs);
           if (item.state === "down") {
             setHeldKeys((p) => ({ ...p, [label]: now }));
           } else {
@@ -430,10 +446,24 @@ export const InputVisualizer: React.FC<InputVisualizerProps> = ({
               </div>
             ) : (
               recentKeys.map((k) => {
+                const srcOs =
+                  k.direction === "incoming"
+                    ? k.peer_host_id
+                      ? peerOsMap[k.peer_host_id]
+                      : undefined
+                    : snapshot.os;
+                const dstOs =
+                  k.direction === "outgoing"
+                    ? k.peer_host_id
+                      ? peerOsMap[k.peer_host_id]
+                      : undefined
+                    : snapshot.os;
                 const redact = privacyMask && isPlainTypingKey(k.raw_key) && !k.rule_name;
-                const raw = redact ? "•" : displayKeyLabel(k.raw_key ?? "");
+                const raw = redact ? "•" : displayKeyLabel(k.raw_key ?? "", srcOs);
                 const mappedList = (k.mapped_keys ?? []).map((m) =>
-                  privacyMask && isPlainTypingKey(m) && !k.rule_name ? "•" : displayKeyLabel(m)
+                  privacyMask && isPlainTypingKey(m) && !k.rule_name
+                    ? "•"
+                    : displayKeyLabel(m, dstOs)
                 );
                 const transformed =
                   Boolean(k.rule_name) ||

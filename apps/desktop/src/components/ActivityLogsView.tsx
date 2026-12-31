@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   ArrowDown,
   ArrowUp,
   Check,
@@ -16,7 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
-import type { DaemonStatusSnapshot, InputActivitySummary, LogEntrySummary } from "../types";
+import type { DaemonStatusSnapshot, InputActivitySummary, LogEntrySummary, OsKind } from "../types";
 import { buildHostNameMap } from "../utils/format";
 import { displayKeyLabel, isPlainTypingKey } from "../utils/keys";
 import { AppleSegmented } from "./AppleControls";
@@ -126,7 +125,13 @@ function channelFromActivity(item: InputActivitySummary): ChannelKind {
   }
 }
 
-function describeActivity(item: InputActivitySummary, zh: boolean, privacyMask: boolean): string {
+function describeActivity(
+  item: InputActivitySummary,
+  zh: boolean,
+  privacyMask: boolean,
+  sourceOs?: OsKind,
+  targetOs?: OsKind
+): string {
   if (item.kind === "mouse_move") {
     const dx = Math.round(item.dx);
     const dy = Math.round(item.dy);
@@ -157,10 +162,10 @@ function describeActivity(item: InputActivitySummary, zh: boolean, privacyMask: 
   }
   if (item.kind === "key") {
     const redact = privacyMask && isPlainTypingKey(item.raw_key) && !item.rule_name;
-    const raw = redact ? "•" : displayKeyLabel(item.raw_key ?? "");
+    const raw = redact ? "•" : displayKeyLabel(item.raw_key ?? "", sourceOs);
     const mapped = (item.mapped_keys ?? [])
       .map((k) =>
-        privacyMask && isPlainTypingKey(k) && !item.rule_name ? "•" : displayKeyLabel(k)
+        privacyMask && isPlainTypingKey(k) && !item.rule_name ? "•" : displayKeyLabel(k, targetOs)
       )
       .join(" + ");
     const st = item.state === "down" ? "↓" : "↑";
@@ -209,9 +214,8 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const t = COPY[locale];
   const zh = locale === "zh";
 
-  const [tab, setTab] = useState<"logs" | "visualizer">("logs");
+  const [tab, setTab] = useState<"system" | "input" | "visualizer">("system");
   const [paused, setPaused] = useState(false);
-  const [includeInputInLogs, setIncludeInputInLogs] = useState(true);
   const [privacyMask, setPrivacyMask] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -224,6 +228,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
 
   const [logs, setLogs] = useState<LogEntrySummary[]>([]);
   const [activity, setActivity] = useState<InputActivitySummary[]>([]);
+  const [inputTrimmed, setInputTrimmed] = useState(false);
   const activitySeqRef = useRef(0);
   const clearGenRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -232,13 +237,24 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   const localId = snapshot.host_id || "local";
   const localLabel = snapshot.host_name || (zh ? "本机" : "Local");
   const hostNames = useMemo(() => buildHostNameMap(snapshot, localLabel), [snapshot, localLabel]);
+  const hostOsMap = useMemo(() => {
+    const map: Record<string, OsKind> = { [localId]: snapshot.os };
+    for (const k of snapshot.known_peers ?? []) map[k.host_id] = k.os;
+    for (const p of snapshot.peers) map[p.host_id] = p.os;
+    return map;
+  }, [localId, snapshot.os, snapshot.known_peers, snapshot.peers]);
   const hostNameOf = (id?: string | null) => {
     if (!id || id === localId) return localLabel;
     return hostNames[id] ?? id;
   };
 
   useEffect(() => {
-    if (paused || tab !== "logs") return;
+    setChannelFilter("all");
+    setExpandedKey(null);
+  }, [tab]);
+
+  useEffect(() => {
+    if (paused || tab !== "system") return;
     let cancelled = false;
     let inFlight = false;
     const load = async () => {
@@ -290,7 +306,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
   }, [inTauri, onFetchLogs, paused, tab]);
 
   useEffect(() => {
-    if (paused || tab !== "logs" || !includeInputInLogs) return;
+    if (paused || tab !== "input") return;
     let cancelled = false;
     if (!inTauri) {
       const now = Date.now();
@@ -315,14 +331,23 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       inFlight = true;
       const gen = clearGenRef.current;
       try {
+        const firstPoll = activitySeqRef.current === 0;
         const batch = await onFetchInputActivity(activitySeqRef.current, true);
         if (cancelled || gen !== clearGenRef.current || batch.length === 0) return;
+        if (firstPoll && batch[0].seq > 1 && batch.length >= 120) {
+          setInputTrimmed(true);
+        }
         activitySeqRef.current = Math.max(activitySeqRef.current, batch[batch.length - 1].seq);
         setActivity((prev) => {
           const bySeq = new Map<number, InputActivitySummary>();
           for (const p of prev) bySeq.set(p.seq, p);
           for (const b of batch) bySeq.set(b.seq, b);
-          return [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-320);
+          const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+          if (merged.length > 320) {
+            setInputTrimmed(true);
+            return merged.slice(-320);
+          }
+          return merged;
         });
       } finally {
         inFlight = false;
@@ -334,39 +359,41 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [inTauri, onFetchInputActivity, paused, tab, includeInputInLogs]);
+  }, [inTauri, onFetchInputActivity, paused, tab]);
 
   const allRows = useMemo<StructuredRow[]>(() => {
     const rows: StructuredRow[] = [];
 
-    for (const e of logs) {
-      const peerId = e.peer_id ?? "";
-      const count = e.repeat_count ?? 1;
-      const rawLine = `${formatTime(e.last_timestamp_ms ?? e.timestamp_ms)} ${e.level
-        .toUpperCase()
-        .padEnd(5)} [${e.target}]${peerId ? ` peer=${peerId}` : ""} ${e.message}${
-        count > 1 ? ` (×${count})` : ""
-      }`;
-      rows.push({
-        key: `log-${e.seq}`,
-        timestamp_ms: e.timestamp_ms,
-        last_timestamp_ms: e.last_timestamp_ms,
-        level: e.level.toUpperCase(),
-        type: "system",
-        channel: inferChannelFromLog(e),
-        sourceId: localId,
-        sourceName: localLabel,
-        targetId: peerId || localId,
-        targetName: peerId ? hostNameOf(peerId) : localLabel,
-        count,
-        summary: e.message,
-        kvFields: buildLogKv(e),
-        rawLine,
-        rawJson: JSON.stringify(e),
-      });
+    if (tab === "system") {
+      for (const e of logs) {
+        const peerId = e.peer_id ?? "";
+        const count = e.repeat_count ?? 1;
+        const rawLine = `${formatTime(e.last_timestamp_ms ?? e.timestamp_ms)} ${e.level
+          .toUpperCase()
+          .padEnd(5)} [${e.target}]${peerId ? ` peer=${peerId}` : ""} ${e.message}${
+          count > 1 ? ` (×${count})` : ""
+        }`;
+        rows.push({
+          key: `log-${e.seq}`,
+          timestamp_ms: e.timestamp_ms,
+          last_timestamp_ms: e.last_timestamp_ms,
+          level: e.level.toUpperCase(),
+          type: "system",
+          channel: inferChannelFromLog(e),
+          sourceId: localId,
+          sourceName: localLabel,
+          targetId: peerId || localId,
+          targetName: peerId ? hostNameOf(peerId) : localLabel,
+          count,
+          summary: e.message,
+          kvFields: buildLogKv(e),
+          rawLine,
+          rawJson: JSON.stringify(e),
+        });
+      }
     }
 
-    if (includeInputInLogs) {
+    if (tab === "input") {
       for (const a of activity) {
         const type: LogTypeKind = a.direction === "incoming" ? "inject" : "input";
         const sourceId = a.direction === "incoming" ? a.peer_host_id || "remote" : localId;
@@ -401,7 +428,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
           targetId,
           targetName,
           count: a.count,
-          summary: describeActivity(a, zh, privacyMask),
+          summary: describeActivity(a, zh, privacyMask, hostOsMap[sourceId], hostOsMap[targetId]),
           kvFields: buildActivityKv(a, privacyMask),
           rawLine,
           rawJson: JSON.stringify(safeObj),
@@ -415,12 +442,12 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       return sortAsc ? ta - tb : tb - ta;
     });
     return rows;
-  }, [logs, activity, includeInputInLogs, zh, privacyMask, sortAsc, hostNames, localId, localLabel]);
+  }, [tab, logs, activity, zh, privacyMask, sortAsc, hostNames, hostOsMap, localId, localLabel]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allRows.filter((row) => {
-      if (levelFilter !== "ALL" && row.level !== levelFilter) return false;
+      if (tab === "system" && levelFilter !== "ALL" && row.level !== levelFilter) return false;
       if (channelFilter !== "all" && row.channel !== channelFilter) return false;
       if (q) {
         const hay = `${row.summary} ${row.rawLine} ${row.sourceName} ${row.targetName}`.toLowerCase();
@@ -428,10 +455,10 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
       }
       return true;
     });
-  }, [allRows, levelFilter, channelFilter, search]);
+  }, [allRows, tab, levelFilter, channelFilter, search]);
 
   useEffect(() => {
-    if (tab !== "logs" || !sortAsc || !autoScrollLockedRef.current) return;
+    if (tab === "visualizer" || !sortAsc || !autoScrollLockedRef.current) return;
     const el = scrollContainerRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [filteredRows.length, sortAsc, tab]);
@@ -451,6 +478,7 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
     clearGenRef.current += 1;
     setLogs([]);
     setActivity([]);
+    setInputTrimmed(false);
     setExpandedKey(null);
     activitySeqRef.current = 0;
     setClearToken((c) => c + 1);
@@ -501,18 +529,24 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         system: "System",
       };
 
+  const moduleOptions: ChannelKind[] =
+    tab === "system"
+      ? ["network", "crossing", "clipboard", "file", "system"]
+      : ["keyboard", "mouse", "trackpad", "crossing"];
+
   const filterSelectClass =
     "rounded-md border border-[var(--border-hairline)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] cursor-pointer";
 
   return (
     <div className="max-w-[1040px] mx-auto flex flex-col min-h-[460px] gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <AppleSegmented<"logs" | "visualizer">
+        <AppleSegmented<"system" | "input" | "visualizer">
           size="sm"
           value={tab}
           onChange={setTab}
           options={[
-            { value: "logs", label: t.activity.tabLogs },
+            { value: "system", label: zh ? "系统日志" : "System Logs" },
+            { value: "input", label: zh ? "输入监控" : "Input Monitor" },
             { value: "visualizer", label: t.activity.tabVisualizer },
           ]}
         />
@@ -526,31 +560,20 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
         </button>
       </div>
 
-      {tab === "logs" ? (
+      {tab !== "visualizer" ? (
         <div className="flex-1 min-h-0 flex flex-col gap-2.5">
           <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2.5 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setIncludeInputInLogs((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium transition cursor-pointer ${
-                  includeInputInLogs
-                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)]"
-                }`}
-              >
-                <Activity className="w-3 h-3" />
-                {t.activity.includeInput}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPrivacyMask((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] cursor-pointer"
-              >
-                {privacyMask ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                {privacyMask ? (zh ? "已遮蔽字符" : "Masked") : zh ? "显示按键名" : "Plain Keys"}
-              </button>
+              {tab === "input" && (
+                <button
+                  type="button"
+                  onClick={() => setPrivacyMask((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] cursor-pointer"
+                >
+                  {privacyMask ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                  {privacyMask ? (zh ? "已遮蔽字符" : "Masked") : zh ? "显示按键名" : "Plain Keys"}
+                </button>
+              )}
 
               <div className="relative flex-1 min-w-[160px]">
                 <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -589,26 +612,28 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
-              <select
-                aria-label="Level"
-                value={levelFilter}
-                onChange={(e) => setLevelFilter(e.target.value)}
-                className={filterSelectClass}
-              >
-                <option value="ALL">{zh ? "全部级别" : "All Levels"}</option>
-                <option value="INFO">{zh ? "信息" : "Info"}</option>
-                <option value="WARN">{zh ? "警告" : "Warn"}</option>
-                <option value="ERROR">{zh ? "错误" : "Error"}</option>
-              </select>
+              {tab === "system" && (
+                <select
+                  aria-label="Level"
+                  value={levelFilter}
+                  onChange={(e) => setLevelFilter(e.target.value)}
+                  className={filterSelectClass}
+                >
+                  <option value="ALL">{zh ? "全部级别" : "All Levels"}</option>
+                  <option value="INFO">{zh ? "信息" : "Info"}</option>
+                  <option value="WARN">{zh ? "警告" : "Warn"}</option>
+                  <option value="ERROR">{zh ? "错误" : "Error"}</option>
+                </select>
+              )}
 
               <select
-                aria-label="Channel"
+                aria-label="Module"
                 value={channelFilter}
                 onChange={(e) => setChannelFilter(e.target.value)}
                 className={filterSelectClass}
               >
-                <option value="all">{zh ? "全部通道" : "All Channels"}</option>
-                {(Object.keys(channelLabels) as ChannelKind[]).map((ch) => (
+                <option value="all">{zh ? "全部模块" : "All Modules"}</option>
+                {moduleOptions.map((ch) => (
                   <option key={ch} value={ch}>
                     {channelLabels[ch]}
                   </option>
@@ -636,8 +661,10 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                 <thead className="sticky top-0 z-10 bg-[var(--bg-card-subtle)] border-b border-[var(--border-hairline)] text-[11px] font-semibold text-[var(--text-secondary)]">
                   <tr>
                     <th className="px-3 py-2 whitespace-nowrap">{zh ? "时间" : "Time"}</th>
-                    <th className="px-2 py-2 whitespace-nowrap">{zh ? "级别" : "Level"}</th>
-                    <th className="px-2 py-2 whitespace-nowrap">{zh ? "类型 / 通道" : "Category"}</th>
+                    <th className="px-2 py-2 whitespace-nowrap">
+                      {tab === "system" ? (zh ? "级别" : "Level") : zh ? "类型" : "Type"}
+                    </th>
+                    <th className="px-2 py-2 whitespace-nowrap">{zh ? "模块" : "Module"}</th>
                     <th className="px-2 py-2 whitespace-nowrap">{zh ? "来源 → 目标" : "Route"}</th>
                     <th className="px-3 py-2 w-full">
                       {zh ? "事件摘要（点击展开详情）" : "Summary (click for details)"}
@@ -656,115 +683,150 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredRows.map((row) => {
-                      const expanded = expandedKey === row.key;
-                      const lvlClass =
-                        row.level === "ERROR"
-                          ? "text-[var(--red)] bg-[var(--red-soft)]"
-                          : row.level === "WARN"
-                          ? "text-[var(--amber)] bg-[var(--amber-soft)]"
-                          : "text-[var(--text-secondary)] bg-[var(--bg-input)]";
-                      const typeClass =
-                        row.type === "inject"
-                          ? "text-emerald-700 dark:text-emerald-300 bg-emerald-500/12"
-                          : row.type === "input"
-                          ? "text-blue-700 dark:text-blue-300 bg-blue-500/12"
-                          : "text-[var(--text-secondary)] bg-[var(--bg-input)]";
-                      return (
-                        <React.Fragment key={row.key}>
-                          <tr
-                            onClick={() =>
-                              setExpandedKey((cur) => (cur === row.key ? null : row.key))
-                            }
-                            className="hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
-                          >
-                            <td className="px-3 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
-                              {formatTime(row.last_timestamp_ms ?? row.timestamp_ms)}
-                            </td>
-                            <td className="px-2 py-1.5 whitespace-nowrap">
-                              <span className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${lvlClass}`}>
-                                {levelLabel(row.level)}
+                    <>
+                      {tab === "input" && inputTrimmed && sortAsc && (
+                        <tr className="bg-[var(--bg-card-subtle)]/70">
+                          <td colSpan={5} className="px-3 py-1.5 text-center">
+                            <div className="flex items-center gap-2 text-[10.5px] text-[var(--text-tertiary)]">
+                              <span className="flex-1 border-t border-dashed border-[var(--border-strong)]" />
+                              <span className="shrink-0">
+                                {zh
+                                  ? "更早的输入记录已超出缓冲上限（320 条）被自动清理"
+                                  : "Earlier input records exceeded the 320-entry buffer and were trimmed"}
                               </span>
-                            </td>
-                            <td className="px-2 py-1.5 whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1">
-                                <span className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${typeClass}`}>
-                                  {typeLabel(row.type)}
-                                </span>
-                                <span className="text-[11px] text-[var(--text-secondary)]">
-                                  {channelLabels[row.channel]}
-                                </span>
-                              </div>
-                            </td>
-                            <td className="px-2 py-1.5 whitespace-nowrap text-[var(--text-primary)]">
-                              {row.sourceId === row.targetId ? (
-                                <span>{row.sourceName}</span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1">
-                                  <span>{row.sourceName}</span>
-                                  <span className="text-[var(--text-tertiary)]">→</span>
-                                  <span>{row.targetName}</span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-3 py-1.5 text-[var(--text-primary)]">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="inline-flex items-center gap-1.5 min-w-0">
-                                  {expanded ? (
-                                    <ChevronDown className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
-                                  ) : (
-                                    <ChevronRight className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
-                                  )}
-                                  <span className="truncate">{row.summary}</span>
-                                </span>
-                                {row.count > 1 && (
-                                  <span className="font-mono text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
-                                    ×{row.count}
+                              <span className="flex-1 border-t border-dashed border-[var(--border-strong)]" />
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                      {filteredRows.map((row) => {
+                        const expanded = expandedKey === row.key;
+                        const lvlClass =
+                          row.level === "ERROR"
+                            ? "text-[var(--red)] bg-[var(--red-soft)]"
+                            : row.level === "WARN"
+                            ? "text-[var(--amber)] bg-[var(--amber-soft)]"
+                            : "text-[var(--text-secondary)] bg-[var(--bg-input)]";
+                        const typeClass =
+                          row.type === "inject"
+                            ? "text-emerald-700 dark:text-emerald-300 bg-emerald-500/12"
+                            : row.type === "input"
+                            ? "text-blue-700 dark:text-blue-300 bg-blue-500/12"
+                            : "text-[var(--text-secondary)] bg-[var(--bg-input)]";
+                        return (
+                          <React.Fragment key={row.key}>
+                            <tr
+                              onClick={() =>
+                                setExpandedKey((cur) => (cur === row.key ? null : row.key))
+                              }
+                              className="hover:bg-[var(--bg-card-subtle)] transition cursor-pointer"
+                            >
+                              <td className="px-3 py-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)] whitespace-nowrap">
+                                {formatTime(row.last_timestamp_ms ?? row.timestamp_ms)}
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap">
+                                {tab === "system" ? (
+                                  <span
+                                    className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${lvlClass}`}
+                                  >
+                                    {levelLabel(row.level)}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`text-[10.5px] font-medium px-1.5 py-0.5 rounded ${typeClass}`}
+                                  >
+                                    {typeLabel(row.type)}
                                   </span>
                                 )}
-                              </div>
-                            </td>
-                          </tr>
-
-                          {expanded && (
-                            <tr className="bg-[var(--bg-card-subtle)]">
-                              <td colSpan={5} className="px-4 py-2.5">
-                                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 space-y-2">
-                                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                                    <span className="font-semibold text-[var(--text-secondary)]">
-                                      {zh ? "结构化字段 (Key-Value)" : "Structured Fields (Key-Value)"}
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap text-[11px] text-[var(--text-secondary)]">
+                                {channelLabels[row.channel]}
+                              </td>
+                              <td className="px-2 py-1.5 whitespace-nowrap text-[var(--text-primary)]">
+                                {row.sourceId === row.targetId ? (
+                                  <span>{row.sourceName}</span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1">
+                                    <span>{row.sourceName}</span>
+                                    <span className="text-[var(--text-tertiary)]">→</span>
+                                    <span>{row.targetName}</span>
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 text-[var(--text-primary)]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                                    {expanded ? (
+                                      <ChevronDown className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3 text-[var(--text-tertiary)] shrink-0" />
+                                    )}
+                                    <span className="truncate">{row.summary}</span>
+                                  </span>
+                                  {row.count > 1 && (
+                                    <span className="font-mono text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                                      ×{row.count}
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void navigator.clipboard.writeText(row.rawJson).catch(() => {});
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                                    >
-                                      <Copy className="w-3 h-3" />
-                                      {zh ? "复制原始 JSON" : "Copy Raw JSON"}
-                                    </button>
-                                  </div>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
-                                    {row.kvFields.map(([k, v], i) => (
-                                      <div key={`${k}-${i}`} className="flex gap-2 min-w-0">
-                                        <span className="text-[var(--text-tertiary)] shrink-0">
-                                          {k}=
-                                        </span>
-                                        <span className="text-[var(--text-primary)] break-all">
-                                          {v}
-                                        </span>
-                                      </div>
-                                    ))}
-                                  </div>
+                                  )}
                                 </div>
                               </td>
                             </tr>
-                          )}
-                        </React.Fragment>
-                      );
-                    })
+
+                            {expanded && (
+                              <tr className="bg-[var(--bg-card-subtle)]">
+                                <td colSpan={5} className="px-4 py-2.5">
+                                  <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 space-y-2">
+                                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="font-semibold text-[var(--text-secondary)]">
+                                        {zh ? "结构化字段 (Key-Value)" : "Structured Fields (Key-Value)"}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void navigator.clipboard.writeText(row.rawJson).catch(() => {});
+                                        }}
+                                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                      >
+                                        <Copy className="w-3 h-3" />
+                                        {zh ? "复制原始 JSON" : "Copy Raw JSON"}
+                                      </button>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
+                                      {row.kvFields.map(([k, v], i) => (
+                                        <div key={`${k}-${i}`} className="flex gap-2 min-w-0">
+                                          <span className="text-[var(--text-tertiary)] shrink-0">
+                                            {k}=
+                                          </span>
+                                          <span className="text-[var(--text-primary)] break-all">
+                                            {v}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                      {tab === "input" && inputTrimmed && !sortAsc && (
+                        <tr className="bg-[var(--bg-card-subtle)]/70">
+                          <td colSpan={5} className="px-3 py-1.5 text-center">
+                            <div className="flex items-center gap-2 text-[10.5px] text-[var(--text-tertiary)]">
+                              <span className="flex-1 border-t border-dashed border-[var(--border-strong)]" />
+                              <span className="shrink-0">
+                                {zh
+                                  ? "更早的输入记录已超出缓冲上限（320 条）被自动清理"
+                                  : "Earlier input records exceeded the 320-entry buffer and were trimmed"}
+                              </span>
+                              <span className="flex-1 border-t border-dashed border-[var(--border-strong)]" />
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </>
                   )}
                 </tbody>
               </table>
@@ -773,9 +835,13 @@ export const ActivityLogsView: React.FC<ActivityLogsViewProps> = ({
             <div className="px-3.5 py-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card-subtle)] flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
               <span className="inline-flex items-center gap-1.5">
                 <Table2 className="w-3.5 h-3.5" />
-                {zh
-                  ? `共 ${filteredRows.length} 条 · 本机与远程移动/滚动均按 250ms 聚合`
-                  : `${filteredRows.length} entries · local & injected motion coalesced in 250ms buckets`}
+                {tab === "system"
+                  ? zh
+                    ? `共 ${filteredRows.length} 条系统日志 · 仅存内存（最多保留 3000 条）`
+                    : `${filteredRows.length} system logs · in-memory ring (up to 3,000)`
+                  : zh
+                  ? `共 ${filteredRows.length} 条输入记录 · 移动/滚动/手势自动聚合（最多保留 320 条）`
+                  : `${filteredRows.length} input records · motion/scroll/gestures coalesced (last 320)`}
               </span>
               <span>
                 {sortAsc

@@ -1739,7 +1739,15 @@ pub async fn run_peer_hub(
 
                         DaemonStatusSnapshot {
                             kvm_enabled: Some(opts.enable_kvm),
-                            manual_dial_issue: dial_ctx.as_ref().and_then(|ctx| ctx.feedback.issue()),
+                            manual_dial_issue: dial_ctx
+                                .as_ref()
+                                .and_then(|ctx| ctx.feedback.issue())
+                                .filter(|issue| {
+                                    issue
+                                        .host_id
+                                        .as_deref()
+                                        .is_none_or(|id| !peers_map.contains_key(id))
+                                }),
                             protocol_version: Some(rimless_proto::PROTOCOL_VERSION),
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                             host_id: local_info.host_id.clone(),
@@ -4522,6 +4530,12 @@ async fn admit_peer(
     );
     persist_graph_origins(cfg, engine);
     let save_res = cfg.save(&opts.config_path).map_err(|e| e.to_string());
+    if let Some(ctx) = dial_ctx {
+        let peer_addr = (!session.peer_tcp_addr.ip().is_unspecified())
+            .then(|| session.peer_tcp_addr.to_string());
+        ctx.feedback
+            .clear_for_peer(&remote_id, peer_addr.as_deref());
+    }
     connected_ids.lock().await.insert(remote_id.clone());
 
     let watchdog_ms = match session.transport {

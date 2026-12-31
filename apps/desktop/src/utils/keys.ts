@@ -126,16 +126,20 @@ export function isPlainTypingKey(code: string | null | undefined): boolean {
   return Boolean(code && /^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(code));
 }
 
-export function displayKeyLabel(code: string): string {
+export function displayKeyLabel(code: string, os?: OsKind): string {
+  const altLeft = os === "MacOS" ? "L-Opt" : os === "Windows" ? "L-Alt" : "L-Alt/Opt";
+  const altRight = os === "MacOS" ? "R-Opt" : os === "Windows" ? "R-Alt" : "R-Alt/Opt";
+  const superLeft = os === "MacOS" ? "L-Cmd" : os === "Windows" ? "L-Win" : "L-Cmd/Win";
+  const superRight = os === "MacOS" ? "R-Cmd" : os === "Windows" ? "R-Win" : "R-Cmd/Win";
   return code
     .replace(/^Key/, "")
     .replace(/^Digit/, "")
     .replace(/^ControlLeft$/, "L-Ctrl")
     .replace(/^ControlRight$/, "R-Ctrl")
-    .replace(/^AltLeft$/, "L-Alt/Opt")
-    .replace(/^AltRight$/, "R-Alt/Opt")
-    .replace(/^SuperLeft$/, "L-Cmd/Win")
-    .replace(/^SuperRight$/, "R-Cmd/Win")
+    .replace(/^AltLeft$/, altLeft)
+    .replace(/^AltRight$/, altRight)
+    .replace(/^SuperLeft$/, superLeft)
+    .replace(/^SuperRight$/, superRight)
     .replace(/^ShiftLeft$/, "L-Shift")
     .replace(/^ShiftRight$/, "R-Shift");
 }

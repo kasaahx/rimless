@@ -449,6 +449,19 @@ impl ManualDialFeedback {
         }
     }
 
+    /// Clears any stale manual-dial error once the target peer connects (via LAN, AWDL, or inbound).
+    pub(super) fn clear_for_peer(&self, host_id: &str, peer_addr: Option<&str>) {
+        let mut current = self.0.lock().unwrap();
+        let matches_host = current.host_id.as_deref() == Some(host_id);
+        let matches_addr =
+            peer_addr.is_some_and(|addr| !current.address.is_empty() && current.address == addr);
+        if matches_host || matches_addr {
+            current.address.clear();
+            current.host_id = None;
+            current.issue = None;
+        }
+    }
+
     pub(super) fn request_code_for(&self, address: &str) {
         let mut current = self.0.lock().unwrap();
         if current.address == address {
@@ -485,6 +498,14 @@ fn late_dial_errors_cannot_replace_newer_feedback_or_restore_removed_addresses()
     assert_eq!(feedback.issue().unwrap().address, "laptop");
     feedback.remove("laptop");
     feedback.report(second, None, false);
+    assert!(feedback.issue().is_none());
+
+    let third = feedback.begin_target("MacMini", Some("peer-mini".into()));
+    feedback.report(third, None, false);
+    assert!(feedback.issue().is_some());
+    feedback.clear_for_peer("other-peer", None);
+    assert!(feedback.issue().is_some());
+    feedback.clear_for_peer("peer-mini", None);
     assert!(feedback.issue().is_none());
 }
 

@@ -408,7 +408,106 @@ pub fn record_key(
     });
 }
 
+const GESTURE_COALESCE_WINDOW_MS: u64 = 1_000;
+
+fn split_gesture_phase(detail: &str) -> Option<(&str, &str)> {
+    for phase in ["Began", "Changed", "Ended", "Cancelled"] {
+        let suffix = format!(" ({phase})");
+        if let Some(prefix) = detail.strip_suffix(&suffix) {
+            return Some((prefix, phase));
+        }
+    }
+    None
+}
+
+fn gesture_prefix_active(detail: &str) -> Option<(&str, bool)> {
+    if let Some(prefix) = detail.strip_suffix(" (Began)") {
+        return Some((prefix, true));
+    }
+    if let Some(prefix) = detail.strip_suffix(" (Began…)") {
+        return Some((prefix, true));
+    }
+    if let Some(prefix) = detail.strip_suffix(" (Changed)") {
+        return Some((prefix, false));
+    }
+    None
+}
+
+impl ActivityState {
+    fn record_gesture_at(
+        &mut self,
+        direction: &str,
+        peer_host_id: Option<&str>,
+        detail: String,
+        rule_name: Option<String>,
+        now: u64,
+    ) {
+        if let Some(last) = self.entries.back_mut() {
+            let last_ts = last.last_timestamp_ms.unwrap_or(last.timestamp_ms);
+            if last.kind == "gesture"
+                && last.direction == direction
+                && last.peer_host_id.as_deref() == peer_host_id
+                && last.rule_name == rule_name
+            {
+                if let (Some((prefix, phase)), Some(last_detail)) =
+                    (split_gesture_phase(&detail), last.detail.as_deref())
+                {
+                    if phase != "Began" && now.saturating_sub(last_ts) <= GESTURE_COALESCE_WINDOW_MS
+                    {
+                        if let Some((last_prefix, started_began)) =
+                            gesture_prefix_active(last_detail)
+                        {
+                            if last_prefix == prefix {
+                                last.count = last.count.saturating_add(1);
+                                last.last_timestamp_ms = Some(now);
+                                last.detail = Some(match phase {
+                                    "Changed" if started_began => format!("{prefix} (Began…)"),
+                                    "Changed" => format!("{prefix} (Changed)"),
+                                    end if started_began => format!("{prefix} (Began → {end})"),
+                                    end => format!("{prefix} ({end})"),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                } else if last.detail.as_deref() == Some(detail.as_str())
+                    && now.saturating_sub(last_ts) <= MOTION_COALESCE_WINDOW_MS
+                {
+                    last.count = last.count.saturating_add(1);
+                    last.last_timestamp_ms = Some(now);
+                    return;
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.entries.len() >= MAX_ACTIVITY_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(InputActivitySummary {
+            seq,
+            timestamp_ms: now,
+            last_timestamp_ms: None,
+            kind: "gesture".into(),
+            direction: direction.to_owned(),
+            peer_host_id: peer_host_id.map(str::to_owned),
+            count: 1,
+            dx: 0.0,
+            dy: 0.0,
+            source: Some("trackpad".into()),
+            raw_key: None,
+            mapped_keys: Vec::new(),
+            state: None,
+            rule_name,
+            foreground_app: None,
+            detail: Some(detail),
+        });
+    }
+}
+
 /// Records a trackpad gesture event (and any custom rule translation) when telemetry is active.
+/// Continuous phased gestures (`Began -> Changed* -> Ended/Cancelled`) coalesce into a single
+/// row with `count`, while a new `Began` always starts a separate entry.
 pub fn record_gesture(
     direction: &str,
     peer_host_id: Option<&str>,
@@ -418,24 +517,12 @@ pub fn record_gesture(
     if !is_activity_capture_active() {
         return;
     }
-    push_discrete_activity(InputActivitySummary {
-        seq: 0,
-        timestamp_ms: epoch_ms(),
-        last_timestamp_ms: None,
-        kind: "gesture".into(),
-        direction: direction.to_owned(),
-        peer_host_id: peer_host_id.map(str::to_owned),
-        count: 1,
-        dx: 0.0,
-        dy: 0.0,
-        source: Some("trackpad".into()),
-        raw_key: None,
-        mapped_keys: Vec::new(),
-        state: None,
-        rule_name,
-        foreground_app: None,
-        detail: Some(detail),
-    });
+    let now = epoch_ms();
+    let mut guard = match activity_ring().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.record_gesture_at(direction, peer_host_id, detail, rule_name, now);
 }
 
 /// Records a screen crossing / control transition event when telemetry is active.
@@ -626,5 +713,59 @@ mod tests {
         assert!((state.entries[0].dx - 12.0).abs() < 0.001);
         assert!((state.entries[0].dy - (-4.0)).abs() < 0.001);
         assert_eq!(state.entries[0].last_timestamp_ms, Some(1_120));
+    }
+
+    #[test]
+    fn phased_gesture_telemetry_coalesces_single_swipe_and_separates_next_began() {
+        let mut state = ActivityState {
+            next_seq: 1,
+            entries: VecDeque::new(),
+        };
+        state.record_gesture_at(
+            "outgoing",
+            Some("mac-2"),
+            "SwipeProgress Horizontal (Began)".into(),
+            None,
+            1_000,
+        );
+        state.record_gesture_at(
+            "outgoing",
+            Some("mac-2"),
+            "SwipeProgress Horizontal (Changed)".into(),
+            None,
+            1_016,
+        );
+        state.record_gesture_at(
+            "outgoing",
+            Some("mac-2"),
+            "SwipeProgress Horizontal (Changed)".into(),
+            None,
+            1_032,
+        );
+        state.record_gesture_at(
+            "outgoing",
+            Some("mac-2"),
+            "SwipeProgress Horizontal (Ended)".into(),
+            None,
+            1_060,
+        );
+        state.record_gesture_at(
+            "outgoing",
+            Some("mac-2"),
+            "SwipeProgress Horizontal (Began)".into(),
+            None,
+            1_200,
+        );
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(state.entries[0].count, 4);
+        assert_eq!(
+            state.entries[0].detail.as_deref(),
+            Some("SwipeProgress Horizontal (Began → Ended)")
+        );
+        assert_eq!(state.entries[1].count, 1);
+        assert_eq!(
+            state.entries[1].detail.as_deref(),
+            Some("SwipeProgress Horizontal (Began)")
+        );
     }
 }

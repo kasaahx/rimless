@@ -151,7 +151,40 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       ),
     [snapshot.recent_transfers, pendingIncomingKeys]
   );
-  const dialIssue = snapshot.manual_dial_issue;
+  const rawDialIssue = snapshot.manual_dial_issue;
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
+  const dialIssue = useMemo(() => {
+    if (!rawDialIssue) return null;
+    if (
+      rawDialIssue.host_id &&
+      snapshot.peers.some((p) => p.host_id === rawDialIssue.host_id)
+    ) {
+      return null;
+    }
+    return rawDialIssue;
+  }, [rawDialIssue, snapshot.peers]);
+  const dialErrorKey =
+    dialIssue && !dialIssue.needs_pair_code
+      ? `${dialIssue.host_id ?? ""}:${dialIssue.address}:${dialIssue.remote_version ?? ""}`
+      : null;
+  const visibleDialError =
+    dialIssue && !dialIssue.needs_pair_code && dialErrorKey !== dismissedErrorKey
+      ? dialIssue
+      : null;
+  const dialIssueMessage = (issue: NonNullable<typeof visibleDialError>) =>
+    issue.remote_version != null &&
+    snapshot.protocol_version != null &&
+    issue.remote_version !== snapshot.protocol_version
+      ? zh
+        ? `协议版本不一致（对方 v${issue.remote_version}，本机 v${snapshot.protocol_version}），请两边更新到同一版本。`
+        : `Protocol mismatch (remote v${issue.remote_version}, local v${snapshot.protocol_version}). Update both computers.`
+      : issue.host_id
+      ? zh
+        ? "连接失败，请确认对方 Rimless 正在运行且局域网或 AWDL 可达。"
+        : "Connection failed. Check that Rimless is running on that device and LAN/AWDL is reachable."
+      : zh
+      ? "连接失败，请核对对方 IP、防火墙和 Rimless 运行状态。"
+      : "Connection failed. Check IP, firewall, and Rimless status.";
 
   const autoFileOut = useMemo(
     () => new Set(snapshot.auto_file_peers ?? []),
@@ -609,23 +642,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 {t.devices.connectBtn}
               </button>
             </form>
-            {dialIssue && !dialIssue.needs_pair_code && (
-              <p role="alert" className="text-[11.5px] text-[var(--amber)]">
-                {dialIssue.address} ·{" "}
-                {dialIssue.remote_version != null &&
-                snapshot.protocol_version != null &&
-                dialIssue.remote_version !== snapshot.protocol_version
-                  ? zh
-                    ? `协议版本不一致（对方 v${dialIssue.remote_version}，本机 v${snapshot.protocol_version}），请两边更新到同一版本。`
-                    : `Protocol mismatch (remote v${dialIssue.remote_version}, local v${snapshot.protocol_version}). Update both computers.`
-                  : dialIssue.host_id
-                  ? zh
-                    ? "连接失败，请确认对方 Rimless 正在运行且局域网或 AWDL 可达。"
-                    : "Connection failed. Check that Rimless is running on that device and LAN/AWDL is reachable."
-                  : zh
-                  ? "连接失败，请核对对方 IP、防火墙和 Rimless 运行状态。"
-                  : "Connection failed. Check IP, firewall, and Rimless status."}
-              </p>
+            {visibleDialError && !visibleDialError.host_id && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--amber)]"
+              >
+                <span>
+                  {visibleDialError.address} · {dialIssueMessage(visibleDialError)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDismissedErrorKey(dialErrorKey)}
+                  className="p-0.5 rounded hover:bg-[var(--amber-soft)] text-[var(--amber)] cursor-pointer shrink-0"
+                  title={zh ? "关闭提示" : "Dismiss"}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
             {snapshot.manual_peers && snapshot.manual_peers.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -677,6 +710,24 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       {/* 2. Unified Device & Connection Graph */}
       <div id="setting-connected-devices" className={hl("setting-connected-devices")}>
         <SettingsGroup title={t.devices.topologyTitle} subtitle={t.devices.topologyHint}>
+          {visibleDialError && visibleDialError.host_id && (
+            <div
+              role="alert"
+              className="px-4 py-2 bg-[var(--amber-soft)] border-b border-[var(--amber)]/25 flex items-center justify-between gap-2 text-[11.5px] text-[var(--amber)]"
+            >
+              <span>
+                {visibleDialError.address} · {dialIssueMessage(visibleDialError)}
+              </span>
+              <button
+                type="button"
+                onClick={() => setDismissedErrorKey(dialErrorKey)}
+                className="p-0.5 rounded hover:bg-[var(--amber)]/15 text-[var(--amber)] cursor-pointer shrink-0"
+                title={zh ? "关闭提示" : "Dismiss"}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {unifiedDevices.length === 0 ? (
             <div className="p-7 flex flex-col items-center text-center space-y-2">
               <div className="w-9 h-9 rounded-full bg-[var(--bg-input)] flex items-center justify-center text-[var(--text-secondary)]">
