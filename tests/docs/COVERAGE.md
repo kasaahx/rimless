@@ -8,6 +8,7 @@
 | Virtual clipboard pair | Unicode, HTML fallback, chunked PNG, file bytes, pause, direction policies, text recopy | No OS format conversion, paste or permission dialogs |
 | Concurrent activity | 16 MiB transfer with held input, varying TCP delays, two clients sharing one hub, controller eviction | No real Wi-Fi, native injection or latency guarantee |
 | macOS driver suite | WindowServer, AppKit and event-tap observations | Locked sessions exclude live desktop and system gestures |
+| Windows driver example | Display enumeration, hook registration, F24 transitions, fractional wheel, injection tag and echo suppression | No physical HID, foreground app delivery, elevated windows or secure desktop |
 
 Follow [the commands](../README.md) and record commit, OS, build features, elapsed time, sample count, first failure and skipped checks. A skip leaves required coverage open.
 

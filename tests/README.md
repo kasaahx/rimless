@@ -89,3 +89,26 @@ The first command uses SSH for orchestration. Rimless connects directly over the
 Each cycle drives both directions. The runner checks the peer addresses, reciprocal identities, OS profiles, mouse movement, ordered key and button presses, and release on recall. It checks both directions of text, HTML, PNG and file copying. It then kills each controlling test process in turn, verifies release on the survivor, restarts with the same profile and checks a fresh handoff. The source PNG digest is authoritative because zlib versions can emit different streams for identical pixels.
 
 The printed directory contains events.jsonl. Source 0 is macOS and 1 is Windows. Check the final PASS record and the per-action udp_sent deltas to distinguish direct UDP delivery tests from TCP fallback. The runner allows fallback on either route. A failed SSH connection or interrupted run may leave an incomplete trace. The temporary profiles are separate from the installed desktop. Native hooks, physical cursor capture, OS clipboard formats and AWDL are outside this test.
+
+## Native driver checks
+
+Use a dedicated user session with no active cross-host control. These probes exercise OS APIs. They do not need a paired peer or access to the system clipboard.
+
+### macOS
+
+Run `python3 scripts/test-macos-driver.py` for the WindowServer tap matrix, cross-process AppKit delivery and capture safety checks. Check the first failure even if later attempts pass. The LookUp check requires both D key transitions with Control and Command and reports the injection duration on failure.
+
+Run `python3 scripts/test-macos-driver.py --live-desktop --system-gestures` on an unlocked idle desktop. This can move the cursor, open Mission Control and affect visible windows. Exit 77 means desktop coverage was skipped because the screen was locked. Exit 2 indicates missing permissions or an unsupported environment.
+
+### Windows
+
+Run these commands from an interactive Windows user session at the repository root. Use the normal native feature set.
+
+```powershell
+cargo run --locked -p rimless-driver --example windows_selftest
+cargo run --locked -p rimless-driver --example windows_selftest -- --live-desktop
+```
+
+The first command enumerates displays and registers the production keyboard and mouse hooks without injecting input. The second requires access to the Default input desktop. Use an idle machine because the test sends synthetic F24 down/up and a fractional wheel tick through SendInput. The observer consumes the tagged test events after the driver hook sees them. The driver must capture the control sequence and ignore the sequence injected by Rimless. No text, clicks or clipboard writes are generated. Running the executable directly in an SSH service session does not validate the interactive desktop.
+
+This checks the native hook boundary. It does not establish that a particular application processes the events, that elevated windows accept them or that physical hardware behaves identically.

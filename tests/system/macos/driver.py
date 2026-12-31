@@ -119,7 +119,9 @@ def suite_tap_matrix(probe_bin: Path, selftest_bin: Path):
         probe_bin, "tap-monitor", "--duration", "6.0", "--swallow-magic"
     )
     try:
+        started = time.monotonic()
         subprocess.run([str(selftest_bin), "inject-matrix"], check=True, timeout=10)
+        injection_seconds = time.monotonic() - started
     finally:
         finish_probe(proc, reader)
 
@@ -202,12 +204,14 @@ def suite_tap_matrix(probe_bin: Path, selftest_bin: Path):
     print("  PASS: Phased Trackpad Scroll + NavigationSwipe Back (Began(dx=1.0) + Ended(0))")
 
     # 10. LookUp (Ctrl+Cmd+D -> key_code=2, Control=0x40000 | Command=0x100000)
-    lookup_downs = find(
-        lambda e: e["cg_type"] == 10
-        and e.get("key_code") == 2
-        and (e.get("flags", 0) & 0x140000) == 0x140000
+    lookup = [
+        (e["cg_type"], e.get("flags", 0) & 0x140000)
+        for e in events if e.get("key_code") == 2 and e["cg_type"] in (10, 11)
+    ]
+    assert lookup == [(10, 0x140000), (11, 0x140000)], (
+        f"LookUp Ctrl+Cmd+D expected down/up with both modifiers, got {lookup}, "
+        f"matrix took {injection_seconds:.2f}s, captured {len(events)} events"
     )
-    assert len(lookup_downs) >= 1, f"LookUp Ctrl+Cmd+D missing"
     print("  PASS: LookUp (Ctrl+Cmd+D keyDown/keyUp)")
 
     # 11. Discrete DockSwipe Left -> Ctrl+ArrowRight (key_code=124, Control|NumPad|Fn = 0xA40000)
@@ -382,12 +386,13 @@ def main() -> int:
     suite_hook_swallow(selftest_bin)
 
     if args.live_desktop or args.system_gestures:
-        if env["screen_locked"]:
+        if inspect_env(probe_bin)["screen_locked"]:
             print(
                 "\n[skip] Screen is currently locked (CGSSessionScreenIsLocked=1); "
                 "unlock macOS to run --live-desktop / --system-gestures suites.",
                 flush=True,
             )
+            return 77
         else:
             if args.live_desktop:
                 suite_live_desktop_nsview(probe_bin, selftest_bin)
