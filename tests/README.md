@@ -60,3 +60,11 @@ python3 tests/run.py --steady --metrics --duration 28800 --interval-ms 1000
 Use 1800 seconds for a 30-minute check, 28800 for eight hours or 86400 for a full day. With this setting the runner waits one second between operations. The delay counts toward the requested duration and is excluded from the operation timeout. Leave it out for an unpaced run. Keep the host awake and the session active.
 
 With metrics enabled, progress.json is replaced after the first sample and roughly every ten seconds. For each role it tracks the latest PID, sample count, first and latest readings and peak sampled RSS for that PID. Check that the same two PIDs remain alive and inspect events.jsonl for growth after warm-up. A PASS in summary.json means the action assertions passed. It does not impose a memory or CPU budget. A RUNNING snapshot can become stale if the supervisor is killed.
+
+## Concurrent activity
+
+Use `python3 tests/run.py --complex` with the virtual-only build. The five cases share the normal watchdog, event log and action replay. A complete run needs three short-lived daemon processes and temporary space for a 16 MiB fixture and its copies.
+
+- Transfer a 16 MiB file in each direction through a paced TCP relay. After at least 1 MiB of traffic, press Shift and the left mouse button, recall control and verify both releases before the file finishes. Check the sender's completion acknowledgement and compare the saved bytes. The relay counter includes protocol overhead and both directions.
+- Repeat five control cycles per direction with varying delays of 1 to 80 ms per relay read. Check actual delayed reads, event order and final held state. This models TCP delivery jitter at the application boundary. Read sizes and scheduling vary between runs.
+- Connect two macOS profiles to a Windows profile. Check 20 round trips, then switch directly between targets in both directions while holding input. Finally let each client take over the hub while the other client holds input. Verify the displaced device returns to local control, held inputs are released and the new controller can send fresh input. These profiles run on the same host OS.

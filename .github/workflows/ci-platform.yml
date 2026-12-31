@@ -43,6 +43,7 @@ jobs:
           python tests/run.py --steps 7
           python tests/run.py --udp
           python tests/run.py --clipboard
+          python tests/run.py --complex
       - name: Save virtual input failure trace
         if: failure()
         uses: actions/upload-artifact@v4

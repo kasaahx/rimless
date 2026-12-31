@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from integration import clipboard
+from integration import clipboard, scenarios
 from integration.reconnect import WINDOWS, expect_control, launch_peer, rpc, wait_for
 from integration.relay import DatagramRelay, Relay
 
@@ -77,8 +77,8 @@ class Lab:
     def launch(self, i, initial=False):
         args = (
             ["--bind", self.address]
-            if i
-            else ["--no-lan", "--peer", self.relay.address]
+            if i == 1
+            else ["--no-lan", "--peer", self.relay.address if i == 0 else self.address]
         )
         if initial:
             args.append("--yes")
@@ -94,7 +94,7 @@ class Lab:
                 *args,
                 clipboard=self.clip,
                 udp_port=self.udp.port(i) if self.udp else None,
-                virtual_os=("macos", "windows")[i],
+                virtual_os=("macos", "windows", "macos")[i],
             )
             self.peers[i] = child
             self.outputs[i] = events = queue.Queue()
@@ -227,7 +227,31 @@ class Lab:
             "elapsed": time.monotonic() - start,
         }
 
+    def press(self, src, dst):
+        self.phase = "input"
+        key = {"Key": {"key": {"Code": "ShiftLeft"}, "state": "Pressed"}}
+        button = {"MouseButton": {"button": "Left", "state": "Pressed"}}
+        for event, held in [(key, (1, 0)), (button, (1, 1))]:
+            self.send(src, event)
+            sender = expect_event(self.outputs[dst], event, held)
+            assert sender == ("MacOS", "Windows", "MacOS")[src]
+        return key, button
+
+    def released(self, dst, key, button):
+        pending = {"Key": key["Key"], "MouseButton": button["MouseButton"]}
+        while pending:
+            event, _, keys, buttons = self.outputs[dst].get(timeout=5)
+            if "MouseMoveAbs" in event:
+                continue
+            kind = next(iter(event))
+            assert kind in pending
+            pressed = pending.pop(kind)
+            assert event[kind] == dict(pressed, state="Released")
+        assert (keys, buttons) == (0, 0)
+
     def step(self, src, action):
+        if action in scenarios.ACTIONS:
+            return scenarios.probe(self, src, action)
         if action in clipboard.ACTIONS:
             return clipboard.probe(self, src, action)
         if action in UDP_ACTIONS:
@@ -235,13 +259,7 @@ class Lab:
         dst = 1 - src
         before = self.relay.forwarded
         self.switch(src, dst)
-        self.phase = "input"
-        key = {"Key": {"key": {"Code": "ShiftLeft"}, "state": "Pressed"}}
-        button = {"MouseButton": {"button": "Left", "state": "Pressed"}}
-        for event, held in [(key, (1, 0)), (button, (1, 1))]:
-            self.send(src, event)
-            sender = expect_event(self.outputs[dst], event, held)
-            assert sender == ("MacOS", "Windows")[src]
+        key, button = self.press(src, dst)
         assert self.relay.forwarded > before, "control bypassed relay"
         self.phase = action
         started = time.monotonic()
@@ -271,16 +289,7 @@ class Lab:
         recalled = time.monotonic()
         if action != "kill_target":
             self.phase = "release"
-            pending = {"Key": key["Key"], "MouseButton": button["MouseButton"]}
-            while pending:
-                event, _, keys, buttons = self.outputs[dst].get(timeout=5)
-                if "MouseMoveAbs" in event:
-                    continue
-                kind = next(iter(event))
-                assert kind in pending
-                pressed = pending.pop(kind)
-                assert event[kind] == dict(pressed, state="Released")
-            assert (keys, buttons) == (0, 0)
+            self.released(dst, key, button)
         if crashed or action.startswith("tcp_"):
             self.phase = "restart"
             if crashed:
@@ -308,6 +317,7 @@ def main():
     length.add_argument("--steps", type=int)
     length.add_argument("--duration", type=int, help="minimum wall time in seconds")
     length.add_argument("--replay", type=Path)
+    length.add_argument("--complex", action="store_true")
     length.add_argument("--udp", action="store_true")
     length.add_argument("--clipboard", action="store_true")
     parser.add_argument(
@@ -324,11 +334,11 @@ def main():
     )
     args = parser.parse_args()
     if args.interval_ms < 0 or (
-        args.interval_ms and (args.udp or args.clipboard or args.replay)
+        args.interval_ms and (args.complex or args.udp or args.clipboard or args.replay)
     ):
         parser.error("--interval-ms requires generated actions and a nonnegative delay")
     interval = args.interval_ms / 1000
-    if args.steady and (args.udp or args.clipboard or args.replay):
+    if args.steady and (args.complex or args.udp or args.clipboard or args.replay):
         parser.error("--steady cannot be combined with a probe or replay")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     if (
@@ -345,21 +355,30 @@ def main():
     if b"--virtual-input" not in help_text:
         parser.error("build with --no-default-features --features virtual-driver")
     rng = random.Random(args.seed)
-    if args.clipboard:
+    if args.complex:
+        actions = scenarios.CASES
+    elif args.clipboard:
         actions = [(src, action) for action in clipboard.ACTIONS for src in range(2)]
     elif args.udp:
         actions = [(src, action) for action in UDP_ACTIONS for src in range(2)]
     elif args.replay:
         actions = [json.loads(line) for line in args.replay.read_text().splitlines()]
         if not actions or any(
-            src not in (0, 1) or action not in ACTIONS + UDP_ACTIONS + clipboard.ACTIONS
+            src not in (0, 1)
+            or (
+                action not in ACTIONS + UDP_ACTIONS + clipboard.ACTIONS
+                and (src, action) not in scenarios.CASES
+            )
             for src, action in actions
         ):
             parser.error("invalid action sequence")
+        args.complex = actions[0][1] in scenarios.ACTIONS
         args.udp = actions[0][1] in UDP_ACTIONS
         args.clipboard = actions[0][1] in clipboard.ACTIONS
         if any(
-            (a in UDP_ACTIONS) != args.udp or (a in clipboard.ACTIONS) != args.clipboard
+            (a in scenarios.ACTIONS) != args.complex
+            or (a in UDP_ACTIONS) != args.udp
+            or (a in clipboard.ACTIONS) != args.clipboard
             for _, a in actions
         ):
             parser.error("mixed probe types in replay")

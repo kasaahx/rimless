@@ -14,6 +14,8 @@ class Relay:
         self.listener.settimeout(0.2)
         self.address = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.forwarded = 0
+        self.delays = ()
+        self.delayed = 0
         self.blocked = frozenset()
         self.closed = threading.Event()
         self.worker = threading.Thread(target=self.run, daemon=True)
@@ -44,6 +46,11 @@ class Relay:
                 data = src.recv(65536)
                 if not data:
                     return
+                delays = self.delays
+                if delays:
+                    if self.closed.wait(delays[self.delayed % len(delays)]):
+                        return
+                    self.delayed += 1
                 (b if src is a else a).sendall(data)
                 self.forwarded += len(data)
 
