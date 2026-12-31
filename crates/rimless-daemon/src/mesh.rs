@@ -9,7 +9,7 @@ use rimless_driver::{
     install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
     CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native"))]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
@@ -793,7 +793,7 @@ pub async fn run_peer_hub(
     }
 
     let mut _capture_handle: Option<CaptureHandle> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut _multitouch_handle: Option<MultitouchHandle> = None;
     #[cfg(all(target_os = "macos", feature = "awdl"))]
     let mut awdl_workers: Vec<JoinHandle<()>> = if let Some(ref ctx) = dial_ctx {
@@ -854,7 +854,7 @@ pub async fn run_peer_hub(
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "native"))]
         {
             _multitouch_handle = spawn_multitouch_for_mode(
                 effective_multitouch_mode(&cfg, opts.gesture_mode),
@@ -862,7 +862,7 @@ pub async fn run_peer_hub(
                 &mt_async_tx,
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "native")))]
         let _ = &mt_async_tx;
     } else {
         let _ = &mt_async_tx;
@@ -1306,7 +1306,6 @@ pub async fn run_peer_hub(
                     }
                 }
             }
-            drop(watcher);
         }))
     } else {
         drop(fg_broadcast_tx);
@@ -1341,7 +1340,7 @@ pub async fn run_peer_hub(
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
     let mut safety_ticks: u64 = 0;
     let mut last_display_wake_ms: u64 = 0;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_wall_check = (Instant::now(), SystemTime::now());
     let mut session_channel_open = true;
     let ctrl_c = tokio::signal::ctrl_c();
@@ -1349,13 +1348,13 @@ pub async fn run_peer_hub(
 
     let transfer_done = file_transfers.completion_notifier();
     let mut config_save_retry = None::<Instant>;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_applied_mt_mode: Option<GestureMode> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_mt_target: Option<String> = None;
     let outcome = loop {
         has_connected_peers.store(!peers.is_empty(), Ordering::Release);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "native"))]
         if let Some(ref mt) = _multitouch_handle {
             let current_target = engine.active_target_host_id().map(str::to_owned);
             let desired_mode = current_target
@@ -2186,7 +2185,7 @@ pub async fn run_peer_hub(
                             cfg = next;
                             opts.gesture_mode = mode;
                             engine.set_gesture_mode(mode);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 // Respect active per-device gesture overrides even when global is Off.
                                 _multitouch_handle = None;
@@ -2310,7 +2309,7 @@ pub async fn run_peer_hub(
                             }
                             cfg = next;
                             engine.set_peer_input_override(&host_id, cleaned.clone());
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
@@ -2575,7 +2574,7 @@ pub async fn run_peer_hub(
                                 }
                                 }
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
@@ -3320,7 +3319,7 @@ pub async fn run_peer_hub(
                                 }
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
                                 files_enabled.store(opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg), Ordering::Release);
-                                #[cfg(target_os = "macos")]
+                                #[cfg(all(target_os = "macos", feature = "native"))]
                                 if opts.enable_kvm {
                                     let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                     _multitouch_handle = None;
@@ -3570,7 +3569,7 @@ pub async fn run_peer_hub(
                             println!("[Mesh] Input capture automatically activated after OS permission grant.");
                         }
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(all(target_os = "macos", feature = "native"))]
                     {
                         let mono_now = Instant::now();
                         let wall_now = SystemTime::now();
@@ -3591,7 +3590,7 @@ pub async fn run_peer_hub(
                             }
                         }
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(all(target_os = "macos", feature = "native")))]
                     let _ = woke_or_rebound;
                     // Drain any timed-out pending/in-flight file transfers on the 1s tick.
                     drain_completed_receivers(
@@ -4340,7 +4339,7 @@ pub async fn run_peer_hub(
         restore_local_cursor();
     }
     drop(_capture_handle);
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     drop(_multitouch_handle);
 
     if let Some(t) = clip_task {
@@ -4641,7 +4640,7 @@ fn scroll_profile_is_finite(profile: &rimless_pipeline::ScrollProfile) -> bool {
         && profile.pixels_per_line > 0.0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native"))]
 fn effective_multitouch_mode(cfg: &DaemonConfig, global_mode: GestureMode) -> GestureMode {
     if global_mode != GestureMode::Off {
         return global_mode;
@@ -4857,7 +4856,7 @@ async fn execute_hub_actions_with_sender(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native"))]
 fn spawn_multitouch_for_mode(
     mode: GestureMode,
     safety: &CaptureSafety,

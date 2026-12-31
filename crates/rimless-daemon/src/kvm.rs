@@ -715,7 +715,7 @@ impl KvmEngine {
         self.gate = CrossingGate::Idle;
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "native")), allow(dead_code))]
     pub fn effective_gesture_mode_for(&self, host_id: &str) -> GestureMode {
         self.peers
             .get(host_id)

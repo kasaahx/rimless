@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Compatibility entry point for existing local commands."""
 import runpy
 from pathlib import Path

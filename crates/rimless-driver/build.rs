@@ -4,10 +4,19 @@ use std::process::Command;
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rustc-check-cfg=cfg(native_macos)");
+    println!("cargo:rustc-check-cfg=cfg(native_windows)");
+    if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
+        return;
+    }
+    if target_os == "windows" {
+        println!("cargo:rustc-cfg=native_windows");
+    }
     if target_os != "macos" {
         return;
     }
 
+    println!("cargo:rustc-cfg=native_macos");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 

@@ -464,8 +464,8 @@ where
         .unwrap_or_else(DaemonConfig::default_path);
     let socket_path = cli.socket.clone().unwrap_or_else(default_socket_path);
 
-    let needs_macos_app_loop =
-        cfg!(target_os = "macos") && matches!(cli.command, Commands::Start { .. });
+    let needs_macos_app_loop = cfg!(all(target_os = "macos", feature = "native"))
+        && matches!(cli.command, Commands::Start { .. });
 
     if needs_macos_app_loop {
         let worker = std::thread::Builder::new()

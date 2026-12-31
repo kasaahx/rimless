@@ -39,4 +39,4 @@ rimless-proto = { path = "crates/rimless-proto" }
 rimless-topology = { path = "crates/rimless-topology" }
 rimless-pipeline = { path = "crates/rimless-pipeline" }
 rimless-net = { path = "crates/rimless-net", default-features = false }
-rimless-driver = { path = "crates/rimless-driver" }
+rimless-driver = { path = "crates/rimless-driver", default-features = false }

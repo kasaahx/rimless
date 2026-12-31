@@ -11,7 +11,8 @@ name = "rimless"
 path = "src/main.rs"
 
 [features]
-default = ["awdl"]
+default = ["awdl", "native"]
+native = ["rimless-driver/native"]
 awdl = ["rimless-net/awdl"]
 
 [dependencies]
