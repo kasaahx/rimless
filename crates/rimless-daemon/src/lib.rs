@@ -7,6 +7,8 @@ mod logbuf;
 mod mesh;
 mod peer;
 mod transfer;
+#[cfg(virtual_only)]
+mod virtual_io;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -207,6 +209,10 @@ enum Commands {
         /// Disable keyboard/mouse capture & injection (heartbeat + clipboard only).
         #[arg(long)]
         no_kvm: bool,
+        /// Consume synthetic input from stdin (only in the virtual test binary).
+        #[cfg(virtual_only)]
+        #[arg(long, conflicts_with = "no_kvm")]
+        virtual_input: bool,
         /// Clipboard polling interval in milliseconds.
         #[arg(long, default_value_t = 300)]
         clipboard_poll_ms: u64,
@@ -509,6 +515,8 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             no_speed_norm,
             auto_release_secs,
             no_kvm,
+            #[cfg(virtual_only)]
+            virtual_input,
             clipboard_poll_ms,
             no_clipboard,
             auto_approve,
@@ -516,6 +524,11 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             #[cfg(not(all(target_os = "macos", feature = "awdl")))]
             if awdl {
                 eprintln!("--awdl requires a macOS build with AWDL support.");
+                return 1;
+            }
+            #[cfg(virtual_only)]
+            if !no_kvm && !virtual_input {
+                eprintln!("Virtual build requires --virtual-input or --no-kvm");
                 return 1;
             }
             if let Err(err) = run_start(

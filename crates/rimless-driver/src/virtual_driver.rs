@@ -3,6 +3,9 @@ use crate::{CapturedEvent, DriverError, InputSink, Result};
 use rimless_proto::{DisplayDescriptor, InputEvent, KeyCode, MouseButton, OsKind, PhysicalKey};
 use std::collections::BTreeSet;
 
+/// A downstream crate can inadvertently unify native features through another dependency.
+pub const NATIVE_LINKED: bool = cfg!(feature = "native");
+
 pub struct VirtualDriver {
     pub os: OsKind,
     pub displays: Vec<DisplayDescriptor>,

@@ -5,10 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(virtual_only)]
+use crate::virtual_io::Injector as InputInjector;
 use rimless_driver::{
-    install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
-    CaptureHandle, CaptureSafety, CapturedEvent, InputInjector, InputSink,
+    install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, CaptureHandle,
+    CaptureSafety, CapturedEvent, InputSink,
 };
+#[cfg(not(virtual_only))]
+use rimless_driver::{start_capture_with_safety, InputInjector};
 #[cfg(all(target_os = "macos", feature = "native"))]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 #[cfg(all(target_os = "macos", feature = "awdl"))]
@@ -792,7 +796,10 @@ pub async fn run_peer_hub(
         safety.set_cursor_anchor(ax, ay);
     }
 
+    #[cfg(not(virtual_only))]
     let mut _capture_handle: Option<CaptureHandle> = None;
+    #[cfg(virtual_only)]
+    let _capture_handle: Option<CaptureHandle> = None;
     #[cfg(all(target_os = "macos", feature = "native"))]
     let mut _multitouch_handle: Option<MultitouchHandle> = None;
     #[cfg(all(target_os = "macos", feature = "awdl"))]
@@ -808,6 +815,19 @@ pub async fn run_peer_hub(
     let (cap_async_tx, mut cap_async_rx) = mpsc::channel::<CapturedEvent>(1024);
     let (mt_async_tx, mut mt_async_rx) = mpsc::channel::<TrackpadGesture>(256);
 
+    #[cfg(virtual_only)]
+    if opts.enable_kvm {
+        injector = Some(InputInjector(
+            rimless_driver::virtual_driver::VirtualDriver::new(
+                local_info.os,
+                local_info.displays.clone(),
+            ),
+        ));
+        crate::virtual_io::start(cap_async_tx, safety.clone());
+    }
+    #[cfg(virtual_only)]
+    let _ = &mt_async_tx;
+    #[cfg(not(virtual_only))]
     if opts.enable_kvm {
         match InputInjector::new() {
             Ok(mut inj) => {
@@ -1681,7 +1701,7 @@ pub async fn run_peer_hub(
                 if let Some(cmd) = maybe_ipc {
                     if cmd.expired() { continue; }
                     let now = monotonic_now_ms();
-                    let capture_active = _capture_handle.is_some();
+                    let capture_active = _capture_handle.is_some() || (cfg!(virtual_only) && opts.enable_kvm);
                     let make_snapshot = |eng: &KvmEngine,
                                          peers_map: &HashMap<String, ActivePeer>,
                                          pending_map: &HashMap<String, PendingPeer>,
@@ -3534,7 +3554,9 @@ pub async fn run_peer_hub(
                 // Every ~1s: recover OS input hooks disabled by display sleep/lock and evict
                 // half-open zombie peers so the reconnect watchdog re-establishes fresh links.
                 if safety_ticks % 20 == 0 {
+                    #[cfg(not(virtual_only))]
                     let mut woke_or_rebound = false;
+                    #[cfg(not(virtual_only))]
                     if let Some(ref cap) = _capture_handle {
                         if cap.ensure_tap_enabled() {
                             woke_or_rebound = true;
@@ -3591,6 +3613,7 @@ pub async fn run_peer_hub(
                         }
                     }
                     #[cfg(not(all(target_os = "macos", feature = "native")))]
+                    #[cfg(not(virtual_only))]
                     let _ = woke_or_rebound;
                     // Drain any timed-out pending/in-flight file transfers on the 1s tick.
                     drain_completed_receivers(
@@ -3761,6 +3784,7 @@ pub async fn run_peer_hub(
                             guard.displays = new_displays.clone();
                         }
                     }
+                    #[cfg(not(virtual_only))]
                     if let Some(ref mut inj) = injector {
                         inj.set_display_bounds(
                             local_info.displays.iter().map(|d| d.logical_rect).collect(),
