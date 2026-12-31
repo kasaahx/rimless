@@ -10,6 +10,10 @@ rust-version.workspace = true
 name = "rimless"
 path = "src/main.rs"
 
+[features]
+default = ["awdl"]
+awdl = ["rimless-net/awdl"]
+
 [dependencies]
 clap.workspace = true
 crossbeam-channel.workspace = true

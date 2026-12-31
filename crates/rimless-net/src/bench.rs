@@ -1,5 +1,5 @@
 use std::fmt;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::mpsc;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::awdl::RawSockAddr;
 use crate::coalesce::CoalesceConfig;
 use crate::crypto::{PairingAuth, StaticKeypair};
 use crate::error::{NetError, Result};
 use crate::session::{accept_peer, connect_peer, PeerInfo, PeerSession, TransportKind};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::session::{
     accept_peer_awdl, connect_peer_awdl_addr, connect_peer_awdl_auto, connect_peer_awdl_service,
     AwdlControlListener,
@@ -236,7 +236,7 @@ pub async fn run_bench_server<A: ToSocketAddrs>(bind_addr: A, auth: PairingAuth)
 }
 
 /// Runs a self-contained macOS AWDL (`Network.framework` P2P) loopback benchmark.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn run_awdl_loopback_bench(config: BenchConfig) -> Result<BenchReport> {
     let server_kp = StaticKeypair::generate()?;
     let server_info = bench_server_info();
@@ -278,7 +278,7 @@ pub async fn run_awdl_loopback_bench(config: BenchConfig) -> Result<BenchReport>
 }
 
 /// Runs a standalone macOS AWDL P2P benchmark responder advertising `_rimless._tcp`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn run_awdl_bench_server(service_name: &str, auth: PairingAuth) -> Result<()> {
     let server_kp = StaticKeypair::generate()?;
     let server_info = bench_server_info();
@@ -302,7 +302,7 @@ pub async fn run_awdl_bench_server(service_name: &str, auth: PairingAuth) -> Res
 
 /// Connects to a macOS AWDL P2P benchmark responder (by Bonjour `service_name`, or auto-discovered
 /// when `service_name` is `None`) and executes the full Phase 2 benchmark suite.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn run_awdl_bench_client(
     service_name: Option<&str>,
     discover_timeout: Duration,
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(report.udp_auth_failures, 0);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     #[tokio::test]
     async fn awdl_loopback_bench_completes_with_zero_auth_or_replay_errors() {
         let report = run_awdl_loopback_bench(BenchConfig {

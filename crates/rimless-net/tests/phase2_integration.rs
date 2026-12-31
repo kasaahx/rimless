@@ -5,7 +5,7 @@ use rimless_net::{
     BenchConfig, ClipboardSync, CoalesceConfig, MdnsAdvertiser, NetError, PairingAuth,
     PeerAdvertisement, PeerInfo, StaticKeypair, TcpControlConfig, TcpControlListener,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
     accept_peer_awdl, connect_peer_awdl_addr, discover_awdl_peers, run_awdl_loopback_bench,
     AwdlControlListener, RawSockAddr, TransportKind,
@@ -247,7 +247,7 @@ async fn loopback_bench_produces_complete_metrics() {
     assert_eq!(report.udp_replay_drops, 0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 #[tokio::test]
 async fn awdl_bonjour_advertise_discover_and_connect_session() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -364,7 +364,7 @@ async fn awdl_bonjour_advertise_discover_and_connect_session() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 #[tokio::test]
 async fn awdl_loopback_bench_produces_complete_metrics() {
     let report = run_awdl_loopback_bench(BenchConfig {

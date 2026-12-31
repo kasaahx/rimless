@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::awdl::AwdlUdpConnection;
 use crate::coalesce::{CoalesceConfig, CoalesceStats, InputCoalescer};
 use crate::crypto::{NoiseSession, AEAD_TAG_LEN};
@@ -53,7 +53,7 @@ pub struct UdpSendStats {
 #[derive(Clone)]
 enum UdpBackend {
     Ip(Arc<UdpSocket>),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     Awdl(Arc<AwdlUdpConnection>),
 }
 
@@ -84,7 +84,7 @@ impl UdpInputChannel {
 }
 
 /// Splits an established macOS AWDL P2P UDP connection into encrypted sender and receiver halves.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub(crate) fn split_awdl_udp(
     conn: AwdlUdpConnection,
     session: NoiseSession,
@@ -164,7 +164,7 @@ impl UdpInputSender {
         let (seq, packet) = self.encode_packet(events)?;
         let sent = match &self.backend {
             UdpBackend::Ip(socket) => socket.send_to(&packet, self.remote_addr).await?,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             UdpBackend::Awdl(conn) => conn.send_datagram(&packet).await?,
         };
         if event_count > 0 {
@@ -218,7 +218,7 @@ impl UdpInputReceiver {
                     let (len, from) = socket.recv_from(&mut self.recv_buf).await?;
                     (self.recv_buf[..len].to_vec(), from)
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(all(target_os = "macos", feature = "awdl"))]
                 UdpBackend::Awdl(conn) => conn.recv_datagram().await?,
             };
             match self.decode_packet(&packet) {

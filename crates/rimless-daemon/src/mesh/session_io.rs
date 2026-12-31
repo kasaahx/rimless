@@ -21,7 +21,7 @@ pub(super) fn spawn_peer_io(
     let interface_name = core.interface_name;
     let remote_addr =
         (!core.peer_tcp_addr.ip().is_unspecified()).then(|| core.peer_tcp_addr.to_string());
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     let awdl_udp_listener = core._awdl_udp_listener;
 
     let (tcp_tx, mut tcp_rx) = mpsc::channel::<ControlFrame>(2048);
@@ -320,7 +320,7 @@ pub(super) fn spawn_peer_io(
         awaiting_remote_approval: initiated_locally && first_time_pairing,
         remote_paused: false,
         received_any_frame: false,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         _awdl_udp_listener: awdl_udp_listener,
         tasks,
     }

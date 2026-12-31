@@ -11,7 +11,7 @@ use rimless_driver::{
 };
 #[cfg(target_os = "macos")]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
     accept_pending_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
     AwdlDiscoveryEvent,
@@ -234,7 +234,7 @@ struct SessionCore {
     udp_receiver: rimless_net::UdpInputReceiver,
     udp_tx_ready: bool,
     udp_rx_ready: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
 }
 
@@ -252,7 +252,7 @@ impl SessionCore {
                 udp_receiver: session.udp_receiver,
                 udp_tx_ready: session.udp_tx_ready,
                 udp_rx_ready: session.udp_rx_ready,
-                #[cfg(target_os = "macos")]
+                #[cfg(all(target_os = "macos", feature = "awdl"))]
                 _awdl_udp_listener: session._awdl_udp_listener,
             },
             session.tcp_reader,
@@ -474,7 +474,7 @@ struct ActivePeer {
     awaiting_remote_approval: bool,
     remote_paused: bool,
     received_any_frame: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
@@ -795,7 +795,7 @@ pub async fn run_peer_hub(
     let mut _capture_handle: Option<CaptureHandle> = None;
     #[cfg(target_os = "macos")]
     let mut _multitouch_handle: Option<MultitouchHandle> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     let mut awdl_workers: Vec<JoinHandle<()>> = if let Some(ref ctx) = dial_ctx {
         if ctx.awdl_enabled.load(Ordering::Relaxed) {
             spawn_awdl_mesh_workers(&local_info, ctx, &connected_ids, &discovered_peers).await
@@ -2526,7 +2526,7 @@ pub async fn run_peer_hub(
                                             handshake_timeout: Duration::from_secs(3),
                                             ..Default::default()
                                         };
-                                        #[cfg(target_os = "macos")]
+                                        #[cfg(all(target_os = "macos", feature = "awdl"))]
                                         if let Some(svc) =
                                             awdl_svc.filter(|_| ctx.awdl_enabled.load(Ordering::Acquire))
                                         {
@@ -2549,7 +2549,7 @@ pub async fn run_peer_hub(
                                                 return;
                                             }
                                         }
-                                        #[cfg(not(target_os = "macos"))]
+                                        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                                         let _ = awdl_svc;
                                         for target in addrs {
                                             if let Ok(sess) = connect_peer(
@@ -2850,14 +2850,14 @@ pub async fn run_peer_hub(
                             }
                         }
                         IpcRequest::SetAwdl { enabled } => {
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                             {
                                 let _ = enabled;
                                 let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: "Apple P2P (AWDL) is only supported on macOS".into(),
+                                    message: "Apple P2P (AWDL) requires a macOS build with AWDL support".into(),
                                 });
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "awdl"))]
                             {
                                 let mut next = cfg.clone();
                                 next.transport.awdl_enabled = enabled;
@@ -3034,7 +3034,7 @@ pub async fn run_peer_hub(
                                             handshake_timeout: Duration::from_secs(5),
                                             ..Default::default()
                                         };
-                                        #[cfg(target_os = "macos")]
+                                        #[cfg(all(target_os = "macos", feature = "awdl"))]
                                         let result = if let Some(svc) =
                                             awdl_svc.filter(|_| ctx.awdl_enabled.load(Ordering::Acquire))
                                         {
@@ -3055,7 +3055,7 @@ pub async fn run_peer_hub(
                                                 "AWDL is disabled and no LAN address is available",
                                             )))
                                         };
-                                        #[cfg(not(target_os = "macos"))]
+                                        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                                         let result = {
                                             let _ = awdl_svc;
                                             if let Some(lan) = lan_target {
@@ -4353,7 +4353,7 @@ pub async fn run_peer_hub(
         t.abort();
     }
     display_task.abort();
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     for w in awdl_workers.drain(..) {
         w.abort();
     }
@@ -4540,7 +4540,7 @@ async fn admit_peer(
 
     let watchdog_ms = match session.transport {
         TransportKind::Ip => crate::config::HEARTBEAT_TIMEOUT_IP_MS,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         TransportKind::Awdl => crate::config::HEARTBEAT_TIMEOUT_AWDL_MS,
     };
 
