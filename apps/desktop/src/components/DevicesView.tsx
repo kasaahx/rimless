@@ -998,6 +998,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                     </span>
                                   </>
                                 )}
+                                {dev.state === "offline" && dev.known?.trusted && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="text-[var(--text-tertiary)]">
+                                      {zh ? "上线后自动重连" : "Auto-reconnects when online"}
+                                    </span>
+                                  </>
+                                )}
                                 {dev.state === "incompatible" && (
                                   <>
                                     <span>·</span>
@@ -1045,6 +1053,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                               </>
                             )}
                             {dev.state === "available" &&
+                              !dev.known?.trusted &&
                               (dev.known?.last_addr || dev.known?.awdl_available) && (
                                 <button
                                   type="button"

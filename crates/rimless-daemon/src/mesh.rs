@@ -580,7 +580,7 @@ fn build_known_peers(
             "remote_paused"
         } else if connecting.contains(&host_id) {
             "connecting"
-        } else if discovered_peer.is_some() {
+        } else if discovered_peer.is_some() && trusted.is_none() {
             "available"
         } else {
             "offline"
@@ -5147,6 +5147,28 @@ mod tests {
         assert_eq!(known_awdl[0].presence, "available");
         assert!(known_awdl[0].last_addr.is_none());
         assert!(known_awdl[0].awdl_available);
+
+        // Once a peer is trusted, stale mDNS/AWDL discovery records after sleep must NOT
+        // show it as a newly discovered "available" device; it stays cleanly "offline"
+        // until background auto-reconnect succeeds.
+        let mut trusted_cfg = cfg.clone();
+        trusted_cfg.remember_peer(
+            "mac-air",
+            "MacBook Air",
+            &[7u8; 32],
+            Edge::Right,
+            SeamAlign::Center,
+        );
+        let known_trusted = build_known_peers(
+            &trusted_cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &awdl_only,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(known_trusted[0].presence, "offline");
+        assert!(known_trusted[0].trusted);
     }
 
     #[tokio::test]
