@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = ["awdl", "native"]
+virtual-driver = ["rimless-driver/virtual-driver"]
 native = ["rimless-driver/native"]
 awdl = ["rimless-net/awdl"]
 

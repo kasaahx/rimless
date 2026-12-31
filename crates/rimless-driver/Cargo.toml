@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = ["native"]
+virtual-driver = []
 native = ["dep:arboard", "dep:core-foundation", "dep:core-foundation-sys", "dep:core-graphics", "dep:png", "dep:windows"]
 
 [dependencies]

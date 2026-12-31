@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rimless_driver::{
     install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
-    CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
+    CaptureHandle, CaptureSafety, CapturedEvent, InputInjector, InputSink,
 };
 #[cfg(all(target_os = "macos", feature = "native"))]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
@@ -4247,7 +4247,7 @@ pub async fn run_peer_hub(
                             if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
                                 let return_sender_os = engine.active_receiving_os();
                                 let return_actions =
-                                    engine.check_receiving_return_edge(dx, dy, inj.cursor_pos(), now);
+                                    engine.check_receiving_return_edge(dx, dy, inj.cursor(), now);
                                 execute_hub_actions_with_sender(
                                     return_actions,
                                     &peers,
@@ -4847,7 +4847,7 @@ async fn execute_hub_actions_with_sender(
                             "Injecting InputSourceSwitch",
                         );
                     }
-                    if inj.inject_with_sender_os(ev, receiving_sender_os).is_ok() {
+                    if inj.deliver(ev, receiving_sender_os).is_ok() {
                         tracing::trace!(?ev, "injected local input");
                     }
                 }

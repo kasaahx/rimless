@@ -736,3 +736,25 @@ pub fn dismiss_local_notification_center_if_opened() {
     #[cfg(native_macos)]
     macos::gesture::dismiss_local_notification_center_if_opened();
 }
+
+#[cfg(feature = "virtual-driver")]
+pub mod virtual_driver;
+
+/// Output boundary shared by native injection and in-memory KVM tests.
+pub trait InputSink {
+    fn deliver(&mut self, event: InputEvent, sender: Option<OsKind>) -> Result<()>;
+    fn cursor(&self) -> (i32, i32);
+    fn reset_modifiers(&mut self);
+}
+
+impl InputSink for InputInjector {
+    fn deliver(&mut self, event: InputEvent, sender: Option<OsKind>) -> Result<()> {
+        self.inject_with_sender_os(event, sender)
+    }
+    fn cursor(&self) -> (i32, i32) {
+        self.cursor_pos()
+    }
+    fn reset_modifiers(&mut self) {
+        InputInjector::reset_modifiers(self);
+    }
+}
