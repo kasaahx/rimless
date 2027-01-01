@@ -30,3 +30,16 @@ also appeared on the interactive desktop. The propagation path is unresolved.
 The previous history entry restored text and HTML, without the original
 browser-specific formats. A separate config directory, pausing the normal
 connection and an initially empty clipboard do not guarantee isolation.
+
+### Concurrent clipboard activity
+
+At 10:30:20.522 local time the Windows Kernel-Clipboard operational log
+recorded event 705 for WeType. Event 706 at 10:30:20.757 identified WeType
+as the clipboard owner and the regular Rimless desktop process as a reader.
+macOS recorded WeType requesting plain text during the same test. Its
+clipboard sync setting was enabled and both hosts were in its device list.
+The log also recorded a write by Free Download Manager. These events
+establish concurrent writers but do not identify the payload of each write.
+Treat the run as delivery evidence only. For attribution, repeat on clean
+accounts with third-party clipboard sync disabled and verify an offline
+negative control before connecting the two test daemons.
