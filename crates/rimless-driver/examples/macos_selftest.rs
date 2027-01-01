@@ -580,7 +580,9 @@ mod macos_impl {
                 thread::sleep(Duration::from_millis(35));
             }
             let deadline = Instant::now() + Duration::from_millis(500);
-            while swallowing.load(Ordering::Acquire) && Instant::now() < deadline {
+            // emergency_disengage clears swallowing before restoring the cursor.
+            // The later release-store of the flag publishes completion of that work.
+            while !safety.emergency_triggered.load(Ordering::Acquire) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(15));
             }
             if swallowing.load(Ordering::Acquire) {
