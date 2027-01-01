@@ -1,5 +1,5 @@
 //! Short interactive Windows test. The older observer hooks consume the
-//! synthetic probes after the newer production hooks have seen them.
+//! probes after production capture, except during focused window verification.
 #[cfg(not(native_windows))]
 fn main() {
     eprintln!("Requires Windows with the native feature");
@@ -8,15 +8,16 @@ fn main() {
 
 #[cfg(native_windows)]
 fn main() {
-    let live = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--live-desktop") => true,
+    let (live, window) = match std::env::args().nth(1).as_deref() {
+        None => (false, false),
+        Some("--live-desktop") => (true, false),
+        Some("--window") => (true, true),
         _ => {
-            eprintln!("Usage: windows_selftest [--live-desktop]");
+            eprintln!("Usage: windows_selftest [--live-desktop | --window]");
             std::process::exit(2);
         }
     };
-    win::run(live).expect("Windows native driver self-test failed");
+    win::run(live, window).expect("Windows native driver self-test failed");
 }
 
 #[cfg(native_windows)]
@@ -27,7 +28,7 @@ mod win {
     };
     use std::{
         sync::{
-            atomic::{AtomicBool, AtomicU32, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
             Arc,
         },
         thread,
@@ -41,6 +42,7 @@ mod win {
 
     const PROBE: usize = 0x524d5453;
     const MAGIC: usize = RIMLESS_MAGIC_TAG as u32 as usize;
+    static TARGET: AtomicUsize = AtomicUsize::new(0);
     static SEEN: AtomicU32 = AtomicU32::new(0);
 
     // Only consume our F24 and fractional wheel markers. Never record or
@@ -63,11 +65,92 @@ mod win {
             if let Some((tag, bit)) = marker {
                 if tag == PROBE || tag == MAGIC {
                     SEEN.fetch_or(if tag == PROBE { bit } else { bit << 3 }, Ordering::SeqCst);
+                    // Pass only marked driver events to our own focused window.
+                    let target = TARGET.load(Ordering::Acquire);
+                    if tag == MAGIC
+                        && target != 0
+                        && GetForegroundWindow().0 as usize == target
+                        && (bit != 4
+                            || WindowFromPoint((*(l.0 as *const MSLLHOOKSTRUCT)).pt).0 as usize
+                                == target)
+                    {
+                        return CallNextHookEx(None, code, w, l);
+                    }
                     return LRESULT(1);
                 }
             }
         }
         CallNextHookEx(None, code, w, l)
+    }
+
+    struct ProbeWindow(windows::Win32::Foundation::HWND);
+    impl ProbeWindow {
+        fn open() -> windows::core::Result<Self> {
+            unsafe {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                GetCursorPos(&mut pt)?;
+                // WindowFromPoint skips static labels. Use a real control for wheel hit testing.
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    windows::core::w!("BUTTON"),
+                    windows::core::w!("Rimless input test"),
+                    WS_POPUP | WS_VISIBLE | WS_BORDER,
+                    pt.x - 100,
+                    pt.y - 35,
+                    200,
+                    70,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                let window = Self(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                assert_eq!(
+                    GetForegroundWindow(),
+                    window.0,
+                    "test window did not acquire focus"
+                );
+                TARGET.store(hwnd.0 as usize, Ordering::Release);
+                Ok(window)
+            }
+        }
+
+        fn verify(&self) {
+            let mut seen = Vec::new();
+            let mut msg = MSG::default();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while seen.len() < 3 && std::time::Instant::now() < until {
+                unsafe {
+                    if PeekMessageW(&mut msg, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                        if GetMessageExtraInfo().0 as u32 == MAGIC as u32 {
+                            match msg.message {
+                                WM_KEYDOWN | WM_KEYUP if msg.wParam.0 == VK_F24.0 as usize => {
+                                    seen.push(msg.message)
+                                }
+                                WM_MOUSEWHEEL if (msg.wParam.0 >> 16) as u16 == 17 => {
+                                    seen.push(msg.message)
+                                }
+                                _ => (),
+                            }
+                        }
+                        DispatchMessageW(&msg);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            assert_eq!(seen, [WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL]);
+            println!("PASS foreground window received F24 down/up and wheel");
+        }
+    }
+    impl Drop for ProbeWindow {
+        fn drop(&mut self) {
+            TARGET.store(0, Ordering::Release);
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
     }
 
     fn check_desktop() -> windows::core::Result<()> {
@@ -92,7 +175,7 @@ mod win {
         Ok(())
     }
 
-    pub fn run(live: bool) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn run(live: bool, window: bool) -> Result<(), Box<dyn std::error::Error>> {
         let displays = enumerate_displays()?;
         assert!(!displays.is_empty());
         println!("PASS display enumeration ({})", displays.len());
@@ -174,6 +257,7 @@ mod win {
         assert_eq!(observed(), expected, "capture sequence");
         println!("PASS WH_KEYBOARD_LL F24 down/up and WH_MOUSE_LL fractional wheel capture");
         check_desktop()?;
+        let target = window.then(ProbeWindow::open).transpose()?;
         for event in &expected {
             injector.inject(*event)?;
         }
@@ -187,6 +271,9 @@ mod win {
             observed().is_empty(),
             "marked events echoed through capture"
         );
+        if let Some(target) = target {
+            target.verify();
+        }
         println!("PASS native injection, magic tag and echo suppression");
         Ok(())
     }

@@ -292,6 +292,8 @@ def suite_live_desktop_nsview(probe_bin: Path, selftest_bin: Path):
     qx = str(ready_rec["qx"])
     qy = str(ready_rec["qy"])
     try:
+        if not ready_rec["is_key"]:
+            raise RuntimeError("probe window did not acquire keyboard focus")
         subprocess.run(
             [str(selftest_bin), "inject-appkit", "--x", qx, "--y", qy, "--warp"],
             check=True,
@@ -304,47 +306,47 @@ def suite_live_desktop_nsview(probe_bin: Path, selftest_bin: Path):
     methods = {e.get("method") for e in view_events}
     for required in ("magnify", "rotate", "smartMagnify", "swipe", "scrollWheel", "keyDown", "mouseDown"):
         assert required in methods, f"NSView responder missed `{required}`. Received: {view_events}"
+    keys = [e["method"] for e in view_events if e.get("key_code") == 0x6a]
+    assert keys == ["keyDown", "keyUp"], f"NSView F16 sequence: {keys}"
     print(f"  PASS: Real NSView responders invoked: {sorted(methods)}")
 
 
 def suite_system_gestures(probe_bin: Path, selftest_bin: Path):
     print("\n=== Suite 5: Unlocked Desktop Live Dock & NotificationCenter Verification ===", flush=True)
 
-    # 1. Mission Control (3-finger vertical up)
-    before = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "mission-control"], check=True, timeout=5)
-    time.sleep(0.55)
-    during = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "escape"], check=True, timeout=5)
-    time.sleep(0.45)
-    changed_mc = (during["dock_count"] != before["dock_count"]) or (during["dock_windows"] != before["dock_windows"])
-    assert changed_mc, f"Mission Control did not alter Dock windows! before={before['dock_count']} during={during['dock_count']}"
-    print(f"  PASS: Mission Control (Dock windows {before['dock_count']} -> {during['dock_count']}, dismissed cleanly)")
+    def inject(action):
+        subprocess.run([str(selftest_bin), "inject-system", action], check=True, timeout=5)
 
-    # 2. Show Desktop (4/5-finger pinch spread)
-    before_sd = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "show-desktop"], check=True, timeout=5)
-    time.sleep(0.55)
-    during_sd = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "escape"], check=True, timeout=5)
-    time.sleep(0.45)
-    changed_sd = (
-        during_sd["dock_windows"] != before_sd["dock_windows"]
-        or during_sd["normal_windows"] != before_sd["normal_windows"]
-    )
-    assert changed_sd, "Show Desktop did not shift normal/Dock windows!"
-    print("  PASS: Show Desktop (4/5-finger spread observable window shift, dismissed cleanly)")
-
-    # 3. Notification Center (native IOHIDEvent flavor=1)
-    before_nc = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "notification-center"], check=True, timeout=5)
-    time.sleep(0.55)
-    during_nc = window_snapshot(probe_bin)
-    subprocess.run([str(selftest_bin), "inject-system", "notification-center"], check=True, timeout=5)
-    time.sleep(0.45)
-    changed_nc = (during_nc["nc_count"] != before_nc["nc_count"]) or (during_nc["nc_windows"] != before_nc["nc_windows"])
-    assert changed_nc, f"Notification Center did not toggle! before={before_nc['nc_count']} during={during_nc['nc_count']}"
-    print(f"  PASS: Notification Center (NC windows {before_nc['nc_count']} -> {during_nc['nc_count']}, toggled back)")
+    # macOS can leave Mission Control active after an injected Escape. Reverse
+    # each gesture and confirm the extra system windows disappeared before
+    # moving on. Only reverse a transition we actually observed.
+    for action, reverse, group in [
+        ("mission-control", "app-expose", "dock_windows"),
+        ("show-desktop", "launchpad", "dock_windows"),
+        ("notification-center", "notification-center", "nc_windows"),
+    ]:
+        if inspect_env(probe_bin)["screen_locked"]:
+            raise RuntimeError("desktop locked during gesture tests")
+        before = window_snapshot(probe_bin)
+        initial = {w["id"] for w in before[group]}
+        if group == "nc_windows" and initial:
+            raise RuntimeError("close Notification Center before testing")
+        inject(action)
+        time.sleep(0.8)
+        during = window_snapshot(probe_bin)
+        opened = {w["id"] for w in during[group]} - initial
+        assert opened, f"{action} did not open any new {group}"
+        inject(reverse)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            time.sleep(0.15)
+            after = window_snapshot(probe_bin)
+            if not opened.intersection(w["id"] for w in after[group]):
+                break
+        else:
+            raise AssertionError(f"{action} windows still visible after {reverse}")
+        print(f"  PASS: {action} opened {len(opened)} system window(s) and restored the desktop")
+        time.sleep(0.35)
 
 
 def main() -> int:
@@ -395,6 +397,8 @@ def main() -> int:
             return 77
         else:
             if args.live_desktop:
+                # Let the previous hook probe finish releasing its global taps.
+                time.sleep(0.5)
                 suite_live_desktop_nsview(probe_bin, selftest_bin)
             if args.system_gestures:
                 suite_system_gestures(probe_bin, selftest_bin)

@@ -359,9 +359,19 @@ mod macos_impl {
         }
         thread::sleep(Duration::from_millis(40));
 
-        // LookUp (Ctrl+Cmd+D)
-        inj.inject(InputEvent::TrackpadGesture(TrackpadGesture::LookUp))
-            .map_err(|e| format!("inject lookup: {e}"))?;
+        if warp {
+            // macOS can consume LookUp before it reaches the focused NSView.
+            for state in [KeyState::Pressed, KeyState::Released] {
+                inj.inject(InputEvent::Key {
+                    key: PhysicalKey::Code(KeyCode::F16),
+                    state,
+                })
+                .map_err(|e| format!("inject F16: {e}"))?;
+            }
+        } else {
+            inj.inject(InputEvent::TrackpadGesture(TrackpadGesture::LookUp))
+                .map_err(|e| format!("inject lookup: {e}"))?;
+        }
         thread::sleep(Duration::from_millis(40));
 
         // Double click

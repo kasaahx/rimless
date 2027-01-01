@@ -98,7 +98,7 @@ Use a dedicated user session with no active cross-host control. These probes exe
 
 Run `python3 scripts/test-macos-driver.py` for the WindowServer tap matrix, cross-process AppKit delivery and capture safety checks. Check the first failure even if later attempts pass. The LookUp check requires both D key transitions with Control and Command and reports the injection duration on failure.
 
-Run `python3 scripts/test-macos-driver.py --live-desktop --system-gestures` on an unlocked idle desktop. This can move the cursor, open Mission Control and affect visible windows. Exit 77 means desktop coverage was skipped because the screen was locked. Exit 2 indicates missing permissions or an unsupported environment.
+Run `python3 scripts/test-macos-driver.py --live-desktop --system-gestures` on an unlocked idle desktop. Start with Mission Control, Show Desktop and Notification Center closed. The probe verifies that each opens and closes before continuing. This can move the cursor, open Mission Control and affect visible windows. Exit 77 means desktop coverage was skipped because the screen was locked. Exit 2 indicates missing permissions or an unsupported environment.
 
 ### Windows
 
@@ -107,11 +107,12 @@ Run these commands from an interactive Windows user session at the repository ro
 ```powershell
 cargo run --locked -p rimless-driver --example windows_selftest
 cargo run --locked -p rimless-driver --example windows_selftest -- --live-desktop
+cargo run --locked -p rimless-driver --example windows_selftest -- --window
 ```
 
 The first command enumerates displays and registers the production keyboard and mouse hooks without injecting input. The second requires access to the Default input desktop. Use an idle machine because the test sends synthetic F24 down/up and a fractional wheel tick through SendInput. The observer consumes the tagged test events after the driver hook sees them. The driver must capture the control sequence and ignore the sequence injected by Rimless. No text, clicks or clipboard writes are generated. Running the executable directly in an SSH service session does not validate the interactive desktop.
 
-This checks the native hook boundary. It does not establish that a particular application processes the events, that elevated windows accept them or that physical hardware behaves identically.
+The third command also opens a temporary foreground Win32 control under the pointer. Keep the pointer still while it checks the order and tags of the F24 down/up and fractional wheel messages in the window queue. It does not establish that a particular application processes the events, that elevated windows accept them or that physical hardware behaves identically.
 
 ## Mixed endurance run
 
