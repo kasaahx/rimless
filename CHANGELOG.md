@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-beta.5 — protocol 5
+
+### Upgrading from 0.2.0-beta.4
+
+- **Protocol 5 compatible:** `0.2.0-beta.5` remains compatible with `0.2.0-beta.4`, though upgrading both computers together is recommended to receive all clipboard and macOS input fixes. Existing trusted peers, pairing codes, desk layouts, and preferences carry over automatically.
+
+### Highlights
+
+- **Clipboard sync timing & policy fixes:** Snapshots the clipboard change counter synchronously on resume so immediate post-resume copies are never dropped; retries empty revisions briefly when macOS apps clear and publish pasteboard data under the same change counter; and allows re-syncing identical text copied after pausing or changing direction policies.
+- **macOS input & third-party remapper compatibility:** Places the macOS HID `CGEventTap` at the tail so third-party remappers (such as Logi Options+) apply modifier flags before capture, and handles synthetic `FlagsChanged` events without hardware side bits or modifier keycodes.
+- **Identity, reset & device list polish:** Fresh device identities use a 16-character public-key fingerprint `host_id`; adds 3-tier reset & uninstall actions in **General**; keeps offline trusted peers listed as offline instead of reappearing as nearby available devices; separates system logs from the live input monitor with coalesced gestures, OS key labels, and stale dial error cleanup.
+- **Automated stability & driver testing infrastructure:** Adds isolated virtual-driver multi-process regression, UDP fault, clipboard, 16 MiB concurrent transfer, and paced endurance suites (`tests/`), alongside native Windows self-test and macOS live-desktop/system-gesture verification.
+
 ## 0.2.0-beta.4 — protocol 5
 
 ### Upgrading from 0.2.0-beta.3 or earlier

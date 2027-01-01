@@ -1387,8 +1387,10 @@ async fn start_daemon_unlocked() -> Result<String, String> {
 fn clear_os_app_caches(include_logs: bool) {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let _ = std::fs::remove_dir_all(home.join("Library/Caches/io.github.kasaahx.rimless.desktop"));
-        let _ = std::fs::remove_dir_all(home.join("Library/WebKit/io.github.kasaahx.rimless.desktop"));
+        let _ =
+            std::fs::remove_dir_all(home.join("Library/Caches/io.github.kasaahx.rimless.desktop"));
+        let _ =
+            std::fs::remove_dir_all(home.join("Library/WebKit/io.github.kasaahx.rimless.desktop"));
         if include_logs {
             let _ = std::fs::remove_dir_all(home.join("Library/Logs/Rimless"));
         }
@@ -1492,8 +1494,7 @@ fn schedule_app_removal_after_exit() -> &'static str {
                 }
                 cmdline.push_str(&format!(" & rmdir /q \"{dir_s}\""));
                 let mut cmd = Command::new("cmd.exe");
-                cmd.creation_flags(CREATE_NO_WINDOW)
-                    .args(["/C", &cmdline]);
+                cmd.creation_flags(CREATE_NO_WINDOW).args(["/C", &cmdline]);
                 let _ = cmd.spawn();
                 return "scheduled-self-delete";
             }
@@ -1514,10 +1515,12 @@ fn schedule_app_removal_after_exit() -> &'static str {
 async fn reset_settings(app: AppHandle) -> Result<String, String> {
     let _guard = DAEMON_ACTION.lock().await;
     stop_daemon_unlocked().await;
-    tokio::task::spawn_blocking(|| DaemonConfig::reset_preferences_at(&DaemonConfig::default_path()))
-        .await
-        .map_err(|e| format!("Failed to join reset_settings ({e})"))?
-        .map_err(|e| format!("Failed to reset settings ({e})"))?;
+    tokio::task::spawn_blocking(|| {
+        DaemonConfig::reset_preferences_at(&DaemonConfig::default_path())
+    })
+    .await
+    .map_err(|e| format!("Failed to join reset_settings ({e})"))?
+    .map_err(|e| format!("Failed to reset settings ({e})"))?;
     start_daemon_unlocked().await?;
     refresh_tray_now(&app).await;
     Ok("Settings reset to defaults".into())

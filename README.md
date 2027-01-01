@@ -4,9 +4,9 @@ English · [简体中文](README.zh-CN.md)
 
 **One keyboard and mouse for Mac and Windows.** Put a Windows monitor above a MacBook beside a portrait display. Move right near the top to reach Windows, or lower down to reach the MacBook. Your keyboard follows the pointer. Share text, images and files over LAN without a cloud account or video streaming.
 
-**Download [v0.2.0-beta.4](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.4)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
+**Download [v0.2.0-beta.5](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.5)** · [Mac (Apple silicon)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_arm64.dmg) · [Mac (Intel)](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_x64-setup.exe) · [All releases and checksums](https://github.com/kasaahx/rimless/releases)
 
-These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.4 uses protocol 5.** Upgrade both computers together. Check **General** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
+These beta builds are unsigned and the Mac builds are not notarized. **0.2.0-beta.5 uses protocol 5.** Upgrade both computers together. Check **General** on each computer and follow the [upgrade notes](CHANGELOG.md) if you previously used an older version.
 
 ## Three computers, four displays
 

@@ -4,7 +4,7 @@
 
 **一套键鼠控制 Mac 和 Windows。** 如果竖屏右上方是 Windows 主屏，右下方是 MacBook，鼠标从哪一段划出去，就进入对应的电脑。键盘跟着指针走，文字、图片和文件通过局域网共享。无需云账号或视频串流。
 
-**下载 [v0.2.0-beta.4](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.4)** · [Mac（Apple 芯片）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_arm64.dmg) · [Mac（Intel）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.4/Rimless_0.2.0-beta.4_x64-setup.exe) · [全部版本与校验文件](https://github.com/kasaahx/rimless/releases)
+**下载 [v0.2.0-beta.5](https://github.com/kasaahx/rimless/releases/tag/v0.2.0-beta.5)** · [Mac（Apple 芯片）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_arm64.dmg) · [Mac（Intel）](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_x86_64.dmg) · [Windows x64](https://github.com/kasaahx/rimless/releases/download/v0.2.0-beta.5/Rimless_0.2.0-beta.5_x64-setup.exe) · [全部版本与校验文件](https://github.com/kasaahx/rimless/releases)
 
 测试版安装包尚未签名，Mac 版尚未经过 Apple 公证。**本版使用协议 v5，两台电脑请同时升级。** 旧版用户请先阅读[升级说明](CHANGELOG.md)，升级后在两端的「通用设置」页检查权限。
 
