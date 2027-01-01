@@ -521,6 +521,39 @@ pub enum HubOutcome {
     UserShutdown,
 }
 
+// NSPasteboard can increment changeCount on clear and publish data later
+// under the same revision. Retry only while no format has been observed.
+struct ClipboardPoll {
+    revision: Option<i64>,
+    retries: u8,
+}
+
+impl ClipboardPoll {
+    fn baseline(revision: Option<i64>) -> Self {
+        Self {
+            revision,
+            retries: 0,
+        }
+    }
+
+    fn should_read(&mut self, current: Option<i64>) -> bool {
+        if current != self.revision {
+            self.revision = current;
+            self.retries = if current.is_some() { 3 } else { 0 };
+        } else if current.is_some() {
+            if self.retries == 0 {
+                return false;
+            }
+            self.retries -= 1;
+        }
+        true
+    }
+
+    fn published(&mut self) {
+        self.retries = 0;
+    }
+}
+
 fn enabled_for_files(cfg: &DaemonConfig) -> bool {
     cfg.trusted_peers.values().any(|p| p.allow_auto_files)
 }
@@ -1004,7 +1037,7 @@ pub async fn run_peer_hub(
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         let interval = opts.clipboard_poll_interval.max(Duration::from_millis(100));
         Some(tokio::spawn(async move {
-            let mut last_cc = clipboard.change_count();
+            let mut poll = ClipboardPoll::baseline(clipboard.change_count());
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
@@ -1014,31 +1047,32 @@ pub async fn run_peer_hub(
                     previous = epoch;
                     let baseline = *resume_rx.borrow();
                     if let Some((_, count)) = baseline.filter(|(id, _)| *id == epoch) {
-                        last_cc = Some(count);
+                        poll = ClipboardPoll::baseline(Some(count));
                     } else {
                         // Other policy and peer changes still discard historical content.
-                        last_cc = clipboard.change_count();
+                        poll = ClipboardPoll::baseline(clipboard.change_count());
                         continue;
                     }
                 }
                 if !peers_online.load(Ordering::Acquire)
                     || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
                 {
-                    last_cc = clipboard.change_count();
+                    poll = ClipboardPoll::baseline(clipboard.change_count());
                     continue;
                 }
                 let cur_cc = clipboard.change_count();
-                if cur_cc.is_some() && cur_cc == last_cc {
+                let last_cc = poll.revision;
+                if !poll.should_read(cur_cc) {
                     continue;
                 }
                 tracing::debug!(prev = ?last_cc, cur = ?cur_cc, "local clipboard change detected");
                 let new_revision = last_cc.is_some() && cur_cc.is_some();
-                last_cc = cur_cc;
 
                 // Check copied files first (up to configured clipboard_max_mb) so Cmd/Ctrl+C on
                 // a small file in Finder/Explorer automatically streams to connected peers.
                 if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
+                        poll.published();
                         // A file URL may also expose a text fallback. Never forward that path.
                         if !files_on.load(Ordering::Acquire) {
                             continue;
@@ -1076,6 +1110,7 @@ pub async fn run_peer_hub(
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
                 match clipboard.read(Clipboard::image_png).await {
                     Ok(Ok(Some(png))) => {
+                        poll.published();
                         let prepared = {
                             let mut guard = clip_state.lock().await;
                             guard.sync_epoch(epoch);
@@ -1102,6 +1137,7 @@ pub async fn run_peer_hub(
                 }
                 match clipboard.read(Clipboard::html).await {
                     Ok(Ok(Some(html))) => {
+                        poll.published();
                         let plain = clipboard
                             .read(Clipboard::text)
                             .await
@@ -1132,6 +1168,7 @@ pub async fn run_peer_hub(
                 }
                 match clipboard.read(Clipboard::text).await {
                     Ok(Ok(Some(text))) => {
+                        poll.published();
                         let prepared = {
                             let mut guard = clip_state.lock().await;
                             guard.sync_epoch(epoch);
@@ -4947,6 +4984,22 @@ mod tests {
     use rimless_proto::GesturePhase;
 
     use super::*;
+
+    #[test]
+    fn empty_clipboard_retries_are_bounded_and_stop_on_publication() {
+        let mut poll = ClipboardPoll::baseline(Some(1));
+        assert!(!poll.should_read(Some(1)));
+        for _ in 0..4 {
+            assert!(poll.should_read(Some(2)));
+        }
+        assert!(!poll.should_read(Some(2)));
+        assert!(poll.should_read(Some(3)));
+        assert!(poll.should_read(Some(3)));
+        poll.published();
+        assert!(!poll.should_read(Some(3)));
+        assert!(poll.should_read(None));
+        assert!(poll.should_read(None));
+    }
 
     #[test]
     fn simultaneous_dial_tie_breaker_is_asymmetric_and_irreflexive() {

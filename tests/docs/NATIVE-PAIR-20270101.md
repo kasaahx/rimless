@@ -67,3 +67,18 @@ states shared the same revision in three trials. A poll in this gap can
 consume the revision before data is available. This explains a possible
 miss without proving the exact timing of the first failure. The daemon
 has not been changed by this experiment.
+
+### Bounded polling fix
+
+With WeType cross-device copy disabled, the fixed native daemons passed
+26 deliveries with normal timing and 26 with a 180 ms clear-to-write
+delay on all ten Mac resume copies. All ten delayed sends used a repeated
+change counter. Each suite included both directions for text, PNG, file
+and ten repeated pause/resume cases. Both unpaired controls passed and
+the interactive Windows clipboard sequence stayed unchanged.
+
+Two additional attempts stopped at the Mac file fixture before testing
+resume. The native file reader found zero paths after a short-lived URL
+writer exited. The successful normal run kept that helper alive for 350 ms
+and checked its published URL. This is a probe limitation. The polling fix
+does not recover file data that never becomes readable.

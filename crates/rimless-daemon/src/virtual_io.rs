@@ -110,6 +110,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(serde::Deserialize)]
 enum CopyRequest {
+    Clear,
+    PublishText(String),
     Text(String),
     Html(String, Option<String>),
     Png(Vec<u8>),
@@ -131,6 +133,15 @@ impl Board {
     fn copy(&self, request: CopyRequest) {
         let mut value = Contents::default();
         match request {
+            CopyRequest::Clear => {}
+            CopyRequest::PublishText(t) => {
+                // NSPasteboard advances changeCount on clear, not on publication.
+                let mut state = self.0.lock().unwrap();
+                assert!(state.1.text.is_none());
+                state.1.text = Some(t);
+                Self::report(&state.1, "local");
+                return;
+            }
             CopyRequest::Text(t) => value.text = Some(t),
             CopyRequest::Html(h, t) => {
                 value.html = Some(h);
@@ -146,13 +157,16 @@ impl Board {
     }
 
     fn store(&self, value: Contents, origin: &str) {
-        fn digest(data: &[u8]) -> String {
-            format!("{:x}", Sha256::digest(data))
-        }
         let mut state = self.0.lock().unwrap();
         state.0 += 1;
         state.1 = value;
-        let stored = &state.1;
+        Self::report(&state.1, origin);
+    }
+
+    fn report(stored: &Contents, origin: &str) {
+        fn digest(data: &[u8]) -> String {
+            format!("{:x}", Sha256::digest(data))
+        }
         let summary = serde_json::json!({
             "origin":origin,
             "text":stored.text.as_ref().map(|v|digest(v.as_bytes())),

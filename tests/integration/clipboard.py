@@ -16,6 +16,7 @@ ACTIONS = (
     "clip_policy",
     "clip_file",
     "clip_resume",
+    "clip_publish",
 )
 
 
@@ -75,6 +76,29 @@ def probe(lab, src, action):
     elif action == "clip_png":
         png = png_fixture(src)
         copy({"Png": list(png)}, png=png)
+    elif action == "clip_publish":
+        for _ in range(3):
+            assert rpc(lab.homes[src], "set_paused", paused=True)["paused"]
+            assert not rpc(lab.homes[src], "set_paused", paused=False)["paused"]
+
+        def clear_before_publish():
+            stream = lab.peers[src].stdin
+            stream.write(b'COPY "Clear"\n')
+            stream.flush()
+            assert lab.boards[src].get(timeout=5) == {
+                "origin": "local", "text": None, "html": None, "png": None, "files": 0
+            }
+            time.sleep(0.18)  # Cross a 100 ms poll without another revision.
+
+        clear_before_publish()
+        text = f"published-{src}"
+        copy({"PublishText": text}, text=text)
+        # A pending retry must not survive a pause/resume boundary.
+        clear_before_publish()
+        lab.pause(src, True)
+        lab.pause(src, False)
+        private = f"old-revision-{src}"
+        copy({"PublishText": private}, text=private, deliver=False)
     elif action == "clip_resume":
         # A copy made during pause stays private even after polling resumes.
         lab.pause(src, True)
