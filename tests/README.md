@@ -112,3 +112,17 @@ cargo run --locked -p rimless-driver --example windows_selftest -- --live-deskto
 The first command enumerates displays and registers the production keyboard and mouse hooks without injecting input. The second requires access to the Default input desktop. Use an idle machine because the test sends synthetic F24 down/up and a fractional wheel tick through SendInput. The observer consumes the tagged test events after the driver hook sees them. The driver must capture the control sequence and ignore the sequence injected by Rimless. No text, clicks or clipboard writes are generated. Running the executable directly in an SSH service session does not validate the interactive desktop.
 
 This checks the native hook boundary. It does not establish that a particular application processes the events, that elevated windows accept them or that physical hardware behaves identically.
+
+## Mixed endurance run
+
+Build the virtual-only daemon first. With psutil installed, run from the repository root.
+
+```sh
+python3 tests/run.py --mixed --metrics --duration 86400 --interval-ms 1000
+```
+
+Use `--mixed` alone for a 14-step smoke run or `--mixed --steps 134` to exercise the start of a second block in the opposite direction. Each 120-step block begins with control and pause cycles, clipboard text, HTML, PNG, file and policy checks, TCP jitter, a 16 MiB transfer with concurrent input, then bidirectional and one-way TCP stalls with recovery checks. Remaining steps repeat seeded control and pause operations. The next block reverses the source for each scripted action. Received files are removed after verification to bound temporary storage. Allow for repeated disk writes throughout the run.
+
+Both daemons remain alive. The relay affects only the test connections. Process kills, UDP faults, native desktop hooks and real network conditions have separate tests. Progress and summary include per-action counts. Mixed action traces carry a `mixed/` prefix so `--replay` automatically enables the virtual clipboard. The first failed assertion or timeout stops the run and preserves the trace. A successful run checks behavior, not resource growth limits.
+
+Mixed runs wait 300 ms before each clipboard probe to let the 100 ms polling worker establish its post-resume baseline. They do not test copying immediately at resume. An unpaced run timed out at step 122 (seed 43) on a text copy following rapid pauses. Preserve this timing boundary for separate investigation.

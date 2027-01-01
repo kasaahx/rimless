@@ -78,7 +78,8 @@ def handoffs(lab):
 def transfer(lab, src, dst):
     a, b = lab.homes[src], lab.homes[dst]
     payload = a / "busy.bin"
-    payload.write_bytes(bytes(range(256)) * 65536)
+    if not payload.exists():
+        payload.write_bytes(bytes(range(256)) * 65536)
     saved = b / "Downloads/Rimless" / payload.name
     lab.switch(src, dst)
     rpc(a, "send_file", target_host_id=lab.ids[dst], path=str(payload))
@@ -105,6 +106,14 @@ def transfer(lab, src, dst):
         )
 
     until(completed)
+    if lab.clip:
+        assert lab.boards[dst].get(timeout=5) == {
+            "origin": "remote",
+            "files": 1,
+            "text": None,
+            "html": None,
+            "png": None,
+        }
     assert saved.read_bytes() == payload.read_bytes()
     saved.unlink()
     return {"bytes_at_release": forwarded, "file_bytes": payload.stat().st_size}

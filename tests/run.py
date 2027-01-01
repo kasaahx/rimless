@@ -33,6 +33,34 @@ ACTIONS = (
 )
 
 
+# Keep the same two processes alive across outages. Space out bulk transfers
+# so a day of testing bounds disk writes while exercising both directions.
+MIXED = (
+    "return",
+    "clip_text",
+    "pause_source",
+    "clip_html",
+    "tcp_jitter",
+    "clip_png",
+    "clip_file",
+    "busy_file",
+    "pause_target",
+    "clip_policy",
+    "tcp_stall",
+    "return",
+    "tcp_one_way",
+    "return",
+)
+BLOCK_SIZE = 120
+
+
+def mixed_step(index, seed, rng):
+    block, slot = divmod(index, BLOCK_SIZE)
+    if slot < len(MIXED):
+        return (block + seed + slot) % 2, MIXED[slot]
+    return rng.randrange(2), rng.choice(ACTIONS[:3])
+
+
 def observe(stream, events, board):
     with stream:
         for line in stream:
@@ -327,7 +355,13 @@ def main():
         "--interval-ms", type=int, default=0, help="pause between generated actions"
     )
     parser.add_argument("--metrics", action="store_true")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--mixed",
+        action="store_true",
+        help="alternate clipboard, file, control and TCP recovery on two persistent peers",
+    )
+    mode.add_argument(
         "--steady",
         action="store_true",
         help="keep both processes alive without network faults",
@@ -338,8 +372,10 @@ def main():
     ):
         parser.error("--interval-ms requires generated actions and a nonnegative delay")
     interval = args.interval_ms / 1000
-    if args.steady and (args.complex or args.udp or args.clipboard or args.replay):
-        parser.error("--steady cannot be combined with a probe or replay")
+    if (args.steady or args.mixed) and (
+        args.complex or args.udp or args.clipboard or args.replay
+    ):
+        parser.error("--steady and --mixed cannot be combined with a probe or replay")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     if (
         not __debug__
@@ -363,6 +399,13 @@ def main():
         actions = [(src, action) for action in UDP_ACTIONS for src in range(2)]
     elif args.replay:
         actions = [json.loads(line) for line in args.replay.read_text().splitlines()]
+        # Keep mixed traces self-describing even when interrupted on the first step.
+        args.mixed = bool(actions and str(actions[0][1]).startswith("mixed/"))
+        if args.mixed:
+            allowed = {"mixed/" + name for name in MIXED}
+            if any(a not in allowed for _, a in actions):
+                parser.error("invalid mixed trace")
+            actions = [(src, a.removeprefix("mixed/")) for src, a in actions]
         if not actions or any(
             src not in (0, 1)
             or (
@@ -375,7 +418,7 @@ def main():
         args.complex = actions[0][1] in scenarios.ACTIONS
         args.udp = actions[0][1] in UDP_ACTIONS
         args.clipboard = actions[0][1] in clipboard.ACTIONS
-        if any(
+        if not args.mixed and any(
             (a in scenarios.ACTIONS) != args.complex
             or (a in UDP_ACTIONS) != args.udp
             or (a in clipboard.ACTIONS) != args.clipboard
@@ -388,10 +431,15 @@ def main():
             choices = ACTIONS[:3] if args.steady else ACTIONS
             run_start = time.monotonic()
             i = 0
-            while args.duration or i < (args.steps or 10):
+            steps = args.steps or (len(MIXED) if args.mixed else 10)
+            while args.duration or i < steps:
                 yield (
-                    rng.randrange(2),
-                    choices[i] if i < len(choices) else rng.choice(choices),
+                    mixed_step(i, args.seed, rng)
+                    if args.mixed
+                    else (
+                        rng.randrange(2),
+                        choices[i] if i < len(choices) else rng.choice(choices),
+                    )
                 )
                 i += 1
                 if args.duration:
@@ -402,7 +450,7 @@ def main():
                         time.sleep(min(interval, remaining))
                         if time.monotonic() - run_start >= args.duration:
                             return
-                elif interval and i < (args.steps or 10):
+                elif interval and i < steps:
                     time.sleep(interval)
 
         actions = generate()
@@ -419,6 +467,8 @@ def main():
         "platform": sys.platform,
         "metrics": args.metrics,
         "steady": args.steady,
+        "mixed": args.mixed,
+        "counts": {},
         "duration": args.duration,
         "interval_ms": args.interval_ms,
         "resources": {},
@@ -438,7 +488,7 @@ def main():
         temp.replace(out / "progress.json")
 
     with tempfile.TemporaryDirectory(dir=None if WINDOWS else "/tmp") as root:
-        lab = Lab(Path(root), binary, args.udp, args.clipboard)
+        lab = Lab(Path(root), binary, args.udp, args.clipboard or args.mixed)
         done = queue.Queue()
 
         def work():
@@ -449,7 +499,12 @@ def main():
                 lab.ids = lab.connected()
                 with (out / "actions.jsonl").open("w") as trace:
                     for i, (src, action) in enumerate(actions):
-                        print(json.dumps([src, action]), file=trace, flush=True)
+                        name = "mixed/" + action if args.mixed else action
+                        print(json.dumps([src, name]), file=trace, flush=True)
+                        if args.mixed and action in clipboard.ACTIONS:
+                            # After resume the first 100 ms poll establishes a new baseline.
+                            # Exercise copying after that transition, including fast replays.
+                            time.sleep(0.3)
                         result = lab.step(src, action)
                         done.put((i + 1, result))
                 done.put(None)
@@ -512,6 +567,8 @@ def main():
                         raise value
                     completed, result = value
                     report["completed"] = completed
+                    counts = report["counts"]
+                    counts[result["action"]] = counts.get(result["action"], 0) + 1
                     deadline = time.monotonic() + args.timeout + interval
                     print(
                         json.dumps(

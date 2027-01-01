@@ -83,6 +83,7 @@ def probe(lab, src, action):
         copy("File", files=1)
         saved = lab.homes[dst] / "Downloads" / "Rimless" / name
         assert saved.read_bytes() == data
+        saved.unlink()
         rpc(lab.homes[src], "set_file_sharing", host_id=lab.ids[dst], enabled=False)
         rpc(
             lab.homes[dst],
