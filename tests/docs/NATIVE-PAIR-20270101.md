@@ -43,3 +43,27 @@ establish concurrent writers but do not identify the payload of each write.
 Treat the run as delivery evidence only. For attribution, repeat on clean
 accounts with third-party clipboard sync disabled and verify an offline
 negative control before connecting the two test daemons.
+
+### Follow-up with WeType cross-device copy disabled
+
+The Mac setting was switched off for the experiment and restored afterwards.
+The regular Mac Rimless session was paused. The Windows peer used a separate
+window station. Before pairing, both fixtures stayed local for six seconds.
+Windows' interactive clipboard sequence remained unchanged and the Windows
+clipboard log recorded no WeType write during the two full-suite attempts.
+
+- First attempt: ordinary text, PNG and file passed in both directions.
+  After four complete pause/resume round trips, Mac to Windows timed out
+  on the fifth. The sender logged a change without a subsequent text send.
+  The initial Mac plain-text clipboard backup failed to restore on teardown.
+- With a 180 ms gap between clearing and publishing the Mac pasteboard,
+  the first resume copy timed out. The poll interval was 100 ms.
+- A fresh attempt without the added gap passed 26 deliveries, including
+  20 copies immediately after three pause/resume pairs each.
+
+Run `swift tests/system/macos/pasteboard_revision.swift` to check the OS
+behavior on a private pasteboard. On macOS 26.4.1 the empty and populated
+states shared the same revision in three trials. A poll in this gap can
+consume the revision before data is available. This explains a possible
+miss without proving the exact timing of the first failure. The daemon
+has not been changed by this experiment.
