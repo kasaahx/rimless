@@ -501,10 +501,6 @@ def main():
                     for i, (src, action) in enumerate(actions):
                         name = "mixed/" + action if args.mixed else action
                         print(json.dumps([src, name]), file=trace, flush=True)
-                        if args.mixed and action in clipboard.ACTIONS:
-                            # After resume the first 100 ms poll establishes a new baseline.
-                            # Exercise copying after that transition, including fast replays.
-                            time.sleep(0.3)
                         result = lab.step(src, action)
                         done.put((i + 1, result))
                 done.put(None)

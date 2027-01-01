@@ -9,7 +9,14 @@ import zlib
 
 from .reconnect import rpc
 
-ACTIONS = ("clip_text", "clip_html", "clip_png", "clip_policy", "clip_file")
+ACTIONS = (
+    "clip_text",
+    "clip_html",
+    "clip_png",
+    "clip_policy",
+    "clip_file",
+    "clip_resume",
+)
 
 
 def png_fixture(src):
@@ -68,6 +75,23 @@ def probe(lab, src, action):
     elif action == "clip_png":
         png = png_fixture(src)
         copy({"Png": list(png)}, png=png)
+    elif action == "clip_resume":
+        # A copy made during pause stays private even after polling resumes.
+        lab.pause(src, True)
+        private = f"private-{src}"
+        copy({"Text": private}, text=private, deliver=False)
+        lab.pause(src, False)
+        time.sleep(0.3)
+        assert lab.boards[dst].empty(), "paused clipboard was exported on resume"
+        # Copy right after the local IPC acknowledgement, without waiting for
+        # remote pause propagation or for a clipboard poll.
+        # Only recopy the private value once. Later copies must differ from
+        # the current destination value to exercise a new remote write.
+        for repeats, text in [(1, private), (3, f"first-{src}"), (3, f"second-{src}")]:
+            for _ in range(repeats):
+                assert rpc(lab.homes[src], "set_paused", paused=True)["paused"]
+                assert not rpc(lab.homes[src], "set_paused", paused=False)["paused"]
+            copy({"Text": text}, text=text)
     elif action == "clip_file":
         name = "测试-file.bin"
         data = bytes(range(256)) * 512 + bytes([src])

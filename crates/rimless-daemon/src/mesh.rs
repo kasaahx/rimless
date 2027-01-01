@@ -959,6 +959,18 @@ pub async fn run_peer_hub(
         (cfg.safety.clipboard_max_mb.clamp(1, 64) as usize) * 1024 * 1024,
     ));
 
+    // The hub is the only generation writer. Publish the counter before acknowledging
+    // resume so a copy between the acknowledgement and the next poll is distinguishable
+    // from content copied while paused. Never reuse this baseline for another epoch.
+    let (resume_tx, resume_rx) = tokio::sync::watch::channel(None);
+    let resume_clipboard = || {
+        if clip_send_flag.load(Ordering::Acquire) || files_enabled.load(Ordering::Acquire) {
+            let next = clip_generation.load(Ordering::Acquire).wrapping_add(1);
+            resume_tx.send_replace(clipboard.change_count().map(|count| (next, count)));
+        }
+        clip_generation.fetch_add(1, Ordering::AcqRel);
+    };
+
     // Shared clipboard watcher broadcasting changes to ALL connected peers.
     let initial_max_bytes = clip_max_bytes_limit.load(Ordering::Acquire);
     let clipboard_sync = Arc::new(Mutex::new(
@@ -997,16 +1009,21 @@ pub async fn run_peer_hub(
             loop {
                 ticker.tick().await;
                 let epoch = generation.load(Ordering::Acquire);
-                // Skip OS clipboard reads completely when paused OR when zero peers are connected
-                // so an unconnected host behaves 100% identically to Rimless not being installed.
-                if epoch != previous
-                    || !peers_online.load(Ordering::Acquire)
+                if epoch != previous {
+                    clip_state.lock().await.sync_epoch(epoch);
+                    previous = epoch;
+                    let baseline = *resume_rx.borrow();
+                    if let Some((_, count)) = baseline.filter(|(id, _)| *id == epoch) {
+                        last_cc = Some(count);
+                    } else {
+                        // Other policy and peer changes still discard historical content.
+                        last_cc = clipboard.change_count();
+                        continue;
+                    }
+                }
+                if !peers_online.load(Ordering::Acquire)
                     || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
                 {
-                    if epoch != previous {
-                        clip_state.lock().await.sync_epoch(epoch);
-                        previous = epoch;
-                    }
                     last_cc = clipboard.change_count();
                     continue;
                 }
@@ -1144,6 +1161,7 @@ pub async fn run_peer_hub(
     // so OS clipboard lock contention or locked-screen retries never stall mouse/keyboard/heartbeats.
     let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<(u64, ClipboardApplyJob)>(32);
     let clip_apply_task = if opts.enable_clipboard {
+        let clipboard = clipboard.clone();
         let generation = clip_generation.clone();
         let clip_on = Arc::clone(&clip_recv_flag);
         let clip_state = Arc::clone(&clipboard_sync);
@@ -1428,7 +1446,11 @@ pub async fn run_peer_hub(
                 !paused && opts.enable_clipboard && enabled_for_files(&cfg),
                 Ordering::Release,
             );
-            clip_generation.fetch_add(1, Ordering::AcqRel);
+            if paused {
+                clip_generation.fetch_add(1, Ordering::AcqRel);
+            } else {
+                resume_clipboard();
+            }
             for peer in peers.values() {
                 let _ = peer.tcp_tx.try_send(ControlFrame::PeerPaused { paused });
             }
@@ -1915,7 +1937,7 @@ pub async fn run_peer_hub(
                                     opts.enable_clipboard && enabled_for_files(&cfg),
                                     Ordering::Release,
                                 );
-                                clip_generation.fetch_add(1, Ordering::AcqRel);
+                                resume_clipboard();
                                 for peer in peers.values() {
                                     let _ = peer
                                         .tcp_tx

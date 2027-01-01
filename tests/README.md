@@ -45,7 +45,7 @@ Check one dropped movement while a key press and release still arrive over TCP, 
 
 ## Clipboard probes
 
-Run `python3 tests/run.py --clipboard` against the virtual-only build. Each daemon keeps a private clipboard. The normal poller, policy checks, network transfer and apply queue remain active. Ten cases check both directions with Unicode text, HTML plus plain text, a PNG spanning four chunks, policy changes and file transfer. The probe checks digests, rejects unexpected writes and compares the saved file byte for byte in the temporary recipient profile.
+Run `python3 tests/run.py --clipboard` against the virtual-only build. Each daemon keeps a private clipboard. The normal poller, policy checks, network transfer and apply queue remain active. Twelve cases check both directions with Unicode text, HTML plus plain text, a PNG spanning four chunks, policy changes and file transfer. The probe checks digests, rejects unexpected writes and compares the saved file byte for byte in the temporary recipient profile.
 
 The policy probe blocks writes while paused, disabled, receive-only at the source or send-only at the destination. After restoring both directions it explicitly copies the same text again. Platforms without a clipboard change counter retain digest-only suppression. Native clipboard formats and pasting into applications still need OS tests.
 
@@ -125,4 +125,4 @@ Use `--mixed` alone for a 14-step smoke run or `--mixed --steps 134` to exercise
 
 Both daemons remain alive. The relay affects only the test connections. Process kills, UDP faults, native desktop hooks and real network conditions have separate tests. Progress and summary include per-action counts. Mixed action traces carry a `mixed/` prefix so `--replay` automatically enables the virtual clipboard. The first failed assertion or timeout stops the run and preserves the trace. A successful run checks behavior, not resource growth limits.
 
-Mixed runs wait 300 ms before each clipboard probe to let the 100 ms polling worker establish its post-resume baseline. They do not test copying immediately at resume. An unpaced run timed out at step 122 (seed 43) on a text copy following rapid pauses. Preserve this timing boundary for separate investigation.
+Mixed runs issue clipboard probes without a blanket post-resume delay. For the original rapid-pause sequence use `--mixed --steps 134 --seed 43`. The dedicated `clip_resume` cases in `--clipboard` check both directions after one or three pauses. They verify that paused text stays private and that an explicit copy immediately after the local resume acknowledgement reaches the receiver. Other policy changes still have their own settling intervals.
