@@ -110,6 +110,9 @@ func isScreenLocked() -> Bool {
 
 func collectWindowSnapshot() -> [String: Any] {
     let raw = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+    // Window owner names are localized (e.g. Dock appears as 程序坞).
+    let dockPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map { $0.processIdentifier })
+    let ncPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").map { $0.processIdentifier })
     var dockWins: [[String: Any]] = []
     var ncWins: [[String: Any]] = []
     var normalWins: [[String: Any]] = []
@@ -129,9 +132,10 @@ func collectWindowSnapshot() -> [String: Any] {
             "w": (b["Width"] as? Double) ?? 0.0,
             "h": (b["Height"] as? Double) ?? 0.0,
         ]
-        if owner == "Dock" {
+        let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
+        if dockPIDs.contains(pid) || owner == "Dock" {
             dockWins.append(entry)
-        } else if owner.contains("NotificationCenter") || owner.contains("通知中心") {
+        } else if ncPIDs.contains(pid) || owner.contains("NotificationCenter") || owner.contains("通知中心") {
             ncWins.append(entry)
         } else if layer == 0 && alpha > 0.1 {
             normalWins.append(entry)
@@ -388,6 +392,11 @@ class ProbeView: NSView {
             "phase": Int(event.phase.rawValue),
             "precise": event.hasPreciseScrollingDeltas,
         ])
+    }
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 0x6a {
+            emitJSON(["kind": "view_event", "method": "keyUp", "key_code": Int(event.keyCode)])
+        }
     }
     override func keyDown(with event: NSEvent) {
         emitJSON([

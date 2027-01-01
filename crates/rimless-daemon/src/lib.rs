@@ -7,6 +7,8 @@ mod logbuf;
 mod mesh;
 mod peer;
 mod transfer;
+#[cfg(virtual_only)]
+mod virtual_io;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
     discover_awdl_peers, run_awdl_bench_client, run_awdl_bench_server, run_awdl_loopback_bench,
     AwdlControlListener, StaticKeypair, TcpControlConfig,
@@ -207,6 +209,10 @@ enum Commands {
         /// Disable keyboard/mouse capture & injection (heartbeat + clipboard only).
         #[arg(long)]
         no_kvm: bool,
+        /// Consume synthetic input from stdin (only in the virtual test binary).
+        #[cfg(virtual_only)]
+        #[arg(long, conflicts_with = "no_kvm")]
+        virtual_input: bool,
         /// Clipboard polling interval in milliseconds.
         #[arg(long, default_value_t = 300)]
         clipboard_poll_ms: u64,
@@ -464,8 +470,8 @@ where
         .unwrap_or_else(DaemonConfig::default_path);
     let socket_path = cli.socket.clone().unwrap_or_else(default_socket_path);
 
-    let needs_macos_app_loop =
-        cfg!(target_os = "macos") && matches!(cli.command, Commands::Start { .. });
+    let needs_macos_app_loop = cfg!(all(target_os = "macos", feature = "native"))
+        && matches!(cli.command, Commands::Start { .. });
 
     if needs_macos_app_loop {
         let worker = std::thread::Builder::new()
@@ -509,10 +515,22 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             no_speed_norm,
             auto_release_secs,
             no_kvm,
+            #[cfg(virtual_only)]
+            virtual_input,
             clipboard_poll_ms,
             no_clipboard,
             auto_approve,
         } => {
+            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
+            if awdl {
+                eprintln!("--awdl requires a macOS build with AWDL support.");
+                return 1;
+            }
+            #[cfg(virtual_only)]
+            if !no_kvm && !virtual_input {
+                eprintln!("Virtual build requires --virtual-input or --no-kvm");
+                return 1;
+            }
             if let Err(err) = run_start(
                 &config_path,
                 &socket_path,
@@ -662,10 +680,10 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             desktop,
             apply,
         } => {
-            #[cfg(target_os = "windows")]
+            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
             if transport == CliTransport::Awdl {
                 eprintln!(
-                    "Apple P2P (AWDL) is only supported on macOS; use --transport auto or --transport ip on Windows."
+                    "Apple P2P (AWDL) requires a macOS build with AWDL support; use --transport auto or --transport ip."
                 );
                 return 1;
             }
@@ -878,7 +896,7 @@ async fn run_discover(
             Ok(())
         }
         CliTransport::Awdl => {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             {
                 let _listener = if advertise {
                     let kp = StaticKeypair::generate()?;
@@ -922,11 +940,11 @@ async fn run_discover(
                 }
                 Ok(())
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
             {
                 let _ = (timeout_ms, advertise, port, json, self_filter);
                 Err(rimless_net::NetError::Awdl(
-                    "AWDL P2P transport is only supported on macOS".into(),
+                    "AWDL P2P transport requires a macOS build with AWDL support".into(),
                 ))
             }
         }
@@ -955,7 +973,7 @@ async fn run_bench(
             }
         }
         CliTransport::Awdl => {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             {
                 if let Some(listen_name) = listen {
                     let svc = if listen_name.eq_ignore_ascii_case("auto") {
@@ -984,11 +1002,11 @@ async fn run_bench(
                     run_awdl_loopback_bench(config).await?
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
             {
                 let _ = (listen, connect, discover_timeout_ms, config, json);
                 return Err(rimless_net::NetError::Awdl(
-                    "AWDL P2P transport is only supported on macOS".into(),
+                    "AWDL P2P transport requires a macOS build with AWDL support".into(),
                 ));
             }
         }
@@ -1010,12 +1028,12 @@ fn should_enable_mesh_awdl(
     no_awdl: bool,
     transport: &config::TransportPolicy,
 ) -> bool {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", feature = "awdl")))]
     {
         let _ = (explicit_awdl, no_awdl, transport);
         false
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     {
         !no_awdl && (explicit_awdl || transport.awdl_enabled)
     }
@@ -1711,7 +1729,7 @@ fn run_install_service(
     #[cfg(target_os = "windows")]
     {
         if transport == CliTransport::Awdl {
-            eprintln!("Error: --transport awdl is only supported on macOS.");
+            eprintln!("Error: --transport awdl requires a macOS build with AWDL support.");
             std::process::exit(1);
         }
         let _ = (
@@ -1933,9 +1951,9 @@ mod tests {
     fn mesh_awdl_is_opt_in_by_default() {
         let default_policy = TransportPolicy::default();
         assert!(!should_enable_mesh_awdl(false, false, &default_policy));
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         assert!(should_enable_mesh_awdl(true, false, &default_policy));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
         assert!(!should_enable_mesh_awdl(true, false, &default_policy));
         assert!(!should_enable_mesh_awdl(true, true, &default_policy));
 
@@ -1943,9 +1961,9 @@ mod tests {
             awdl_enabled: true,
             direct_addrs: Vec::new(),
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         assert!(should_enable_mesh_awdl(false, false, &awdl_policy));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
         assert!(!should_enable_mesh_awdl(false, false, &awdl_policy));
         assert!(!should_enable_mesh_awdl(false, true, &awdl_policy));
     }

@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["awdl"]
+awdl = []
+test-relay = []
+
 [dependencies]
 mdns-sd.workspace = true
 rimless-proto.workspace = true

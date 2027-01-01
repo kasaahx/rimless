@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["native"]
+virtual-driver = []
+native = ["dep:arboard", "dep:core-foundation", "dep:core-foundation-sys", "dep:core-graphics", "dep:png", "dep:windows"]
+
 [dependencies]
 crossbeam-channel.workspace = true
 rimless-proto.workspace = true
@@ -13,16 +18,16 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
-arboard.workspace = true
+arboard = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
-core-graphics = { version = "0.24", features = ["highsierra"] }
+core-foundation = { version = "0.10", optional = true }
+core-foundation-sys = { version = "0.8", optional = true }
+core-graphics = { version = "0.24", optional = true, features = ["highsierra"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-png = "0.17"
-windows = { version = "0.59", features = [
+png = { version = "0.17", optional = true }
+windows = { version = "0.59", optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -47,3 +52,11 @@ windows = { version = "0.59", features = [
 rimless-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[example]]
+name = "macos_selftest"
+required-features = ["native"]
+
+[[example]]
+name = "macos_record_trace"
+required-features = ["native"]

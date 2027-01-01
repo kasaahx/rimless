@@ -5,13 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(virtual_only)]
+use crate::virtual_io::Injector as InputInjector;
 use rimless_driver::{
-    install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, start_capture_with_safety,
-    CaptureHandle, CaptureSafety, CapturedEvent, InputInjector,
+    install_cursor_panic_hook, monotonic_now_ms, restore_local_cursor, CaptureHandle,
+    CaptureSafety, CapturedEvent, InputSink,
 };
-#[cfg(target_os = "macos")]
+#[cfg(not(virtual_only))]
+use rimless_driver::{start_capture_with_safety, InputInjector};
+#[cfg(all(target_os = "macos", feature = "native"))]
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
     accept_pending_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
     AwdlDiscoveryEvent,
@@ -102,6 +106,8 @@ impl PeerOutput {
     }
 }
 
+mod clipboard;
+use clipboard::Clipboard;
 mod dialer;
 mod session_io;
 
@@ -234,7 +240,7 @@ struct SessionCore {
     udp_receiver: rimless_net::UdpInputReceiver,
     udp_tx_ready: bool,
     udp_rx_ready: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
 }
 
@@ -252,7 +258,7 @@ impl SessionCore {
                 udp_receiver: session.udp_receiver,
                 udp_tx_ready: session.udp_tx_ready,
                 udp_rx_ready: session.udp_rx_ready,
-                #[cfg(target_os = "macos")]
+                #[cfg(all(target_os = "macos", feature = "awdl"))]
                 _awdl_udp_listener: session._awdl_udp_listener,
             },
             session.tcp_reader,
@@ -474,7 +480,7 @@ struct ActivePeer {
     awaiting_remote_approval: bool,
     remote_paused: bool,
     received_any_frame: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     _awdl_udp_listener: Option<rimless_net::AwdlUdpListener>,
     tasks: Vec<tokio::task::AbortHandle>,
 }
@@ -513,6 +519,39 @@ impl ActivePeer {
 pub enum HubOutcome {
     LastPeerDisconnected,
     UserShutdown,
+}
+
+// NSPasteboard can increment changeCount on clear and publish data later
+// under the same revision. Retry only while no format has been observed.
+struct ClipboardPoll {
+    revision: Option<i64>,
+    retries: u8,
+}
+
+impl ClipboardPoll {
+    fn baseline(revision: Option<i64>) -> Self {
+        Self {
+            revision,
+            retries: 0,
+        }
+    }
+
+    fn should_read(&mut self, current: Option<i64>) -> bool {
+        if current != self.revision {
+            self.revision = current;
+            self.retries = if current.is_some() { 3 } else { 0 };
+        } else if current.is_some() {
+            if self.retries == 0 {
+                return false;
+            }
+            self.retries -= 1;
+        }
+        true
+    }
+
+    fn published(&mut self) {
+        self.retries = 0;
+    }
 }
 
 fn enabled_for_files(cfg: &DaemonConfig) -> bool {
@@ -778,6 +817,7 @@ pub async fn run_peer_hub(
         install_cursor_panic_hook();
     }
 
+    let clipboard = Clipboard::default();
     let mut injector: Option<InputInjector> = None;
     let swallowing = Arc::new(AtomicBool::new(false));
     let safety = CaptureSafety::new(Arc::clone(&swallowing));
@@ -792,10 +832,13 @@ pub async fn run_peer_hub(
         safety.set_cursor_anchor(ax, ay);
     }
 
+    #[cfg(not(virtual_only))]
     let mut _capture_handle: Option<CaptureHandle> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(virtual_only)]
+    let _capture_handle: Option<CaptureHandle> = None;
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut _multitouch_handle: Option<MultitouchHandle> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     let mut awdl_workers: Vec<JoinHandle<()>> = if let Some(ref ctx) = dial_ctx {
         if ctx.awdl_enabled.load(Ordering::Relaxed) {
             spawn_awdl_mesh_workers(&local_info, ctx, &connected_ids, &discovered_peers).await
@@ -808,6 +851,19 @@ pub async fn run_peer_hub(
     let (cap_async_tx, mut cap_async_rx) = mpsc::channel::<CapturedEvent>(1024);
     let (mt_async_tx, mut mt_async_rx) = mpsc::channel::<TrackpadGesture>(256);
 
+    #[cfg(virtual_only)]
+    if opts.enable_kvm {
+        injector = Some(InputInjector(
+            rimless_driver::virtual_driver::VirtualDriver::new(
+                local_info.os,
+                local_info.displays.clone(),
+            ),
+        ));
+        crate::virtual_io::start(cap_async_tx, safety.clone(), clipboard.clone());
+    }
+    #[cfg(virtual_only)]
+    let _ = &mt_async_tx;
+    #[cfg(not(virtual_only))]
     if opts.enable_kvm {
         match InputInjector::new() {
             Ok(mut inj) => {
@@ -854,7 +910,7 @@ pub async fn run_peer_hub(
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "native"))]
         {
             _multitouch_handle = spawn_multitouch_for_mode(
                 effective_multitouch_mode(&cfg, opts.gesture_mode),
@@ -862,7 +918,7 @@ pub async fn run_peer_hub(
                 &mt_async_tx,
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", feature = "native")))]
         let _ = &mt_async_tx;
     } else {
         let _ = &mt_async_tx;
@@ -936,6 +992,18 @@ pub async fn run_peer_hub(
         (cfg.safety.clipboard_max_mb.clamp(1, 64) as usize) * 1024 * 1024,
     ));
 
+    // The hub is the only generation writer. Publish the counter before acknowledging
+    // resume so a copy between the acknowledgement and the next poll is distinguishable
+    // from content copied while paused. Never reuse this baseline for another epoch.
+    let (resume_tx, resume_rx) = tokio::sync::watch::channel(None);
+    let resume_clipboard = || {
+        if clip_send_flag.load(Ordering::Acquire) || files_enabled.load(Ordering::Acquire) {
+            let next = clip_generation.load(Ordering::Acquire).wrapping_add(1);
+            resume_tx.send_replace(clipboard.change_count().map(|count| (next, count)));
+        }
+        clip_generation.fetch_add(1, Ordering::AcqRel);
+    };
+
     // Shared clipboard watcher broadcasting changes to ALL connected peers.
     let initial_max_bytes = clip_max_bytes_limit.load(Ordering::Acquire);
     let clipboard_sync = Arc::new(Mutex::new(
@@ -946,24 +1014,19 @@ pub async fn run_peer_hub(
     let (clip_files_tx, mut clip_files_rx) = mpsc::channel::<(u64, Vec<PathBuf>)>(8);
     let last_applied_clip_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     if opts.enable_clipboard {
-        if let Ok(Ok(Some(initial))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await
-        {
+        if let Ok(Ok(Some(initial))) = clipboard.read(Clipboard::text).await {
             clipboard_sync.lock().await.seed_initial(&initial);
         }
-        if let Ok(Ok(Some(initial_html))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await
-        {
+        if let Ok(Ok(Some(initial_html))) = clipboard.read(Clipboard::html).await {
             clipboard_sync.lock().await.seed_initial_html(&initial_html);
         }
-        if let Ok(Ok(Some(initial_png))) =
-            tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await
-        {
+        if let Ok(Ok(Some(initial_png))) = clipboard.read(Clipboard::image_png).await {
             clipboard_sync.lock().await.seed_initial_image(&initial_png);
         }
     }
 
     let clip_task = if opts.enable_clipboard {
+        let clipboard = clipboard.clone();
         let clip_state = Arc::clone(&clipboard_sync);
         let clip_on = Arc::clone(&clip_send_flag);
         let files_on = Arc::clone(&files_enabled);
@@ -974,37 +1037,42 @@ pub async fn run_peer_hub(
         let last_recv_file = Arc::clone(&last_applied_clip_file);
         let interval = opts.clipboard_poll_interval.max(Duration::from_millis(100));
         Some(tokio::spawn(async move {
-            let mut last_cc = rimless_driver::clipboard_change_count();
+            let mut poll = ClipboardPoll::baseline(clipboard.change_count());
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
                 let epoch = generation.load(Ordering::Acquire);
-                // Skip OS clipboard reads completely when paused OR when zero peers are connected
-                // so an unconnected host behaves 100% identically to Rimless not being installed.
-                if epoch != previous
-                    || !peers_online.load(Ordering::Acquire)
+                if epoch != previous {
+                    clip_state.lock().await.sync_epoch(epoch);
+                    previous = epoch;
+                    let baseline = *resume_rx.borrow();
+                    if let Some((_, count)) = baseline.filter(|(id, _)| *id == epoch) {
+                        poll = ClipboardPoll::baseline(Some(count));
+                    } else {
+                        // Other policy and peer changes still discard historical content.
+                        poll = ClipboardPoll::baseline(clipboard.change_count());
+                        continue;
+                    }
+                }
+                if !peers_online.load(Ordering::Acquire)
                     || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
                 {
-                    if epoch != previous {
-                        clip_state.lock().await.sync_epoch(epoch);
-                        previous = epoch;
-                    }
-                    last_cc = rimless_driver::clipboard_change_count();
+                    poll = ClipboardPoll::baseline(clipboard.change_count());
                     continue;
                 }
-                let cur_cc = rimless_driver::clipboard_change_count();
-                if cur_cc.is_some() && cur_cc == last_cc {
+                let cur_cc = clipboard.change_count();
+                let last_cc = poll.revision;
+                if !poll.should_read(cur_cc) {
                     continue;
                 }
                 tracing::debug!(prev = ?last_cc, cur = ?cur_cc, "local clipboard change detected");
-                last_cc = cur_cc;
+                let new_revision = last_cc.is_some() && cur_cc.is_some();
 
                 // Check copied files first (up to configured clipboard_max_mb) so Cmd/Ctrl+C on
                 // a small file in Finder/Explorer automatically streams to connected peers.
-                if let Ok(Ok(files)) =
-                    tokio::task::spawn_blocking(rimless_driver::get_clipboard_files).await
-                {
+                if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
+                        poll.published();
                         // A file URL may also expose a text fallback. Never forward that path.
                         if !files_on.load(Ordering::Acquire) {
                             continue;
@@ -1040,8 +1108,9 @@ pub async fn run_peer_hub(
 
                 // Check image formats first so copying an image from browsers/WeChat (which also
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_image_png).await {
+                match clipboard.read(Clipboard::image_png).await {
                     Ok(Ok(Some(png))) => {
+                        poll.published();
                         let prepared = {
                             let mut guard = clip_state.lock().await;
                             guard.sync_epoch(epoch);
@@ -1066,9 +1135,11 @@ pub async fn run_peer_hub(
                     }
                     _ => {}
                 }
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_html).await {
+                match clipboard.read(Clipboard::html).await {
                     Ok(Ok(Some(html))) => {
-                        let plain = tokio::task::spawn_blocking(rimless_driver::get_clipboard_text)
+                        poll.published();
+                        let plain = clipboard
+                            .read(Clipboard::text)
                             .await
                             .ok()
                             .and_then(|r| r.ok())
@@ -1095,12 +1166,13 @@ pub async fn run_peer_hub(
                     }
                     _ => {}
                 }
-                match tokio::task::spawn_blocking(rimless_driver::get_clipboard_text).await {
+                match clipboard.read(Clipboard::text).await {
                     Ok(Ok(Some(text))) => {
+                        poll.published();
                         let prepared = {
                             let mut guard = clip_state.lock().await;
                             guard.sync_epoch(epoch);
-                            guard.on_local_change(&text)
+                            guard.on_text_observed(&text, new_revision)
                         };
                         if let Some(frame) = prepared {
                             tracing::debug!(bytes = text.len(), "sending local clipboard text");
@@ -1126,6 +1198,7 @@ pub async fn run_peer_hub(
     // so OS clipboard lock contention or locked-screen retries never stall mouse/keyboard/heartbeats.
     let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<(u64, ClipboardApplyJob)>(32);
     let clip_apply_task = if opts.enable_clipboard {
+        let clipboard = clipboard.clone();
         let generation = clip_generation.clone();
         let clip_on = Arc::clone(&clip_recv_flag);
         let clip_state = Arc::clone(&clipboard_sync);
@@ -1135,6 +1208,7 @@ pub async fn run_peer_hub(
                 next_clipboard_job(&mut clip_apply_rx, &generation, &clip_on, &clip_state).await
             {
                 let current = generation.clone();
+                let clipboard = clipboard.clone();
                 match job {
                     ClipboardApplyJob::Files { host_id, paths } => {
                         if let Some(first) = paths.first() {
@@ -1145,7 +1219,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_files(&paths).map(|()| true)
+                            clipboard.set_files(&paths).map(|()| true)
                         })
                         .await
                         {
@@ -1169,7 +1243,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_text(&text).map(|()| true)
+                            clipboard.set_text(&text).map(|()| true)
                         })
                         .await
                         {
@@ -1198,7 +1272,8 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_html(&html, plain_text.as_deref())
+                            clipboard
+                                .set_html(&html, plain_text.as_deref())
                                 .map(|()| true)
                         })
                         .await
@@ -1225,7 +1300,7 @@ pub async fn run_peer_hub(
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
                             }
-                            rimless_driver::set_clipboard_image_png(&png).map(|()| true)
+                            clipboard.set_image_png(&png).map(|()| true)
                         })
                         .await
                         {
@@ -1306,7 +1381,6 @@ pub async fn run_peer_hub(
                     }
                 }
             }
-            drop(watcher);
         }))
     } else {
         drop(fg_broadcast_tx);
@@ -1341,7 +1415,7 @@ pub async fn run_peer_hub(
     let mut safety_ticker = tokio::time::interval(Duration::from_millis(50));
     let mut safety_ticks: u64 = 0;
     let mut last_display_wake_ms: u64 = 0;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_wall_check = (Instant::now(), SystemTime::now());
     let mut session_channel_open = true;
     let ctrl_c = tokio::signal::ctrl_c();
@@ -1349,13 +1423,13 @@ pub async fn run_peer_hub(
 
     let transfer_done = file_transfers.completion_notifier();
     let mut config_save_retry = None::<Instant>;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_applied_mt_mode: Option<GestureMode> = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     let mut last_mt_target: Option<String> = None;
     let outcome = loop {
         has_connected_peers.store(!peers.is_empty(), Ordering::Release);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "native"))]
         if let Some(ref mt) = _multitouch_handle {
             let current_target = engine.active_target_host_id().map(str::to_owned);
             let desired_mode = current_target
@@ -1409,7 +1483,11 @@ pub async fn run_peer_hub(
                 !paused && opts.enable_clipboard && enabled_for_files(&cfg),
                 Ordering::Release,
             );
-            clip_generation.fetch_add(1, Ordering::AcqRel);
+            if paused {
+                clip_generation.fetch_add(1, Ordering::AcqRel);
+            } else {
+                resume_clipboard();
+            }
             for peer in peers.values() {
                 let _ = peer.tcp_tx.try_send(ControlFrame::PeerPaused { paused });
             }
@@ -1682,7 +1760,7 @@ pub async fn run_peer_hub(
                 if let Some(cmd) = maybe_ipc {
                     if cmd.expired() { continue; }
                     let now = monotonic_now_ms();
-                    let capture_active = _capture_handle.is_some();
+                    let capture_active = _capture_handle.is_some() || (cfg!(virtual_only) && opts.enable_kvm);
                     let make_snapshot = |eng: &KvmEngine,
                                          peers_map: &HashMap<String, ActivePeer>,
                                          pending_map: &HashMap<String, PendingPeer>,
@@ -1896,7 +1974,7 @@ pub async fn run_peer_hub(
                                     opts.enable_clipboard && enabled_for_files(&cfg),
                                     Ordering::Release,
                                 );
-                                clip_generation.fetch_add(1, Ordering::AcqRel);
+                                resume_clipboard();
                                 for peer in peers.values() {
                                     let _ = peer
                                         .tcp_tx
@@ -2186,7 +2264,7 @@ pub async fn run_peer_hub(
                             cfg = next;
                             opts.gesture_mode = mode;
                             engine.set_gesture_mode(mode);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 // Respect active per-device gesture overrides even when global is Off.
                                 _multitouch_handle = None;
@@ -2310,7 +2388,7 @@ pub async fn run_peer_hub(
                             }
                             cfg = next;
                             engine.set_peer_input_override(&host_id, cleaned.clone());
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
@@ -2526,7 +2604,7 @@ pub async fn run_peer_hub(
                                             handshake_timeout: Duration::from_secs(3),
                                             ..Default::default()
                                         };
-                                        #[cfg(target_os = "macos")]
+                                        #[cfg(all(target_os = "macos", feature = "awdl"))]
                                         if let Some(svc) =
                                             awdl_svc.filter(|_| ctx.awdl_enabled.load(Ordering::Acquire))
                                         {
@@ -2549,7 +2627,7 @@ pub async fn run_peer_hub(
                                                 return;
                                             }
                                         }
-                                        #[cfg(not(target_os = "macos"))]
+                                        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                                         let _ = awdl_svc;
                                         for target in addrs {
                                             if let Ok(sess) = connect_peer(
@@ -2575,7 +2653,7 @@ pub async fn run_peer_hub(
                                 }
                                 }
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "native"))]
                             if opts.enable_kvm {
                                 let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                 _multitouch_handle = None;
@@ -2850,14 +2928,14 @@ pub async fn run_peer_hub(
                             }
                         }
                         IpcRequest::SetAwdl { enabled } => {
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                             {
                                 let _ = enabled;
                                 let _ = cmd.reply.send(IpcResponse::Error {
-                                    message: "Apple P2P (AWDL) is only supported on macOS".into(),
+                                    message: "Apple P2P (AWDL) requires a macOS build with AWDL support".into(),
                                 });
                             }
-                            #[cfg(target_os = "macos")]
+                            #[cfg(all(target_os = "macos", feature = "awdl"))]
                             {
                                 let mut next = cfg.clone();
                                 next.transport.awdl_enabled = enabled;
@@ -3034,7 +3112,7 @@ pub async fn run_peer_hub(
                                             handshake_timeout: Duration::from_secs(5),
                                             ..Default::default()
                                         };
-                                        #[cfg(target_os = "macos")]
+                                        #[cfg(all(target_os = "macos", feature = "awdl"))]
                                         let result = if let Some(svc) =
                                             awdl_svc.filter(|_| ctx.awdl_enabled.load(Ordering::Acquire))
                                         {
@@ -3055,7 +3133,7 @@ pub async fn run_peer_hub(
                                                 "AWDL is disabled and no LAN address is available",
                                             )))
                                         };
-                                        #[cfg(not(target_os = "macos"))]
+                                        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                                         let result = {
                                             let _ = awdl_svc;
                                             if let Some(lan) = lan_target {
@@ -3320,7 +3398,7 @@ pub async fn run_peer_hub(
                                 }
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
                                 files_enabled.store(opts.enable_clipboard && !engine.paused() && enabled_for_files(&cfg), Ordering::Release);
-                                #[cfg(target_os = "macos")]
+                                #[cfg(all(target_os = "macos", feature = "native"))]
                                 if opts.enable_kvm {
                                     let needed_mode = effective_multitouch_mode(&cfg, opts.gesture_mode);
                                     _multitouch_handle = None;
@@ -3535,7 +3613,9 @@ pub async fn run_peer_hub(
                 // Every ~1s: recover OS input hooks disabled by display sleep/lock and evict
                 // half-open zombie peers so the reconnect watchdog re-establishes fresh links.
                 if safety_ticks % 20 == 0 {
+                    #[cfg(not(virtual_only))]
                     let mut woke_or_rebound = false;
+                    #[cfg(not(virtual_only))]
                     if let Some(ref cap) = _capture_handle {
                         if cap.ensure_tap_enabled() {
                             woke_or_rebound = true;
@@ -3570,7 +3650,7 @@ pub async fn run_peer_hub(
                             println!("[Mesh] Input capture automatically activated after OS permission grant.");
                         }
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(all(target_os = "macos", feature = "native"))]
                     {
                         let mono_now = Instant::now();
                         let wall_now = SystemTime::now();
@@ -3591,7 +3671,8 @@ pub async fn run_peer_hub(
                             }
                         }
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(all(target_os = "macos", feature = "native")))]
+                    #[cfg(not(virtual_only))]
                     let _ = woke_or_rebound;
                     // Drain any timed-out pending/in-flight file transfers on the 1s tick.
                     drain_completed_receivers(
@@ -3762,6 +3843,7 @@ pub async fn run_peer_hub(
                             guard.displays = new_displays.clone();
                         }
                     }
+                    #[cfg(not(virtual_only))]
                     if let Some(ref mut inj) = injector {
                         inj.set_display_bounds(
                             local_info.displays.iter().map(|d| d.logical_rect).collect(),
@@ -4248,7 +4330,7 @@ pub async fn run_peer_hub(
                             if let (Some((dx, dy)), Some(inj)) = (move_delta, injector.as_ref()) {
                                 let return_sender_os = engine.active_receiving_os();
                                 let return_actions =
-                                    engine.check_receiving_return_edge(dx, dy, inj.cursor_pos(), now);
+                                    engine.check_receiving_return_edge(dx, dy, inj.cursor(), now);
                                 execute_hub_actions_with_sender(
                                     return_actions,
                                     &peers,
@@ -4340,7 +4422,7 @@ pub async fn run_peer_hub(
         restore_local_cursor();
     }
     drop(_capture_handle);
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "native"))]
     drop(_multitouch_handle);
 
     if let Some(t) = clip_task {
@@ -4353,7 +4435,7 @@ pub async fn run_peer_hub(
         t.abort();
     }
     display_task.abort();
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     for w in awdl_workers.drain(..) {
         w.abort();
     }
@@ -4540,7 +4622,7 @@ async fn admit_peer(
 
     let watchdog_ms = match session.transport {
         TransportKind::Ip => crate::config::HEARTBEAT_TIMEOUT_IP_MS,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         TransportKind::Awdl => crate::config::HEARTBEAT_TIMEOUT_AWDL_MS,
     };
 
@@ -4641,7 +4723,7 @@ fn scroll_profile_is_finite(profile: &rimless_pipeline::ScrollProfile) -> bool {
         && profile.pixels_per_line > 0.0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native"))]
 fn effective_multitouch_mode(cfg: &DaemonConfig, global_mode: GestureMode) -> GestureMode {
     if global_mode != GestureMode::Off {
         return global_mode;
@@ -4848,7 +4930,7 @@ async fn execute_hub_actions_with_sender(
                             "Injecting InputSourceSwitch",
                         );
                     }
-                    if inj.inject_with_sender_os(ev, receiving_sender_os).is_ok() {
+                    if inj.deliver(ev, receiving_sender_os).is_ok() {
                         tracing::trace!(?ev, "injected local input");
                     }
                 }
@@ -4857,7 +4939,7 @@ async fn execute_hub_actions_with_sender(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "native"))]
 fn spawn_multitouch_for_mode(
     mode: GestureMode,
     safety: &CaptureSafety,
@@ -4902,6 +4984,22 @@ mod tests {
     use rimless_proto::GesturePhase;
 
     use super::*;
+
+    #[test]
+    fn empty_clipboard_retries_are_bounded_and_stop_on_publication() {
+        let mut poll = ClipboardPoll::baseline(Some(1));
+        assert!(!poll.should_read(Some(1)));
+        for _ in 0..4 {
+            assert!(poll.should_read(Some(2)));
+        }
+        assert!(!poll.should_read(Some(2)));
+        assert!(poll.should_read(Some(3)));
+        assert!(poll.should_read(Some(3)));
+        poll.published();
+        assert!(!poll.should_read(Some(3)));
+        assert!(poll.should_read(None));
+        assert!(poll.should_read(None));
+    }
 
     #[test]
     fn simultaneous_dial_tie_breaker_is_asymmetric_and_irreflexive() {

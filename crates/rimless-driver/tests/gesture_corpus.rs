@@ -154,7 +154,7 @@ fn all_gesture_variants_survive_tcp_udp_wire_and_coalescer_in_exact_order() {
     assert_eq!(out, expected);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(native_macos)]
 mod macos_120hz_corpus {
     use rimless_driver::{MultitouchOutputMode, ThreeFingerSwipeEngine};
     use rimless_proto::{GesturePhase, SwipeAxis, SwipeDirection, TrackpadGesture};

@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::awdl::{AwdlStreamReader, AwdlStreamWriter, AwdlTcpConnection};
 use crate::crypto::{
     build_initiator, build_responder, NoiseSession, PairingAuth, StaticKeypair,
@@ -18,7 +18,7 @@ use crate::error::{NetError, Result};
 
 enum ControlStreamRead {
     Ip(OwnedReadHalf),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     Awdl(AwdlStreamReader),
 }
 
@@ -26,7 +26,7 @@ impl ControlStreamRead {
     async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Ip(s) => s.read(buf).await,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl(s) => s.read(buf).await,
         }
     }
@@ -37,7 +37,7 @@ impl ControlStreamRead {
                 s.read_exact(buf).await?;
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl(s) => s.read_exact(buf).await,
         }
     }
@@ -45,7 +45,7 @@ impl ControlStreamRead {
 
 enum ControlStreamWrite {
     Ip(OwnedWriteHalf),
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     Awdl(AwdlStreamWriter),
 }
 
@@ -53,7 +53,7 @@ impl ControlStreamWrite {
     async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Ip(s) => s.write_all(buf).await,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl(s) => s.write_all(buf).await,
         }
     }
@@ -61,7 +61,7 @@ impl ControlStreamWrite {
     async fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Ip(s) => s.flush().await,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl(s) => s.flush().await,
         }
     }
@@ -207,7 +207,7 @@ pub async fn connect_control<A: ToSocketAddrs>(
 
 /// Completes the initiator-side versioned `Noise_XX` control handshake over an established
 /// macOS AWDL P2P TCP connection.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub(crate) async fn initiate_awdl_control(
     conn: AwdlTcpConnection,
     local_keypair: &StaticKeypair,
@@ -232,7 +232,7 @@ pub(crate) async fn initiate_awdl_control(
 
 /// Completes the responder-side versioned `Noise_XX` control handshake over an accepted
 /// macOS AWDL P2P TCP connection.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub(crate) async fn accept_awdl_control(
     conn: AwdlTcpConnection,
     local_keypair: &StaticKeypair,

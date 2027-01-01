@@ -85,7 +85,7 @@ pub struct ManualDialContext {
     pub cli_direct_addrs: Vec<String>,
     pub session_tx: mpsc::Sender<IncomingSession>,
     pub awdl_enabled: Arc<AtomicBool>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "awdl")), allow(dead_code))]
     pub awdl_generation: Arc<AtomicU64>,
     /// Untrusted peer IDs and addresses whose last outbound auto-dial had a mismatched
     /// pairing code. Background 3s dialers skip these until `SetPairCode` or a successful
@@ -134,7 +134,7 @@ fn read_live_info(shared: &Arc<std::sync::RwLock<PeerInfo>>) -> PeerInfo {
 }
 
 /// Spawns macOS AWDL P2P listener + browser + reconnect watchdog tasks (`_rimless-awdl._tcp`).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub(super) async fn spawn_awdl_mesh_workers(
     local_info: &PeerInfo,
     dial_ctx: &ManualDialContext,
@@ -346,7 +346,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
     workers
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 #[allow(clippy::too_many_arguments)]
 fn spawn_awdl_peer_dial(
     remote_id: String,
@@ -890,10 +890,10 @@ pub async fn spawn_symmetric_mesh_workers(
                         if !dials.lock().await.insert(pid.clone()) {
                             continue;
                         }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(all(target_os = "macos", feature = "awdl"))]
                         let prefer_awdl_delay = awdl_flag_b.load(Ordering::Relaxed)
                             && *os == rimless_proto::OsKind::MacOS;
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(all(target_os = "macos", feature = "awdl")))]
                         let prefer_awdl_delay = {
                             let _ = (&awdl_flag_b, os);
                             false

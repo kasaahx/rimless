@@ -10,6 +10,12 @@ rust-version.workspace = true
 name = "rimless"
 path = "src/main.rs"
 
+[features]
+default = ["awdl", "native"]
+virtual-driver = ["rimless-driver/virtual-driver", "rimless-net/test-relay"]
+native = ["rimless-driver/native"]
+awdl = ["rimless-net/awdl"]
+
 [dependencies]
 clap.workspace = true
 crossbeam-channel.workspace = true

@@ -2,6 +2,12 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(virtual_only)");
+    if env::var_os("CARGO_FEATURE_VIRTUAL_DRIVER").is_some()
+        && env::var_os("CARGO_FEATURE_NATIVE").is_none()
+    {
+        println!("cargo:rustc-cfg=virtual_only");
+    }
     // The unoptimized CLI dispatcher can overflow MSVC's default main stack
     // before argument parsing. Reserve space without committing it up front.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

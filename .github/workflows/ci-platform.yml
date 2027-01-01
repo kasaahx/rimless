@@ -27,9 +27,31 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      - name: Virtual desktop without native hooks or AWDL
+        env:
+          RIMLESS_TEST_STEPS: "10000"
+        run: cargo test --locked --workspace --no-default-features --features virtual-driver
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Exercise two virtual daemons with synthetic input, network faults and clipboard
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rimless-daemon --no-default-features --features virtual-driver
+          python tests/run.py --steps 7
+          python tests/run.py --udp
+          python tests/run.py --clipboard
+          python tests/run.py --complex
+      - name: Save virtual input failure trace
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stability-${{ inputs.runner }}
+          path: target/stability/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Check isolated peers, diagnostics, approvals and recovery
         shell: bash
         run: |
@@ -37,7 +59,7 @@ jobs:
           cargo build --locked -p rimless-daemon
           binary=target/debug/rimless
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
-          python scripts/test-reconnect.py "$binary"
+          python tests/integration/reconnect.py "$binary"
 
   desktop:
     name: Desktop UI & Tauri (${{ inputs.runner }})

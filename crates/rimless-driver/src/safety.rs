@@ -11,7 +11,7 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 static GLOBAL_LAST_WARP_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Records a global synthetic cursor warp timestamp (safe to invoke from main-queue callbacks).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(native_macos), allow(dead_code))]
 pub(crate) fn mark_global_warp() {
     GLOBAL_LAST_WARP_MS.store(monotonic_now_ms(), Ordering::Release);
 }
@@ -102,7 +102,7 @@ impl CaptureSafety {
     pub fn begin_swallowing(&self) -> u64 {
         let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.swallowing.store(true, Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
+        #[cfg(native_macos)]
         crate::macos::hook::set_caps_lock_remap(true);
         next
     }
@@ -116,7 +116,7 @@ impl CaptureSafety {
     pub fn end_swallowing(&self) -> u64 {
         let next = self.capture_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.swallowing.store(false, Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
+        #[cfg(native_macos)]
         crate::macos::hook::set_caps_lock_remap(false);
         next
     }
@@ -222,7 +222,7 @@ impl CaptureSafety {
 /// Installs an idempotent global panic hook (and Windows console close handler) that restores
 /// local OS cursor association and visibility if any thread panics or the console closes.
 pub fn install_cursor_panic_hook() {
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     crate::windows::cursor::install_console_ctrl_handler();
 
     PANIC_HOOK_ONCE.call_once(|| {

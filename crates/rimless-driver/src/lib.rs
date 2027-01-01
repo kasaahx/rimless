@@ -5,38 +5,46 @@ use crossbeam_channel::Sender;
 use rimless_proto::{DisplayDescriptor, InputEvent, LogicalRect, OsKind};
 use thiserror::Error;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native", not(any(native_macos, native_windows))))]
 mod clipboard;
 pub mod edid;
 pub mod raw_motion;
 mod safety;
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(native_windows), allow(dead_code))]
 mod win_inject;
 
-#[cfg(target_os = "macos")]
+#[cfg(native_macos)]
 mod macos;
 
-#[cfg(target_os = "windows")]
+#[cfg(native_windows)]
 mod windows;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(feature = "native"))]
+pub fn get_clipboard_text() -> Result<Option<String>> {
+    Err(DriverError::UnsupportedPlatform)
+}
+#[cfg(not(feature = "native"))]
+pub fn set_clipboard_text(_: &str) -> Result<()> {
+    Err(DriverError::UnsupportedPlatform)
+}
+#[cfg(all(feature = "native", not(any(native_macos, native_windows))))]
 pub use clipboard::{get_clipboard_text, set_clipboard_text};
-#[cfg(target_os = "macos")]
+#[cfg(native_macos)]
 pub use macos::gesture::{
     is_notification_center_open, probe_notification_center_clock_ax, toggle_notification_center_ax,
     CG_EVENT_TYPE_DOCK_CONTROL, CG_EVENT_TYPE_GESTURE,
 };
-#[cfg(target_os = "macos")]
+#[cfg(native_macos)]
 pub use macos::multitouch::{
     start_multitouch_gestures, start_multitouch_gestures_with_raw_tap, MultitouchHandle,
     MultitouchOutputMode, RawMultitouchFrame, ThreeFingerSwipeEngine,
 };
-#[cfg(target_os = "macos")]
+#[cfg(native_macos)]
 pub use macos::pasteboard::{get_clipboard_text, set_clipboard_text};
 pub use safety::{
     install_cursor_panic_hook, monotonic_now_ms, CaptureSafety, EmergencyEscapeTracker,
 };
-#[cfg(target_os = "windows")]
+#[cfg(native_windows)]
 pub use windows::clipboard::{get_clipboard_text, set_clipboard_text};
 
 #[derive(Debug, Error)]
@@ -97,13 +105,13 @@ impl CapturedEvent {
 /// unconditionally restores local cursor visibility and mouse-cursor association.
 pub struct CaptureHandle {
     pub(crate) safety: CaptureSafety,
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     pub(crate) run_loop_raw: usize,
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     pub(crate) tap_port_raw: usize,
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     pub(crate) session_tap_port_raw: usize,
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     pub(crate) thread_id: u32,
 }
 
@@ -115,11 +123,11 @@ impl CaptureHandle {
     /// Re-enables the OS input hook if the OS disabled it (e.g. macOS display sleep / lock).
     /// Returns `true` when a disabled hook was recovered.
     pub fn ensure_tap_enabled(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(native_macos)]
         {
             macos::hook::ensure_tap_enabled(self.tap_port_raw, self.session_tap_port_raw)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(native_macos))]
         {
             false
         }
@@ -132,72 +140,72 @@ impl Drop for CaptureHandle {
             .swallowing
             .store(false, std::sync::atomic::Ordering::SeqCst);
         restore_local_cursor();
-        #[cfg(target_os = "macos")]
+        #[cfg(native_macos)]
         macos::hook::stop_capture_handle(
             self.run_loop_raw,
             self.tap_port_raw,
             self.session_tap_port_raw,
         );
-        #[cfg(target_os = "windows")]
+        #[cfg(native_windows)]
         windows::hook::stop_capture_handle(self.thread_id);
     }
 }
 
 /// Platform-native input injector.
 pub struct InputInjector {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     inner: macos::injector::MacInjector,
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     inner: windows::injector::WinInjector,
 }
 
 impl InputInjector {
     pub fn new() -> Result<Self> {
-        #[cfg(target_os = "macos")]
+        #[cfg(native_macos)]
         {
             Ok(Self {
                 inner: macos::injector::MacInjector::new()?,
             })
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(native_windows)]
         {
             Ok(Self {
                 inner: windows::injector::WinInjector::new()?,
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(native_macos, native_windows)))]
         {
             Err(DriverError::UnsupportedPlatform)
         }
     }
 
     pub fn set_display_bounds(&mut self, bounds: Vec<LogicalRect>) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(native_macos, native_windows))]
         self.inner.set_display_bounds(bounds);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(native_macos, native_windows)))]
         let _ = bounds;
     }
 
     pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(native_macos, native_windows))]
         self.inner.set_cursor_pos(x, y);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(native_macos, native_windows)))]
         let _ = (x, y);
     }
 
     pub fn cursor_pos(&self) -> (i32, i32) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(native_macos, native_windows))]
         {
             self.inner.cursor_pos()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(native_macos, native_windows)))]
         {
             (0, 0)
         }
     }
 
     pub fn reset_modifiers(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(native_macos, native_windows))]
         self.inner.reset_modifiers();
     }
 
@@ -213,11 +221,11 @@ impl InputInjector {
         event: InputEvent,
         sender_os: Option<OsKind>,
     ) -> Result<()> {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(native_macos, native_windows))]
         {
             self.inner.inject_with_sender_os(event, sender_os)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(native_macos, native_windows)))]
         {
             let _ = (event, sender_os);
             Err(DriverError::UnsupportedPlatform)
@@ -227,15 +235,15 @@ impl InputInjector {
 
 /// Enumerates all active physical displays with logical bounds, DPI scale, and physical mm size.
 pub fn enumerate_displays() -> Result<Vec<DisplayDescriptor>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::enumerate_displays()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::enumerate_displays()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         Err(DriverError::UnsupportedPlatform)
     }
@@ -254,15 +262,15 @@ pub fn start_capture_with_safety(
     tx: Sender<CapturedEvent>,
     safety: CaptureSafety,
 ) -> Result<CaptureHandle> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::hook::start_capture(tx, safety)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::hook::start_capture(tx, safety)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         let _ = (tx, safety);
         Err(DriverError::UnsupportedPlatform)
@@ -272,48 +280,50 @@ pub fn start_capture_with_safety(
 /// Runs the macOS AppKit accessory event loop on Thread 0 so the transparent cursor shield
 /// can reliably hide & lock the cursor on macOS 15/26 (no-op on non-macOS).
 pub fn run_macos_app_loop() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::run_macos_app_loop();
 }
 
 /// Stops the macOS AppKit event loop when the daemon shuts down (no-op on non-macOS).
 pub fn stop_macos_app_loop() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::stop_macos_app_loop();
 }
 
 /// Hides and disassociates the local cursor while control is handed to a remote host.
 pub fn hide_cursor() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::hide_cursor();
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::hide_cursor();
 }
 
 /// Hides and disassociates the local cursor anchored at `(x, y)` (activates the invisible
 /// macOS cursor shield when the main AppKit loop is running).
 pub fn hide_cursor_at(anchor: (i32, i32)) {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(native_macos, native_windows)))]
+    let _ = anchor;
+    #[cfg(native_macos)]
     macos::cursor::hide_cursor_at(Some(anchor));
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::hide_cursor_at(Some(anchor));
 }
 
 /// Lightweight off-callback maintenance keeping the local cursor hidden & disassociated while swallowing.
 pub fn maintain_hidden_cursor(anchor: Option<(i32, i32)>, safety: Option<&CaptureSafety>) {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::maintain_hidden_cursor(anchor, safety);
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::maintain_hidden_cursor(anchor, safety);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     let _ = (anchor, safety);
 }
 
 /// Declares local user activity to wake a sleeping display when remote control enters this host.
 pub fn wake_display() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::wake_display();
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::wake_display();
 }
 
@@ -324,28 +334,28 @@ pub fn hide_inactive_cursor() {
 
 /// Hides the inactive cursor and, on Windows, parks the Deskflow-style hider at `anchor`.
 pub fn hide_inactive_cursor_at(anchor: Option<(i32, i32)>) {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         let _ = anchor;
         macos::cursor::hide_inactive_cursor();
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::hide_inactive_cursor_at(anchor);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     let _ = anchor;
 }
 
 /// Fast OS clipboard change counter when available (avoids re-reading unchanged payloads).
 pub fn clipboard_change_count() -> Option<i64> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::clipboard_change_count()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::clipboard_change_count()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         None
     }
@@ -353,15 +363,15 @@ pub fn clipboard_change_count() -> Option<i64> {
 
 /// Reads a PNG image from the OS clipboard when present (macOS `public.png`, Windows `"PNG"`).
 pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::get_clipboard_image_png()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::get_clipboard_image_png()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         Ok(None)
     }
@@ -369,15 +379,15 @@ pub fn get_clipboard_image_png() -> Result<Option<Vec<u8>>> {
 
 /// Writes a PNG image to the OS clipboard (macOS `public.png`, Windows `"PNG"`).
 pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::set_clipboard_image_png(png)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::set_clipboard_image_png(png)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         let _ = png;
         Ok(())
@@ -387,15 +397,15 @@ pub fn set_clipboard_image_png(png: &[u8]) -> Result<()> {
 /// Reads UTF-8 rich-text HTML from the OS clipboard when present (`public.html` on macOS,
 /// `"HTML Format"` / `CF_HTML` on Windows).
 pub fn get_clipboard_html() -> Result<Option<String>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::get_clipboard_html()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::get_clipboard_html()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         Ok(None)
     }
@@ -403,15 +413,15 @@ pub fn get_clipboard_html() -> Result<Option<String>> {
 
 /// Writes UTF-8 rich-text HTML (plus optional plain-text fallback) atomically to the OS clipboard.
 pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::set_clipboard_html(html, plain_text)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::set_clipboard_html(html, plain_text)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         let _ = (html, plain_text);
         Ok(())
@@ -420,9 +430,9 @@ pub fn set_clipboard_html(html: &str, plain_text: Option<&str>) -> Result<()> {
 
 /// Restores local cursor visibility and mouse-cursor association.
 pub fn show_cursor() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::show_cursor();
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::show_cursor();
 }
 
@@ -433,9 +443,9 @@ pub fn restore_local_cursor() {
 
 /// Wakes and ensures the local hardware cursor is visible when receiving remote input.
 pub fn ensure_cursor_visible() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::cursor::ensure_cursor_visible();
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::cursor::ensure_cursor_visible();
 }
 
@@ -444,24 +454,26 @@ pub fn ensure_cursor_visible() {
 /// On Windows this also injects a tagged absolute `SendInput` move so Explorer dismisses
 /// taskbar hover previews that `SetCursorPos` alone would leave stuck on screen.
 pub fn warp_cursor(x: i32, y: i32) {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(native_macos, native_windows)))]
+    let _ = (x, y);
+    #[cfg(native_macos)]
     macos::cursor::warp_cursor(x as f64, y as f64);
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::injector::warp_cursor(x, y);
 }
 
 /// Current hardware cursor position in logical pixels, if the OS reports one.
 pub fn cursor_position() -> Option<(i32, i32)> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         let (x, y) = macos::cursor::current_cursor_pos();
         Some((x.round() as i32, y.round() as i32))
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::injector::cursor_position()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         None
     }
@@ -469,15 +481,15 @@ pub fn cursor_position() -> Option<(i32, i32)> {
 
 /// Returns the foreground application's process/bundle identifier when available.
 pub fn foreground_app() -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::foreground_app()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::foreground_app()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         None
     }
@@ -485,9 +497,9 @@ pub fn foreground_app() -> Option<String> {
 
 /// Active native OS foreground-app / active-Space notification handle. Dropping stops observation.
 pub struct ForegroundWatchHandle {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     _inner: macos::display::MacForegroundWatchHandle,
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     _inner: windows::display::WinForegroundWatchHandle,
 }
 
@@ -496,18 +508,18 @@ pub struct ForegroundWatchHandle {
 pub fn start_foreground_watcher<F: Fn() + Send + Sync + 'static>(
     on_change: F,
 ) -> Option<ForegroundWatchHandle> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         Some(ForegroundWatchHandle {
             _inner: macos::display::start_foreground_watcher(on_change),
         })
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::start_foreground_watcher(on_change)
             .map(|_inner| ForegroundWatchHandle { _inner })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         let _ = on_change;
         None
@@ -517,15 +529,15 @@ pub fn start_foreground_watcher<F: Fn() + Send + Sync + 'static>(
 /// Returns `true` when the currently focused foreground window occupies a full display
 /// (e.g. fullscreen game, fullscreen video, or macOS native fullscreen Space), excluding desktop shells.
 pub fn is_foreground_fullscreen() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::is_foreground_fullscreen()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::is_foreground_fullscreen()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         false
     }
@@ -533,11 +545,11 @@ pub fn is_foreground_fullscreen() -> bool {
 
 /// Returns `true` if OS input-capture / accessibility permissions are granted.
 pub fn is_accessibility_trusted() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::is_accessibility_trusted()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(native_macos))]
     {
         true
     }
@@ -545,11 +557,11 @@ pub fn is_accessibility_trusted() -> bool {
 
 /// Returns `true` if OS global keyboard/mouse monitoring permission is granted (macOS Input Monitoring).
 pub fn is_input_monitoring_trusted() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::is_input_monitoring_trusted()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(native_macos))]
     {
         true
     }
@@ -557,11 +569,11 @@ pub fn is_input_monitoring_trusted() -> bool {
 
 /// Triggers the native OS input-capture permission prompt when needed (macOS Accessibility dialog).
 pub fn prompt_accessibility_permission() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::prompt_accessibility_permission()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(native_macos))]
     {
         true
     }
@@ -569,11 +581,11 @@ pub fn prompt_accessibility_permission() -> bool {
 
 /// Prompts macOS Input Monitoring permission when not yet granted.
 pub fn prompt_input_monitoring_permission() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::prompt_input_monitoring_permission()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(native_macos))]
     {
         true
     }
@@ -589,15 +601,15 @@ pub struct LockKeyStates {
 
 /// Reads the local OS hardware lock-key state (Caps Lock / Num Lock / Scroll Lock).
 pub fn get_lock_key_state() -> LockKeyStates {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::injector::get_lock_key_state()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::injector::get_lock_key_state()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         LockKeyStates::default()
     }
@@ -611,28 +623,28 @@ pub fn sync_lock_key_state(target: LockKeyStates) {
 /// Synchronizes local OS lock-key indicators to match `target`, optionally preserving local
 /// NumLock / ScrollLock when the sender OS (e.g. macOS) does not report those indicators.
 pub fn sync_lock_key_state_for_source(target: LockKeyStates, sync_num_and_scroll: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         let _ = sync_num_and_scroll;
         macos::injector::sync_lock_key_state(target);
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     windows::injector::sync_lock_key_state_for_source(target, sync_num_and_scroll);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     let _ = (target, sync_num_and_scroll);
 }
 
 /// Returns `true` when the local OS desktop session is currently locked.
 pub fn is_screen_locked() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::is_screen_locked()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::is_screen_locked()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         false
     }
@@ -640,15 +652,15 @@ pub fn is_screen_locked() -> bool {
 
 /// Locks the local OS screen/session (used when screen-lock synchronization is enabled).
 pub fn lock_screen() -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::lock_screen()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::lock_screen()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         Err(DriverError::UnsupportedPlatform)
     }
@@ -657,15 +669,15 @@ pub fn lock_screen() -> Result<()> {
 /// Returns `true` when the daemon has elevated OS privileges (Windows Admin/SYSTEM token
 /// enabling UAC/Administrator window injection; macOS Accessibility + Input Monitoring granted).
 pub fn is_process_elevated() -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::display::is_process_elevated()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         is_accessibility_trusted() && is_input_monitoring_trusted()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         false
     }
@@ -673,15 +685,15 @@ pub fn is_process_elevated() -> bool {
 
 /// Reads copied file paths from the OS clipboard (`public.file-url` on macOS, `CF_HDROP` on Windows).
 pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::get_clipboard_files()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::get_clipboard_files()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         Ok(Vec::new())
     }
@@ -690,15 +702,15 @@ pub fn get_clipboard_files() -> Result<Vec<std::path::PathBuf>> {
 /// Writes received file paths onto the OS clipboard (`public.file-url` on macOS, `CF_HDROP` on Windows)
 /// so the user can immediately Cmd+V / Ctrl+V them into Finder, Explorer, Desktop, or any app.
 pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::pasteboard::set_clipboard_files(paths)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(native_windows)]
     {
         windows::clipboard::set_clipboard_files(paths)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(native_macos, native_windows)))]
     {
         let _ = paths;
         Ok(())
@@ -708,11 +720,11 @@ pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
 /// Returns `true` when macOS Secure Event Input is currently active (password field, Terminal
 /// Secure Keyboard Entry, or login window), which blocks global keyboard capture on macOS.
 pub fn is_secure_input_enabled() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     {
         macos::display::is_secure_input_enabled()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(native_macos))]
     {
         false
     }
@@ -721,6 +733,28 @@ pub fn is_secure_input_enabled() -> bool {
 /// On macOS, dismisses local Notification Center if WindowServer's internal right-edge fluid
 /// gesture controller opened it while Rimless was forwarding the swipe to a remote peer.
 pub fn dismiss_local_notification_center_if_opened() {
-    #[cfg(target_os = "macos")]
+    #[cfg(native_macos)]
     macos::gesture::dismiss_local_notification_center_if_opened();
+}
+
+#[cfg(feature = "virtual-driver")]
+pub mod virtual_driver;
+
+/// Output boundary shared by native injection and in-memory KVM tests.
+pub trait InputSink {
+    fn deliver(&mut self, event: InputEvent, sender: Option<OsKind>) -> Result<()>;
+    fn cursor(&self) -> (i32, i32);
+    fn reset_modifiers(&mut self);
+}
+
+impl InputSink for InputInjector {
+    fn deliver(&mut self, event: InputEvent, sender: Option<OsKind>) -> Result<()> {
+        self.inject_with_sender_os(event, sender)
+    }
+    fn cursor(&self) -> (i32, i32) {
+        self.cursor_pos()
+    }
+    fn reset_modifiers(&mut self) {
+        InputInjector::reset_modifiers(self);
+    }
 }

@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub mod awdl;
 pub mod bench;
 pub mod clipboard;
@@ -10,13 +10,13 @@ pub mod session;
 pub mod tcp;
 pub mod udp;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub use awdl::{
     discover_awdl_peers, AwdlBrowser, AwdlDiscoveryEvent, AwdlPathInfo, AwdlPeer,
     AwdlTcpConnection, AwdlTcpListener, AwdlUdpConnection, AwdlUdpListener, RawSockAddr,
     AWDL_SERVICE_TYPE,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub use bench::{run_awdl_bench_client, run_awdl_bench_server, run_awdl_loopback_bench};
 pub use bench::{
     run_bench_client, run_bench_server, run_loopback_bench, BenchConfig, BenchReport, LatencyStats,
@@ -36,7 +36,7 @@ pub use session::{
     accept_peer, accept_peer_live, accept_pending_ip, connect_peer, PeerInfo, PeerSession,
     PendingIpAccept, TransportKind,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub use session::{
     accept_peer_awdl, accept_peer_awdl_live, accept_pending_awdl, connect_peer_awdl_addr,
     connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener, PendingAwdlAccept,

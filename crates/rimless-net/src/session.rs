@@ -1,30 +1,34 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use std::time::Instant;
 
 use rimless_proto::{ControlFrame, DisplayDescriptor, OsKind, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use tokio::net::ToSocketAddrs;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::awdl::{
     AwdlBrowser, AwdlDiscoveryEvent, AwdlTcpConnection, AwdlTcpListener, AwdlUdpConnection,
     AwdlUdpListener, RawIncomingConn, RawSockAddr,
 };
 use crate::crypto::{compute_pair_proof, NoiseSession, PairingAuth, StaticKeypair};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::discovery::{build_txt_properties, PeerAdvertisement};
 use crate::error::{NetError, Result};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::tcp::{accept_awdl_control, initiate_awdl_control};
 use crate::tcp::{
     accept_ip_control, connect_control, TcpControlConfig, TcpControlConnection, TcpControlListener,
     TcpControlReader, TcpControlWriter,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::udp::split_awdl_udp;
+/// Loopback-only outbound test relay. Each daemon owns one endpoint for its lifetime.
+#[cfg(feature = "test-relay")]
+pub static TEST_RELAY: std::sync::OnceLock<std::num::NonZeroU16> = std::sync::OnceLock::new();
+
 use crate::udp::{validate_udp_port, UdpInputChannel, UdpInputReceiver, UdpInputSender};
 
 /// Active transport backend carrying a [`PeerSession`].
@@ -34,7 +38,7 @@ pub enum TransportKind {
     /// Standard LAN / routed IP transport (`tokio` TCP control + UDP input).
     Ip,
     /// macOS `Network.framework` peer-to-peer transport (BLE discovery + AWDL / LAN).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     Awdl,
 }
 
@@ -42,7 +46,7 @@ impl fmt::Display for TransportKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ip => write!(f, "ip"),
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl => write!(f, "awdl"),
         }
     }
@@ -96,7 +100,7 @@ pub struct PeerSession {
     pub udp_rx_ready: bool,
     /// Keeps the per-session macOS `Network.framework` UDP `nw_listener` alive for the full
     /// session lifetime so cancelling it does not tear down `awdl0` UDP port delivery.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     pub _awdl_udp_listener: Option<AwdlUdpListener>,
 }
 
@@ -260,7 +264,17 @@ async fn negotiate_session(
         recv_remote_udp_port(&mut tcp_reader, noise.session_id(), handshake_timeout).await?;
 
     let peer_udp_addr = SocketAddr::new(peer_tcp_addr.ip(), remote_udp_port);
-    let (udp_sender, mut udp_receiver) = udp_channel.split(peer_udp_addr);
+    // Only virtual test processes opt in. Keep the negotiated address for diagnostics.
+    #[cfg(feature = "test-relay")]
+    let destination = match TEST_RELAY.get() {
+        Some(port) if peer_tcp_addr.ip().is_loopback() => {
+            SocketAddr::new(peer_tcp_addr.ip(), port.get())
+        }
+        _ => peer_udp_addr,
+    };
+    #[cfg(not(feature = "test-relay"))]
+    let destination = peer_udp_addr;
+    let (udp_sender, mut udp_receiver) = udp_channel.split(destination);
 
     // Symmetric UDP hole-punch + reachability verification:
     // 1. Both peers send empty authenticated UDP probes immediately so stateful OS firewalls
@@ -318,7 +332,7 @@ async fn negotiate_session(
         udp_receiver,
         udp_tx_ready,
         udp_rx_ready,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         _awdl_udp_listener: None,
     })
 }
@@ -400,7 +414,7 @@ fn select_udp_bind_addr(peer_ip: IpAddr) -> SocketAddr {
 /* ---------- macOS AWDL P2P Session Support ---------- */
 
 /// macOS `Network.framework` P2P control listener advertising `_rimless._tcp` over BLE + AWDL / LAN.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub struct AwdlControlListener {
     listener: AwdlTcpListener,
     local_keypair: StaticKeypair,
@@ -408,7 +422,7 @@ pub struct AwdlControlListener {
     config: TcpControlConfig,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 impl AwdlControlListener {
     /// Binds a P2P TCP listener (`port = 0` chooses an ephemeral port).
     ///
@@ -448,14 +462,14 @@ impl AwdlControlListener {
 }
 
 /// Accepted raw macOS AWDL incoming connection ready to adopt & handshake on a spawned task.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub struct PendingAwdlAccept {
     raw: RawIncomingConn,
     local_keypair: StaticKeypair,
     config: TcpControlConfig,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 impl PendingAwdlAccept {
     /// Adopts the `nw_connection` and runs the full Noise_XX + Hello + Phase 1 AWDL UDP
     /// negotiation, bounded by an outer `config.handshake_timeout`.
@@ -529,7 +543,7 @@ impl PendingAwdlAccept {
 
 /// Accepts one raw incoming macOS AWDL connection immediately so callers can spawn
 /// [`PendingAwdlAccept::complete`] concurrently without blocking the accept loop.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn accept_pending_awdl(listener: &AwdlControlListener) -> Result<PendingAwdlAccept> {
     let raw = listener.listener.accept_raw().await?;
     Ok(PendingAwdlAccept {
@@ -541,7 +555,7 @@ pub async fn accept_pending_awdl(listener: &AwdlControlListener) -> Result<Pendi
 
 /// Accepts one incoming macOS AWDL P2P peer, completes `Noise_XX` authentication, and
 /// establishes a bidirectional P2P UDP input flow over `Network.framework`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn accept_peer_awdl(
     listener: &AwdlControlListener,
     local_info: PeerInfo,
@@ -553,7 +567,7 @@ pub async fn accept_peer_awdl(
 /// Accepts one incoming macOS AWDL P2P peer, sampling live `local_info` and `PairingAuth`
 /// *after* the AWDL connection arrives so hot-reloaded device names, display topologies, and
 /// pairing codes immediately apply to the very next incoming connection.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn accept_peer_awdl_live<FI, FA>(
     listener: &AwdlControlListener,
     local_info_fn: FI,
@@ -569,7 +583,7 @@ where
     pending.complete(local_info, auth).await
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 struct AcceptedAwdlUdp {
     sender: UdpInputSender,
     receiver: UdpInputReceiver,
@@ -580,7 +594,7 @@ struct AcceptedAwdlUdp {
 
 /// Accepts and authenticates one incoming AWDL UDP punch flow on `udp_listener`, sends 4
 /// return UDP ACKs across 60ms, and confirms via `ControlFrame::Pong(pong_flag)`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 async fn accept_authenticated_awdl_udp(
     udp_listener: &AwdlUdpListener,
     noise: &NoiseSession,
@@ -630,7 +644,7 @@ async fn accept_authenticated_awdl_udp(
 
 /// Connects to a named Bonjour `_rimless._tcp` service over macOS `Network.framework` P2P
 /// (automatically using LAN when available or BLE + AWDL across separate Wi-Fi networks).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn connect_peer_awdl_service(
     service_name: &str,
     local_keypair: &StaticKeypair,
@@ -646,7 +660,7 @@ pub async fn connect_peer_awdl_service(
 /// Discovers a nearby Rimless peer over macOS Bonjour P2P (AWDL + LAN) and connects immediately
 /// once the first matching peer appears, keeping the browser active during TCP resolution so
 /// `awdl0` remains warm.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn connect_peer_awdl_auto(
     discover_timeout: Duration,
     local_keypair: &StaticKeypair,
@@ -693,7 +707,7 @@ pub async fn connect_peer_awdl_auto(
 }
 
 /// Connects directly to a resolved `RawSockAddr` over `Network.framework` P2P (useful for tests & loopback bench).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 pub async fn connect_peer_awdl_addr(
     addr: &RawSockAddr,
     local_keypair: &StaticKeypair,
@@ -705,7 +719,7 @@ pub async fn connect_peer_awdl_addr(
     connect_awdl_established(tcp_conn, local_keypair, auth, config, local_info).await
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "awdl"))]
 async fn connect_awdl_established(
     tcp_conn: AwdlTcpConnection,
     local_keypair: &StaticKeypair,
@@ -821,7 +835,7 @@ async fn connect_awdl_established(
         udp_receiver,
         udp_tx_ready: true,
         udp_rx_ready,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "awdl"))]
         _awdl_udp_listener: None,
     })
 }
@@ -971,7 +985,7 @@ mod tests {
         assert_eq!(sess.input_transport_label(), "tcp-fallback");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "awdl"))]
     #[tokio::test]
     async fn full_awdl_peer_session_negotiates_tcp_and_bidirectional_udp() {
         let server_kp = StaticKeypair::generate().unwrap();
