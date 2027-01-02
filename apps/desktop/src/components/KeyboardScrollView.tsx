@@ -152,7 +152,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   const [quickRulesOpen, setQuickRulesOpen] = useState<boolean | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [recordingHotkey, setRecordingHotkey] = useState<
-    "switch_host" | "cursor_lock" | "pause" | null
+    "switch_host" | "cursor_lock" | "pause" | "grab_context" | null
   >(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
@@ -220,6 +220,9 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
         recordingHotkey !== "switch_host" ? hotkeys.switch_host : null,
         recordingHotkey !== "cursor_lock" ? hotkeys.cursor_lock : null,
         recordingHotkey !== "pause" ? hotkeys.pause : null,
+        recordingHotkey !== "grab_context"
+          ? (hotkeys.grab_context ?? DEFAULT_HOTKEYS.grab_context ?? null)
+          : null,
         hotkeys.clipboard_history ?? defaultClipboardHotkey(localOs),
       ];
       if (otherBindings.some((b) => b && hotkeysEqual(b, candidate))) {
@@ -416,6 +419,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                     switch_host: DEFAULT_HOTKEYS.switch_host,
                     cursor_lock: DEFAULT_HOTKEYS.cursor_lock,
                     pause: DEFAULT_HOTKEYS.pause,
+                    grab_context: DEFAULT_HOTKEYS.grab_context,
                   });
                 }}
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2 py-0.5 cursor-pointer"
@@ -446,6 +450,11 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                   key: "pause" as const,
                   label: t.keyboard.scPause,
                   binding: hotkeys.pause ?? DEFAULT_HOTKEYS.pause,
+                },
+                {
+                  key: "grab_context" as const,
+                  label: t.keyboard.scGrabContext,
+                  binding: hotkeys.grab_context ?? DEFAULT_HOTKEYS.grab_context!,
                 },
               ] as const
             ).map((item) => {

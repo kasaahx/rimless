@@ -215,6 +215,7 @@ export interface HotkeysConfig {
   switch_host: HotkeyBinding;
   cursor_lock: HotkeyBinding;
   pause: HotkeyBinding;
+  grab_context?: HotkeyBinding;
   clipboard_history?: HotkeyBinding;
 }
 

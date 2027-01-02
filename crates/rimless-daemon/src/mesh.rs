@@ -1096,9 +1096,10 @@ pub async fn run_peer_hub(
                     opts.safety.normalize_pointer_speed
                 );
                 println!(
-                    "Hotkeys: switch_host={} | cursor_lock={} | emergency_escape=Ctrl+Option+Esc or 3x Esc",
+                    "Hotkeys: switch_host={} | cursor_lock={} | grab_context={} | emergency_escape=Ctrl+Option+Esc or 3x Esc",
                     cfg.hotkeys.switch_host.display_label(),
-                    cfg.hotkeys.cursor_lock.display_label()
+                    cfg.hotkeys.cursor_lock.display_label(),
+                    cfg.hotkeys.grab_context.display_label()
                 );
             }
             Err(err) => {
@@ -4642,8 +4643,86 @@ pub async fn run_peer_hub(
                 }
                 let sender_os = engine.active_receiving_os();
                 let actions = engine.on_local_captured(captured, now);
+                let mut trigger_context_pull = false;
+                let mut remaining_actions = Vec::with_capacity(actions.len());
+                for action in actions {
+                    if matches!(action, KvmAction::PullRemoteContext) {
+                        trigger_context_pull = true;
+                    } else {
+                        remaining_actions.push(action);
+                    }
+                }
+                if trigger_context_pull {
+                    let resolved_id = engine
+                        .active_target_host_id()
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            peers
+                                .iter()
+                                .find(|(_, p)| {
+                                    p.capabilities
+                                        .contains(ProtocolCapabilities::CONTEXT_PULL)
+                                })
+                                .map(|(id, _)| id.clone())
+                        })
+                        .or_else(|| peers.keys().next().cloned())
+                        .unwrap_or_default();
+                    if let Some(target_peer) = peers.get(&resolved_id) {
+                        if target_peer
+                            .capabilities
+                            .contains(ProtocolCapabilities::CONTEXT_PULL)
+                        {
+                            let peer_name = cfg
+                                .effective_peer_name(
+                                    &resolved_id,
+                                    &target_peer.remote_info.host_name,
+                                )
+                                .to_owned();
+                            let peer_os = target_peer.remote_info.os;
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            let request_id = context_pulls.start(
+                                resolved_id.clone(),
+                                peer_name.clone(),
+                                peer_os,
+                                true,
+                                None,
+                                reply_tx,
+                            );
+                            if !target_peer.output.send_control(
+                                ControlFrame::ContextPullRequest {
+                                    request_id,
+                                    scope: rimless_proto::ContextScope::ActiveWindow,
+                                    max_width: Some(1920),
+                                },
+                            ) {
+                                context_pulls.fail_peer(&resolved_id, "control channel full");
+                            }
+                            tokio::spawn(async move {
+                                match reply_rx.await {
+                                    Ok(IpcResponse::Ok { message, .. }) => {
+                                        if let Some(msg) = message {
+                                            println!("Context pull hotkey ({peer_name}): {msg}");
+                                        }
+                                    }
+                                    Ok(IpcResponse::Error { message }) => {
+                                        eprintln!(
+                                            "Context pull hotkey ({peer_name}) failed: {message}"
+                                        );
+                                    }
+                                    Err(_) => {}
+                                }
+                            });
+                        } else {
+                            eprintln!(
+                                "Context pull hotkey skipped: peer '{resolved_id}' does not support CONTEXT_PULL"
+                            );
+                        }
+                    } else {
+                        eprintln!("Context pull hotkey skipped: no connected peer");
+                    }
+                }
                 execute_hub_actions_with_sender(
-                    actions,
+                    remaining_actions,
                     &peers,
                     &safety,
                     &hb_notify,
@@ -5863,6 +5942,7 @@ async fn execute_hub_actions_with_sender(
                     inj.reset_modifiers();
                 }
             }
+            KvmAction::PullRemoteContext => {}
             KvmAction::SendControl {
                 target_host_id,
                 frame,

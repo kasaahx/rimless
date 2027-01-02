@@ -460,6 +460,17 @@ impl HotkeyBinding {
         }
     }
 
+    /// Default remote active-window capture shortcut (`Ctrl+Alt+G` / `Ctrl+Option+G`).
+    pub fn default_grab_context() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            super_key: false,
+            key: KeyCode::KeyG,
+        }
+    }
+
     /// Default clipboard history popup shortcut (`Shift+Cmd+V` on macOS, `Ctrl+Shift+V` on Windows).
     pub fn default_clipboard_history() -> Self {
         #[cfg(target_os = "macos")]
@@ -560,6 +571,8 @@ pub struct HotkeysConfig {
     pub cursor_lock: HotkeyBinding,
     #[serde(default = "HotkeyBinding::default_pause")]
     pub pause: HotkeyBinding,
+    #[serde(default = "HotkeyBinding::default_grab_context")]
+    pub grab_context: HotkeyBinding,
     #[serde(default = "HotkeyBinding::default_clipboard_history")]
     pub clipboard_history: HotkeyBinding,
 }
@@ -570,6 +583,7 @@ impl HotkeysConfig {
             ("switch_host", &self.switch_host),
             ("cursor_lock", &self.cursor_lock),
             ("pause", &self.pause),
+            ("grab_context", &self.grab_context),
             ("clipboard_history", &self.clipboard_history),
         ];
         for (name, binding) in bindings {
@@ -596,6 +610,7 @@ impl Default for HotkeysConfig {
             switch_host: HotkeyBinding::default_switch_host(),
             cursor_lock: HotkeyBinding::default_cursor_lock(),
             pause: HotkeyBinding::default_pause(),
+            grab_context: HotkeyBinding::default_grab_context(),
             clipboard_history: HotkeyBinding::default_clipboard_history(),
         }
     }

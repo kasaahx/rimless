@@ -228,6 +228,9 @@ pub enum KvmAction {
         event: InputEvent,
     },
     InjectLocalInput(InputEvent),
+    /// Triggered by the global grab-context hotkey to pull a single active-window frame from the
+    /// active (or first capable) connected peer into the local clipboard and history.
+    PullRemoteContext,
 }
 
 /// Per-peer translation pipeline and safety guard stored inside [`KvmEngine`].
@@ -321,6 +324,7 @@ pub struct KvmEngine {
     pause_key_down: bool,
     cursor_lock_key_down: bool,
     switch_host_key_down: bool,
+    grab_context_key_down: bool,
     inactive_cursor_hidden: bool,
     hotkeys: HotkeysConfig,
     local_held_mod_keys: u8,
@@ -377,6 +381,7 @@ impl KvmEngine {
             pause_key_down: false,
             cursor_lock_key_down: false,
             switch_host_key_down: false,
+            grab_context_key_down: false,
             inactive_cursor_hidden: false,
             hotkeys: HotkeysConfig::default(),
             local_held_mod_keys: 0,
@@ -407,6 +412,7 @@ impl KvmEngine {
         self.pause_key_down = false;
         self.cursor_lock_key_down = false;
         self.switch_host_key_down = false;
+        self.grab_context_key_down = false;
         self.hotkeys = hotkeys;
     }
 
@@ -1400,6 +1406,23 @@ impl KvmEngine {
                     }
                     self.switch_host_key_down = true;
                     return self.trigger_instant_switch(captured.pointer_abs, None, now_ms);
+                }
+            }
+            if code == self.hotkeys.grab_context.key {
+                if !state.is_pressed() && self.grab_context_key_down {
+                    self.grab_context_key_down = false;
+                    return actions;
+                }
+                if !self.paused
+                    && state.is_pressed()
+                    && (self.grab_context_key_down
+                        || hotkey_matches(&self.hotkeys.grab_context, code, held_mods))
+                {
+                    if self.grab_context_key_down {
+                        return actions;
+                    }
+                    self.grab_context_key_down = true;
+                    return vec![KvmAction::PullRemoteContext];
                 }
             }
         }
@@ -3159,6 +3182,55 @@ mod tests {
         assert!(!engine.cursor_locked());
         engine.on_local_captured(key_ev(KeyCode::ScrollLock, true), 200);
         assert!(engine.cursor_locked());
+    }
+
+    #[test]
+    fn grab_context_hotkey_emits_pull_once_and_ignores_key_repeat() {
+        let mut engine = KvmEngine::new_hub(
+            "mac".into(),
+            OsKind::MacOS,
+            vec![make_display("m0", 1728, 1117, 344.0, 222.0)],
+            GestureMode::Off,
+            0.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        let key_ev = |code: KeyCode, pressed: bool| CapturedEvent {
+            event: InputEvent::Key {
+                key: PhysicalKey::Code(code),
+                state: if pressed {
+                    rimless_proto::KeyState::Pressed
+                } else {
+                    rimless_proto::KeyState::Released
+                },
+            },
+            pointer_abs: Some((500, 500)),
+            capture_epoch: 0,
+            modifier_mask: None,
+        };
+
+        // Default Ctrl+Alt+G emits PullRemoteContext once on press, ignores key repeat, and resets on release.
+        engine.on_local_captured(key_ev(KeyCode::ControlLeft, true), 100);
+        engine.on_local_captured(key_ev(KeyCode::AltLeft, true), 110);
+        let first = engine.on_local_captured(key_ev(KeyCode::KeyG, true), 120);
+        assert_eq!(first, vec![KvmAction::PullRemoteContext]);
+        let repeat = engine.on_local_captured(key_ev(KeyCode::KeyG, true), 150);
+        assert!(repeat.is_empty());
+        let release = engine.on_local_captured(key_ev(KeyCode::KeyG, false), 180);
+        assert!(release.is_empty());
+        // Pressing again after release triggers again.
+        let second = engine.on_local_captured(key_ev(KeyCode::KeyG, true), 200);
+        assert_eq!(second, vec![KvmAction::PullRemoteContext]);
+        engine.on_local_captured(key_ev(KeyCode::KeyG, false), 220);
+
+        // Paused engine suppresses grab_context hotkey.
+        engine.set_paused(true, 230);
+        let paused_hit = engine.on_local_captured(key_ev(KeyCode::KeyG, true), 240);
+        assert!(paused_hit.is_empty());
     }
 
     #[test]

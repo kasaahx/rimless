@@ -48,6 +48,7 @@ export const DEFAULT_HOTKEYS: HotkeysConfig = {
   pause: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyP" },
   switch_host: { ctrl: true, alt: true, shift: false, super_key: false, key: "Tab" },
   cursor_lock: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyL" },
+  grab_context: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyG" },
   clipboard_history: { ctrl: false, alt: false, shift: true, super_key: true, key: "KeyV" },
 };
 

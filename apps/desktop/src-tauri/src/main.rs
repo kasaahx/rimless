@@ -1636,6 +1636,19 @@ fn tray_menu(
                         && !peer.awaiting_approval,
                     None::<&str>,
                 )?)?;
+                sub.append(&MenuItem::with_id(
+                    app,
+                    format!("grab_window:{}", peer.host_id),
+                    if english {
+                        "Grab active window"
+                    } else {
+                        "抓取当前窗口"
+                    },
+                    state != SharingStatus::Paused
+                        && !peer.remote_paused
+                        && !peer.awaiting_approval,
+                    None::<&str>,
+                )?)?;
                 sub.append(&PredefinedMenuItem::separator(app)?)?;
                 sub.append(&MenuItem::with_id(
                     app,
@@ -2222,6 +2235,33 @@ fn main() {
                                 eprintln!("Tray send_file failed: {err}");
                             }
                             refresh_tray_now(&app_handle).await;
+                        });
+                        return;
+                    }
+                    if let Some(host_id) = id.strip_prefix("grab_window:") {
+                        let host_id = host_id.to_owned();
+                        tauri::async_runtime::spawn(async move {
+                            match call_daemon(IpcRequest::PullRemoteContext {
+                                target_host_id: Some(host_id),
+                                scope: rimless_proto::ContextScope::ActiveWindow,
+                                max_width: Some(1920),
+                                copy_to_clipboard: true,
+                                save_path: None,
+                            })
+                            .await
+                            {
+                                Ok(IpcResponse::Ok { message, .. }) => {
+                                    if let Some(msg) = message {
+                                        eprintln!("Tray grab_window ok: {msg}");
+                                    }
+                                }
+                                Ok(IpcResponse::Error { message }) => {
+                                    eprintln!("Tray grab_window denied: {message}");
+                                }
+                                Err(err) => {
+                                    eprintln!("Tray grab_window failed: {err}");
+                                }
+                            }
                         });
                         return;
                     }

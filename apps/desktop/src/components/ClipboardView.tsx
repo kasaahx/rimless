@@ -142,8 +142,8 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
         );
         return;
       }
-      const conflict = (["switch_host", "cursor_lock", "pause"] as const).some(
-        (k) => hotkeys[k] && hotkeysEqual(hotkeys[k], candidate)
+      const conflict = (["switch_host", "cursor_lock", "pause", "grab_context"] as const).some(
+        (k) => hotkeys[k] && hotkeysEqual(hotkeys[k]!, candidate)
       );
       if (conflict) {
         setHotkeyError(
