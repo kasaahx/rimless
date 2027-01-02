@@ -38,6 +38,7 @@ import {
   getAutostartStatus,
   installAutostart,
   isTauriRuntime,
+  openClipboardImage,
   openConfigDir,
   openReleases,
   releasePlatform,
@@ -399,7 +400,11 @@ export const App: React.FC = () => {
   });
   const [autostartEnabled, setAutostartEnabled] = useState<boolean | null>(inTauri ? null : false);
   const [autostartBusy, setAutostartBusy] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
@@ -467,12 +472,19 @@ export const App: React.FC = () => {
     }
   }, [daemonOnline, inTauri, snapshot.ui]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 2200);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, action?: { label: string; onClick: () => void }) => {
+      if (toastTimerRef.current != null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      const next = { message: msg, action };
+      setToast(next);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((cur) => (cur === next ? null : cur));
+      }, action ? 5500 : 2200);
+    },
+    []
+  );
 
   const refresh = useCallback(async () => {
     if (!inTauri) return;
@@ -1097,10 +1109,20 @@ export const App: React.FC = () => {
             : "Full screen"
           : pull.app_id || pull.peer_host_name;
         const dims = pull.image_dims ? ` ${pull.image_dims[0]}×${pull.image_dims[1]}` : "";
+        const savedPath = pull.saved_path;
         showToast(
           locale === "zh"
             ? `已抓取 ${pull.peer_host_name}（${label}${dims}）并写入剪贴板`
-            : `Grabbed ${pull.peer_host_name} (${label}${dims}) to clipboard`
+            : `Grabbed ${pull.peer_host_name} (${label}${dims}) to clipboard`,
+          savedPath
+            ? {
+                label: locale === "zh" ? "查看大图" : "Preview",
+                onClick: () => {
+                  setToast(null);
+                  void openClipboardImage(savedPath);
+                },
+              }
+            : undefined
         );
       } else {
         showToast(
@@ -2075,10 +2097,19 @@ export const App: React.FC = () => {
 
       {toast && (
         <div
-          className="fixed bottom-4 right-5 z-50 rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)]/95 px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] backdrop-blur-md"
+          className="fixed bottom-4 right-5 z-50 flex items-center gap-2.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)]/95 px-3.5 py-1.5 text-[12px] font-medium text-[var(--text-primary)] backdrop-blur-md"
           style={{ boxShadow: "0 6px 20px rgba(0,0,0,0.14)" }}
         >
-          {toast}
+          <span>{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={toast.action.onClick}
+              className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-[var(--accent-hover)] transition cursor-pointer"
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -1247,15 +1247,19 @@ async fn read_clipboard_image_data_url(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn open_clipboard_image(path: String) -> Result<(), String> {
-    let blobs_root =
-        rimless_daemon::config::clipboard_history_dir_for(&DaemonConfig::default_path())
-            .join("blobs");
-    let canonical_root = std::fs::canonicalize(&blobs_root)
-        .map_err(|_| "clipboard image directory unavailable".to_owned())?;
+    let cfg_path = DaemonConfig::default_path();
+    let blobs_root = rimless_daemon::config::clipboard_history_dir_for(&cfg_path).join("blobs");
+    let grabs_root = rimless_daemon::config::context_grabs_dir_for(&cfg_path);
     let canonical_target =
         std::fs::canonicalize(&path).map_err(|_| "clipboard image file not found".to_owned())?;
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err("access denied outside clipboard blob directory".into());
+    let in_blobs = std::fs::canonicalize(&blobs_root)
+        .map(|root| canonical_target.starts_with(&root))
+        .unwrap_or(false);
+    let in_grabs = std::fs::canonicalize(&grabs_root)
+        .map(|root| canonical_target.starts_with(&root))
+        .unwrap_or(false);
+    if !in_blobs && !in_grabs {
+        return Err("access denied outside Rimless image directories".into());
     }
     let is_png = canonical_target
         .extension()
