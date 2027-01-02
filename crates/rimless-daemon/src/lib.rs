@@ -1,3 +1,4 @@
+mod cli_tools;
 pub mod clipboard_history;
 pub mod config;
 mod config_migrate;
@@ -297,6 +298,36 @@ enum Commands {
         #[command(subcommand)]
         action: ClipboardCommands,
     },
+    /// Inspect or capture live input translation telemetry (raw key/mouse -> rule -> remote output).
+    Activity {
+        /// Only return entries with sequence number greater than `since_seq`.
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        /// Maximum number of entries to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Enable live daemon input telemetry for N seconds (`0` reads buffered events immediately).
+        #[arg(long, default_value_t = 0)]
+        capture_secs: u64,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, update, or reset global or per-peer cross-OS keymap & chord rules.
+    Keymap {
+        #[command(subcommand)]
+        action: cli_tools::KeymapCommands,
+    },
+    /// Inspect or hot-update crossing ergonomics, clipboard sync, and lock-sync preferences.
+    Safety {
+        #[command(subcommand)]
+        action: cli_tools::SafetyCommands,
+    },
+    /// Print the built-in Rimless Agent Skill (`SKILL.md`) for Claude Code, Codex, and Cursor.
+    Skill {
+        #[command(subcommand)]
+        action: cli_tools::SkillCommands,
+    },
     /// View recent live daemon log entries from the in-memory ring buffer.
     Logs {
         /// Maximum number of recent entries to print.
@@ -500,6 +531,10 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "revoke"
             | "send-file"
             | "clipboard"
+            | "activity"
+            | "keymap"
+            | "safety"
+            | "skill"
             | "accept-file"
             | "reject-file"
             | "logs"
@@ -721,6 +756,17 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             .await;
         }
         Commands::Clipboard { action } => run_ipc_clipboard(&socket_path, action).await,
+        Commands::Activity {
+            since_seq,
+            limit,
+            capture_secs,
+            json,
+        } => {
+            cli_tools::run_ipc_activity(&socket_path, since_seq, limit, capture_secs, json).await;
+        }
+        Commands::Keymap { action } => cli_tools::run_ipc_keymap(&socket_path, action).await,
+        Commands::Safety { action } => cli_tools::run_ipc_safety(&socket_path, action).await,
+        Commands::Skill { action } => cli_tools::run_skill(action),
         Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
         Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
         Commands::ServiceSupervisor { args } => {
@@ -2232,5 +2278,33 @@ mod tests {
         #[cfg(not(all(target_os = "macos", feature = "awdl")))]
         assert!(!should_enable_mesh_awdl(false, false, &awdl_policy));
         assert!(!should_enable_mesh_awdl(false, true, &awdl_policy));
+    }
+
+    #[test]
+    fn cli_subcommand_dispatch_covers_ai_friendly_tools() {
+        for sub in ["clipboard", "activity", "keymap", "safety", "skill"] {
+            assert!(
+                is_cli_subcommand(sub),
+                "expected is_cli_subcommand({sub:?}) to be true"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["rimless", "activity", "--capture-secs", "3", "--json"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["rimless", "keymap", "get", "--peer", "pc-1", "--json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "rimless",
+            "safety",
+            "set",
+            "--edge-push-px",
+            "120",
+            "--clipboard-mode",
+            "bidirectional",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["rimless", "skill", "print"]).is_ok());
     }
 }

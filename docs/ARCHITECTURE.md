@@ -85,5 +85,9 @@ The optional semantic swap can exempt terminals and IDEs to preserve native `Con
 - **Desktop** — The Tauri process starts the same executable with `--daemon` when needed. Closing settings destroys the WebView. Stopping sharing leaves the tray available. Quitting from the tray sends a shutdown request and waits for IPC to close. The macOS LaunchAgent and Windows supervisor allow a clean stop without an automatic restart.
 - **Built-in CLI tooling**:
   - `rimless displays` — Inspect live EDID physical mm, logical bounds, and DPI scale.
+  - `rimless clipboard` — Search, inspect, pin, paste, and clear cross-machine clipboard history (`--json`).
+  - `rimless activity` — Capture live physical-to-remote input translation telemetry (`--capture-secs`, `--json`).
+  - `rimless keymap` / `rimless safety` — Read and hot-update cross-OS keymap rules and crossing/clipboard policies (`--json`).
+  - `rimless skill print` — Print the built-in Agent Skill (`docs/skills/rimless/SKILL.md`) for Claude Code, Codex, and Cursor.
   - `rimless diagnostics` — Export a running daemon snapshot with the pairing code redacted and recent logs.
   - `rimless bench` — Measure loopback and LAN P50/P95/P99 input latency.
