@@ -66,7 +66,10 @@ interface DevicesViewProps {
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
   onPickAndSendFile: (targetHostId: string) => Promise<void> | void;
-  onPullRemoteContext: (targetHostId: string) => Promise<void> | void;
+  onPullRemoteContext: (
+    targetHostId: string,
+    scope?: "active-window" | "display"
+  ) => Promise<void> | void;
   onAcceptIncomingFile: (peerHostId: string, transferId: number) => void;
   onRejectIncomingFile: (peerHostId: string, transferId: number) => void;
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
@@ -1239,7 +1242,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     }
                     onClick={() => {
                       setGrabbingFrom(selectedPeer.host_id);
-                      Promise.resolve(onPullRemoteContext(selectedPeer.host_id)).finally(() =>
+                      Promise.resolve(
+                        onPullRemoteContext(selectedPeer.host_id, "active-window")
+                      ).finally(() =>
                         setGrabbingFrom((cur) => (cur === selectedPeer.host_id ? null : cur))
                       );
                     }}
@@ -1253,6 +1258,35 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       : zh
                       ? "抓窗口"
                       : "Grab Window"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      snapshot.paused ||
+                      grabbingFrom === selectedPeer.host_id ||
+                      selectedPeer.remote?.supports_context_pull === false
+                    }
+                    title={
+                      selectedPeer.remote?.supports_context_pull === false
+                        ? zh
+                          ? `对方正在兼容模式（协议 v${selectedPeer.remote.protocol_version ?? 5}），升级后可用抓整屏`
+                          : `Peer is in compatibility mode (protocol v${selectedPeer.remote.protocol_version ?? 5}); update it to use Screen Grab`
+                        : zh
+                        ? "抓取对方主屏幕整屏画面并写入剪贴板"
+                        : "Grab the remote peer's full screen to clipboard"
+                    }
+                    onClick={() => {
+                      setGrabbingFrom(selectedPeer.host_id);
+                      Promise.resolve(
+                        onPullRemoteContext(selectedPeer.host_id, "display")
+                      ).finally(() =>
+                        setGrabbingFrom((cur) => (cur === selectedPeer.host_id ? null : cur))
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-40"
+                  >
+                    <Monitor className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                    {zh ? "抓整屏" : "Grab Screen"}
                   </button>
                   <button
                     type="button"

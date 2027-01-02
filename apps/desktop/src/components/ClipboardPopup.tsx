@@ -9,6 +9,7 @@ import {
   hideClipboardPopup,
   hideClipboardPreview,
   isTauriRuntime,
+  openClipboardImage,
   pasteClipboardEntry,
   pinClipboardEntry,
   readClipboardImageDataUrl,
@@ -17,6 +18,7 @@ import {
 } from "../api";
 import {
   detectDesktopPlatform,
+  formatShortcutCombo,
   isMacSlotKey,
   platformShortcuts,
   platformSurfaceTokens,
@@ -456,6 +458,21 @@ export default function ClipboardPopup() {
     await loadHistory(query, filter, true);
   }, [closePreview, filter, loadHistory, query]);
 
+  const openExternalImage = useCallback(
+    async (entry: ClipboardEntrySummary) => {
+      if (entry.kind !== "image" || !entry.blob_path) return;
+      closePreview();
+      if (!isTauriRuntime()) return;
+      await hideClipboardPopup(false);
+      try {
+        await openClipboardImage(entry.blob_path);
+      } catch {
+        // Ignore transient OS open errors after hide.
+      }
+    },
+    [closePreview]
+  );
+
   const togglePreviewManual = useCallback(() => {
     cancelHoverTimer();
     if (previewVisible) {
@@ -530,10 +547,25 @@ export default function ClipboardPopup() {
         return;
       }
 
-      if (
-        ((platform === "macos" ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "y") ||
-        (e.key === " " && query === "" && selected != null)
-      ) {
+      if ((platform === "macos" ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "o") {
+        if (selected?.kind === "image" && selected.blob_path) {
+          e.preventDefault();
+          void openExternalImage(selected);
+          return;
+        }
+      }
+
+      if (e.key === " " && query === "" && selected != null) {
+        e.preventDefault();
+        if (selected.kind === "image" && selected.blob_path) {
+          void openExternalImage(selected);
+        } else {
+          togglePreviewManual();
+        }
+        return;
+      }
+
+      if ((platform === "macos" ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
         togglePreviewManual();
         return;
@@ -595,6 +627,7 @@ export default function ClipboardPopup() {
     handleDelete,
     handleTogglePin,
     items,
+    openExternalImage,
     openPreviewForItem,
     platform,
     previewVisible,
@@ -849,15 +882,19 @@ export default function ClipboardPopup() {
         </button>
         <div className="flex items-center gap-2 text-[10.5px] text-[var(--text-tertiary)]">
           <span>
-            {shortcuts.paste.join("")} {zh ? "粘贴" : "Paste"}
+            {formatShortcutCombo(shortcuts.paste, platform)} {zh ? "粘贴" : "Paste"}
           </span>
           <span>·</span>
-          <span>
-            {shortcuts.pastePlain.join("")} {zh ? "纯文本" : "Plain"}
-          </span>
+          {selected?.kind === "image" ? (
+            <span>Space {zh ? "大图" : "Open"}</span>
+          ) : (
+            <span>
+              {formatShortcutCombo(shortcuts.pastePlain, platform)} {zh ? "纯文本" : "Plain"}
+            </span>
+          )}
           <span>·</span>
           <span>
-            {shortcuts.pin.join("")} {zh ? "置顶" : "Pin"}
+            {formatShortcutCombo(shortcuts.pin, platform)} {zh ? "置顶" : "Pin"}
           </span>
         </div>
       </div>

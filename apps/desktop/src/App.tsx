@@ -1066,20 +1066,36 @@ export const App: React.FC = () => {
       },
     });
 
-  const handlePullRemoteContext = async (targetHostId: string) => {
+  const handlePullRemoteContext = async (
+    targetHostId: string,
+    scope: "active-window" | "display" = "active-window"
+  ) => {
+    const isDisplay = scope === "display";
     if (!inTauri) {
-      showToast(locale === "zh" ? "预览模式：已抓取对方窗口并写入剪贴板" : "Preview: grabbed remote window to clipboard");
+      showToast(
+        locale === "zh"
+          ? isDisplay
+            ? "预览模式：已抓取对方整屏并写入剪贴板"
+            : "预览模式：已抓取对方窗口并写入剪贴板"
+          : isDisplay
+          ? "Preview: grabbed remote screen to clipboard"
+          : "Preview: grabbed remote window to clipboard"
+      );
       return;
     }
     try {
       const res = await pullRemoteContext(targetHostId, {
-        scope: "active-window",
+        scope: isDisplay ? { display: { display_id: null } } : "active-window",
         maxWidth: 1920,
         copyToClipboard: true,
       });
       const pull = res.context_pull;
       if (pull) {
-        const label = pull.app_id || pull.peer_host_name;
+        const label = isDisplay
+          ? locale === "zh"
+            ? "整屏"
+            : "Full screen"
+          : pull.app_id || pull.peer_host_name;
         const dims = pull.image_dims ? ` ${pull.image_dims[0]}×${pull.image_dims[1]}` : "";
         showToast(
           locale === "zh"
@@ -1087,7 +1103,16 @@ export const App: React.FC = () => {
             : `Grabbed ${pull.peer_host_name} (${label}${dims}) to clipboard`
         );
       } else {
-        showToast(res.message || (locale === "zh" ? "已抓取对方窗口" : "Grabbed remote window"));
+        showToast(
+          res.message ||
+            (locale === "zh"
+              ? isDisplay
+                ? "已抓取对方整屏"
+                : "已抓取对方窗口"
+              : isDisplay
+              ? "Grabbed remote screen"
+              : "Grabbed remote window")
+        );
       }
     } catch (err) {
       const msg = String(err);

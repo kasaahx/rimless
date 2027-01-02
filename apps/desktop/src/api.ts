@@ -604,3 +604,8 @@ export function resizeClipboardPreview(height: number): Promise<void> {
 export function readClipboardImageDataUrl(path: string): Promise<string> {
   return invoke<string>("read_clipboard_image_data_url", { path });
 }
+
+export function openClipboardImage(path: string): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("open_clipboard_image", { path });
+}

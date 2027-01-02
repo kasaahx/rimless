@@ -910,7 +910,7 @@ const CLIPBOARD_POPUP_MIN_HEIGHT: f64 = 152.0;
 const CLIPBOARD_POPUP_HEIGHT: f64 = 468.0;
 const CLIPBOARD_PREVIEW_WIDTH: f64 = 320.0;
 const CLIPBOARD_PREVIEW_MIN_HEIGHT: f64 = 156.0;
-const CLIPBOARD_PREVIEW_HEIGHT: f64 = 380.0;
+const CLIPBOARD_PREVIEW_HEIGHT: f64 = 440.0;
 
 static CLIPBOARD_POPUP_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1243,6 +1243,57 @@ async fn read_clipboard_image_data_url(path: String) -> Result<String, String> {
     }
     guard.insert(key, encoded.clone());
     Ok(encoded)
+}
+
+#[tauri::command]
+fn open_clipboard_image(path: String) -> Result<(), String> {
+    let blobs_root =
+        rimless_daemon::config::clipboard_history_dir_for(&DaemonConfig::default_path())
+            .join("blobs");
+    let canonical_root = std::fs::canonicalize(&blobs_root)
+        .map_err(|_| "clipboard image directory unavailable".to_owned())?;
+    let canonical_target =
+        std::fs::canonicalize(&path).map_err(|_| "clipboard image file not found".to_owned())?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("access denied outside clipboard blob directory".into());
+    }
+    let is_png = canonical_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("only PNG clipboard images can be opened externally".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(&canonical_target)
+            .spawn()
+            .map_err(|e| format!("Failed to open image in Preview ({e})"))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Strip the Win32 verbatim `\\?\` prefix returned by `canonicalize` so Explorer / Photos
+        // resolves the registered default image viewer cleanly.
+        let raw = canonical_target.to_string_lossy();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        Command::new("explorer.exe")
+            .arg(cleaned)
+            .spawn()
+            .map_err(|e| format!("Failed to open image in default viewer ({e})"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Command::new("xdg-open")
+            .arg(&canonical_target)
+            .spawn()
+            .map_err(|e| format!("Failed to open image ({e})"))?;
+        Ok(())
+    }
 }
 
 /// Opens (or focuses) the on-demand React/SVG settings & 2D desk layout WebView window.
@@ -1643,6 +1694,19 @@ fn tray_menu(
                         "Grab active window"
                     } else {
                         "抓取当前窗口"
+                    },
+                    state != SharingStatus::Paused
+                        && !peer.remote_paused
+                        && !peer.awaiting_approval,
+                    None::<&str>,
+                )?)?;
+                sub.append(&MenuItem::with_id(
+                    app,
+                    format!("grab_display:{}", peer.host_id),
+                    if english {
+                        "Grab full screen"
+                    } else {
+                        "抓取整屏"
                     },
                     state != SharingStatus::Paused
                         && !peer.remote_paused
@@ -2129,6 +2193,7 @@ fn main() {
             resize_clipboard_popup,
             resize_clipboard_preview,
             read_clipboard_image_data_url,
+            open_clipboard_image,
             pick_and_send_file,
             pick_file_save_dir,
             reveal_in_folder,
@@ -2260,6 +2325,33 @@ fn main() {
                                 }
                                 Err(err) => {
                                     eprintln!("Tray grab_window failed: {err}");
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    if let Some(host_id) = id.strip_prefix("grab_display:") {
+                        let host_id = host_id.to_owned();
+                        tauri::async_runtime::spawn(async move {
+                            match call_daemon(IpcRequest::PullRemoteContext {
+                                target_host_id: Some(host_id),
+                                scope: rimless_proto::ContextScope::Display { display_id: None },
+                                max_width: Some(1920),
+                                copy_to_clipboard: true,
+                                save_path: None,
+                            })
+                            .await
+                            {
+                                Ok(IpcResponse::Ok { message, .. }) => {
+                                    if let Some(msg) = message {
+                                        eprintln!("Tray grab_display ok: {msg}");
+                                    }
+                                }
+                                Ok(IpcResponse::Error { message }) => {
+                                    eprintln!("Tray grab_display denied: {message}");
+                                }
+                                Err(err) => {
+                                    eprintln!("Tray grab_display failed: {err}");
                                 }
                             }
                         });

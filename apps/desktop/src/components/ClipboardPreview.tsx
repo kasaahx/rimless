@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Braces, Laptop, Monitor } from "lucide-react";
+import { Braces, ExternalLink, Laptop, Monitor } from "lucide-react";
 import {
   fetchStatus,
   getClipboardEntry,
   hideClipboardPopup,
   isTauriRuntime,
+  openClipboardImage,
   readClipboardImageDataUrl,
   resizeClipboardPreview,
 } from "../api";
-import { detectDesktopPlatform, platformShortcuts, platformSurfaceTokens } from "../platforms";
+import {
+  detectDesktopPlatform,
+  formatShortcutCombo,
+  platformShortcuts,
+  platformSurfaceTokens,
+} from "../platforms";
 import type { ClipboardEntryDetail, OsKind } from "../types";
 
 function formatTimestamp(ms: number, zh: boolean): string {
@@ -124,6 +130,20 @@ export default function ClipboardPreview() {
     }
   }, []);
 
+  const detailRef = useRef<ClipboardEntryDetail | null>(null);
+  detailRef.current = detail;
+
+  const openExternal = useCallback(async () => {
+    const blobPath = detailRef.current?.summary.blob_path;
+    if (!blobPath || !isTauriRuntime()) return;
+    await hideClipboardPopup(false);
+    try {
+      await openClipboardImage(blobPath);
+    } catch {
+      // Ignore transient OS open errors after hide.
+    }
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.add("popup-transparent");
     void applyThemeAndLocale();
@@ -142,6 +162,16 @@ export default function ClipboardPreview() {
       if (e.key === "Escape") {
         e.preventDefault();
         void hideClipboardPopup(true);
+        return;
+      }
+      if (
+        e.key === " " ||
+        ((platform === "macos" ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "o")
+      ) {
+        if (detailRef.current?.summary.kind === "image" && detailRef.current.summary.blob_path) {
+          e.preventDefault();
+          void openExternal();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -151,7 +181,7 @@ export default function ClipboardPreview() {
       window.removeEventListener("keydown", onKeyDown);
       unlisten?.();
     };
-  }, [applyThemeAndLocale, loadEntry]);
+  }, [applyThemeAndLocale, loadEntry, openExternal, platform]);
 
   const formattedJson = useMemo(() => tryPrettyJson(detail?.text), [detail?.text]);
   const summary = detail?.summary ?? null;
@@ -162,7 +192,7 @@ export default function ClipboardPreview() {
     if (!isTauriRuntime() || !summary) return;
     const bodyH = bodyContentRef.current?.offsetHeight ?? 80;
     const footerH = footerMetaRef.current?.offsetHeight ?? 108;
-    const desired = Math.max(156, Math.min(380, Math.ceil(bodyH + 24 + footerH + 2)));
+    const desired = Math.max(156, Math.min(440, Math.ceil(bodyH + 24 + footerH + 2)));
     if (desired !== lastHeightRef.current) {
       lastHeightRef.current = desired;
       void resizeClipboardPreview(desired);
@@ -206,14 +236,27 @@ export default function ClipboardPreview() {
               )}
 
               {summary.kind === "image" ? (
-                <div className="flex min-h-[72px] items-center justify-center">
+                <div className="group relative flex min-h-[72px] items-center justify-center">
                   {imageUrl ? (
-                    <img
-                      src={imageUrl}
-                      alt={summary.preview}
-                      onLoad={fitPreviewHeight}
-                      className="max-h-[210px] max-w-full rounded-[6px] border border-black/12 object-contain shadow-sm dark:border-white/15"
-                    />
+                    <>
+                      <img
+                        src={imageUrl}
+                        alt={summary.preview}
+                        onLoad={fitPreviewHeight}
+                        onClick={() => void openExternal()}
+                        title={zh ? "点击或按 Space 在系统预览中查看大图" : "Click or press Space to open full size"}
+                        className="max-h-[270px] max-w-full cursor-zoom-in rounded-[6px] border border-black/12 object-contain shadow-sm transition-opacity hover:opacity-95 dark:border-white/15"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void openExternal()}
+                        title={zh ? "在系统预览中查看大图 (Space)" : "Open full size (Space)"}
+                        className="absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[10.5px] font-medium text-white opacity-0 shadow-sm backdrop-blur-sm transition-opacity group-hover:opacity-100 cursor-pointer"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>{zh ? "查看大图" : "Open"}</span>
+                      </button>
+                    </>
                   ) : (
                     <span className="text-[11.5px] text-[var(--text-tertiary)]">
                       {zh ? "加载图片中…" : "Loading image…"}
@@ -295,9 +338,13 @@ export default function ClipboardPreview() {
             </div>
 
             <div className="pt-1 text-[10.5px] text-[var(--text-tertiary)]">
-              {zh
-                ? `按 ${shortcuts.pin.join("")} (取消)固定 · 按 ${shortcuts.remove.join("")} 删除`
-                : `Press ${shortcuts.pin.join("")} to pin · ${shortcuts.remove.join("")} to delete`}
+              {summary.kind === "image"
+                ? zh
+                  ? `按 Space 查看大图 · ${formatShortcutCombo(shortcuts.pin, platform)} 固定 · ${formatShortcutCombo(shortcuts.remove, platform)} 删除`
+                  : `Space to open · ${formatShortcutCombo(shortcuts.pin, platform)} pin · ${formatShortcutCombo(shortcuts.remove, platform)} delete`
+                : zh
+                ? `按 ${formatShortcutCombo(shortcuts.pin, platform)} (取消)固定 · 按 ${formatShortcutCombo(shortcuts.remove, platform)} 删除`
+                : `Press ${formatShortcutCombo(shortcuts.pin, platform)} to pin · ${formatShortcutCombo(shortcuts.remove, platform)} to delete`}
             </div>
           </div>
         </>

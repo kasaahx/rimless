@@ -88,6 +88,10 @@ export function platformSurfaceTokens(platform: DesktopPlatform): PlatformSurfac
   };
 }
 
+export function formatShortcutCombo(keys: string[], platform: DesktopPlatform): string {
+  return platform === "macos" ? keys.join("") : keys.join("+");
+}
+
 export function isMacSlotKey(e: KeyboardEvent, platform: DesktopPlatform): boolean {
   if (platform === "macos") {
     return e.metaKey && !e.ctrlKey && !e.altKey;

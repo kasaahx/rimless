@@ -22,7 +22,7 @@ import {
   type SafetyPatch,
 } from "../api";
 import { COPY, type Locale } from "../i18n";
-import { detectDesktopPlatform, platformShortcuts } from "../platforms";
+import { detectDesktopPlatform, formatShortcutCombo, platformShortcuts } from "../platforms";
 import type {
   ClipboardHistoryConfig,
   ClipboardMode,
@@ -528,11 +528,11 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                     {[
                       {
                         label: zh ? "粘贴 / 复制" : "Paste / Copy",
-                        keys: shortcuts.paste.join(" "),
+                        keys: formatShortcutCombo(shortcuts.paste, platform),
                       },
                       {
                         label: zh ? "纯文本粘贴" : "Plain text",
-                        keys: shortcuts.pastePlain.join(" + "),
+                        keys: formatShortcutCombo(shortcuts.pastePlain, platform),
                       },
                       {
                         label: zh ? "快速粘贴 1–9" : "Quick slot 1–9",
@@ -540,14 +540,18 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                       },
                       {
                         label: zh ? "置顶 / 取消" : "Pin / Unpin",
-                        keys: shortcuts.pin.join(" "),
+                        keys: formatShortcutCombo(shortcuts.pin, platform),
                       },
                       {
                         label: zh ? "删除条目" : "Delete item",
-                        keys: shortcuts.remove.join(" "),
+                        keys: formatShortcutCombo(shortcuts.remove, platform),
                       },
                       {
-                        label: zh ? "展开 / 收起预览" : "Toggle preview",
+                        label: zh ? "图片大图预览" : "Open image viewer",
+                        keys: "Space",
+                      },
+                      {
+                        label: zh ? "展开 / 收起气泡预览" : "Toggle popover preview",
                         keys: "→ / ←",
                       },
                     ].map((row) => (
