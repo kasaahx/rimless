@@ -3,7 +3,9 @@ use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
-use rimless_proto::{ControlFrame, ProtoError, PROTOCOL_MAGIC, PROTOCOL_VERSION};
+use rimless_proto::{
+    is_supported_protocol_version, ControlFrame, ProtoError, PROTOCOL_MAGIC, PROTOCOL_VERSION,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -11,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::awdl::{AwdlStreamReader, AwdlStreamWriter, AwdlTcpConnection};
 use crate::crypto::{
-    build_initiator, build_responder, NoiseSession, PairingAuth, StaticKeypair,
+    build_initiator_for, build_responder_for, NoiseSession, PairingAuth, StaticKeypair,
     MAX_NOISE_MESSAGE_LEN,
 };
 use crate::error::{NetError, Result};
@@ -61,6 +63,14 @@ impl ControlStreamWrite {
     async fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Ip(s) => s.flush().await,
+            #[cfg(all(target_os = "macos", feature = "awdl"))]
+            Self::Awdl(s) => s.flush().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Ip(s) => s.shutdown().await,
             #[cfg(all(target_os = "macos", feature = "awdl"))]
             Self::Awdl(s) => s.flush().await,
         }
@@ -181,28 +191,80 @@ pub(crate) async fn accept_ip_control(
     .await
 }
 
-/// Connects to a remote Rimless TCP control listener and completes the `Noise_XX` handshake.
+/// Connects to a remote Rimless TCP control listener and completes the `Noise_XX` handshake,
+/// automatically retrying once inside the safe rolling compatibility window when a peer
+/// advertises a supported legacy protocol version.
 pub async fn connect_control<A: ToSocketAddrs>(
     addr: A,
     local_keypair: &StaticKeypair,
     auth: &PairingAuth,
     config: &TcpControlConfig,
 ) -> Result<TcpControlConnection> {
+    connect_control_with_version(addr, local_keypair, auth, config, PROTOCOL_VERSION).await
+}
+
+/// Connects to a remote Rimless TCP control listener preferring `preferred_version` (clamped
+/// into the supported rolling window), automatically retrying once on a supported peer version
+/// notice so rolling upgrades never break active pairs.
+pub async fn connect_control_with_version<A: ToSocketAddrs>(
+    addr: A,
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+    config: &TcpControlConfig,
+    preferred_version: u16,
+) -> Result<TcpControlConnection> {
+    let initial_version = if is_supported_protocol_version(preferred_version) {
+        preferred_version
+    } else {
+        PROTOCOL_VERSION
+    };
     let stream = tokio::time::timeout(config.handshake_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| NetError::HandshakeTimeout)??;
     stream.set_nodelay(true)?;
     let peer_addr = stream.peer_addr()?;
     let (read_half, write_half) = stream.into_split();
-    initiate_stream(
+    match initiate_stream(
         ControlStreamRead::Ip(read_half),
         ControlStreamWrite::Ip(write_half),
         peer_addr,
         local_keypair,
         auth,
         config,
+        initial_version,
     )
     .await
+    {
+        Ok(conn) => Ok(conn),
+        Err(NetError::Proto(ProtoError::UnsupportedVersion(remote_version)))
+            if is_supported_protocol_version(remote_version)
+                && remote_version != initial_version =>
+        {
+            tracing::info!(
+                %peer_addr,
+                initial_version,
+                remote_version,
+                "peer advertised supported protocol version; retrying control handshake"
+            );
+            let retry_stream =
+                tokio::time::timeout(config.handshake_timeout, TcpStream::connect(peer_addr))
+                    .await
+                    .map_err(|_| NetError::HandshakeTimeout)??;
+            retry_stream.set_nodelay(true)?;
+            let (r2, w2) = retry_stream.into_split();
+            initiate_stream(
+                ControlStreamRead::Ip(r2),
+                ControlStreamWrite::Ip(w2),
+                peer_addr,
+                local_keypair,
+                auth,
+                config,
+                remote_version,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Completes the initiator-side versioned `Noise_XX` control handshake over an established
@@ -213,7 +275,13 @@ pub(crate) async fn initiate_awdl_control(
     local_keypair: &StaticKeypair,
     auth: &PairingAuth,
     config: &TcpControlConfig,
+    protocol_version: u16,
 ) -> Result<TcpControlConnection> {
+    let version = if is_supported_protocol_version(protocol_version) {
+        protocol_version
+    } else {
+        PROTOCOL_VERSION
+    };
     let peer_addr = conn
         .path_info()
         .remote_addr
@@ -226,6 +294,7 @@ pub(crate) async fn initiate_awdl_control(
         local_keypair,
         auth,
         config,
+        version,
     )
     .await
 }
@@ -262,17 +331,18 @@ async fn initiate_stream(
     local_keypair: &StaticKeypair,
     auth: &PairingAuth,
     config: &TcpControlConfig,
+    protocol_version: u16,
 ) -> Result<TcpControlConnection> {
     let session = tokio::time::timeout(config.handshake_timeout, async {
         // 1. Protocol magic + version preamble
         let mut preamble = [0u8; 6];
         preamble[0..4].copy_from_slice(&PROTOCOL_MAGIC);
-        preamble[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        preamble[4..6].copy_from_slice(&protocol_version.to_be_bytes());
         writer.write_all(&preamble).await?;
         writer.flush().await?;
 
-        // 2. Noise_XX / Noise_XXpsk3 3-message handshake
-        let mut hs = build_initiator(local_keypair, auth)?;
+        // 2. Noise_XX 3-message handshake (cryptographically bound to `protocol_version` prologue)
+        let mut hs = build_initiator_for(local_keypair, auth, protocol_version)?;
         let mut out_buf = vec![0u8; 2048];
         let mut payload_buf = vec![0u8; 2048];
 
@@ -281,10 +351,10 @@ async fn initiate_stream(
         write_handshake_msg(&mut writer, &out_buf[..n1]).await?;
 
         // <- e, ee, s, es
-        let msg2 = read_handshake_msg(&mut reader).await?;
+        let msg2 = read_handshake_msg(&mut reader, protocol_version).await?;
         hs.read_message(&msg2, &mut payload_buf)?;
 
-        // -> s, se (, psk)
+        // -> s, se
         let n3 = hs.write_message(&[], &mut out_buf)?;
         write_handshake_msg(&mut writer, &out_buf[..n3]).await?;
 
@@ -299,6 +369,7 @@ async fn initiate_stream(
         peer_addr,
         session,
         config.max_frame_bytes,
+        protocol_version,
     ))
 }
 
@@ -310,8 +381,8 @@ async fn accept_stream(
     auth: &PairingAuth,
     config: &TcpControlConfig,
 ) -> Result<TcpControlConnection> {
-    let session = tokio::time::timeout(config.handshake_timeout, async {
-        // 1. Validate protocol magic + version preamble
+    let (session, protocol_version) = tokio::time::timeout(config.handshake_timeout, async {
+        // 1. Validate protocol magic + version preamble inside the safe compatibility window
         let mut preamble = [0u8; 6];
         reader
             .read_exact(&mut preamble)
@@ -321,35 +392,35 @@ async fn accept_stream(
             return Err(NetError::Proto(ProtoError::InvalidMagic));
         }
         let version = u16::from_be_bytes([preamble[4], preamble[5]]);
-        if version != PROTOCOL_VERSION {
-            // A zero length (invalid for handshake messages) marks a terminal
-            // version notice. Never negotiate or retry with a different version.
+        if !is_supported_protocol_version(version) {
+            // A zero length (invalid for handshake messages) marks a terminal version notice.
             let mut notice = [0u8; 8];
             notice[2..6].copy_from_slice(&PROTOCOL_MAGIC);
             notice[6..].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
             let _ = writer.write_all(&notice).await;
             let _ = writer.flush().await;
+            let _ = writer.shutdown().await;
             return Err(NetError::Proto(ProtoError::UnsupportedVersion(version)));
         }
 
-        // 2. Noise_XX / Noise_XXpsk3 3-message handshake
-        let mut hs = build_responder(local_keypair, auth)?;
+        // 2. Noise_XX 3-message handshake (prologue binds `version` against preamble tampering)
+        let mut hs = build_responder_for(local_keypair, auth, version)?;
         let mut out_buf = vec![0u8; 2048];
         let mut payload_buf = vec![0u8; 2048];
 
         // <- e
-        let msg1 = read_handshake_msg(&mut reader).await?;
+        let msg1 = read_handshake_msg(&mut reader, version).await?;
         hs.read_message(&msg1, &mut payload_buf)?;
 
         // -> e, ee, s, es
         let n2 = hs.write_message(&[], &mut out_buf)?;
         write_handshake_msg(&mut writer, &out_buf[..n2]).await?;
 
-        // <- s, se (, psk)
-        let msg3 = read_handshake_msg(&mut reader).await?;
+        // <- s, se
+        let msg3 = read_handshake_msg(&mut reader, version).await?;
         hs.read_message(&msg3, &mut payload_buf)?;
 
-        NoiseSession::from_handshake(hs)
+        Ok((NoiseSession::from_handshake(hs)?, version))
     })
     .await
     .map_err(|_| NetError::HandshakeTimeout)??;
@@ -360,6 +431,7 @@ async fn accept_stream(
         peer_addr,
         session,
         config.max_frame_bytes,
+        protocol_version,
     ))
 }
 
@@ -374,7 +446,10 @@ async fn write_handshake_msg(stream: &mut ControlStreamWrite, msg: &[u8]) -> Res
     Ok(())
 }
 
-async fn read_handshake_msg(stream: &mut ControlStreamRead) -> Result<Vec<u8>> {
+async fn read_handshake_msg(
+    stream: &mut ControlStreamRead,
+    attempted_version: u16,
+) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 2];
     stream
         .read_exact(&mut len_buf)
@@ -388,7 +463,7 @@ async fn read_handshake_msg(stream: &mut ControlStreamRead) -> Result<Vec<u8>> {
             return Err(ProtoError::InvalidMagic.into());
         }
         let version = u16::from_be_bytes([notice[4], notice[5]]);
-        if version == PROTOCOL_VERSION {
+        if version == attempted_version {
             return Err(NetError::UnexpectedFrame("invalid protocol version notice"));
         }
         return Err(ProtoError::UnsupportedVersion(version).into());
@@ -421,6 +496,7 @@ pub struct TcpControlConnection {
     writer: TcpControlWriter,
     peer_addr: SocketAddr,
     session: NoiseSession,
+    protocol_version: u16,
 }
 
 impl TcpControlConnection {
@@ -430,6 +506,7 @@ impl TcpControlConnection {
         peer_addr: SocketAddr,
         session: NoiseSession,
         max_frame_bytes: usize,
+        protocol_version: u16,
     ) -> Self {
         Self {
             reader: TcpControlReader {
@@ -437,15 +514,18 @@ impl TcpControlConnection {
                 session: session.clone(),
                 rx_seq: 0,
                 max_frame_bytes,
+                protocol_version,
             },
             writer: TcpControlWriter {
                 stream: write_half,
                 session: session.clone(),
                 tx_seq: 0,
                 max_frame_bytes,
+                protocol_version,
             },
             peer_addr,
             session,
+            protocol_version,
         }
     }
 
@@ -455,6 +535,11 @@ impl TcpControlConnection {
 
     pub fn session(&self) -> &NoiseSession {
         &self.session
+    }
+
+    /// Wire protocol version negotiated and cryptographically bound into this connection.
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol_version
     }
 
     pub async fn send(&mut self, frame: &ControlFrame) -> Result<()> {
@@ -477,10 +562,16 @@ pub struct TcpControlReader {
     session: NoiseSession,
     rx_seq: u64,
     max_frame_bytes: usize,
+    protocol_version: u16,
 }
 
 impl TcpControlReader {
-    /// Receives and decrypts the next [`ControlFrame`], returning `Ok(None)` on clean EOF.
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+
+    /// Receives and decrypts the next known [`ControlFrame`], transparently skipping unknown
+    /// future v6+ frame types and returning `Ok(None)` on clean EOF.
     pub async fn recv(&mut self) -> Result<Option<ControlFrame>> {
         let mut assembled = Vec::new();
         let mut first_chunk = true;
@@ -522,7 +613,17 @@ impl TcpControlReader {
             match flag {
                 CHUNK_FLAG_MORE => continue,
                 CHUNK_FLAG_FINAL => {
-                    let frame = ControlFrame::decode(&assembled)?;
+                    let frame = ControlFrame::decode_for(self.protocol_version, &assembled)?;
+                    if let ControlFrame::Unknown { frame_type } = frame {
+                        tracing::debug!(
+                            frame_type,
+                            version = self.protocol_version,
+                            "ignoring unknown control frame from newer peer"
+                        );
+                        assembled.clear();
+                        first_chunk = true;
+                        continue;
+                    }
                     return Ok(Some(frame));
                 }
                 _ => return Err(NetError::UnexpectedFrame("unknown tcp chunk flag")),
@@ -555,12 +656,17 @@ pub struct TcpControlWriter {
     session: NoiseSession,
     tx_seq: u64,
     max_frame_bytes: usize,
+    protocol_version: u16,
 }
 
 impl TcpControlWriter {
-    /// Encodes, chunks, encrypts, and flushes a [`ControlFrame`].
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+
+    /// Encodes, chunks, encrypts, and flushes a [`ControlFrame`] for this connection's version.
     pub async fn send(&mut self, frame: &ControlFrame) -> Result<()> {
-        let encoded = frame.encode()?;
+        let encoded = frame.encode_for(self.protocol_version)?;
         if encoded.len() > self.max_frame_bytes {
             return Err(NetError::FrameTooLarge {
                 size: encoded.len(),
@@ -701,6 +807,7 @@ mod tests {
             os: OsKind::MacOS,
             displays: vec![],
             pair_proof: None,
+            capabilities: rimless_proto::ProtocolCapabilities::CURRENT,
         };
         let clip = ControlFrame::ClipboardText(big_clipboard.clone());
         let leave = ControlFrame::Leave {
@@ -726,5 +833,150 @@ mod tests {
         assert_eq!(rx2, ControlFrame::ClipboardText(big_clipboard));
         assert_eq!(rx3, leave);
         assert_eq!(eof, None);
+    }
+
+    #[tokio::test]
+    async fn v5_client_interoperates_with_v6_listener() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("112233");
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            server_kp,
+            auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            assert_eq!(conn.protocol_version(), 5);
+            let msg = conn.recv().await.unwrap().unwrap();
+            conn.send(&ControlFrame::Pong(55)).await.unwrap();
+            msg
+        });
+
+        let mut client =
+            connect_control_with_version(addr, &client_kp, &auth, &TcpControlConfig::default(), 5)
+                .await
+                .unwrap();
+        assert_eq!(client.protocol_version(), 5);
+        client
+            .send(&ControlFrame::ClipboardText("from-v5".into()))
+            .await
+            .unwrap();
+        assert_eq!(client.recv().await.unwrap(), Some(ControlFrame::Pong(55)));
+        assert_eq!(
+            server_task.await.unwrap(),
+            ControlFrame::ClipboardText("from-v5".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn v6_client_retries_automatically_when_peer_advertises_v5() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("445566");
+
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+
+        // Simulate a real legacy v5-only server: rejects v6 with notice(5), then accepts v5.
+        let server_task = tokio::spawn(async move {
+            let (mut conn1, _) = raw_listener.accept().await.unwrap();
+            let mut preamble = [0u8; 6];
+            conn1.read_exact(&mut preamble).await.unwrap();
+            assert_eq!(u16::from_be_bytes([preamble[4], preamble[5]]), 6);
+            // Drain the pipelined Noise msg1 so Windows TCP sends FIN rather than RST on close.
+            let len = conn1.read_u16().await.unwrap();
+            conn1
+                .read_exact(&mut vec![0u8; len as usize])
+                .await
+                .unwrap();
+            conn1.write_all(b"\x00\x00RMLS\x00\x05").await.unwrap();
+            let _ = conn1.shutdown().await;
+            drop(conn1);
+
+            let (conn2, peer_addr) = raw_listener.accept().await.unwrap();
+            let mut v5_conn = accept_ip_control(
+                conn2,
+                peer_addr,
+                &server_kp,
+                &auth,
+                &TcpControlConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(v5_conn.protocol_version(), 5);
+            let msg = v5_conn.recv().await.unwrap().unwrap();
+            v5_conn.send(&ControlFrame::Pong(500)).await.unwrap();
+            msg
+        });
+
+        let mut client = connect_control(
+            addr,
+            &client_kp,
+            &PairingAuth::from_code("445566"),
+            &TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.protocol_version(), 5);
+        client.send(&ControlFrame::Ping(500)).await.unwrap();
+        assert_eq!(client.recv().await.unwrap(), Some(ControlFrame::Pong(500)));
+        assert_eq!(server_task.await.unwrap(), ControlFrame::Ping(500));
+    }
+
+    #[tokio::test]
+    async fn v6_reader_skips_unknown_future_control_frames_transparently() {
+        let server_kp = StaticKeypair::generate().unwrap();
+        let client_kp = StaticKeypair::generate().unwrap();
+        let auth = PairingAuth::from_code("778899");
+
+        let listener = TcpControlListener::bind(
+            "127.0.0.1:0",
+            server_kp,
+            auth.clone(),
+            TcpControlConfig::default(),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            // Inject a raw encrypted v6 frame with an unknown future frame_type (0x9001),
+            // followed by a normal Pong(42).
+            let mut unknown_encoded = Vec::new();
+            unknown_encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            unknown_encoded.extend_from_slice(&6u16.to_be_bytes());
+            unknown_encoded.extend_from_slice(&0x9001u16.to_be_bytes());
+            unknown_encoded.push(0xA0); // empty CBOR map {}
+
+            let mut pt = Vec::with_capacity(unknown_encoded.len() + 1);
+            pt.push(CHUNK_FLAG_FINAL);
+            pt.extend_from_slice(&unknown_encoded);
+            let ct = conn.writer.session.encrypt_tcp_chunk(0, &pt).unwrap();
+            conn.writer.tx_seq = 1;
+            let len = u16::try_from(ct.len()).unwrap();
+            conn.writer
+                .stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .unwrap();
+            conn.writer.stream.write_all(&ct).await.unwrap();
+            conn.writer.stream.flush().await.unwrap();
+
+            conn.send(&ControlFrame::Pong(42)).await.unwrap();
+        });
+
+        let mut client = connect_control(addr, &client_kp, &auth, &TcpControlConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(client.recv().await.unwrap(), Some(ControlFrame::Pong(42)));
+        server_task.await.unwrap();
     }
 }

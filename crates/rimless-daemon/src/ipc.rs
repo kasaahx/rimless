@@ -36,6 +36,10 @@ pub struct RemotePeerSummary {
     pub awaiting_approval: bool,
     #[serde(default)]
     pub remote_paused: bool,
+    #[serde(default)]
+    pub protocol_version: u16,
+    #[serde(default)]
+    pub supports_context_pull: bool,
     pub last_heartbeat_rtt_us: Option<u64>,
     pub udp_datagrams_sent: u64,
     pub udp_datagrams_received: u64,

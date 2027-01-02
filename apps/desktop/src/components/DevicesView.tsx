@@ -1225,7 +1225,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={snapshot.paused || grabbingFrom === selectedPeer.host_id}
+                    disabled={
+                      snapshot.paused ||
+                      grabbingFrom === selectedPeer.host_id ||
+                      selectedPeer.remote?.supports_context_pull === false
+                    }
+                    title={
+                      selectedPeer.remote?.supports_context_pull === false
+                        ? zh
+                          ? `对方正在兼容模式（协议 v${selectedPeer.remote.protocol_version ?? 5}），升级后可用抓窗口`
+                          : `Peer is in compatibility mode (protocol v${selectedPeer.remote.protocol_version ?? 5}); update it to use Window Grab`
+                        : undefined
+                    }
                     onClick={() => {
                       setGrabbingFrom(selectedPeer.host_id);
                       Promise.resolve(onPullRemoteContext(selectedPeer.host_id)).finally(() =>

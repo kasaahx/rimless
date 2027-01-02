@@ -218,7 +218,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
         let discovered_awdl = Arc::clone(discovered_peers);
         let pair_mismatch_b = Arc::clone(&dial_ctx.pair_code_mismatch);
         workers.push(tokio::spawn(async move {
-            let mut known_awdl = HashMap::<String, String>::new();
+            let mut known_awdl = HashMap::<String, (String, u16)>::new();
             let mut schedule = DiscoverySchedule::new();
             loop {
                 let changed = if let Some(ev) = schedule.next(browser.next_event()).await {
@@ -231,8 +231,9 @@ pub(super) async fn spawn_awdl_mesh_workers(
                         AwdlDiscoveryEvent::Found(p) => p,
                         AwdlDiscoveryEvent::Removed { service_name } => {
                             let fallback_rid = extract_awdl_host_id(None, &service_name);
-                            known_awdl
-                                .retain(|rid, svc| svc != &service_name && rid != &fallback_rid);
+                            known_awdl.retain(|rid, (svc, _)| {
+                                svc != &service_name && rid != &fallback_rid
+                            });
                             // Clear AWDL presence by exact `awdl_service` (handling Bonjour collision
                             // suffixes like ` (2)`) or fallback host_id; preserve LAN records.
                             let mut guard = discovered_awdl.lock().await;
@@ -295,19 +296,23 @@ pub(super) async fn spawn_awdl_mesh_workers(
                     }
                     if peer
                         .protocol_version
-                        .is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION)
+                        .is_some_and(|v| !is_supported_protocol_version(v))
                     {
                         known_awdl.remove(&remote_id);
                         continue;
                     }
 
-                    known_awdl.insert(remote_id.clone(), peer.service_name);
+                    let preferred_ver = peer
+                        .protocol_version
+                        .map(|v| v.min(rimless_proto::PROTOCOL_VERSION))
+                        .unwrap_or(rimless_proto::PROTOCOL_VERSION);
+                    known_awdl.insert(remote_id.clone(), (peer.service_name, preferred_ver));
                     Some(remote_id)
                 } else {
                     None
                 };
                 let local_host_id = read_live_info(&shared_info).host_id;
-                for (id, service) in &known_awdl {
+                for (id, (service, preferred_ver)) in &known_awdl {
                     if changed.as_ref().is_some_and(|target| target != id) {
                         continue;
                     }
@@ -326,6 +331,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
                     spawn_awdl_peer_dial(
                         remote_id,
                         service.clone(),
+                        *preferred_ver,
                         primary_dialer,
                         if changed.is_some() { 3 } else { 1 },
                         expected_gen,
@@ -351,6 +357,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
 fn spawn_awdl_peer_dial(
     remote_id: String,
     svc: String,
+    preferred_version: u16,
     primary_dialer: bool,
     max_attempts: usize,
     expected_gen: u64,
@@ -380,8 +387,15 @@ fn spawn_awdl_peer_dial(
             }
             let info = read_live_info(&shared_info);
             let auth = read_live_auth(&shared_auth);
-            match connect_peer_awdl_service(&svc, &kp, &auth, &TcpControlConfig::default(), info)
-                .await
+            match connect_peer_awdl_service_with_version(
+                &svc,
+                &kp,
+                &auth,
+                &TcpControlConfig::default(),
+                info,
+                preferred_version,
+            )
+            .await
             {
                 Ok(sess) => {
                     if still_active() && !conn_ids.lock().await.contains(&remote_id) {
@@ -622,6 +636,7 @@ fn spawn_lan_peer_dial(
     pid: String,
     addrs: Vec<std::net::IpAddr>,
     tcp_port: u16,
+    preferred_version: u16,
     prefer_awdl_delay: bool,
     primary_dialer: bool,
     tx: mpsc::Sender<IncomingSession>,
@@ -656,7 +671,16 @@ fn spawn_lan_peer_dial(
                 continue;
             }
             let target = SocketAddr::new(ip, tcp_port);
-            if let Ok(sess) = connect_peer(target, &kp, &auth, &dial_cfg, info.clone()).await {
+            if let Ok(sess) = connect_peer_with_version(
+                target,
+                &kp,
+                &auth,
+                &dial_cfg,
+                info.clone(),
+                preferred_version,
+            )
+            .await
+            {
                 let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 break;
@@ -792,7 +816,13 @@ pub async fn spawn_symmetric_mesh_workers(
             MdnsBrowser::start(Some(initial_info.host_id.clone())).ok()
         };
         if let Some(browser) = browser {
-            type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind, String);
+            type KnownLanPeerEntry = (
+                Vec<std::net::IpAddr>,
+                u16,
+                rimless_proto::OsKind,
+                String,
+                u16,
+            );
             let tx = session_tx.clone();
             let info_r = Arc::clone(&shared_local_info);
             let kp = keypair.clone();
@@ -829,7 +859,7 @@ pub async fn spawn_symmetric_mesh_workers(
                                 for id in to_remove {
                                     guard.remove(&id);
                                 }
-                                known_lan.retain(|host_id, (_, _, _, peer_fullname)| {
+                                known_lan.retain(|host_id, (_, _, _, peer_fullname, _)| {
                                     !discovery_removal_matches(peer_fullname, host_id, &fullname)
                                 });
                                 continue;
@@ -863,21 +893,27 @@ pub async fn spawn_symmetric_mesh_workers(
                                 },
                             );
                         }
-                        if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
+                        if !is_supported_protocol_version(peer.protocol_version) {
                             known_lan.remove(&peer.host_id);
                             continue;
                         }
 
                         known_lan.insert(
                             peer.host_id.clone(),
-                            (peer.addresses, peer.tcp_port, peer.os, peer.fullname),
+                            (
+                                peer.addresses,
+                                peer.tcp_port,
+                                peer.os,
+                                peer.fullname,
+                                peer.protocol_version.min(rimless_proto::PROTOCOL_VERSION),
+                            ),
                         );
                         Some(peer.host_id)
                     } else {
                         None
                     };
                     let local_host_id = read_live_info(&info_r).host_id;
-                    for (id, (addrs, tcp_port, os, _)) in &known_lan {
+                    for (id, (addrs, tcp_port, os, _, preferred_ver)) in &known_lan {
                         if changed.as_ref().is_some_and(|target| target != id) {
                             continue;
                         }
@@ -903,6 +939,7 @@ pub async fn spawn_symmetric_mesh_workers(
                             pid,
                             addrs.clone(),
                             *tcp_port,
+                            *preferred_ver,
                             prefer_awdl_delay,
                             primary_dialer,
                             tx.clone(),

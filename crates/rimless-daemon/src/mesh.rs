@@ -17,16 +17,20 @@ use rimless_driver::{start_capture_with_safety, InputInjector};
 use rimless_driver::{start_multitouch_gestures, MultitouchHandle, MultitouchOutputMode};
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use rimless_net::{
-    accept_pending_awdl, connect_peer_awdl_service, AwdlBrowser, AwdlControlListener,
-    AwdlDiscoveryEvent,
+    accept_pending_awdl, connect_peer_awdl_service, connect_peer_awdl_service_with_version,
+    AwdlBrowser, AwdlControlListener, AwdlDiscoveryEvent,
 };
 use rimless_net::{
-    accept_pending_ip, connect_peer, spawn_coalesced_sender, verify_pair_proof, ClipboardSync,
-    CoalesceConfig, DiscoveryEvent, InputCoalescer, MdnsAdvertiser, MdnsBrowser, PairingAuth,
-    PeerAdvertisement, PeerInfo, PeerSession, StaticKeypair, TcpControlConfig, TcpControlListener,
-    TransportKind, UdpInputSender, DEFAULT_MAX_CLIPBOARD_BYTES,
+    accept_pending_ip, connect_peer, connect_peer_with_version, spawn_coalesced_sender,
+    verify_pair_proof, ClipboardSync, CoalesceConfig, DiscoveryEvent, InputCoalescer,
+    MdnsAdvertiser, MdnsBrowser, PairingAuth, PeerAdvertisement, PeerInfo, PeerSession,
+    StaticKeypair, TcpControlConfig, TcpControlListener, TransportKind, UdpInputSender,
+    DEFAULT_MAX_CLIPBOARD_BYTES,
 };
-use rimless_proto::{ControlFrame, Edge, InputDatagram, InputEvent, TrackpadGesture};
+use rimless_proto::{
+    is_supported_protocol_version, ControlFrame, Edge, InputDatagram, InputEvent,
+    ProtocolCapabilities, TrackpadGesture,
+};
 use rimless_topology::SeamAlign;
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -239,6 +243,8 @@ impl Drop for PendingReaderGuard {
 /// both [`PendingSessionParts`] and [`AdmitSessionParts`] without field duplication.
 struct SessionCore {
     remote_info: PeerInfo,
+    protocol_version: u16,
+    capabilities: ProtocolCapabilities,
     transport: TransportKind,
     interface_name: Option<String>,
     peer_tcp_addr: SocketAddr,
@@ -257,6 +263,8 @@ impl SessionCore {
         (
             Self {
                 remote_info: session.remote_info,
+                protocol_version: session.protocol_version,
+                capabilities: session.capabilities,
                 transport: session.transport,
                 interface_name: session.interface_name,
                 peer_tcp_addr: session.peer_tcp_addr,
@@ -468,6 +476,8 @@ struct ActivePeer {
     conn_gen: u64,
     initiated_locally: bool,
     remote_info: PeerInfo,
+    protocol_version: u16,
+    capabilities: ProtocolCapabilities,
     sas_code: String,
     transport: TransportKind,
     interface_name: Option<String>,
@@ -513,6 +523,10 @@ impl ActivePeer {
             has_input_override,
             awaiting_approval: self.awaiting_remote_approval,
             remote_paused: self.remote_paused,
+            protocol_version: self.protocol_version,
+            supports_context_pull: self
+                .capabilities
+                .contains(ProtocolCapabilities::CONTEXT_PULL),
             last_heartbeat_rtt_us: self.last_rtt_us,
             udp_datagrams_sent: self.udp_sender_metrics.stats().datagrams_sent,
             udp_datagrams_received: self.rx_dgrams.load(Ordering::Relaxed),
@@ -605,8 +619,10 @@ fn build_known_peers(
             (host_id.clone(), rimless_proto::OsKind::MacOS)
         };
         let host_name = cfg.effective_peer_name(&host_id, &raw_name).to_owned();
-        let protocol_version = if connected.is_some() || pending_peer.is_some() {
-            Some(rimless_proto::PROTOCOL_VERSION)
+        let protocol_version = if let Some(peer) = connected {
+            Some(peer.protocol_version)
+        } else if let Some(peer) = pending_peer {
+            Some(peer.parts_ref().protocol_version)
         } else {
             discovered_peer.and_then(|peer| peer.protocol_version)
         };
@@ -617,7 +633,7 @@ fn build_known_peers(
         );
         let presence = if is_disabled {
             "paused"
-        } else if protocol_version.is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION) {
+        } else if protocol_version.is_some_and(|v| !is_supported_protocol_version(v)) {
             "incompatible"
         } else if pending_peer.is_some() {
             "pending"
@@ -2435,6 +2451,18 @@ pub async fn run_peer_hub(
                                 });
                                 continue;
                             };
+                            if !target_peer
+                                .capabilities
+                                .contains(ProtocolCapabilities::CONTEXT_PULL)
+                            {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!(
+                                        "context_pull_denied:unsupported_peer_version (peer '{}' uses protocol v{})",
+                                        resolved_id, target_peer.protocol_version
+                                    ),
+                                });
+                                continue;
+                            }
                             let peer_name = cfg
                                 .effective_peer_name(&resolved_id, &target_peer.remote_info.host_name)
                                 .to_owned();
@@ -6055,6 +6083,7 @@ mod tests {
         )]);
         for (version, expected) in [
             (1, "incompatible"),
+            (rimless_proto::MIN_PROTOCOL_VERSION, "connecting"),
             (rimless_proto::PROTOCOL_VERSION, "connecting"),
         ] {
             discovered.get_mut("pc").unwrap().protocol_version = Some(version);

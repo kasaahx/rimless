@@ -1083,7 +1083,13 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       const msg = String(err);
-      if (msg.includes("context_pull_denied:unauthorized")) {
+      if (msg.includes("context_pull_denied:unsupported_peer_version")) {
+        showToast(
+          locale === "zh"
+            ? "对方版本较旧（兼容模式），升级到最新版本后即可使用按需抓窗"
+            : "Remote device is running an older protocol version; update it to enable Window Grab"
+        );
+      } else if (msg.includes("context_pull_denied:unauthorized")) {
         showToast(
           locale === "zh"
             ? "对方尚未授权：请在对方「设备连接」中开启“允许按需抓取窗口”"

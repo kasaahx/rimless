@@ -101,6 +101,8 @@ export interface RemotePeerSummary {
   has_input_override?: boolean;
   awaiting_approval?: boolean;
   remote_paused?: boolean;
+  protocol_version?: number;
+  supports_context_pull?: boolean;
   last_heartbeat_rtt_us?: number | null;
   udp_datagrams_sent: number;
   udp_datagrams_received: number;

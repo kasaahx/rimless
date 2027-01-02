@@ -147,20 +147,26 @@ pub fn derive_pairing_psk(code: &str) -> Result<[u8; 32]> {
     Ok(state)
 }
 
-/// Protocol prologue bound into every Noise handshake transcript.
-pub fn handshake_prologue() -> [u8; 6] {
+/// Protocol prologue bound into every Noise handshake transcript for `version`.
+pub fn handshake_prologue_for(version: u16) -> [u8; 6] {
     let mut prologue = [0u8; 6];
     prologue[0..4].copy_from_slice(&PROTOCOL_MAGIC);
-    prologue[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    prologue[4..6].copy_from_slice(&version.to_be_bytes());
     prologue
 }
 
-/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` initiator handshake state.
-pub fn build_initiator(
+/// Protocol prologue bound into every Noise handshake transcript for [`PROTOCOL_VERSION`].
+pub fn handshake_prologue() -> [u8; 6] {
+    handshake_prologue_for(PROTOCOL_VERSION)
+}
+
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` initiator handshake state bound to `version`.
+pub fn build_initiator_for(
     local_keypair: &StaticKeypair,
     _auth: &PairingAuth,
+    version: u16,
 ) -> Result<HandshakeState> {
-    let prologue = handshake_prologue();
+    let prologue = handshake_prologue_for(version);
     let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
     Ok(Builder::new(params)
         .local_private_key(local_keypair.private_key())
@@ -168,17 +174,34 @@ pub fn build_initiator(
         .build_initiator()?)
 }
 
-/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` responder handshake state.
-pub fn build_responder(
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` initiator handshake state for [`PROTOCOL_VERSION`].
+pub fn build_initiator(
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+) -> Result<HandshakeState> {
+    build_initiator_for(local_keypair, auth, PROTOCOL_VERSION)
+}
+
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` responder handshake state bound to `version`.
+pub fn build_responder_for(
     local_keypair: &StaticKeypair,
     _auth: &PairingAuth,
+    version: u16,
 ) -> Result<HandshakeState> {
-    let prologue = handshake_prologue();
+    let prologue = handshake_prologue_for(version);
     let params: snow::params::NoiseParams = NOISE_PATTERN_XX.parse()?;
     Ok(Builder::new(params)
         .local_private_key(local_keypair.private_key())
         .prologue(&prologue)
         .build_responder()?)
+}
+
+/// Builds a `Noise_XX_25519_ChaChaPoly_SHA256` responder handshake state for [`PROTOCOL_VERSION`].
+pub fn build_responder(
+    local_keypair: &StaticKeypair,
+    auth: &PairingAuth,
+) -> Result<HandshakeState> {
+    build_responder_for(local_keypair, auth, PROTOCOL_VERSION)
 }
 
 /// Established Noise transport session shared safely across concurrent TCP and UDP halves.
