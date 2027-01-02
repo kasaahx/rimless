@@ -987,7 +987,8 @@ mod tests {
 
     #[test]
     fn embedded_skill_doc_has_frontmatter_and_core_commands() {
-        assert!(RIMLESS_SKILL_MD.starts_with("---\nname: rimless\n"));
+        let normalized = RIMLESS_SKILL_MD.replace("\r\n", "\n");
+        assert!(normalized.starts_with("---\nname: rimless\n"));
         for snippet in [
             "rimless status --json",
             "rimless clipboard history",
@@ -997,7 +998,7 @@ mod tests {
             "rimless skill print",
         ] {
             assert!(
-                RIMLESS_SKILL_MD.contains(snippet),
+                normalized.contains(snippet),
                 "SKILL.md missing expected snippet: {snippet}"
             );
         }

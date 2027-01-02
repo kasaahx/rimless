@@ -145,7 +145,8 @@ impl Desk {
                     | KvmAction::HideInactiveCursor { .. }
                     | KvmAction::EnsureLocalCursorVisible
                     | KvmAction::NotifyCursorLockChanged(_)
-                    | KvmAction::ExitRemoteSwallowing { warp_to: None } => {}
+                    | KvmAction::ExitRemoteSwallowing { warp_to: None }
+                    | KvmAction::PullRemoteContext => {}
                 }
             }
         }
