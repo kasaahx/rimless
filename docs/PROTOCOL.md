@@ -1,4 +1,4 @@
-# Wire Protocol (v6, compatible with v5)
+# Wire Protocol (v6)
 
 ## Transport Split
 
@@ -19,20 +19,17 @@
 
 ## Protocol Versioning, Extensibility & Encryption
 
-- **Wire version window & rolling upgrades**:
-  - `PROTOCOL_VERSION = 6`, `MIN_PROTOCOL_VERSION = 5`.
-  - Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` wire version.
-  - **Protocol v6 control plane (long-term extensible baseline)**:
+- **Wire baseline (`PROTOCOL_VERSION = 6`)**:
+  - Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` wire version (`6`).
+  - **Extensible TCP control plane**:
     - After the 6-byte `[RMLS][0x00, 0x06]` header, every frame carries an explicit stable 2-byte `frame_type: u16` followed by a self-describing CBOR map payload (`ciborium` + raw `serde_bytes` for binary chunks).
-    - Receivers silently ignore unknown CBOR fields inside known frames and transparently skip unknown future `frame_type` IDs without tearing down the TCP stream, so new optional fields and features can ship without bumping `PROTOCOL_VERSION`.
+    - Receivers silently ignore unknown CBOR fields inside known frames and transparently skip unknown future `frame_type` IDs without tearing down the TCP stream, so new optional fields and features can roll out cleanly without bumping `PROTOCOL_VERSION`.
     - Authenticated `Hello` frames exchange a `capabilities: u64` bitmask (`ProtocolCapabilities`), and both peers intersect `local & remote` to gate optional features (e.g. `CONTEXT_PULL`).
-  - **Protocol v5 rolling compatibility**:
-    - Listeners accept preambles in `MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION` (`5..=6`) and cryptographically bind the exact accepted version into the `Noise_XX` prologue (`RMLS || version`) and encrypted `Hello.version` check, preventing preamble tampering or downgrade outside the safe window.
-    - Discovery dialers connect directly with `min(peer.ver, PROTOCOL_VERSION)`; manual IP dialers automatically retry once if a peer responds with a supported version notice inside `5..=6`, and refuse any version outside the safe window.
-    - When connected to a v5 peer, all v5 capabilities (KVM, gestures, clipboard sync/history, file transfers) work seamlessly while v6-only capabilities (e.g. on-demand window grab) are gated off cleanly.
+  - **Version mismatch handling**:
+    - LAN and AWDL discovery advertise `ver`. Incompatible advertisements are shown in the device list and skipped by automatic discovery dialers. On a mismatched TCP preamble, listeners send a terminal version notice (`00 00`, `RMLS`, big-endian `PROTOCOL_VERSION`), flush/half-close, and reject the connection.
 - **UDP data plane**:
   - High-frequency pointer/input datagrams (`InputDatagram`) remain compact fixed-layout binary (`bincode`) to stay well under a single MTU at 1000Hz+. Future optional UDP event variants are gated by TCP-negotiated `ProtocolCapabilities`.
-- **Session encryption & mesh auth**: Default mesh sessions use `Noise_XX_25519_ChaChaPoly_SHA256` (`PairingAuth::MeshPairCode`, binding `RMLS || negotiated_version` as prologue) so already-trusted peers reconnect automatically by pinned X25519 static key even if pairing codes rotate, while untrusted peers prove knowledge of the pairing code via `Hello.pair_proof` bound to the Noise handshake hash (or receive `PairingCodeRequired` on mismatch). TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
+- **Session encryption & mesh auth**: Default mesh sessions use `Noise_XX_25519_ChaChaPoly_SHA256` (`PairingAuth::MeshPairCode`, binding `RMLS || PROTOCOL_VERSION` as prologue) so already-trusted peers reconnect automatically by pinned X25519 static key even if pairing codes rotate, while untrusted peers prove knowledge of the pairing code via `Hello.pair_proof` bound to the Noise handshake hash (or receive `PairingCodeRequired` on mismatch). TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
 - **UDP anti-replay**: Every `InputDatagram` carries a 64-bit monotonic `seq` validated against a 64-packet sliding replay window (`ReplayWindow`) so minor Wi-Fi packet reordering does not drop valid pointer movement. Receivers check `ReplayWindow::would_accept(seq)` before AEAD verification and commit `ReplayWindow::check_and_accept(seq)` only after ChaCha20-Poly1305 authentication succeeds, preventing spoofed sequence numbers from advancing the window.
 
 ## Input Coalescing & Fail-Safe Heartbeats

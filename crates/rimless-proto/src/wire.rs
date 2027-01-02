@@ -5,21 +5,14 @@ use thiserror::Error;
 use crate::event::InputEvent;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
-/// Lowest wire protocol version accepted in the rolling compatibility window.
-pub const MIN_PROTOCOL_VERSION: u16 = 5;
-/// Current wire protocol version (v6: TLV + self-describing CBOR control plane + capabilities).
+/// Current wire protocol version (v6: extensible TLV + CBOR control plane + capabilities).
 pub const PROTOCOL_VERSION: u16 = 6;
 
-/// Returns `true` when `version` lies inside the safe rolling compatibility window.
-pub const fn is_supported_protocol_version(version: u16) -> bool {
-    version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
-}
-
 bitflags! {
-    /// Authenticated feature capabilities advertised in [`ControlFrame::Hello`] (v6+).
+    /// Authenticated feature capabilities advertised in [`ControlFrame::Hello`].
     ///
-    /// Peers intersect `local & remote` to enable features incrementally without bumping
-    /// [`PROTOCOL_VERSION`] or disconnecting older machines during rolling upgrades.
+    /// Peers intersect `local & remote` to enable new features incrementally without bumping
+    /// [`PROTOCOL_VERSION`] or disconnecting older v6 releases during rolling upgrades.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
     #[serde(transparent)]
     pub struct ProtocolCapabilities: u64 {
@@ -31,12 +24,9 @@ bitflags! {
 }
 
 impl ProtocolCapabilities {
-    /// Full capability set advertised by this build over Protocol v6+.
+    /// Full capability set advertised by this build over Protocol v6.
     pub const CURRENT: Self =
         Self::from_bits_truncate(Self::CONTEXT_PULL.bits() | Self::EXTENSIBLE_CONTROL.bits());
-
-    /// Implicit capability set for a legacy Protocol v5 peer (before capability negotiation).
-    pub const LEGACY_V5: Self = Self::empty();
 }
 
 #[derive(Debug, Error)]
@@ -45,8 +35,8 @@ pub enum ProtoError {
     InvalidMagic,
     #[error("unsupported protocol version: {0}")]
     UnsupportedVersion(u16),
-    #[error("control frame not supported on protocol version {version}")]
-    UnsupportedFrameForVersion { version: u16 },
+    #[error("cannot encode placeholder frame variant")]
+    NonEncodableFrame,
     #[error("invalid control frame envelope: {0}")]
     InvalidEnvelope(&'static str),
     #[error("serialization failed: {0}")]
@@ -335,475 +325,26 @@ pub enum ControlFrame {
 }
 
 impl ControlFrame {
-    /// Encodes this frame using the current [`PROTOCOL_VERSION`] wire format.
+    /// Encodes this frame using the extensible Protocol v6 TLV + CBOR wire format.
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
-        self.encode_for(PROTOCOL_VERSION)
+        wire_v6::encode(self)
     }
 
-    /// Decodes a frame encoded for the current [`PROTOCOL_VERSION`].
+    /// Decodes a Protocol v6 control frame, returning [`ControlFrame::Unknown`] for future
+    /// frame types introduced by newer releases.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        Self::decode_for(PROTOCOL_VERSION, bytes)
-    }
-
-    /// Encodes this frame for a specific negotiated wire `version` within
-    /// [`MIN_PROTOCOL_VERSION`]..=[`PROTOCOL_VERSION`].
-    pub fn encode_for(&self, version: u16) -> Result<Vec<u8>, ProtoError> {
-        match version {
-            5 => wire_v5::encode(self),
-            6 => wire_v6::encode(self),
-            other => Err(ProtoError::UnsupportedVersion(other)),
-        }
-    }
-
-    /// Decodes a frame and verifies its wire header matches the session's `expected_version`.
-    pub fn decode_for(expected_version: u16, bytes: &[u8]) -> Result<Self, ProtoError> {
         if bytes.len() < 6 || bytes[0..4] != PROTOCOL_MAGIC {
             return Err(ProtoError::InvalidMagic);
         }
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if version != expected_version || !is_supported_protocol_version(version) {
+        if version != PROTOCOL_VERSION {
             return Err(ProtoError::UnsupportedVersion(version));
         }
-        match version {
-            5 => wire_v5::decode(&bytes[6..]),
-            6 => wire_v6::decode(&bytes[6..]),
-            other => Err(ProtoError::UnsupportedVersion(other)),
-        }
+        wire_v6::decode(&bytes[6..])
     }
 }
 
-/// Frozen byte-exact Protocol v5 (`v0.2.0-beta.5`) `bincode` control codec for rolling upgrades.
-///
-/// Never add or reorder variants/fields here; v5 wire compatibility relies on this exact layout.
-mod wire_v5 {
-    use super::*;
-
-    #[derive(Serialize, Deserialize)]
-    enum ControlFrameV5 {
-        Hello {
-            version: u16,
-            host_id: String,
-            host_name: String,
-            os: OsKind,
-            displays: Vec<DisplayDescriptor>,
-            pair_proof: Option<[u8; 32]>,
-        },
-        PairingCodeRequired,
-        UdpEndpoint {
-            port: u16,
-            session_id: u32,
-        },
-        Enter {
-            epoch: u64,
-            target_display_id: String,
-            x: i32,
-            y: i32,
-        },
-        Leave {
-            epoch: u64,
-            source_display_id: String,
-            edge: Edge,
-            offset_mm: f32,
-        },
-        Handoff {
-            epoch: u64,
-            target_host_id: String,
-            target_display_id: String,
-            x: i32,
-            y: i32,
-        },
-        ForegroundAppChanged {
-            app_id: String,
-        },
-        ReleaseAllKeys,
-        ClipboardText(String),
-        ClipboardImageChunk {
-            transfer_id: u32,
-            chunk_index: u32,
-            total_chunks: u32,
-            mime: String,
-            data: Vec<u8>,
-        },
-        MacOsRawGesture(Vec<u8>),
-        Ping(u64),
-        Pong(u64),
-        InputBatch(InputDatagram),
-        TopologySync {
-            origins: Vec<SyncedDisplayOrigin>,
-        },
-        DisplaysChanged {
-            displays: Vec<DisplayDescriptor>,
-        },
-        ClipboardHtml {
-            html: String,
-            plain_text: Option<String>,
-        },
-        LockKeyState {
-            caps_lock: bool,
-            num_lock: bool,
-            scroll_lock: bool,
-        },
-        ScreenLock {
-            locked: bool,
-        },
-        FileTransferStart {
-            transfer_id: u64,
-            file_name: String,
-            total_bytes: u64,
-            sha256: [u8; 32],
-        },
-        FileTransferChunk {
-            transfer_id: u64,
-            offset: u64,
-            data: Vec<u8>,
-        },
-        FileTransferComplete {
-            transfer_id: u64,
-        },
-        FileTransferAbort {
-            transfer_id: u64,
-            reason: String,
-        },
-        FileTransferAccept {
-            transfer_id: u64,
-        },
-        FileTransferReject {
-            transfer_id: u64,
-            reason: String,
-        },
-        FileTransferSaved {
-            transfer_id: u64,
-        },
-        HostNameChanged {
-            host_name: String,
-        },
-        PeerPaused {
-            paused: bool,
-        },
-        PeerRevoked,
-        PairingApproved,
-    }
-
-    pub fn encode(frame: &ControlFrame) -> Result<Vec<u8>, ProtoError> {
-        let legacy = match frame {
-            ControlFrame::Hello {
-                version,
-                host_id,
-                host_name,
-                os,
-                displays,
-                pair_proof,
-                ..
-            } => ControlFrameV5::Hello {
-                version: *version,
-                host_id: host_id.clone(),
-                host_name: host_name.clone(),
-                os: *os,
-                displays: displays.clone(),
-                pair_proof: *pair_proof,
-            },
-            ControlFrame::PairingCodeRequired => ControlFrameV5::PairingCodeRequired,
-            ControlFrame::UdpEndpoint { port, session_id } => ControlFrameV5::UdpEndpoint {
-                port: *port,
-                session_id: *session_id,
-            },
-            ControlFrame::Enter {
-                epoch,
-                target_display_id,
-                x,
-                y,
-            } => ControlFrameV5::Enter {
-                epoch: *epoch,
-                target_display_id: target_display_id.clone(),
-                x: *x,
-                y: *y,
-            },
-            ControlFrame::Leave {
-                epoch,
-                source_display_id,
-                edge,
-                offset_mm,
-            } => ControlFrameV5::Leave {
-                epoch: *epoch,
-                source_display_id: source_display_id.clone(),
-                edge: *edge,
-                offset_mm: *offset_mm,
-            },
-            ControlFrame::Handoff {
-                epoch,
-                target_host_id,
-                target_display_id,
-                x,
-                y,
-            } => ControlFrameV5::Handoff {
-                epoch: *epoch,
-                target_host_id: target_host_id.clone(),
-                target_display_id: target_display_id.clone(),
-                x: *x,
-                y: *y,
-            },
-            ControlFrame::ForegroundAppChanged { app_id } => ControlFrameV5::ForegroundAppChanged {
-                app_id: app_id.clone(),
-            },
-            ControlFrame::ReleaseAllKeys => ControlFrameV5::ReleaseAllKeys,
-            ControlFrame::ClipboardText(s) => ControlFrameV5::ClipboardText(s.clone()),
-            ControlFrame::ClipboardImageChunk {
-                transfer_id,
-                chunk_index,
-                total_chunks,
-                mime,
-                data,
-            } => ControlFrameV5::ClipboardImageChunk {
-                transfer_id: *transfer_id,
-                chunk_index: *chunk_index,
-                total_chunks: *total_chunks,
-                mime: mime.clone(),
-                data: data.clone(),
-            },
-            ControlFrame::MacOsRawGesture(raw) => ControlFrameV5::MacOsRawGesture(raw.clone()),
-            ControlFrame::Ping(ts) => ControlFrameV5::Ping(*ts),
-            ControlFrame::Pong(ts) => ControlFrameV5::Pong(*ts),
-            ControlFrame::InputBatch(d) => ControlFrameV5::InputBatch(d.clone()),
-            ControlFrame::TopologySync { origins } => ControlFrameV5::TopologySync {
-                origins: origins.clone(),
-            },
-            ControlFrame::DisplaysChanged { displays } => ControlFrameV5::DisplaysChanged {
-                displays: displays.clone(),
-            },
-            ControlFrame::ClipboardHtml { html, plain_text } => ControlFrameV5::ClipboardHtml {
-                html: html.clone(),
-                plain_text: plain_text.clone(),
-            },
-            ControlFrame::LockKeyState {
-                caps_lock,
-                num_lock,
-                scroll_lock,
-            } => ControlFrameV5::LockKeyState {
-                caps_lock: *caps_lock,
-                num_lock: *num_lock,
-                scroll_lock: *scroll_lock,
-            },
-            ControlFrame::ScreenLock { locked } => ControlFrameV5::ScreenLock { locked: *locked },
-            ControlFrame::FileTransferStart {
-                transfer_id,
-                file_name,
-                total_bytes,
-                sha256,
-            } => ControlFrameV5::FileTransferStart {
-                transfer_id: *transfer_id,
-                file_name: file_name.clone(),
-                total_bytes: *total_bytes,
-                sha256: *sha256,
-            },
-            ControlFrame::FileTransferChunk {
-                transfer_id,
-                offset,
-                data,
-            } => ControlFrameV5::FileTransferChunk {
-                transfer_id: *transfer_id,
-                offset: *offset,
-                data: data.clone(),
-            },
-            ControlFrame::FileTransferComplete { transfer_id } => {
-                ControlFrameV5::FileTransferComplete {
-                    transfer_id: *transfer_id,
-                }
-            }
-            ControlFrame::FileTransferAbort {
-                transfer_id,
-                reason,
-            } => ControlFrameV5::FileTransferAbort {
-                transfer_id: *transfer_id,
-                reason: reason.clone(),
-            },
-            ControlFrame::FileTransferAccept { transfer_id } => {
-                ControlFrameV5::FileTransferAccept {
-                    transfer_id: *transfer_id,
-                }
-            }
-            ControlFrame::FileTransferReject {
-                transfer_id,
-                reason,
-            } => ControlFrameV5::FileTransferReject {
-                transfer_id: *transfer_id,
-                reason: reason.clone(),
-            },
-            ControlFrame::FileTransferSaved { transfer_id } => ControlFrameV5::FileTransferSaved {
-                transfer_id: *transfer_id,
-            },
-            ControlFrame::HostNameChanged { host_name } => ControlFrameV5::HostNameChanged {
-                host_name: host_name.clone(),
-            },
-            ControlFrame::PeerPaused { paused } => ControlFrameV5::PeerPaused { paused: *paused },
-            ControlFrame::PeerRevoked => ControlFrameV5::PeerRevoked,
-            ControlFrame::PairingApproved => ControlFrameV5::PairingApproved,
-            ControlFrame::ContextPullRequest { .. }
-            | ControlFrame::ContextPullMeta { .. }
-            | ControlFrame::ContextPullChunk { .. }
-            | ControlFrame::ContextPullDenied { .. }
-            | ControlFrame::Unknown { .. } => {
-                return Err(ProtoError::UnsupportedFrameForVersion { version: 5 });
-            }
-        };
-
-        let mut buf = Vec::with_capacity(64);
-        buf.extend_from_slice(&PROTOCOL_MAGIC);
-        buf.extend_from_slice(&5u16.to_be_bytes());
-        bincode::serialize_into(&mut buf, &legacy)?;
-        Ok(buf)
-    }
-
-    pub fn decode(payload: &[u8]) -> Result<ControlFrame, ProtoError> {
-        let legacy: ControlFrameV5 = bincode::deserialize(payload)?;
-        Ok(match legacy {
-            ControlFrameV5::Hello {
-                version,
-                host_id,
-                host_name,
-                os,
-                displays,
-                pair_proof,
-            } => ControlFrame::Hello {
-                version,
-                host_id,
-                host_name,
-                os,
-                displays,
-                pair_proof,
-                capabilities: ProtocolCapabilities::LEGACY_V5,
-            },
-            ControlFrameV5::PairingCodeRequired => ControlFrame::PairingCodeRequired,
-            ControlFrameV5::UdpEndpoint { port, session_id } => {
-                ControlFrame::UdpEndpoint { port, session_id }
-            }
-            ControlFrameV5::Enter {
-                epoch,
-                target_display_id,
-                x,
-                y,
-            } => ControlFrame::Enter {
-                epoch,
-                target_display_id,
-                x,
-                y,
-            },
-            ControlFrameV5::Leave {
-                epoch,
-                source_display_id,
-                edge,
-                offset_mm,
-            } => ControlFrame::Leave {
-                epoch,
-                source_display_id,
-                edge,
-                offset_mm,
-            },
-            ControlFrameV5::Handoff {
-                epoch,
-                target_host_id,
-                target_display_id,
-                x,
-                y,
-            } => ControlFrame::Handoff {
-                epoch,
-                target_host_id,
-                target_display_id,
-                x,
-                y,
-            },
-            ControlFrameV5::ForegroundAppChanged { app_id } => {
-                ControlFrame::ForegroundAppChanged { app_id }
-            }
-            ControlFrameV5::ReleaseAllKeys => ControlFrame::ReleaseAllKeys,
-            ControlFrameV5::ClipboardText(s) => ControlFrame::ClipboardText(s),
-            ControlFrameV5::ClipboardImageChunk {
-                transfer_id,
-                chunk_index,
-                total_chunks,
-                mime,
-                data,
-            } => ControlFrame::ClipboardImageChunk {
-                transfer_id,
-                chunk_index,
-                total_chunks,
-                mime,
-                data,
-            },
-            ControlFrameV5::MacOsRawGesture(raw) => ControlFrame::MacOsRawGesture(raw),
-            ControlFrameV5::Ping(ts) => ControlFrame::Ping(ts),
-            ControlFrameV5::Pong(ts) => ControlFrame::Pong(ts),
-            ControlFrameV5::InputBatch(d) => ControlFrame::InputBatch(d),
-            ControlFrameV5::TopologySync { origins } => ControlFrame::TopologySync { origins },
-            ControlFrameV5::DisplaysChanged { displays } => {
-                ControlFrame::DisplaysChanged { displays }
-            }
-            ControlFrameV5::ClipboardHtml { html, plain_text } => {
-                ControlFrame::ClipboardHtml { html, plain_text }
-            }
-            ControlFrameV5::LockKeyState {
-                caps_lock,
-                num_lock,
-                scroll_lock,
-            } => ControlFrame::LockKeyState {
-                caps_lock,
-                num_lock,
-                scroll_lock,
-            },
-            ControlFrameV5::ScreenLock { locked } => ControlFrame::ScreenLock { locked },
-            ControlFrameV5::FileTransferStart {
-                transfer_id,
-                file_name,
-                total_bytes,
-                sha256,
-            } => ControlFrame::FileTransferStart {
-                transfer_id,
-                file_name,
-                total_bytes,
-                sha256,
-            },
-            ControlFrameV5::FileTransferChunk {
-                transfer_id,
-                offset,
-                data,
-            } => ControlFrame::FileTransferChunk {
-                transfer_id,
-                offset,
-                data,
-            },
-            ControlFrameV5::FileTransferComplete { transfer_id } => {
-                ControlFrame::FileTransferComplete { transfer_id }
-            }
-            ControlFrameV5::FileTransferAbort {
-                transfer_id,
-                reason,
-            } => ControlFrame::FileTransferAbort {
-                transfer_id,
-                reason,
-            },
-            ControlFrameV5::FileTransferAccept { transfer_id } => {
-                ControlFrame::FileTransferAccept { transfer_id }
-            }
-            ControlFrameV5::FileTransferReject {
-                transfer_id,
-                reason,
-            } => ControlFrame::FileTransferReject {
-                transfer_id,
-                reason,
-            },
-            ControlFrameV5::FileTransferSaved { transfer_id } => {
-                ControlFrame::FileTransferSaved { transfer_id }
-            }
-            ControlFrameV5::HostNameChanged { host_name } => {
-                ControlFrame::HostNameChanged { host_name }
-            }
-            ControlFrameV5::PeerPaused { paused } => ControlFrame::PeerPaused { paused },
-            ControlFrameV5::PeerRevoked => ControlFrame::PeerRevoked,
-            ControlFrameV5::PairingApproved => ControlFrame::PairingApproved,
-        })
-    }
-}
-
-/// Extensible Protocol v6+ TLV + CBOR control plane codec.
+/// Extensible Protocol v6 TLV + CBOR control plane codec.
 ///
 /// Wire layout after the 6-byte `[RMLS][version=6]` prefix:
 /// - `[0..2]`: explicit stable `frame_type: u16` (big-endian)
@@ -1332,9 +873,7 @@ mod wire_v6 {
                     reason: reason.clone(),
                 },
             ),
-            ControlFrame::Unknown { .. } => {
-                Err(ProtoError::UnsupportedFrameForVersion { version: 6 })
-            }
+            ControlFrame::Unknown { .. } => Err(ProtoError::NonEncodableFrame),
         }
     }
 
@@ -1707,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_all_v6_and_v5_control_frames() {
+    fn roundtrip_all_v6_control_frames() {
         let display = DisplayDescriptor {
             display_id: "cg-1".into(),
             name: "Display 1 (Main)".into(),
@@ -1725,7 +1264,16 @@ mod tests {
             },
         };
 
-        let shared_frames = vec![
+        let frames = vec![
+            ControlFrame::Hello {
+                version: PROTOCOL_VERSION,
+                host_id: "mac".into(),
+                host_name: "MacPro".into(),
+                os: OsKind::MacOS,
+                displays: vec![display.clone()],
+                pair_proof: Some([0x11; 32]),
+                capabilities: ProtocolCapabilities::CURRENT,
+            },
             ControlFrame::PairingCodeRequired,
             ControlFrame::Enter {
                 epoch: 2,
@@ -1774,7 +1322,7 @@ mod tests {
                 }],
             },
             ControlFrame::DisplaysChanged {
-                displays: vec![display.clone()],
+                displays: vec![display],
             },
             ControlFrame::ClipboardHtml {
                 html: "<p><b>Rimless</b> 富文本</p>".into(),
@@ -1814,43 +1362,6 @@ mod tests {
             ControlFrame::PeerPaused { paused: true },
             ControlFrame::PeerRevoked,
             ControlFrame::PairingApproved,
-        ];
-
-        for frame in &shared_frames {
-            let enc6 = frame.encode_for(6).unwrap();
-            assert_eq!(ControlFrame::decode_for(6, &enc6).unwrap(), *frame);
-
-            let enc5 = frame.encode_for(5).unwrap();
-            assert_eq!(ControlFrame::decode_for(5, &enc5).unwrap(), *frame);
-        }
-
-        // Hello roundtrip on both v6 (preserving capabilities) and v5 (empty legacy caps).
-        let hello6 = ControlFrame::Hello {
-            version: 6,
-            host_id: "mac".into(),
-            host_name: "MacPro".into(),
-            os: OsKind::MacOS,
-            displays: vec![display.clone()],
-            pair_proof: Some([0x11; 32]),
-            capabilities: ProtocolCapabilities::CURRENT,
-        };
-        let enc_h6 = hello6.encode_for(6).unwrap();
-        assert_eq!(ControlFrame::decode_for(6, &enc_h6).unwrap(), hello6);
-
-        let hello5 = ControlFrame::Hello {
-            version: 5,
-            host_id: "pc".into(),
-            host_name: "CCPC".into(),
-            os: OsKind::Windows,
-            displays: vec![display],
-            pair_proof: None,
-            capabilities: ProtocolCapabilities::LEGACY_V5,
-        };
-        let enc_h5 = hello5.encode_for(5).unwrap();
-        assert_eq!(ControlFrame::decode_for(5, &enc_h5).unwrap(), hello5);
-
-        // v6-only frames roundtrip on v6 and are rejected on v5.
-        for frame in [
             ControlFrame::ContextPullRequest {
                 request_id: 7,
                 scope: ContextScope::ActiveWindow,
@@ -1882,13 +1393,11 @@ mod tests {
                 request_id: 7,
                 reason: "unauthorized".into(),
             },
-        ] {
-            let encoded = frame.encode_for(6).unwrap();
-            assert_eq!(ControlFrame::decode_for(6, &encoded).unwrap(), frame);
-            assert!(matches!(
-                frame.encode_for(5),
-                Err(ProtoError::UnsupportedFrameForVersion { version: 5 })
-            ));
+        ];
+
+        for frame in &frames {
+            let encoded = frame.encode().unwrap();
+            assert_eq!(ControlFrame::decode(&encoded).unwrap(), *frame);
         }
     }
 
@@ -1901,18 +1410,18 @@ mod tests {
         }
         let mut unknown = Vec::new();
         unknown.extend_from_slice(&PROTOCOL_MAGIC);
-        unknown.extend_from_slice(&6u16.to_be_bytes());
+        unknown.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
         unknown.extend_from_slice(&0x7777u16.to_be_bytes());
         ciborium::into_writer(&FutureBody { future_field: 42 }, &mut unknown).unwrap();
         assert_eq!(
-            ControlFrame::decode_for(6, &unknown).unwrap(),
+            ControlFrame::decode(&unknown).unwrap(),
             ControlFrame::Unknown { frame_type: 0x7777 }
         );
 
         // 2. Newer peer adds an extra named field inside v6 Hello CBOR map -> silently ignored.
         let mut future_hello = Vec::new();
         future_hello.extend_from_slice(&PROTOCOL_MAGIC);
-        future_hello.extend_from_slice(&6u16.to_be_bytes());
+        future_hello.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
         future_hello.extend_from_slice(&0x0001u16.to_be_bytes());
         #[derive(Serialize)]
         struct FutureHello {
@@ -1926,7 +1435,7 @@ mod tests {
         }
         ciborium::into_writer(
             &FutureHello {
-                version: 6,
+                version: PROTOCOL_VERSION,
                 host_id: "mac-future",
                 host_name: "MacFuture",
                 os: OsKind::MacOS,
@@ -1938,9 +1447,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ControlFrame::decode_for(6, &future_hello).unwrap(),
+            ControlFrame::decode(&future_hello).unwrap(),
             ControlFrame::Hello {
-                version: 6,
+                version: PROTOCOL_VERSION,
                 host_id: "mac-future".into(),
                 host_name: "MacFuture".into(),
                 os: OsKind::MacOS,
@@ -1959,7 +1468,7 @@ mod tests {
             offset: 48 * 1024,
             data: payload.clone(),
         };
-        let encoded = frame.encode_for(6).unwrap();
+        let encoded = frame.encode().unwrap();
         // Raw CBOR byte string adds only tiny map/header overhead (<= 64 bytes for 48 KiB chunk).
         assert!(
             encoded.len() <= payload.len() + 64,
@@ -1967,6 +1476,6 @@ mod tests {
             encoded.len(),
             payload.len()
         );
-        assert_eq!(ControlFrame::decode_for(6, &encoded).unwrap(), frame);
+        assert_eq!(ControlFrame::decode(&encoded).unwrap(), frame);
     }
 }

@@ -16,7 +16,6 @@ pub(super) fn spawn_peer_io(
     let core = session.core;
     let host_id = core.remote_info.host_id.clone();
     let remote_info = core.remote_info;
-    let protocol_version = core.protocol_version;
     let capabilities = core.capabilities;
     let sas_code = core.noise.sas_code();
     let transport = core.transport;
@@ -302,7 +301,6 @@ pub(super) fn spawn_peer_io(
         conn_gen,
         initiated_locally,
         remote_info,
-        protocol_version,
         capabilities,
         sas_code,
         transport,

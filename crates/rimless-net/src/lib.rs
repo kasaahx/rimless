@@ -33,19 +33,17 @@ pub use discovery::{
 };
 pub use error::{NetError, Result};
 pub use session::{
-    accept_peer, accept_peer_live, accept_pending_ip, connect_peer, connect_peer_with_version,
-    PeerInfo, PeerSession, PendingIpAccept, TransportKind,
+    accept_peer, accept_peer_live, accept_pending_ip, connect_peer, PeerInfo, PeerSession,
+    PendingIpAccept, TransportKind,
 };
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 pub use session::{
     accept_peer_awdl, accept_peer_awdl_live, accept_pending_awdl, connect_peer_awdl_addr,
-    connect_peer_awdl_auto, connect_peer_awdl_service, connect_peer_awdl_service_with_version,
-    AwdlControlListener, PendingAwdlAccept,
+    connect_peer_awdl_auto, connect_peer_awdl_service, AwdlControlListener, PendingAwdlAccept,
 };
 pub use tcp::{
-    connect_control, connect_control_with_version, TcpControlConfig, TcpControlConnection,
-    TcpControlListener, TcpControlReader, TcpControlWriter, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_MAX_CONTROL_FRAME_BYTES,
+    connect_control, TcpControlConfig, TcpControlConnection, TcpControlListener, TcpControlReader,
+    TcpControlWriter, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONTROL_FRAME_BYTES,
 };
 pub use udp::{
     spawn_coalesced_sender, UdpDropReason, UdpInputChannel, UdpInputReceiver, UdpInputSender,

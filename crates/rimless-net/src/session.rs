@@ -4,8 +4,6 @@ use std::time::Duration;
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use std::time::Instant;
 
-#[cfg(all(target_os = "macos", feature = "awdl"))]
-use rimless_proto::is_supported_protocol_version;
 use rimless_proto::{
     ControlFrame, DisplayDescriptor, OsKind, ProtoError, ProtocolCapabilities, PROTOCOL_VERSION,
 };
@@ -24,8 +22,8 @@ use crate::error::{NetError, Result};
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::tcp::{accept_awdl_control, initiate_awdl_control};
 use crate::tcp::{
-    accept_ip_control, connect_control_with_version, TcpControlConfig, TcpControlConnection,
-    TcpControlListener, TcpControlReader, TcpControlWriter,
+    accept_ip_control, connect_control, TcpControlConfig, TcpControlConnection, TcpControlListener,
+    TcpControlReader, TcpControlWriter,
 };
 #[cfg(all(target_os = "macos", feature = "awdl"))]
 use crate::udp::split_awdl_udp;
@@ -83,8 +81,6 @@ impl PeerInfo {
 pub struct PeerSession {
     pub local_info: PeerInfo,
     pub remote_info: PeerInfo,
-    /// Wire protocol version negotiated and cryptographically bound into this session.
-    pub protocol_version: u16,
     /// Intersection of local and remote feature capabilities negotiated inside `Hello`.
     pub capabilities: ProtocolCapabilities,
     /// Optional one-time pairing-code proof presented by the remote peer inside `Hello`.
@@ -201,23 +197,17 @@ fn build_hello_frame(
     local_info: &PeerInfo,
     noise: &NoiseSession,
     pair_code_for_proof: Option<&str>,
-    protocol_version: u16,
 ) -> ControlFrame {
     let pair_proof =
         pair_code_for_proof.and_then(|code| compute_pair_proof(noise.handshake_hash(), code).ok());
-    let capabilities = if protocol_version >= 6 {
-        ProtocolCapabilities::CURRENT
-    } else {
-        ProtocolCapabilities::LEGACY_V5
-    };
     ControlFrame::Hello {
-        version: protocol_version,
+        version: PROTOCOL_VERSION,
         host_id: local_info.host_id.clone(),
         host_name: local_info.host_name.clone(),
         os: local_info.os,
         displays: local_info.displays.clone(),
         pair_proof,
-        capabilities,
+        capabilities: ProtocolCapabilities::CURRENT,
     }
 }
 
@@ -230,29 +220,7 @@ pub async fn connect_peer<A: ToSocketAddrs>(
     config: &TcpControlConfig,
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
-    connect_peer_with_version(
-        addr,
-        local_keypair,
-        auth,
-        config,
-        local_info,
-        PROTOCOL_VERSION,
-    )
-    .await
-}
-
-/// Connects to a remote peer preferring `preferred_version` (falling back safely inside the
-/// rolling compatibility window when the peer responds with a supported legacy version notice).
-pub async fn connect_peer_with_version<A: ToSocketAddrs>(
-    addr: A,
-    local_keypair: &StaticKeypair,
-    auth: &PairingAuth,
-    config: &TcpControlConfig,
-    local_info: PeerInfo,
-    preferred_version: u16,
-) -> Result<PeerSession> {
-    let conn =
-        connect_control_with_version(addr, local_keypair, auth, config, preferred_version).await?;
+    let conn = connect_control(addr, local_keypair, auth, config).await?;
     negotiate_session(
         conn,
         local_info,
@@ -277,7 +245,6 @@ async fn negotiate_session(
     handshake_timeout: Duration,
 ) -> Result<PeerSession> {
     let peer_tcp_addr = conn.peer_addr();
-    let protocol_version = conn.protocol_version();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
 
     // Bind local UDP socket on the matching IP family (using loopback when peer is loopback
@@ -286,7 +253,7 @@ async fn negotiate_session(
     let udp_channel = UdpInputChannel::bind(udp_bind_addr, noise.clone()).await?;
     let local_udp_addr = udp_channel.local_addr()?;
 
-    let local_hello = build_hello_frame(&local_info, &noise, pair_code_for_proof, protocol_version);
+    let local_hello = build_hello_frame(&local_info, &noise, pair_code_for_proof);
     let local_udp = ControlFrame::UdpEndpoint {
         port: local_udp_addr.port(),
         session_id: noise.session_id(),
@@ -297,7 +264,7 @@ async fn negotiate_session(
     tcp_writer.send(&local_udp).await?;
 
     let (remote_info, remote_pair_proof, capabilities) =
-        recv_remote_hello(&mut tcp_reader, protocol_version, handshake_timeout).await?;
+        recv_remote_hello(&mut tcp_reader, handshake_timeout).await?;
     let remote_udp_port =
         recv_remote_udp_port(&mut tcp_reader, noise.session_id(), handshake_timeout).await?;
 
@@ -357,7 +324,6 @@ async fn negotiate_session(
     Ok(PeerSession {
         local_info,
         remote_info,
-        protocol_version,
         capabilities,
         remote_pair_proof,
         transport: TransportKind::Ip,
@@ -392,7 +358,6 @@ async fn recv_control_with_timeout(
 
 async fn recv_remote_hello(
     tcp_reader: &mut TcpControlReader,
-    expected_version: u16,
     timeout: Duration,
 ) -> Result<(PeerInfo, Option<[u8; 32]>, ProtocolCapabilities)> {
     let remote_hello = recv_control_with_timeout(tcp_reader, timeout, "peer Hello").await?;
@@ -406,14 +371,10 @@ async fn recv_remote_hello(
             pair_proof,
             capabilities,
         } => {
-            if version != expected_version {
+            if version != PROTOCOL_VERSION {
                 return Err(NetError::Proto(ProtoError::UnsupportedVersion(version)));
             }
-            let negotiated_caps = if expected_version >= 6 {
-                ProtocolCapabilities::CURRENT & capabilities
-            } else {
-                ProtocolCapabilities::LEGACY_V5
-            };
+            let negotiated_caps = ProtocolCapabilities::CURRENT & capabilities;
             Ok((
                 PeerInfo {
                     host_id,
@@ -528,12 +489,10 @@ impl PendingAwdlAccept {
                 accept_awdl_control(tcp_conn, &self.local_keypair, &auth, &self.config).await?;
 
             let peer_tcp_addr = conn.peer_addr();
-            let protocol_version = conn.protocol_version();
             let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
 
             let fwd_listener = AwdlUdpListener::bind(0).await?;
-            let local_hello =
-                build_hello_frame(&local_info, &noise, auth.mesh_pair_code(), protocol_version);
+            let local_hello = build_hello_frame(&local_info, &noise, auth.mesh_pair_code());
             let local_udp = ControlFrame::UdpEndpoint {
                 port: fwd_listener.local_port(),
                 session_id: noise.session_id(),
@@ -543,7 +502,7 @@ impl PendingAwdlAccept {
             tcp_writer.send(&local_udp).await?;
 
             let (remote_info, remote_pair_proof, capabilities) =
-                recv_remote_hello(&mut tcp_reader, protocol_version, timeout).await?;
+                recv_remote_hello(&mut tcp_reader, timeout).await?;
             let _remote_udp_hint =
                 recv_remote_udp_port(&mut tcp_reader, noise.session_id(), timeout).await?;
 
@@ -568,7 +527,6 @@ impl PendingAwdlAccept {
             Ok(PeerSession {
                 local_info,
                 remote_info,
-                protocol_version,
                 capabilities,
                 remote_pair_proof,
                 transport: TransportKind::Awdl,
@@ -702,64 +660,9 @@ pub async fn connect_peer_awdl_service(
     config: &TcpControlConfig,
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
-    connect_peer_awdl_service_with_version(
-        service_name,
-        local_keypair,
-        auth,
-        config,
-        local_info,
-        PROTOCOL_VERSION,
-    )
-    .await
-}
-
-/// Connects to a named Bonjour `_rimless._tcp` service over macOS `Network.framework` P2P,
-/// preferring `preferred_version` and retrying once on a supported peer version notice.
-#[cfg(all(target_os = "macos", feature = "awdl"))]
-pub async fn connect_peer_awdl_service_with_version(
-    service_name: &str,
-    local_keypair: &StaticKeypair,
-    auth: &PairingAuth,
-    config: &TcpControlConfig,
-    local_info: PeerInfo,
-    preferred_version: u16,
-) -> Result<PeerSession> {
-    let initial_version = if is_supported_protocol_version(preferred_version) {
-        preferred_version
-    } else {
-        PROTOCOL_VERSION
-    };
     let tcp_conn =
         AwdlTcpConnection::connect_bonjour(service_name, config.handshake_timeout).await?;
-    match connect_awdl_established(
-        tcp_conn,
-        local_keypair,
-        auth,
-        config,
-        local_info.clone(),
-        initial_version,
-    )
-    .await
-    {
-        Ok(sess) => Ok(sess),
-        Err(NetError::Proto(ProtoError::UnsupportedVersion(remote_version)))
-            if is_supported_protocol_version(remote_version)
-                && remote_version != initial_version =>
-        {
-            let retry_conn =
-                AwdlTcpConnection::connect_bonjour(service_name, config.handshake_timeout).await?;
-            connect_awdl_established(
-                retry_conn,
-                local_keypair,
-                auth,
-                config,
-                local_info,
-                remote_version,
-            )
-            .await
-        }
-        Err(err) => Err(err),
-    }
+    connect_awdl_established(tcp_conn, local_keypair, auth, config, local_info).await
 }
 
 /// Discovers a nearby Rimless peer over macOS Bonjour P2P (AWDL + LAN) and connects immediately
@@ -821,35 +724,7 @@ pub async fn connect_peer_awdl_addr(
     local_info: PeerInfo,
 ) -> Result<PeerSession> {
     let tcp_conn = AwdlTcpConnection::connect_raw_addr(addr, config.handshake_timeout).await?;
-    match connect_awdl_established(
-        tcp_conn,
-        local_keypair,
-        auth,
-        config,
-        local_info.clone(),
-        PROTOCOL_VERSION,
-    )
-    .await
-    {
-        Ok(sess) => Ok(sess),
-        Err(NetError::Proto(ProtoError::UnsupportedVersion(remote_version)))
-            if is_supported_protocol_version(remote_version)
-                && remote_version != PROTOCOL_VERSION =>
-        {
-            let retry_conn =
-                AwdlTcpConnection::connect_raw_addr(addr, config.handshake_timeout).await?;
-            connect_awdl_established(
-                retry_conn,
-                local_keypair,
-                auth,
-                config,
-                local_info,
-                remote_version,
-            )
-            .await
-        }
-        Err(err) => Err(err),
-    }
+    connect_awdl_established(tcp_conn, local_keypair, auth, config, local_info).await
 }
 
 #[cfg(all(target_os = "macos", feature = "awdl"))]
@@ -859,7 +734,6 @@ async fn connect_awdl_established(
     auth: &PairingAuth,
     config: &TcpControlConfig,
     local_info: PeerInfo,
-    protocol_version: u16,
 ) -> Result<PeerSession> {
     let tcp_path = tcp_conn.path_info();
     tracing::debug!(
@@ -873,27 +747,16 @@ async fn connect_awdl_established(
     })?;
     let interface_name = tcp_path.interface_name.clone();
 
-    let conn =
-        initiate_awdl_control(tcp_conn, local_keypair, auth, config, protocol_version).await?;
+    let conn = initiate_awdl_control(tcp_conn, local_keypair, auth, config).await?;
     tracing::debug!("client AWDL Noise_XX control handshake complete");
     let peer_tcp_addr = conn.peer_addr();
-    let negotiated_version = conn.protocol_version();
     let (mut tcp_reader, mut tcp_writer, noise) = conn.split();
 
-    let local_hello = build_hello_frame(
-        &local_info,
-        &noise,
-        auth.mesh_pair_code(),
-        negotiated_version,
-    );
+    let local_hello = build_hello_frame(&local_info, &noise, auth.mesh_pair_code());
     tcp_writer.send(&local_hello).await?;
 
-    let (remote_info, remote_pair_proof, capabilities) = recv_remote_hello(
-        &mut tcp_reader,
-        negotiated_version,
-        config.handshake_timeout,
-    )
-    .await?;
+    let (remote_info, remote_pair_proof, capabilities) =
+        recv_remote_hello(&mut tcp_reader, config.handshake_timeout).await?;
     let remote_udp_port = recv_remote_udp_port(
         &mut tcp_reader,
         noise.session_id(),
@@ -967,7 +830,6 @@ async fn connect_awdl_established(
     Ok(PeerSession {
         local_info,
         remote_info,
-        protocol_version: negotiated_version,
         capabilities,
         remote_pair_proof,
         transport: TransportKind::Awdl,
@@ -1035,8 +897,6 @@ mod tests {
         let mut server_sess = srv.await.unwrap();
 
         assert_eq!(client_sess.transport, TransportKind::Ip);
-        assert_eq!(client_sess.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(server_sess.protocol_version, PROTOCOL_VERSION);
         assert_eq!(client_sess.capabilities, ProtocolCapabilities::CURRENT);
         assert_eq!(server_sess.capabilities, ProtocolCapabilities::CURRENT);
         assert_eq!(client_sess.remote_info.host_id, "win-desk");
@@ -1135,68 +995,6 @@ mod tests {
         assert!(!sess.udp_tx_ready);
         assert!(!sess.udp_rx_ready);
         assert_eq!(sess.input_transport_label(), "tcp-fallback");
-    }
-
-    #[tokio::test]
-    async fn v5_compat_peer_session_negotiates_without_v6_capabilities() {
-        let server_kp = StaticKeypair::generate().unwrap();
-        let client_kp = StaticKeypair::generate().unwrap();
-        let auth = PairingAuth::from_code("555666");
-
-        let listener = TcpControlListener::bind(
-            "127.0.0.1:0",
-            server_kp,
-            auth.clone(),
-            TcpControlConfig::default(),
-        )
-        .await
-        .unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server_info = PeerInfo {
-            host_id: "new-mac".into(),
-            host_name: "New Mac".into(),
-            os: OsKind::MacOS,
-            displays: vec![],
-        };
-        let client_info = PeerInfo {
-            host_id: "old-win".into(),
-            host_name: "Old Win".into(),
-            os: OsKind::Windows,
-            displays: vec![],
-        };
-
-        let srv = tokio::spawn(async move { accept_peer(&listener, server_info).await.unwrap() });
-        let mut client_sess = connect_peer_with_version(
-            addr,
-            &client_kp,
-            &auth,
-            &TcpControlConfig::default(),
-            client_info,
-            5,
-        )
-        .await
-        .unwrap();
-        let mut server_sess = srv.await.unwrap();
-
-        assert_eq!(client_sess.protocol_version, 5);
-        assert_eq!(server_sess.protocol_version, 5);
-        assert!(!client_sess
-            .capabilities
-            .contains(ProtocolCapabilities::CONTEXT_PULL));
-        assert!(!server_sess
-            .capabilities
-            .contains(ProtocolCapabilities::CONTEXT_PULL));
-
-        client_sess
-            .tcp_writer
-            .send(&ControlFrame::ClipboardText("v5-hello".into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            server_sess.tcp_reader.recv().await.unwrap(),
-            Some(ControlFrame::ClipboardText("v5-hello".into()))
-        );
     }
 
     #[cfg(all(target_os = "macos", feature = "awdl"))]
