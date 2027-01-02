@@ -149,6 +149,7 @@ async fn pick_file_save_dir() -> Result<serde_json::Value, String> {
         shake_to_recall: None,
         prevent_fullscreen_crossing: None,
         normalize_pointer_speed: None,
+        pointer_speed: None,
         clipboard_mode: None,
         clipboard_max_mb: None,
         sync_lock_keys: None,
@@ -905,9 +906,11 @@ fn spawn_single_instance_listener(app: AppHandle) {
 const CLIPBOARD_POPUP_LABEL: &str = "clipboard-popup";
 const CLIPBOARD_PREVIEW_LABEL: &str = "clipboard-preview";
 const CLIPBOARD_POPUP_WIDTH: f64 = 344.0;
+const CLIPBOARD_POPUP_MIN_HEIGHT: f64 = 152.0;
 const CLIPBOARD_POPUP_HEIGHT: f64 = 468.0;
 const CLIPBOARD_PREVIEW_WIDTH: f64 = 320.0;
-const CLIPBOARD_PREVIEW_HEIGHT: f64 = 360.0;
+const CLIPBOARD_PREVIEW_MIN_HEIGHT: f64 = 156.0;
+const CLIPBOARD_PREVIEW_HEIGHT: f64 = 380.0;
 
 static CLIPBOARD_POPUP_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -957,6 +960,7 @@ fn ensure_clipboard_preview_window(app: &AppHandle) -> Option<tauri::WebviewWind
 
     let win = builder.build().ok()?;
     native::configure_popup_window(&win);
+    native::resize_popup_height(&win, CLIPBOARD_PREVIEW_WIDTH, CLIPBOARD_PREVIEW_HEIGHT);
 
     let handle = app.clone();
     win.on_window_event(move |event| {
@@ -988,6 +992,7 @@ fn ensure_clipboard_popup_window(app: &AppHandle) -> Option<tauri::WebviewWindow
 
     let win = builder.build().ok()?;
     native::configure_popup_window(&win);
+    native::resize_popup_height(&win, CLIPBOARD_POPUP_WIDTH, CLIPBOARD_POPUP_HEIGHT);
 
     let handle = app.clone();
     win.on_window_event(move |event| match event {
@@ -1072,6 +1077,34 @@ fn hide_clipboard_preview(app: AppHandle) {
     let _ = app.run_on_main_thread(move || {
         if let Some(preview_win) = handle.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
             native::hide_window(&preview_win);
+        }
+    });
+}
+
+#[tauri::command]
+fn resize_clipboard_popup(app: AppHandle, height: f64) {
+    if !height.is_finite() {
+        return;
+    }
+    let clamped = height.clamp(CLIPBOARD_POPUP_MIN_HEIGHT, CLIPBOARD_POPUP_HEIGHT);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_webview_window(CLIPBOARD_POPUP_LABEL) {
+            native::resize_popup_height(&win, CLIPBOARD_POPUP_WIDTH, clamped);
+        }
+    });
+}
+
+#[tauri::command]
+fn resize_clipboard_preview(app: AppHandle, height: f64) {
+    if !height.is_finite() {
+        return;
+    }
+    let clamped = height.clamp(CLIPBOARD_PREVIEW_MIN_HEIGHT, CLIPBOARD_PREVIEW_HEIGHT);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+            native::resize_popup_height(&win, CLIPBOARD_PREVIEW_WIDTH, clamped);
         }
     });
 }
@@ -2080,6 +2113,8 @@ fn main() {
             open_clipboard_popup,
             show_clipboard_preview,
             hide_clipboard_preview,
+            resize_clipboard_popup,
+            resize_clipboard_preview,
             read_clipboard_image_data_url,
             pick_and_send_file,
             pick_file_save_dir,
@@ -2383,6 +2418,7 @@ mod tests {
                 "gesture_mode": "off",
                 "edge_push_px": 6.0,
                 "normalize_pointer_speed": true,
+                "pointer_speed": 1.0,
                 "udp_datagrams_sent": 0,
                 "udp_datagrams_received": 0,
                 "udp_replay_drops": 0,

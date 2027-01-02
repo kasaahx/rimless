@@ -206,6 +206,35 @@ void rimless_macos_position_preview_beside(
     }
 }
 
+/// Resizes a floating popup window vertically while keeping its top edge anchored (Maccy
+/// `verticallyResize` geometry in Cocoa bottom-left coordinates) and clamped to `visibleFrame`.
+void rimless_macos_resize_popup_height(
+    void *ns_window_ptr,
+    double width_logical,
+    double height_logical
+) {
+    if (!ns_window_ptr || height_logical <= 0.0) return;
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+        NSRect frame = win.frame;
+        CGFloat newW = width_logical > 0.0 ? (CGFloat)width_logical : frame.size.width;
+        CGFloat newH = (CGFloat)height_logical;
+        if (fabs(frame.size.height - newH) < 0.5 && fabs(frame.size.width - newW) < 0.5) {
+            return;
+        }
+        CGFloat newY = frame.origin.y + (frame.size.height - newH);
+        NSScreen *screen = win.screen ?: [NSScreen mainScreen];
+        if (screen) {
+            NSRect vf = screen.visibleFrame;
+            CGFloat minY = vf.origin.y;
+            CGFloat maxY = NSMaxY(vf) - newH;
+            if (maxY < minY) maxY = minY;
+            newY = MIN(MAX(newY, minY), maxY);
+        }
+        [win setFrame:NSMakeRect(frame.origin.x, newY, newW, newH) display:YES animate:NO];
+    }
+}
+
 int32_t rimless_macos_frontmost_pid(void) {
     @autoreleasepool {
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;

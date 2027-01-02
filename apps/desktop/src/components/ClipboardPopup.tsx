@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Copy, Eye, EyeOff, Folder, Image as ImageIcon, Pin, Search, Trash2, X } from "lucide-react";
 import {
@@ -12,6 +12,7 @@ import {
   pasteClipboardEntry,
   pinClipboardEntry,
   readClipboardImageDataUrl,
+  resizeClipboardPopup,
   showClipboardPreview,
 } from "../api";
 import {
@@ -109,6 +110,11 @@ export default function ClipboardPopup() {
   const [loading, setLoading] = useState(false);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
+  const listContentRef = useRef<HTMLDivElement | null>(null);
+  const footerRef = useRef<HTMLDivElement | null>(null);
+  const lastHeightRef = useRef<number>(0);
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const thumbInFlightRef = useRef<Set<string>>(new Set());
   const hoverTimerRef = useRef<number | null>(null);
@@ -381,6 +387,24 @@ export default function ClipboardPopup() {
 
   const selected = items[selectedIndex] ?? null;
 
+  // Maccy-style dynamic auto-height: keep the top search bar anchored and shrink/grow the
+  // bottom edge snugly to fit visible rows (clamped cleanly to 152..468 logical px).
+  useLayoutEffect(() => {
+    if (!isTauriRuntime()) return;
+    const headerH = headerRef.current?.offsetHeight ?? 40;
+    const tabsH = tabsRef.current?.offsetHeight ?? 28;
+    const listH = listContentRef.current?.offsetHeight ?? 68;
+    const footerH = footerRef.current?.offsetHeight ?? 32;
+    const desired = Math.max(
+      152,
+      Math.min(468, Math.ceil(headerH + tabsH + listH + 10 + footerH))
+    );
+    if (desired !== lastHeightRef.current) {
+      lastHeightRef.current = desired;
+      void resizeClipboardPopup(desired);
+    }
+  }, [items, thumbMap, loading, allTabs.length]);
+
   useEffect(() => {
     if (!selected) return;
     const node = itemRefs.current.get(selected.id);
@@ -600,7 +624,7 @@ export default function ClipboardPopup() {
       }}
     >
       {/* Maccy-style compact search header */}
-      <div className="flex items-center gap-2 px-2.5 pt-2 pb-1.5">
+      <div ref={headerRef} className="flex items-center gap-2 px-2.5 pt-2 pb-1.5">
         <span className="shrink-0 text-[12px] font-semibold tracking-tight text-[var(--text-secondary)]">
           Rimless
         </span>
@@ -645,7 +669,10 @@ export default function ClipboardPopup() {
       </div>
 
       {/* Host & category filter strip: 全部 -> 置顶 -> 图片 -> 各主机 */}
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-black/[0.07] px-2 pb-1.5 dark:border-white/[0.08]">
+      <div
+        ref={tabsRef}
+        className="flex items-center gap-1 overflow-x-auto border-b border-black/[0.07] px-2 pb-1.5 dark:border-white/[0.08]"
+      >
         {allTabs.map((t) => {
           const k = filterKey(t);
           const active = filterKey(filter) === k;
@@ -672,25 +699,26 @@ export default function ClipboardPopup() {
 
       {/* Maccy-dense 1-line list with inline image thumbnails */}
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1">
-        {items.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-1.5 text-[12px] text-[var(--text-tertiary)]">
-            <Copy className="h-4 w-4 opacity-50" />
-            <span>
-              {loading
-                ? zh
-                  ? "正在加载…"
-                  : "Loading…"
-                : query
+        <div ref={listContentRef}>
+          {items.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-1.5 py-5 text-[12px] text-[var(--text-tertiary)]">
+              <Copy className="h-4 w-4 opacity-50" />
+              <span>
+                {loading
                   ? zh
-                    ? "没有匹配的记录"
-                    : "No matches"
-                  : zh
-                    ? "暂无剪贴板记录"
-                    : "No clipboard items"}
-            </span>
-          </div>
-        ) : (
-          items.map((item, idx) => {
+                    ? "正在加载…"
+                    : "Loading…"
+                  : query
+                    ? zh
+                      ? "没有匹配的记录"
+                      : "No matches"
+                    : zh
+                      ? "暂无剪贴板记录"
+                      : "No clipboard items"}
+              </span>
+            </div>
+          ) : (
+            items.map((item, idx) => {
             const isSelected = idx === selectedIndex;
             const slotBadge =
               item.pinned && item.pin_slot
@@ -802,11 +830,15 @@ export default function ClipboardPopup() {
               </button>
             );
           })
-        )}
+          )}
+        </div>
       </div>
 
       {/* Maccy-style compact footer bar */}
-      <div className="flex items-center justify-between border-t border-black/[0.07] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] dark:border-white/[0.08]">
+      <div
+        ref={footerRef}
+        className="flex items-center justify-between border-t border-black/[0.07] px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)] dark:border-white/[0.08]"
+      >
         <button
           type="button"
           onClick={() => void handleClearUnpinned()}

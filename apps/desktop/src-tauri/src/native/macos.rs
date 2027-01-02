@@ -23,6 +23,11 @@ extern "C" {
         preview_ns_window_ptr: *mut c_void,
         row_top_logical: f64,
     );
+    fn rimless_macos_resize_popup_height(
+        ns_window_ptr: *mut c_void,
+        width_logical: f64,
+        height_logical: f64,
+    );
     fn rimless_macos_frontmost_pid() -> i32;
     fn rimless_macos_activate_pid(pid: i32);
     fn rimless_macos_register_clipboard_hotkey(
@@ -100,6 +105,14 @@ pub fn position_preview_beside_popup(
     if let (Ok(main_ptr), Ok(preview_ptr)) = (main_win.ns_window(), preview_win.ns_window()) {
         unsafe {
             rimless_macos_position_preview_beside(main_ptr, preview_ptr, row_top_logical);
+        }
+    }
+}
+
+pub fn resize_popup_height(win: &WebviewWindow, width_logical: f64, height_logical: f64) {
+    if let Ok(ptr) = win.ns_window() {
+        unsafe {
+            rimless_macos_resize_popup_height(ptr, width_logical, height_logical);
         }
     }
 }

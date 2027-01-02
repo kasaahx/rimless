@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Braces, Laptop, Monitor } from "lucide-react";
 import {
@@ -7,6 +7,7 @@ import {
   hideClipboardPopup,
   isTauriRuntime,
   readClipboardImageDataUrl,
+  resizeClipboardPreview,
 } from "../api";
 import { detectDesktopPlatform, platformShortcuts, platformSurfaceTokens } from "../platforms";
 import type { ClipboardEntryDetail, OsKind } from "../types";
@@ -63,6 +64,9 @@ export default function ClipboardPreview() {
 
   const imageCacheRef = useRef<Map<string, string>>(new Map());
   const loadSeqRef = useRef(0);
+  const bodyContentRef = useRef<HTMLDivElement | null>(null);
+  const footerMetaRef = useRef<HTMLDivElement | null>(null);
+  const lastHeightRef = useRef<number>(0);
 
   const platform = useMemo(() => detectDesktopPlatform(hostOs), [hostOs]);
   const shortcuts = useMemo(() => platformShortcuts(platform), [platform]);
@@ -154,77 +158,98 @@ export default function ClipboardPreview() {
   const appLabel = shortAppName(summary?.source_app);
   const textBody = prettyJson && formattedJson ? formattedJson : detail?.text ?? summary?.preview;
 
+  const fitPreviewHeight = useCallback(() => {
+    if (!isTauriRuntime() || !summary) return;
+    const bodyH = bodyContentRef.current?.offsetHeight ?? 80;
+    const footerH = footerMetaRef.current?.offsetHeight ?? 108;
+    const desired = Math.max(156, Math.min(380, Math.ceil(bodyH + 24 + footerH + 2)));
+    if (desired !== lastHeightRef.current) {
+      lastHeightRef.current = desired;
+      void resizeClipboardPreview(desired);
+    }
+  }, [summary]);
+
+  useLayoutEffect(() => {
+    fitPreviewHeight();
+  }, [fitPreviewHeight, detail, imageUrl, prettyJson]);
+
   return (
     <div className={`flex h-screen w-screen flex-col overflow-hidden ${surface.popupFrameClass}`}>
       {summary ? (
         <>
           {/* Content preview area */}
           <div className="relative min-h-0 flex-1 overflow-auto p-3">
-            {formattedJson && (
-              <button
-                type="button"
-                onClick={() => setPrettyJson((v) => !v)}
-                className={`absolute right-2.5 top-2.5 rounded p-1 transition-colors ${
-                  prettyJson
-                    ? "bg-[var(--accent)] text-white"
-                    : "bg-black/[0.06] text-[var(--text-secondary)] hover:text-[var(--text-primary)] dark:bg-white/[0.08]"
-                }`}
-                title={zh ? "格式化 JSON" : "Pretty JSON"}
-              >
-                <Braces className="h-3.5 w-3.5" />
-              </button>
-            )}
+            <div ref={bodyContentRef}>
+              {formattedJson && (
+                <button
+                  type="button"
+                  onClick={() => setPrettyJson((v) => !v)}
+                  className={`absolute right-2.5 top-2.5 rounded p-1 transition-colors ${
+                    prettyJson
+                      ? "bg-[var(--accent)] text-white"
+                      : "bg-black/[0.06] text-[var(--text-secondary)] hover:text-[var(--text-primary)] dark:bg-white/[0.08]"
+                  }`}
+                  title={zh ? "格式化 JSON" : "Pretty JSON"}
+                >
+                  <Braces className="h-3.5 w-3.5" />
+                </button>
+              )}
 
-            {summary.color_hex && (
-              <div className="mb-2.5 flex items-center gap-2.5 rounded-lg border border-black/10 bg-white/50 p-2 dark:border-white/12 dark:bg-black/20">
-                <div
-                  className="h-9 w-9 shrink-0 rounded-md border border-black/15 dark:border-white/20"
-                  style={{ backgroundColor: summary.color_hex }}
-                />
-                <div className="font-mono text-[13px] font-semibold">{summary.color_hex}</div>
-              </div>
-            )}
-
-            {summary.kind === "image" ? (
-              <div className="flex h-full items-center justify-center">
-                {imageUrl ? (
-                  <img
-                    src={imageUrl}
-                    alt={summary.preview}
-                    className="max-h-[210px] max-w-full rounded-[6px] border border-black/12 object-contain shadow-sm dark:border-white/15"
-                  />
-                ) : (
-                  <span className="text-[11.5px] text-[var(--text-tertiary)]">
-                    {zh ? "加载图片中…" : "Loading image…"}
-                  </span>
-                )}
-              </div>
-            ) : summary.kind === "files" ? (
-              <div className="space-y-1.5">
-                {(summary.file_paths ?? []).map((fp) => (
+              {summary.color_hex && (
+                <div className="mb-2.5 flex items-center gap-2.5 rounded-lg border border-black/10 bg-white/50 p-2 dark:border-white/12 dark:bg-black/20">
                   <div
-                    key={fp}
-                    className="break-all rounded-md border border-black/10 bg-white/40 px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-black/20"
-                  >
-                    {fp}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div
-                className={`whitespace-pre-wrap break-words text-[var(--text-primary)] select-text ${
-                  prettyJson && formattedJson
-                    ? "font-mono text-[11.5px] leading-relaxed"
-                    : "font-sans text-[12.5px] leading-[1.55]"
-                }`}
-              >
-                {textBody}
-              </div>
-            )}
+                    className="h-9 w-9 shrink-0 rounded-md border border-black/15 dark:border-white/20"
+                    style={{ backgroundColor: summary.color_hex }}
+                  />
+                  <div className="font-mono text-[13px] font-semibold">{summary.color_hex}</div>
+                </div>
+              )}
+
+              {summary.kind === "image" ? (
+                <div className="flex min-h-[72px] items-center justify-center">
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt={summary.preview}
+                      onLoad={fitPreviewHeight}
+                      className="max-h-[210px] max-w-full rounded-[6px] border border-black/12 object-contain shadow-sm dark:border-white/15"
+                    />
+                  ) : (
+                    <span className="text-[11.5px] text-[var(--text-tertiary)]">
+                      {zh ? "加载图片中…" : "Loading image…"}
+                    </span>
+                  )}
+                </div>
+              ) : summary.kind === "files" ? (
+                <div className="space-y-1.5">
+                  {(summary.file_paths ?? []).map((fp) => (
+                    <div
+                      key={fp}
+                      className="break-all rounded-md border border-black/10 bg-white/40 px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-black/20"
+                    >
+                      {fp}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className={`whitespace-pre-wrap break-words text-[var(--text-primary)] select-text ${
+                    prettyJson && formattedJson
+                      ? "font-mono text-[11.5px] leading-relaxed"
+                      : "font-sans text-[12.5px] leading-[1.55]"
+                  }`}
+                >
+                  {textBody}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Maccy-style structured metadata footer */}
-          <div className="space-y-1 border-t border-black/[0.08] px-3 py-2.5 text-[11px] leading-snug text-[var(--text-secondary)] dark:border-white/[0.1]">
+          <div
+            ref={footerMetaRef}
+            className="space-y-1 border-t border-black/[0.08] px-3 py-2.5 text-[11px] leading-snug text-[var(--text-secondary)] dark:border-white/[0.1]"
+          >
             <div className="flex items-center gap-1.5">
               <span className="text-[var(--text-tertiary)]">{zh ? "设备：" : "Host:"}</span>
               <span className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)]">

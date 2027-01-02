@@ -23,6 +23,7 @@ const SW_SHOWNOACTIVATE: i32 = 4;
 const SW_SHOW: i32 = 5;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
 
@@ -75,6 +76,7 @@ extern "system" {
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
     fn MonitorFromPoint(pt: Point, flags: u32) -> *mut c_void;
     fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
     fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MonitorInfo) -> i32;
@@ -233,7 +235,14 @@ pub fn position_preview_beside_popup(
     }
     let pw = (pf.right - pf.left).max(1);
     let ph = (pf.bottom - pf.top).max(1);
-    let scale = main_win.scale_factor().unwrap_or(1.0);
+    let scale = {
+        let dpi = unsafe { GetDpiForWindow(main_hwnd.0) };
+        if dpi >= 96 {
+            f64::from(dpi) / 96.0
+        } else {
+            main_win.scale_factor().unwrap_or(1.0)
+        }
+    };
     let gap = (8.0 * scale).round() as i32;
     let pad = (6.0 * scale).round() as i32;
 
@@ -279,6 +288,65 @@ pub fn position_preview_beside_popup(
             0,
             0,
             SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Resizes a floating popup window vertically using exact single-scaled `GetDpiForWindow`
+/// physical pixels (preventing Win32/WebView2 DPI double-scaling on high-DPI displays) while
+/// keeping the top edge anchored and clamped inside the monitor's work area (`rcWork`).
+pub fn resize_popup_height(win: &WebviewWindow, width_logical: f64, height_logical: f64) {
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    let mut rc = Rect::default();
+    if unsafe { GetWindowRect(hwnd.0, &mut rc) } == 0 {
+        return;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd.0) };
+    let scale = if dpi >= 96 {
+        f64::from(dpi) / 96.0
+    } else {
+        win.scale_factor().unwrap_or(1.0)
+    };
+    let new_w = if width_logical > 0.0 {
+        (width_logical * scale).round().max(1.0) as i32
+    } else {
+        (rc.right - rc.left).max(1)
+    };
+    let new_h = (height_logical * scale).round().max(1.0) as i32;
+    let cur_w = rc.right - rc.left;
+    let cur_h = rc.bottom - rc.top;
+    if (cur_w - new_w).abs() <= 1 && (cur_h - new_h).abs() <= 1 {
+        return;
+    }
+
+    let mut x = rc.left;
+    let mut y = rc.top;
+    let hmon = unsafe { MonitorFromWindow(hwnd.0, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: Rect::default(),
+        rc_work: Rect::default(),
+        dw_flags: 0,
+    };
+    if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+        let work = info.rc_work;
+        let max_x = (work.right - new_w).max(work.left);
+        let max_y = (work.bottom - new_h).max(work.top);
+        x = x.clamp(work.left, max_x);
+        y = y.clamp(work.top, max_y);
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd.0,
+            HWND_TOPMOST,
+            x,
+            y,
+            new_w,
+            new_h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
 }

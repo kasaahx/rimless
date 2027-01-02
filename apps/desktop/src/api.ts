@@ -587,6 +587,16 @@ export function hideClipboardPreview(): Promise<void> {
   return invoke<void>("hide_clipboard_preview");
 }
 
+export function resizeClipboardPopup(height: number): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("resize_clipboard_popup", { height });
+}
+
+export function resizeClipboardPreview(height: number): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("resize_clipboard_preview", { height });
+}
+
 export function readClipboardImageDataUrl(path: string): Promise<string> {
   return invoke<string>("read_clipboard_image_data_url", { path });
 }

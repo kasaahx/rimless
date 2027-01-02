@@ -70,6 +70,17 @@ pub fn position_preview_beside_popup(
     let _ = (main_win, preview_win, row_top_logical);
 }
 
+pub fn resize_popup_height(win: &WebviewWindow, width_logical: f64, height_logical: f64) {
+    #[cfg(target_os = "macos")]
+    macos::resize_popup_height(win, width_logical, height_logical);
+    #[cfg(windows)]
+    windows::resize_popup_height(win, width_logical, height_logical);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = win.set_size(tauri::LogicalSize::new(width_logical, height_logical));
+    }
+}
+
 pub fn capture_previous_frontmost_app() -> Option<i64> {
     #[cfg(target_os = "macos")]
     {

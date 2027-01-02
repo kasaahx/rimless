@@ -538,6 +538,65 @@ pub enum HubOutcome {
     UserShutdown,
 }
 
+const REMOTE_CLIPBOARD_ECHO_WINDOW: Duration = Duration::from_secs(5);
+const LOCAL_CLIPBOARD_DEDUP_WINDOW: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardObservation {
+    RecordAndBroadcast,
+    SkipHistoryOnly,
+    SuppressAll,
+}
+
+/// Time-windowed clipboard echo guard preventing third-party clipboard sync tools (e.g. WeType /
+/// Apple Universal Clipboard) from clobbering remote host provenance, double-counting `copy_count`,
+/// or bouncing identical content back over the mesh when they rewrite the OS clipboard seconds
+/// after Rimless.
+#[derive(Debug, Default)]
+struct RecentClipboardGuard {
+    suppressed: Option<([u8; 32], Instant)>,
+    last_local: Option<([u8; 32], Instant)>,
+}
+
+impl RecentClipboardGuard {
+    fn mark_suppressed(&mut self, digest: [u8; 32]) {
+        self.mark_suppressed_at(digest, Instant::now());
+    }
+
+    fn mark_suppressed_at(&mut self, digest: [u8; 32], now: Instant) {
+        self.suppressed = Some((digest, now));
+        self.last_local = None;
+    }
+
+    fn observe_local(&mut self, digest: [u8; 32]) -> ClipboardObservation {
+        self.observe_local_at(digest, Instant::now())
+    }
+
+    fn observe_local_at(&mut self, digest: [u8; 32], now: Instant) -> ClipboardObservation {
+        if let Some((sup_digest, at)) = self.suppressed {
+            if sup_digest == digest
+                && now.saturating_duration_since(at) < REMOTE_CLIPBOARD_ECHO_WINDOW
+            {
+                return ClipboardObservation::SuppressAll;
+            }
+            if sup_digest != digest
+                || now.saturating_duration_since(at) >= REMOTE_CLIPBOARD_ECHO_WINDOW
+            {
+                self.suppressed = None;
+            }
+        }
+        if let Some((local_digest, at)) = self.last_local {
+            if local_digest == digest
+                && now.saturating_duration_since(at) < LOCAL_CLIPBOARD_DEDUP_WINDOW
+            {
+                return ClipboardObservation::SkipHistoryOnly;
+            }
+        }
+        self.last_local = Some((digest, now));
+        ClipboardObservation::RecordAndBroadcast
+    }
+}
+
 // NSPasteboard can increment changeCount on clear and publish data later
 // under the same revision. Retry only while no format has been observed.
 struct ClipboardPoll {
@@ -734,7 +793,7 @@ fn spawn_finalize_context_pull(
     clipboard_sync: Arc<Mutex<ClipboardSync>>,
     clipboard_history: Arc<Mutex<ClipboardHistoryStore>>,
     history_enabled: Arc<AtomicBool>,
-    suppress_history_hash: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
+    suppress_history_hash: Arc<std::sync::Mutex<RecentClipboardGuard>>,
 ) {
     tokio::spawn(async move {
         let mut saved_path: Option<String> = None;
@@ -773,9 +832,10 @@ fn spawn_finalize_context_pull(
             if done.copy_to_clipboard {
                 let digest = ClipboardHistoryStore::digest_image_png(&png);
                 clipboard_sync.lock().await.seed_initial_image(&png);
-                *suppress_history_hash
+                suppress_history_hash
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_suppressed(digest);
 
                 let png_for_clip = png.clone();
                 let board = clipboard.clone();
@@ -1179,8 +1239,8 @@ pub async fn run_peer_hub(
     };
     let peer_fg_app_shared: Arc<std::sync::Mutex<HashMap<String, String>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let suppress_history_hash: Arc<std::sync::Mutex<Option<[u8; 32]>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let suppress_history_hash: Arc<std::sync::Mutex<RecentClipboardGuard>> =
+        Arc::new(std::sync::Mutex::new(RecentClipboardGuard::default()));
     if opts.enable_clipboard {
         if let Ok(Ok(Some(initial))) = clipboard.read(Clipboard::text).await {
             clipboard_sync.lock().await.seed_initial(&initial);
@@ -1214,14 +1274,11 @@ pub async fn run_peer_hub(
         Some(tokio::spawn(async move {
             let mut poll = ClipboardPoll::baseline(clipboard.change_count());
             let mut ticker = tokio::time::interval(interval);
-            let take_suppressed = |digest: [u8; 32]| -> bool {
-                let mut guard = suppress_hash.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard == Some(digest) {
-                    *guard = None;
-                    true
-                } else {
-                    false
-                }
+            let observe_digest = |digest: [u8; 32]| -> ClipboardObservation {
+                suppress_hash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_local(digest)
             };
             let current_local_source = || ClipboardSource {
                 host_id: local_host_id.clone(),
@@ -1297,11 +1354,15 @@ pub async fn run_peer_hub(
                     if !files.is_empty() {
                         poll.published();
                         let digest = ClipboardHistoryStore::digest_files(&files);
-                        if record_history && !take_suppressed(digest) {
+                        let obs = observe_digest(digest);
+                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
                             history_store
                                 .lock()
                                 .await
                                 .record_files(&files, current_local_source());
+                        }
+                        if obs == ClipboardObservation::SuppressAll {
+                            continue;
                         }
                         // A file URL may also expose a text fallback. Never forward that path.
                         if !peers_online.load(Ordering::Acquire)
@@ -1346,13 +1407,14 @@ pub async fn run_peer_hub(
                     Ok(Ok(Some(png))) => {
                         poll.published();
                         let digest = ClipboardHistoryStore::digest_image_png(&png);
-                        if record_history && !take_suppressed(digest) {
+                        let obs = observe_digest(digest);
+                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
                             history_store
                                 .lock()
                                 .await
                                 .record_image_png(&png, current_local_source());
                         }
-                        if broadcast_clip {
+                        if broadcast_clip && obs != ClipboardObservation::SuppressAll {
                             let prepared = {
                                 let mut guard = clip_state.lock().await;
                                 guard.sync_epoch(epoch);
@@ -1388,14 +1450,15 @@ pub async fn run_peer_hub(
                             .and_then(|r| r.ok())
                             .flatten();
                         let digest = ClipboardHistoryStore::digest_html(&html);
-                        if record_history && !take_suppressed(digest) {
+                        let obs = observe_digest(digest);
+                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
                             history_store.lock().await.record_html(
                                 &html,
                                 plain.as_deref(),
                                 current_local_source(),
                             );
                         }
-                        if broadcast_clip {
+                        if broadcast_clip && obs != ClipboardObservation::SuppressAll {
                             let prepared = {
                                 let mut guard = clip_state.lock().await;
                                 guard.sync_epoch(epoch);
@@ -1423,13 +1486,14 @@ pub async fn run_peer_hub(
                     Ok(Ok(Some(text))) => {
                         poll.published();
                         let digest = ClipboardHistoryStore::digest_text(&text);
-                        if record_history && !take_suppressed(digest) {
+                        let obs = observe_digest(digest);
+                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
                             history_store
                                 .lock()
                                 .await
                                 .record_text(&text, current_local_source());
                         }
-                        if broadcast_clip {
+                        if broadcast_clip && obs != ClipboardObservation::SuppressAll {
                             let prepared = {
                                 let mut guard = clip_state.lock().await;
                                 guard.sync_epoch(epoch);
@@ -1502,7 +1566,10 @@ pub async fn run_peer_hub(
                         }
                         let count = paths.len();
                         let digest = ClipboardHistoryStore::digest_files(&paths);
-                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        suppress_hash
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_suppressed(digest);
                         let paths_for_history = paths.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
@@ -1535,7 +1602,10 @@ pub async fn run_peer_hub(
                     ClipboardApplyJob::Text { host_id, text } => {
                         let len = text.len();
                         let digest = ClipboardHistoryStore::digest_text(&text);
-                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        suppress_hash
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_suppressed(digest);
                         let text_for_history = text.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
@@ -1573,7 +1643,10 @@ pub async fn run_peer_hub(
                     } => {
                         let len = html.len();
                         let digest = ClipboardHistoryStore::digest_html(&html);
-                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        suppress_hash
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_suppressed(digest);
                         let html_for_history = html.clone();
                         let plain_for_history = plain_text.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -1612,7 +1685,10 @@ pub async fn run_peer_hub(
                         let bytes = png.len();
                         let kb = bytes.div_ceil(1024);
                         let digest = ClipboardHistoryStore::digest_image_png(&png);
-                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        suppress_hash
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_suppressed(digest);
                         let png_for_history = png.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
@@ -4094,9 +4170,10 @@ pub async fn run_peer_hub(
                                 ClipboardEntryPayload::ImagePng(png) => ClipboardHistoryStore::digest_image_png(png),
                                 ClipboardEntryPayload::Files(paths) => ClipboardHistoryStore::digest_files(paths),
                             };
-                            *suppress_history_hash
+                            suppress_history_hash
                                 .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                                .unwrap_or_else(|e| e.into_inner())
+                                .mark_suppressed(digest);
 
                             let board = clipboard.clone();
                             let write_res = tokio::task::spawn_blocking(move || match payload {
@@ -7620,4 +7697,39 @@ async fn pairing_approval_remote_paused_and_immediate_repair_after_revoke() {
         })
         .await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recent_clipboard_guard_suppresses_third_party_echoes_within_window() {
+    let mut guard = RecentClipboardGuard::default();
+    let d1 = ClipboardHistoryStore::digest_text("synced-from-remote");
+    let d2 = ClipboardHistoryStore::digest_text("different-local-copy");
+    let t0 = Instant::now();
+
+    // Remote write suppresses both Rimless's own OS write and a delayed third-party rewrite (e.g. WeType).
+    guard.mark_suppressed_at(d1, t0);
+    assert_eq!(
+        guard.observe_local_at(d1, t0 + Duration::from_millis(120)),
+        ClipboardObservation::SuppressAll
+    );
+    assert_eq!(
+        guard.observe_local_at(d1, t0 + Duration::from_secs(2)),
+        ClipboardObservation::SuppressAll
+    );
+    // After the 5s window expires, a genuine copy of the same text is recorded again.
+    assert_eq!(
+        guard.observe_local_at(d1, t0 + Duration::from_secs(6)),
+        ClipboardObservation::RecordAndBroadcast
+    );
+    // Immediate third-party rewrite of that local copy within 3s does not bump copy_count.
+    assert_eq!(
+        guard.observe_local_at(d1, t0 + Duration::from_secs(7)),
+        ClipboardObservation::SkipHistoryOnly
+    );
+    // A different copy is always recorded immediately without waiting for any window.
+    guard.mark_suppressed_at(d1, t0 + Duration::from_secs(10));
+    assert_eq!(
+        guard.observe_local_at(d2, t0 + Duration::from_secs(10) + Duration::from_millis(50)),
+        ClipboardObservation::RecordAndBroadcast
+    );
 }
