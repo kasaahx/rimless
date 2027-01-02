@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-beta.7 — protocol 6
+
+### Upgrading from 0.2.0-beta.6
+
+- **Protocol 6 compatible:** `0.2.0-beta.7` stays fully compatible with `0.2.0-beta.6` (upgrading both computers is recommended to receive all clipboard deduplication, full-resolution capture, and discovery improvements). Existing trusted peers, pairing codes, desk layouts, and preferences carry over automatically.
+
+### Highlights
+
+- **Pixel-level PNG deduplication & third-party clipboard coexistence:** Replaces raw container-byte hashing with streaming canonical decoded RGBA pixel SHA-256 across both `ClipboardSync` and `ClipboardHistoryStore`, eliminating duplicate rows and ping-pong echoes when OS pasteboards or third-party sync tools re-encode screenshots across `RGB`/`RGBA`, zlib levels, or PNG metadata chunks. Also prioritizes bitmap pixels over single temporary image files, deduplicates cross-format PNG echoes, and promotes genuine ephemeral cache PNGs into image entries while keeping regular temp files eligible for file sync.
+- **Native Quick Look, popup placement & hover preview controls:** Pressing **Space** on a clipboard image (or clicking **View full image** on the remote-grab toast) opens macOS native `QLPreviewPanel` (**Esc** / **Space** closes immediately and restores focus) or Windows' default image viewer. Adds configurable **Popup Position** (**At Cursor** / **Screen Center** on the active monitor) and **Hover Auto-Preview** toggle in **Clipboard**, places the local host tab first labeled **Local**, and clarifies Windows shortcut hints (`Alt+P`, `Shift+Enter`, `Alt+Del`).
+- **Native full-resolution window & full-screen capture:** Defaults `rimless grab`, hotkey, tray, and UI captures to native full resolution (Retina / 4K, with bilinear downscaling when `--max-width` is specified or auto-fallback above 16 MiB) and adds **Grab full screen** actions in the tray submenu and **Devices & Links**.
+- **Smarter LAN discovery & trusted-only auto-dial:** Auto-dials trusted peers by default (avoiding background dial spam to untrusted nearby machines unless explicitly connecting or during a pairing-code probe window), updates live mDNS advertisements after host rename, cleans up ghost connecting entries, and adds a manual **Refresh** scan action in **Devices & Links**.
+
 ## 0.2.0-beta.6 — protocol 6
 
 ### Upgrading from 0.2.0-beta.5 or earlier

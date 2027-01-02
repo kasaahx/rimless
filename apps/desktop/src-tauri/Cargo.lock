@@ -2845,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-daemon"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-desktop"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "rimless-daemon",
  "rimless-driver",
@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-driver"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "arboard",
  "core-foundation",
@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-net"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "mdns-sd",
  "png 0.17.16",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-pipeline"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "rimless-proto",
  "serde",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-proto"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "bincode",
  "bitflags 2.13.2",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "rimless-topology"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "rimless-proto",
  "serde",
