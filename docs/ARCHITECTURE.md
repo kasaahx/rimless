@@ -79,6 +79,8 @@ The optional semantic swap can exempt terminals and IDEs to preserve native `Con
 
 ### 5. Headless Daemon, On-Demand Desktop UI & Diagnostics
 
+[ADR-004 (proposed)](ADR/004-hybrid-desktop-ui.md) describes how optional native panels and overlays could coexist with the shared React settings window.
+
 - **Daemon** — The `rimless-daemon` crate exposes the CLI and engine to the standalone CLI and the desktop executable. It owns capture, networking, topology, clipboard and file transfers. Local commands use a Unix socket on macOS or a named pipe on Windows.
 - **Desktop** — The Tauri process starts the same executable with `--daemon` when needed. Closing settings destroys the WebView. Stopping sharing leaves the tray available. Quitting from the tray sends a shutdown request and waits for IPC to close. The macOS LaunchAgent and Windows supervisor allow a clean stop without an automatic restart.
 - **Built-in CLI tooling**:
