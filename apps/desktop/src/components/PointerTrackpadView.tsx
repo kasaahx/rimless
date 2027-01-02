@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, MousePointer2 } from "lucide-react";
 import { DEFAULT_GESTURE_RULES, DEFAULT_SCROLL_PROFILE, type SafetyPatch } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
@@ -12,6 +12,7 @@ import type {
 import {
   AppleSegmented,
   AppleSwitch,
+  DebouncedSlider,
   PageHeader,
   SettingsGroup,
   SettingsRow,
@@ -54,6 +55,7 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
   const zh = locale === "zh";
   const isMac = snapshot.os === "MacOS";
   const [gestureMapOpen, setGestureMapOpen] = useState(false);
+  const [pointerSpeedPreview, setPointerSpeedPreview] = useState<number | null>(null);
 
   const devices = collectScopeDevices(snapshot);
   const effectiveScope =
@@ -64,11 +66,15 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
   const peerOverride = isGlobal ? null : overrides[effectiveScope] ?? null;
   const isCustomized = !isGlobal && hasPointerOverride(peerOverride);
 
+  const globalPointerSpeed = snapshot.pointer_speed ?? 1.0;
   const globalMouse = snapshot.mouse_wheel_scroll ?? DEFAULT_SCROLL_PROFILE;
   const globalTrackpad = snapshot.trackpad_scroll ?? DEFAULT_SCROLL_PROFILE;
   const globalGestureMode = snapshot.gesture_mode;
   const globalGestureRules = snapshot.gesture_rules ?? DEFAULT_GESTURE_RULES;
 
+  const activePointerSpeed = isCustomized
+    ? peerOverride?.pointer_speed ?? globalPointerSpeed
+    : globalPointerSpeed;
   const activeMouse = isCustomized
     ? peerOverride?.mouse_wheel_scroll ?? globalMouse
     : globalMouse;
@@ -86,6 +92,7 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
     if (isGlobal) return;
     const base: PeerInputOverride = {
       ...(peerOverride ?? {}),
+      pointer_speed: peerOverride?.pointer_speed ?? globalPointerSpeed,
       mouse_wheel_scroll: peerOverride?.mouse_wheel_scroll ?? { ...globalMouse },
       trackpad_scroll: peerOverride?.trackpad_scroll ?? { ...globalTrackpad },
       gesture_mode: peerOverride?.gesture_mode ?? globalGestureMode,
@@ -95,6 +102,15 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
       ...patch,
     };
     onSetPeerInputOverride(effectiveScope, base);
+  };
+
+  const commitPointerSpeed = (nextSpeed: number) => {
+    const rounded = Math.round(nextSpeed * 100) / 100;
+    if (isGlobal) {
+      onUpdateSafety({ pointerSpeed: rounded });
+    } else if (!disabledPeerEdit) {
+      patchPeerPointer({ pointer_speed: rounded });
+    }
   };
 
   const resetPeerPointer = () => {
@@ -127,7 +143,62 @@ export const PointerTrackpadView: React.FC<PointerTrackpadViewProps> = ({
         onResetToGlobal={resetPeerPointer}
       />
 
-      {/* 1. Scroll & Trackpad Gestures (Global or Per-Device) */}
+      {/* 1. Pointer Movement Speed (Global or Per-Device) */}
+      <div id="setting-pointer-speed" className={hl("setting-pointer-speed")}>
+        <SettingsGroup title={t.pointer.movementTitle}>
+          <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>
+            <div className="px-4 py-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+                    <MousePointer2 className="w-4 h-4 text-[var(--text-secondary)]" />
+                    {t.pointer.pointerSpeedLabel}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+                    {isGlobal
+                      ? t.pointer.pointerSpeedDescGlobal
+                      : t.pointer.pointerSpeedDescDevice}
+                  </div>
+                </div>
+                {Math.abs((pointerSpeedPreview ?? activePointerSpeed) - 1.0) > 0.005 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPointerSpeedPreview(null);
+                      commitPointerSpeed(1.0);
+                    }}
+                    className="shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card-subtle)] hover:bg-[var(--bg-input)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    {t.pointer.pointerSpeedReset}
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="text-[11.5px] text-[var(--text-secondary)] w-12">
+                  {t.keyboard.scrollSpeed}
+                </span>
+                <DebouncedSlider
+                  key={`${effectiveScope}:${isCustomized}-pointer-speed`}
+                  min={0.25}
+                  max={3.0}
+                  step={0.05}
+                  value={activePointerSpeed}
+                  cancelToken={`${effectiveScope}:${isCustomized}`}
+                  flushOnUnmount={false}
+                  onDraftChange={setPointerSpeedPreview}
+                  onCommit={commitPointerSpeed}
+                  className="apple-slider flex-1"
+                />
+                <span className="text-[11.5px] font-mono text-[var(--text-secondary)] w-11 text-right">
+                  {(pointerSpeedPreview ?? activePointerSpeed).toFixed(2)}×
+                </span>
+              </div>
+            </div>
+          </div>
+        </SettingsGroup>
+      </div>
+
+      {/* 2. Scroll & Trackpad Gestures (Global or Per-Device) */}
       <div id="setting-scroll" className={hl("setting-scroll")}>
         <SettingsGroup title={t.keyboard.scrollTitle}>
           <div className={disabledPeerEdit ? "opacity-55 pointer-events-none" : ""}>

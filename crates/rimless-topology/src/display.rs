@@ -1,4 +1,4 @@
-use rimless_proto::{DisplayDescriptor, Edge, LogicalRect, PhysicalSizeMm};
+use rimless_proto::{DisplayDescriptor, Edge, LogicalRect, OsKind, PhysicalSizeMm};
 use serde::{Deserialize, Serialize};
 
 /// Position on the unified multi-host physical desk canvas (millimeters).
@@ -54,13 +54,25 @@ impl DisplayNode {
         x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
     }
 
-    /// Logical pixels per physical millimeter for this display (used for cross-monitor
-    /// physical pointer speed parity).
+    /// Logical pixels per physical millimeter for this display.
     pub fn px_per_mm(&self) -> f32 {
         if self.physical_mm.width_mm > 1.0 && self.logical_rect.width > 0 {
             self.logical_rect.width as f32 / self.physical_mm.width_mm
         } else {
             4.0
+        }
+    }
+
+    /// Coordinate units per UI logical point (DIP / pt) for this display's OS coordinate space.
+    ///
+    /// - Windows (`Per-Monitor-Aware V2`): `logical_rect` and pointer deltas are in physical
+    ///   pixels, so one UI logical pixel (DIP) spans `dpi_scale` coordinate units (e.g. `1.75`).
+    /// - macOS: CoreGraphics `logical_rect` and pointer deltas are already in UI logical points,
+    ///   so one UI logical point spans `1.0` coordinate unit regardless of Retina `dpi_scale`.
+    pub fn coord_units_per_ui_point(&self, os: OsKind) -> f32 {
+        match os {
+            OsKind::Windows => self.dpi_scale.clamp(1.0, 4.0),
+            OsKind::MacOS => 1.0,
         }
     }
 

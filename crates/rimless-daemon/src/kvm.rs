@@ -14,7 +14,8 @@ use rimless_topology::{
 };
 
 use crate::config::{
-    CrossingModifier, GestureMode, HotkeyBinding, HotkeysConfig, PeerDirection, PeerInputOverride,
+    clamp_pointer_speed, default_pointer_speed, CrossingModifier, GestureMode, HotkeyBinding,
+    HotkeysConfig, PeerDirection, PeerInputOverride,
 };
 use crate::logbuf;
 
@@ -311,6 +312,7 @@ pub struct KvmEngine {
     gate: CrossingGate,
     crossing_modifier: CrossingModifier,
     normalize_pointer_speed: bool,
+    pointer_speed: f32,
     prevent_fullscreen_crossing: bool,
     fullscreen_active: bool,
     active_speed_ratio: f32,
@@ -366,6 +368,7 @@ impl KvmEngine {
             gate: CrossingGate::Idle,
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed,
+            pointer_speed: default_pointer_speed(),
             prevent_fullscreen_crossing: false,
             fullscreen_active: false,
             active_speed_ratio: 1.0,
@@ -556,6 +559,7 @@ impl KvmEngine {
         ctx.scroll_pipeline.trackpad = effective_trackpad;
         ctx.gesture_engine.set_config(effective_gestures);
         ctx.input_override = cleaned;
+        self.refresh_active_speed_ratio();
     }
 
     pub fn active_foreground_app(&self) -> Option<&str> {
@@ -851,11 +855,53 @@ impl KvmEngine {
 
     pub fn set_normalize_pointer_speed(&mut self, enabled: bool) {
         self.normalize_pointer_speed = enabled;
-        if enabled {
+        self.refresh_active_speed_ratio();
+    }
+
+    pub fn pointer_speed(&self) -> f32 {
+        self.pointer_speed
+    }
+
+    pub fn set_pointer_speed(&mut self, multiplier: f32) {
+        if multiplier.is_finite() {
+            self.pointer_speed = clamp_pointer_speed(multiplier);
             self.refresh_active_speed_ratio();
-        } else {
-            self.active_speed_ratio = 1.0;
         }
+    }
+
+    fn effective_pointer_speed_for(&self, target_host_id: &str) -> f32 {
+        let raw = self
+            .peers
+            .get(target_host_id)
+            .and_then(|ctx| ctx.input_override.as_ref())
+            .and_then(|ov| ov.pointer_speed)
+            .unwrap_or(self.pointer_speed);
+        clamp_pointer_speed(raw)
+    }
+
+    fn compute_active_speed_ratio(
+        &self,
+        source_display_id: Option<&str>,
+        target_host_id: &str,
+        target_display_id: &str,
+    ) -> f32 {
+        let auto_ratio = if self.normalize_pointer_speed {
+            let target_os = self.peers.get(target_host_id).map(|ctx| ctx.remote_os);
+            match (source_display_id, target_os) {
+                (Some(sid), Some(tos)) => self.graph.ui_pointer_speed_ratio(
+                    &self.local_host_id,
+                    sid,
+                    self.local_os,
+                    target_host_id,
+                    target_display_id,
+                    tos,
+                ),
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+        auto_ratio * self.effective_pointer_speed_for(target_host_id)
     }
 
     pub fn mouse_wheel_scroll(&self) -> ScrollProfile {
@@ -1035,29 +1081,20 @@ impl KvmEngine {
     }
 
     fn refresh_active_speed_ratio(&mut self) {
-        if !self.normalize_pointer_speed {
-            self.active_speed_ratio = 1.0;
-            return;
-        }
         if let ControlState::Sending {
             ref target_host_id,
             ref remote_display_id,
             ..
         } = self.state
         {
-            let src_disp = self
+            let src_id = self
                 .local_displays
                 .iter()
                 .find(|d| d.primary)
-                .or_else(|| self.local_displays.first());
-            if let Some(src_disp) = src_disp {
-                self.active_speed_ratio = self.graph.pointer_speed_ratio(
-                    &self.local_host_id,
-                    &src_disp.display_id,
-                    target_host_id,
-                    remote_display_id,
-                );
-            }
+                .or_else(|| self.local_displays.first())
+                .map(|d| d.display_id.as_str());
+            self.active_speed_ratio =
+                self.compute_active_speed_ratio(src_id, target_host_id, remote_display_id);
         }
     }
 
@@ -1259,20 +1296,9 @@ impl KvmEngine {
             .or_else(|| self.local_center_fallback())
             .unwrap_or(from);
 
-        self.active_speed_ratio = if self.normalize_pointer_speed {
-            self.local_primary_id()
-                .map(|lid| {
-                    self.graph.pointer_speed_ratio(
-                        &self.local_host_id,
-                        &lid,
-                        target_host_id,
-                        &remote_display_id,
-                    )
-                })
-                .unwrap_or(1.0)
-        } else {
-            1.0
-        };
+        let lid = self.local_primary_id();
+        self.active_speed_ratio =
+            self.compute_active_speed_ratio(lid.as_deref(), target_host_id, &remote_display_id);
         self.state = ControlState::Sending {
             target_host_id: target_host_id.to_owned(),
             epoch,
@@ -1450,16 +1476,11 @@ impl KvmEngine {
 
                 let epoch = self.allocate_epoch();
                 let target_host_id = crossing.target_host_id.clone();
-                self.active_speed_ratio = if self.normalize_pointer_speed {
-                    self.graph.pointer_speed_ratio(
-                        &self.local_host_id,
-                        &crossing.source_display_id,
-                        &target_host_id,
-                        &crossing.target_display_id,
-                    )
-                } else {
-                    1.0
-                };
+                self.active_speed_ratio = self.compute_active_speed_ratio(
+                    Some(&crossing.source_display_id),
+                    &target_host_id,
+                    &crossing.target_display_id,
+                );
                 self.state = ControlState::Sending {
                     target_host_id: target_host_id.clone(),
                     epoch,
@@ -1883,20 +1904,12 @@ impl KvmEngine {
                             self.release_sending_peer(&cur_target, true, &mut actions);
 
                             let next_epoch = self.allocate_epoch();
-                            self.active_speed_ratio = if self.normalize_pointer_speed {
-                                self.local_primary_id()
-                                    .map(|lid| {
-                                        self.graph.pointer_speed_ratio(
-                                            &self.local_host_id,
-                                            &lid,
-                                            &next_host_id,
-                                            &target_display_id,
-                                        )
-                                    })
-                                    .unwrap_or(1.0)
-                            } else {
-                                1.0
-                            };
+                            let lid = self.local_primary_id();
+                            self.active_speed_ratio = self.compute_active_speed_ratio(
+                                lid.as_deref(),
+                                &next_host_id,
+                                &target_display_id,
+                            );
                             self.shake_detector.reset();
                             if let Some(ctx) = self.peers.get_mut(&next_host_id) {
                                 ctx.key_engine.clear_in_flight();
@@ -4123,6 +4136,162 @@ mod tests {
                 frame: ControlFrame::Leave { epoch: 20, .. },
             } if target_host_id == "host-a"
         )));
+    }
+
+    #[test]
+    fn pointer_speed_multiplier_stacks_with_normalization_and_supports_peer_override() {
+        let win_disp = DisplayDescriptor {
+            display_id: "win-4k".into(),
+            name: "DELL 27".into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            dpi_scale: 1.75,
+            physical_mm: PhysicalSizeMm {
+                width_mm: 597.0,
+                height_mm: 336.0,
+            },
+        };
+        let mac_disp = DisplayDescriptor {
+            display_id: "mac-16".into(),
+            name: "MacBook Pro".into(),
+            primary: true,
+            logical_rect: LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 1117,
+            },
+            dpi_scale: 2.0,
+            physical_mm: PhysicalSizeMm {
+                width_mm: 344.2447,
+                height_mm: 222.52393,
+            },
+        };
+
+        let mut eng = KvmEngine::new_hub(
+            "win".into(),
+            OsKind::Windows,
+            vec![win_disp],
+            GestureMode::Off,
+            8.0,
+            false,
+            0.0,
+            true,
+            KeyRuleConfig::default(),
+            ScrollProfile::default(),
+            ScrollProfile::default(),
+        );
+        eng.add_peer(
+            "mac".into(),
+            OsKind::MacOS,
+            &[mac_disp],
+            PeerDirection::Bidirectional,
+            Edge::Bottom,
+            SeamAlign::Center,
+            &HashMap::new(),
+        );
+        let expected_ui_ratio = 1.0 / 1.75;
+
+        // Switch to Mac with default global pointer_speed = 1.0 -> UI-logical parity (~0.571).
+        let _ = eng.trigger_instant_switch(Some((1920, 1080)), Some("mac"), 100);
+        let sent_default = eng.on_local_captured(
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 100.0, dy: 0.0 }, None),
+            120,
+        );
+        let dx_default = sent_default
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendInput {
+                    event: InputEvent::MouseMoveRel { dx, .. },
+                    ..
+                } => Some(*dx),
+                _ => None,
+            })
+            .expect("outbound mouse move");
+        assert!((dx_default - 100.0 * expected_ui_ratio).abs() < 0.05);
+
+        // Hot-update global pointer_speed to 0.8 -> stacks immediately while Sending.
+        eng.set_pointer_speed(0.8);
+        let sent_global = eng.on_local_captured(
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 100.0, dy: 0.0 }, None),
+            140,
+        );
+        let dx_global = sent_global
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendInput {
+                    event: InputEvent::MouseMoveRel { dx, .. },
+                    ..
+                } => Some(*dx),
+                _ => None,
+            })
+            .expect("outbound mouse move");
+        assert!((dx_global - 100.0 * expected_ui_ratio * 0.8).abs() < 0.05);
+
+        // Per-peer override (0.6x) overrides global (0.8x) immediately while Sending.
+        eng.set_peer_input_override(
+            "mac",
+            Some(PeerInputOverride {
+                pointer_speed: Some(0.6),
+                ..Default::default()
+            }),
+        );
+        let sent_peer = eng.on_local_captured(
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 100.0, dy: 0.0 }, None),
+            160,
+        );
+        let dx_peer = sent_peer
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendInput {
+                    event: InputEvent::MouseMoveRel { dx, .. },
+                    ..
+                } => Some(*dx),
+                _ => None,
+            })
+            .expect("outbound mouse move");
+        assert!((dx_peer - 100.0 * expected_ui_ratio * 0.6).abs() < 0.05);
+
+        // Disabling normalize_pointer_speed keeps per-peer multiplier active (1.0 * 0.6 = 60.0).
+        eng.set_normalize_pointer_speed(false);
+        let sent_unnorm = eng.on_local_captured(
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 100.0, dy: 0.0 }, None),
+            180,
+        );
+        let dx_unnorm = sent_unnorm
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendInput {
+                    event: InputEvent::MouseMoveRel { dx, .. },
+                    ..
+                } => Some(*dx),
+                _ => None,
+            })
+            .expect("outbound mouse move");
+        assert!((dx_unnorm - 60.0).abs() < 0.05);
+
+        // Clearing override falls back to global (0.8x -> 80.0).
+        eng.set_peer_input_override("mac", None);
+        let sent_fallback = eng.on_local_captured(
+            CapturedEvent::new(InputEvent::MouseMoveRel { dx: 100.0, dy: 0.0 }, None),
+            200,
+        );
+        let dx_fallback = sent_fallback
+            .iter()
+            .find_map(|a| match a {
+                KvmAction::SendInput {
+                    event: InputEvent::MouseMoveRel { dx, .. },
+                    ..
+                } => Some(*dx),
+                _ => None,
+            })
+            .expect("outbound mouse move");
+        assert!((dx_fallback - 80.0).abs() < 0.05);
     }
 }
 

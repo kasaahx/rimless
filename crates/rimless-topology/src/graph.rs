@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rimless_proto::{DisplayDescriptor, Edge};
+use rimless_proto::{DisplayDescriptor, Edge, OsKind};
 use serde::{Deserialize, Serialize};
 
 use crate::display::{CanvasPointMm, DisplayNode};
@@ -213,6 +213,41 @@ impl DisplayGraph {
             }
         }
         false
+    }
+
+    /// Computes the UI-logical pointer speed multiplier when moving from `source_display_id`
+    /// on `source_host_id` (`source_os`) to `target_display_id` on `target_host_id` (`target_os`)
+    /// so equal hand motion traverses equal UI logical units (buttons / text width) across
+    /// different OS coordinate spaces and display DPI scaling factors.
+    pub fn ui_pointer_speed_ratio(
+        &self,
+        source_host_id: &str,
+        source_display_id: &str,
+        source_os: OsKind,
+        target_host_id: &str,
+        target_display_id: &str,
+        target_os: OsKind,
+    ) -> f32 {
+        let src = self
+            .displays
+            .iter()
+            .find(|d| d.host_id == source_host_id && d.display_id == source_display_id);
+        let dst = self
+            .displays
+            .iter()
+            .find(|d| d.host_id == target_host_id && d.display_id == target_display_id);
+        match (src, dst) {
+            (Some(s), Some(t)) => {
+                let s_scale = s.coord_units_per_ui_point(source_os);
+                let t_scale = t.coord_units_per_ui_point(target_os);
+                if s_scale > 0.1 && t_scale > 0.1 {
+                    (t_scale / s_scale).clamp(0.25, 4.0)
+                } else {
+                    1.0
+                }
+            }
+            _ => 1.0,
+        }
     }
 
     /// Computes the physical pointer speed normalization multiplier when moving from
@@ -1040,5 +1075,136 @@ mod tests {
                 .exit_edge,
             Edge::Right
         );
+    }
+
+    #[test]
+    fn ui_pointer_speed_ratio_aligns_ui_logical_units_across_os_and_dpi() {
+        let mut graph = DisplayGraph::new();
+        let mut win_175 = make_node(
+            "win1",
+            "d-4k",
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            PhysicalSizeMm {
+                width_mm: 597.0,
+                height_mm: 336.0,
+            },
+            CanvasPointMm { x: 0.0, y: 0.0 },
+        );
+        win_175.dpi_scale = 1.75;
+        let mut win_200 = make_node(
+            "win2",
+            "d-4k-200",
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            },
+            PhysicalSizeMm {
+                width_mm: 597.0,
+                height_mm: 336.0,
+            },
+            CanvasPointMm { x: 597.0, y: 0.0 },
+        );
+        win_200.dpi_scale = 2.0;
+        let mut mac_16 = make_node(
+            "mac1",
+            "d-mbp",
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 1117,
+            },
+            PhysicalSizeMm {
+                width_mm: 344.2,
+                height_mm: 222.5,
+            },
+            CanvasPointMm { x: 0.0, y: 336.0 },
+        );
+        mac_16.dpi_scale = 2.0;
+        let mut mac_27 = make_node(
+            "mac2",
+            "d-studio",
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            PhysicalSizeMm {
+                width_mm: 597.0,
+                height_mm: 336.0,
+            },
+            CanvasPointMm { x: 344.2, y: 336.0 },
+        );
+        mac_27.dpi_scale = 2.0;
+        let win_100 = make_node(
+            "win3",
+            "d-1080",
+            LogicalRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            PhysicalSizeMm {
+                width_mm: 527.0,
+                height_mm: 296.0,
+            },
+            CanvasPointMm { x: -527.0, y: 0.0 },
+        );
+        for node in [win_175, win_200, mac_16, mac_27, win_100] {
+            graph.add_display(node);
+        }
+
+        // Windows 175% -> macOS Retina: 1.0 / 1.75
+        let win_to_mac = graph.ui_pointer_speed_ratio(
+            "win1",
+            "d-4k",
+            OsKind::Windows,
+            "mac1",
+            "d-mbp",
+            OsKind::MacOS,
+        );
+        assert!((win_to_mac - (1.0 / 1.75)).abs() < 1e-4);
+
+        // macOS Retina -> Windows 175%: 1.75 / 1.0
+        let mac_to_win = graph.ui_pointer_speed_ratio(
+            "mac1",
+            "d-mbp",
+            OsKind::MacOS,
+            "win1",
+            "d-4k",
+            OsKind::Windows,
+        );
+        assert!((mac_to_win - 1.75).abs() < 1e-4);
+
+        // macOS -> macOS: 1.0 (matches Apple Universal Control / native extended displays)
+        let mac_to_mac = graph.ui_pointer_speed_ratio(
+            "mac1",
+            "d-mbp",
+            OsKind::MacOS,
+            "mac2",
+            "d-studio",
+            OsKind::MacOS,
+        );
+        assert!((mac_to_mac - 1.0).abs() < 1e-4);
+
+        // Windows 200% -> Windows 100%: 1.0 / 2.0 = 0.5
+        let win_to_win = graph.ui_pointer_speed_ratio(
+            "win2",
+            "d-4k-200",
+            OsKind::Windows,
+            "win3",
+            "d-1080",
+            OsKind::Windows,
+        );
+        assert!((win_to_win - 0.5).abs() < 1e-4);
     }
 }

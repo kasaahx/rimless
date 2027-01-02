@@ -133,8 +133,8 @@ export const COPY = {
       deadCornerLarge: "大",
       shakeLabel: "摇晃找回指针",
       shakeDesc: "快速左右晃动鼠标立即回到本机。",
-      speedNormLabel: "物理速度统一",
-      speedNormDesc: "按屏幕物理尺寸自动匹配移动速度。",
+      speedNormLabel: "自动匹配指针速度",
+      speedNormDesc: "根据各屏幕的系统缩放自动换算，让光标划过按钮和文字的手感保持一致。",
       syncTitle: "文件与系统联动",
       clipboardEnabledLabel: "剪贴板同步",
       clipboardModeOff: "关闭",
@@ -181,7 +181,12 @@ export const COPY = {
     },
     pointer: {
       title: "指针触控",
-      subtitle: "滚轮方向与倍率、触控板多指手势与指针体验。",
+      subtitle: "指针移动速度、滚轮方向与倍率、触控板多指手势与指针体验。",
+      movementTitle: "光标移动",
+      pointerSpeedLabel: "指针移动速度",
+      pointerSpeedDescGlobal: "控制远端电脑时的光标移动倍率（可与自动匹配叠加）。",
+      pointerSpeedDescDevice: "仅控制当前设备时生效的光标移动倍率。",
+      pointerSpeedReset: "重置",
       ergonomicsTitle: "本机指针体验",
     },
     activity: {
@@ -357,8 +362,8 @@ export const COPY = {
       deadCornerLarge: "L",
       shakeLabel: "Shake to Recall",
       shakeDesc: "Shake mouse rapidly to snap cursor back locally.",
-      speedNormLabel: "Normalize Physical Speed",
-      speedNormDesc: "Match pointer speed across different monitor sizes.",
+      speedNormLabel: "Auto-Match Pointer Speed",
+      speedNormDesc: "Adapts to each display's OS scaling so pointer movement feels consistent across screens.",
       syncTitle: "Files & Lock Sync",
       clipboardEnabledLabel: "Clipboard Sync",
       clipboardModeOff: "Off",
@@ -405,7 +410,14 @@ export const COPY = {
     },
     pointer: {
       title: "Pointer & Trackpad",
-      subtitle: "Scroll direction and speed, trackpad gestures, and pointer feel.",
+      subtitle: "Pointer speed, scroll direction and speed, trackpad gestures, and feel.",
+      movementTitle: "Pointer Movement",
+      pointerSpeedLabel: "Pointer Speed",
+      pointerSpeedDescGlobal:
+        "Multiplier applied to cursor movement on remote devices (stacks with Auto-Match).",
+      pointerSpeedDescDevice:
+        "Custom cursor movement multiplier applied only when controlling this device.",
+      pointerSpeedReset: "Reset",
       ergonomicsTitle: "Local Pointer Ergonomics",
     },
     activity: {

@@ -107,6 +107,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   gesture_rules: DEFAULT_GESTURE_RULES,
   edge_push_px: 120,
   normalize_pointer_speed: true,
+  pointer_speed: 1.0,
   last_heartbeat_rtt_us: 1420,
   udp_datagrams_sent: 18420,
   udp_datagrams_received: 9130,
@@ -257,6 +258,7 @@ export interface SafetyPatch {
   shakeToRecall?: boolean | null;
   preventFullscreenCrossing?: boolean | null;
   normalizePointerSpeed?: boolean | null;
+  pointerSpeed?: number | null;
   clipboardMode?: ClipboardMode | null;
   clipboardMaxMb?: number | null;
   syncLockKeys?: boolean | null;
@@ -273,6 +275,7 @@ export function setSafety(opts: SafetyPatch): Promise<CommandReply> {
     shake_to_recall: opts.shakeToRecall ?? null,
     prevent_fullscreen_crossing: opts.preventFullscreenCrossing ?? null,
     normalize_pointer_speed: opts.normalizePointerSpeed ?? null,
+    pointer_speed: opts.pointerSpeed ?? null,
     clipboard_mode: opts.clipboardMode ?? null,
     clipboard_max_mb: opts.clipboardMaxMb ?? null,
     sync_lock_keys: opts.syncLockKeys ?? null,

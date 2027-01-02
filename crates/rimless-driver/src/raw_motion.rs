@@ -16,6 +16,10 @@ pub const DEFAULT_SMOOTH_MOUSE_Y: [f64; 5] = [0.0, 1.0703, 4.1406, 18.9844, 443.
 const WINDOWS_REFERENCE_CPI: f64 = 400.0;
 /// Windows 10/11 EPP divisor matching Microsoft's `win32k` ballistics gain scaling.
 const WINDOWS_EPP_DIVISOR: f64 = 3.5;
+/// Standard Windows baseline DPI (100% scaling = 96 DPI).
+const WINDOWS_STANDARD_DPI: f64 = 96.0;
+/// Windows `win32k` EPP reference DPI (`SmoothMouseYCurve` scales by `effective_dpi / 150.0`).
+const WINDOWS_EPP_REFERENCE_DPI: f64 = 150.0;
 /// Velocity EMA time constant (seconds) so high-polling mice (1K–8K Hz) and 125 Hz mice
 /// evaluate at the same smooth hand velocity without micro-interval spikes.
 const VELOCITY_EMA_TAU_S: f64 = 0.016;
@@ -27,6 +31,15 @@ const MIN_VEL_DT_S: f64 = 0.0005;
 /// Number of consecutive `WH_MOUSE_LL` moves without any `WM_INPUT` relative mouse packet
 /// before automatically falling back to `WH_MOUSE_LL` (e.g. Precision Touchpad / RDP).
 const LL_FALLBACK_MISS_THRESHOLD: u32 = 4;
+/// Empirical calibration multiplier bounds (`actual_os_px / predicted_px`).
+/// Wide lower bound (`0.12`) ensures high-polling gaming mice (1K–8K Hz) on 60 Hz displays
+/// with Windows EPP enabled can fully calibrate down to real Windows desktop speed.
+const CALIB_SCALE_MIN: f64 = 0.12;
+const CALIB_SCALE_MAX: f64 = 3.0;
+/// Velocity band boundaries (counts/sec) and representative log-centers for multi-band EPP
+/// calibration across slow precision aiming, normal navigation, brisk sweeps, and fast flicks.
+const VEL_BAND_BOUNDS: [f64; 3] = [500.0, 1500.0, 4000.0];
+const VEL_BAND_CENTERS: [f64; 4] = [250.0, 900.0, 2500.0, 6000.0];
 
 /// Snapshot of the local Windows pointer speed & Enhance Pointer Precision settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,8 +107,9 @@ impl WindowsPointerProfile {
         let x = (vel_counts_per_sec.max(0.0)) / WINDOWS_REFERENCE_CPI;
         let curve_gain = eval_curve_gain(&self.smooth_x, &self.smooth_y, x);
         let sens_factor = self.sensitivity.clamp(1, 20) as f64 / 10.0;
-        let dpi = (self.dpi_scale as f64).clamp(1.0, 4.0);
-        ((curve_gain / WINDOWS_EPP_DIVISOR) * sens_factor * dpi).clamp(0.05, 20.0)
+        let dpi_factor = (self.dpi_scale as f64).clamp(1.0, 4.0)
+            * (WINDOWS_STANDARD_DPI / WINDOWS_EPP_REFERENCE_DPI);
+        ((curve_gain / WINDOWS_EPP_DIVISOR) * sens_factor * dpi_factor).clamp(0.05, 20.0)
     }
 }
 
@@ -121,6 +135,18 @@ fn eval_curve_gain(xs: &[f64; 5], ys: &[f64; 5], x: f64) -> f64 {
     (y / x).max(0.1)
 }
 
+fn velocity_band(vel_counts_per_sec: f64) -> usize {
+    if vel_counts_per_sec < VEL_BAND_BOUNDS[0] {
+        0
+    } else if vel_counts_per_sec < VEL_BAND_BOUNDS[1] {
+        1
+    } else if vel_counts_per_sec < VEL_BAND_BOUNDS[2] {
+        2
+    } else {
+        3
+    }
+}
+
 /// Stateful per-hook-thread Windows Raw Input motion processor.
 ///
 /// Responsibilities:
@@ -128,8 +154,10 @@ fn eval_curve_gain(xs: &[f64; 5], ys: &[f64; 5], x: f64) -> f64 {
 ///    Windows desktop pixels using the active [`WindowsPointerProfile`], with polling-rate-invariant
 ///    velocity smoothing (125 Hz – 8000 Hz).
 /// 2. Continuously self-calibrates against actual local `WH_MOUSE_LL` desktop motion while
-///    `!swallowing` (strictly interior to monitors and outside warp windows) so any OS build /
-///    mouse-driver scale difference is automatically corrected within ~1–2 cm of local travel.
+///    `!swallowing` (strictly interior to monitors and outside warp windows) across 4 velocity
+///    bands so high-polling mice on low-refresh monitors (where Windows `win32k` EPP flattens
+///    curve acceleration) and custom driver curves are matched accurately at both slow and fast
+///    hand speeds.
 /// 3. Arbitrates between `WM_INPUT` (preferred for physical mice: zero warp race, zero sub-pixel
 ///    loss) and `WH_MOUSE_LL` fallback (automatic takeover for Precision Touchpads / RDP cursors
 ///    that do not emit relative `RIM_TYPEMOUSE` packets).
@@ -142,13 +170,18 @@ pub struct RawMotionTracker {
     last_raw_ms: u64,
     /// Polling-rate-invariant smoothed velocity in hardware counts/sec.
     vel_counts_per_sec: f64,
-    /// Empirical correction multiplier (`actual_os_px / predicted_px`), clamped to `[0.4, 2.5]`.
+    /// Overall empirical correction multiplier (`actual_os_px / predicted_px`), clamped to
+    /// `[CALIB_SCALE_MIN, CALIB_SCALE_MAX]`.
     calib_scale: f64,
+    /// Per-velocity-band empirical multipliers for EPP mode so slow aiming and fast flicks
+    /// each converge to Windows' actual `win32k` ballistics slope without over-accelerating.
+    band_scales: [Option<f64>; 4],
     /// Whether the first calibration window has already locked in.
     calibrated: bool,
     /// Pending local calibration accumulators (reset after idle gaps or each calibration step).
     accum_pred_px: f64,
     accum_os_px: f64,
+    accum_vel_weighted: f64,
     last_calib_ms: u64,
     /// True once a physical relative `WM_INPUT` packet has been observed; cleared automatically
     /// if `LL_FALLBACK_MISS_THRESHOLD` consecutive swallowed `WH_MOUSE_LL` moves occur with no
@@ -165,9 +198,11 @@ impl RawMotionTracker {
             last_raw_ms: 0,
             vel_counts_per_sec: 0.0,
             calib_scale: 1.0,
+            band_scales: [None; 4],
             calibrated: false,
             accum_pred_px: 0.0,
             accum_os_px: 0.0,
+            accum_vel_weighted: 0.0,
             last_calib_ms: 0,
             prefer_raw_input: false,
             ll_moves_without_raw: 0,
@@ -180,13 +215,56 @@ impl RawMotionTracker {
             // Re-lock calibration quickly when Windows mouse sensitivity/DPI changes.
             self.calibrated = false;
             self.calib_scale = 1.0;
-            self.accum_pred_px = 0.0;
-            self.accum_os_px = 0.0;
+            self.band_scales = [None; 4];
+            self.reset_calib_accum();
         }
+    }
+
+    fn reset_calib_accum(&mut self) {
+        self.accum_pred_px = 0.0;
+        self.accum_os_px = 0.0;
+        self.accum_vel_weighted = 0.0;
     }
 
     pub fn calib_scale(&self) -> f64 {
         self.calib_scale
+    }
+
+    /// Returns the active empirical calibration multiplier at `vel_counts_per_sec`,
+    /// smoothly interpolating across calibrated velocity bands in log-velocity space when
+    /// Windows EPP is active.
+    pub fn effective_calib_scale(&self, vel_counts_per_sec: f64) -> f64 {
+        if !self.profile.enhance_precision {
+            return self.calib_scale;
+        }
+        let mut pts = [(0.0f64, 0.0f64); 4];
+        let mut count = 0usize;
+        for (idx, maybe_scale) in self.band_scales.iter().enumerate() {
+            if let Some(scale) = *maybe_scale {
+                pts[count] = (VEL_BAND_CENTERS[idx], scale);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return self.calib_scale;
+        }
+        let v = vel_counts_per_sec.max(1.0);
+        if count == 1 || v <= pts[0].0 {
+            return pts[0].1;
+        }
+        if v >= pts[count - 1].0 {
+            return pts[count - 1].1;
+        }
+        for i in 1..count {
+            let (c0, s0) = pts[i - 1];
+            let (c1, s1) = pts[i];
+            if v <= c1 {
+                let denom = (c1.ln() - c0.ln()).max(1e-6);
+                let t = ((v.ln() - c0.ln()) / denom).clamp(0.0, 1.0);
+                return s0 + t * (s1 - s0);
+            }
+        }
+        pts[count - 1].1
     }
 
     pub fn prefers_raw_input(&self) -> bool {
@@ -245,21 +323,22 @@ impl RawMotionTracker {
         if !swallowing {
             if interior_for_calib {
                 if self.last_calib_ms > 0 && now_ms.saturating_sub(self.last_calib_ms) > 300 {
-                    self.accum_pred_px = 0.0;
-                    self.accum_os_px = 0.0;
+                    self.reset_calib_accum();
                 }
                 self.last_calib_ms = now_ms;
-                self.accum_pred_px += (pred_dx * pred_dx + pred_dy * pred_dy).sqrt();
+                let pred_mag = (pred_dx * pred_dx + pred_dy * pred_dy).sqrt();
+                self.accum_pred_px += pred_mag;
+                self.accum_vel_weighted += pred_mag * self.vel_counts_per_sec;
                 self.try_finish_calibration();
             } else {
                 // Cursor hit a screen edge or warp; discard partial bucket so clamping never biases gain.
-                self.accum_pred_px = 0.0;
-                self.accum_os_px = 0.0;
+                self.reset_calib_accum();
             }
             return None;
         }
 
-        let gain = (base_gain * self.calib_scale).clamp(0.05, 20.0);
+        let scale = self.effective_calib_scale(self.vel_counts_per_sec);
+        let gain = (base_gain * scale).clamp(0.05, 20.0);
         Some(((raw_dx as f64 * gain) as f32, (raw_dy as f64 * gain) as f32))
     }
 
@@ -275,8 +354,7 @@ impl RawMotionTracker {
     ) {
         if !interior_for_calib || now_ms.saturating_sub(self.last_raw_ms) > 50 {
             if !interior_for_calib {
-                self.accum_pred_px = 0.0;
-                self.accum_os_px = 0.0;
+                self.reset_calib_accum();
             }
             return;
         }
@@ -285,8 +363,7 @@ impl RawMotionTracker {
             return;
         }
         if self.last_calib_ms > 0 && now_ms.saturating_sub(self.last_calib_ms) > 300 {
-            self.accum_pred_px = 0.0;
-            self.accum_os_px = 0.0;
+            self.reset_calib_accum();
         }
         self.last_calib_ms = now_ms;
         self.accum_os_px += mag;
@@ -311,16 +388,24 @@ impl RawMotionTracker {
     }
 
     fn try_finish_calibration(&mut self) {
-        if self.accum_pred_px >= 120.0 && self.accum_os_px >= 30.0 {
-            let observed = (self.accum_os_px / self.accum_pred_px).clamp(0.4, 2.5);
+        if self.accum_pred_px >= 80.0 && self.accum_os_px >= 16.0 {
+            let observed =
+                (self.accum_os_px / self.accum_pred_px).clamp(CALIB_SCALE_MIN, CALIB_SCALE_MAX);
             if self.calibrated {
                 self.calib_scale = self.calib_scale * 0.65 + observed * 0.35;
             } else {
                 self.calib_scale = observed;
                 self.calibrated = true;
             }
-            self.accum_pred_px = 0.0;
-            self.accum_os_px = 0.0;
+            if self.profile.enhance_precision {
+                let avg_vel = self.accum_vel_weighted / self.accum_pred_px.max(1e-6);
+                let band = velocity_band(avg_vel);
+                self.band_scales[band] = Some(match self.band_scales[band] {
+                    Some(prev) => prev * 0.65 + observed * 0.35,
+                    None => observed,
+                });
+            }
+            self.reset_calib_accum();
         }
     }
 }
@@ -395,13 +480,106 @@ mod tests {
             let (dx, dy) = tracker
                 .on_raw_move(1, 0, (i + 1) * 5_000, (i + 1) * 5, true, false)
                 .unwrap();
-            assert!(dx > 0.5 && dx < 1.2, "unexpected slow delta {dx}");
+            assert!(dx > 0.35 && dx < 0.75, "unexpected slow delta {dx}");
             assert_eq!(dy, 0.0);
             total_dx += dx;
         }
         // Under WH_MOUSE_LL LRESULT(1) integer truncation, <1.0px/packet dropped to 0.
-        // With lossless f32 Raw Input, 100 counts accumulate cleanly to ~75px!
-        assert!(total_dx > 60.0 && total_dx < 110.0, "total_dx={total_dx}");
+        // With lossless f32 Raw Input + 150-DPI reference scaling, 100 counts accumulate cleanly.
+        assert!(total_dx > 40.0 && total_dx < 70.0, "total_dx={total_dx}");
+    }
+
+    #[test]
+    fn epp_base_gain_uses_windows_150_dpi_reference() {
+        let p100 = WindowsPointerProfile {
+            sensitivity: 10,
+            enhance_precision: true,
+            dpi_scale: 1.0,
+            ..Default::default()
+        };
+        let p175 = WindowsPointerProfile {
+            sensitivity: 13,
+            enhance_precision: true,
+            dpi_scale: 1.75,
+            ..Default::default()
+        };
+        // At x = 0.43 (172 counts/sec), curve_gain = 1.0703 / 0.43 ≈ 2.489.
+        // Windows win32k scales by (dpi / 150.0) / 3.5 * (sens / 10.0).
+        let g100 = p100.base_gain(172.0);
+        let expected_100 = (1.0703 / 0.43 / 3.5) * (96.0 / 150.0);
+        assert!(
+            (g100 - expected_100).abs() < 0.01,
+            "g100={g100} expected={expected_100}"
+        );
+
+        let g175 = p175.base_gain(172.0);
+        let expected_175 = (1.0703 / 0.43 / 3.5) * 1.3 * (168.0 / 150.0);
+        assert!(
+            (g175 - expected_175).abs() < 0.01,
+            "g175={g175} expected={expected_175}"
+        );
+    }
+
+    #[test]
+    fn multi_band_calibrator_matches_high_polling_mouse_below_old_floor() {
+        // Simulate a 1000 Hz gaming mouse on a 60 Hz 4K 175%-scaled monitor with EPP ON
+        // (sensitivity=13): Windows win32k evaluates EPP near the bottom of the curve at both
+        // slow (300 counts/s -> ~0.95 px/count) and fast (3000 counts/s -> ~1.10 px/count) speeds,
+        // meaning actual/predicted drops below the old 0.4 floor during fast sweeps.
+        let profile = WindowsPointerProfile {
+            sensitivity: 13,
+            enhance_precision: true,
+            dpi_scale: 1.75,
+            ..Default::default()
+        };
+        let mut tracker = RawMotionTracker::new(profile);
+
+        // Calibrate slow band (~333 counts/s, real Windows gain = 0.95 px/count).
+        let mut t_us = 0u64;
+        for _ in 0..120 {
+            t_us += 3_000;
+            tracker.on_raw_move(1, 0, t_us, t_us / 1_000, false, true);
+            tracker.on_ll_local_move(0.95, 0.0, t_us / 1_000, true);
+        }
+
+        // Idle gap, then calibrate fast band (~3000 counts/s, real Windows gain = 1.10 px/count).
+        t_us += 400_000;
+        for _ in 0..80 {
+            t_us += 1_000;
+            tracker.on_raw_move(3, 0, t_us, t_us / 1_000, false, true);
+            tracker.on_ll_local_move(3.30, 0.0, t_us / 1_000, true);
+        }
+
+        // Now swallow (sending to remote Mac): both slow and fast sweeps must match real Windows!
+        t_us += 400_000;
+        let mut slow_sum = 0.0f32;
+        for _ in 0..50 {
+            t_us += 3_000;
+            let (dx, _) = tracker
+                .on_raw_move(1, 0, t_us, t_us / 1_000, true, false)
+                .unwrap();
+            slow_sum += dx;
+        }
+        let slow_gain = slow_sum as f64 / 50.0;
+        assert!(
+            (slow_gain - 0.95).abs() < 0.12,
+            "slow_gain={slow_gain} did not match real Windows 0.95"
+        );
+
+        t_us += 400_000;
+        let mut fast_sum = 0.0f32;
+        for _ in 0..50 {
+            t_us += 1_000;
+            let (dx, _) = tracker
+                .on_raw_move(3, 0, t_us, t_us / 1_000, true, false)
+                .unwrap();
+            fast_sum += dx;
+        }
+        let fast_gain = fast_sum as f64 / 150.0;
+        assert!(
+            (fast_gain - 1.10).abs() < 0.18,
+            "fast_gain={fast_gain} did not match real Windows 1.10 (old 0.4 floor would exceed 1.4)"
+        );
     }
 
     #[test]

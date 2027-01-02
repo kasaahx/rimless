@@ -243,6 +243,13 @@ const SEARCH_INDEX: SearchableSetting[] = [
     keywords: "热键 快捷键 录制 pause switch lock hotkey",
   },
   {
+    id: "setting-pointer-speed",
+    section: "pointer",
+    zhLabel: "指针移动速度",
+    enLabel: "Pointer Speed",
+    keywords: "指针 光标 移动 速度 灵敏度 倍率 cursor pointer speed sensitivity",
+  },
+  {
     id: "setting-scroll",
     section: "pointer",
     zhLabel: "滚轮、触控板与多指手势",
@@ -252,9 +259,9 @@ const SEARCH_INDEX: SearchableSetting[] = [
   {
     id: "setting-pointer-ergo",
     section: "pointer",
-    zhLabel: "物理速度统一与摇晃找回指针",
-    enLabel: "Pointer Speed & Shake to Recall",
-    keywords: "指针 速度 摇晃 找回 shake speed",
+    zhLabel: "自动匹配指针速度与摇晃找回指针",
+    enLabel: "Auto-Match Pointer Speed & Shake to Recall",
+    keywords: "指针 速度 自动 缩放 摇晃 找回 shake speed scale",
   },
   {
     id: "setting-activity",
@@ -834,6 +841,7 @@ export const App: React.FC = () => {
         prevent_fullscreen_crossing:
           opts.preventFullscreenCrossing ?? prev.prevent_fullscreen_crossing,
         normalize_pointer_speed: opts.normalizePointerSpeed ?? prev.normalize_pointer_speed,
+        pointer_speed: opts.pointerSpeed ?? prev.pointer_speed,
         clipboard_mode: opts.clipboardMode ?? prev.clipboard_mode,
         clipboard_max_mb: opts.clipboardMaxMb ?? prev.clipboard_max_mb,
         sync_lock_keys: opts.syncLockKeys ?? prev.sync_lock_keys,

@@ -119,9 +119,12 @@ pub(crate) struct SafetySetArgs {
     /// Pause automatic edge crossing when a foreground app or game is fullscreen (`true` / `false`).
     #[arg(long)]
     pub prevent_fullscreen_crossing: Option<bool>,
-    /// Scale pointer deltas by physical mm/px across mixed-size monitors (`true` / `false`).
+    /// Automatically adapt pointer speed to each display's OS scaling (`true` / `false`).
     #[arg(long)]
     pub normalize_pointer_speed: Option<bool>,
+    /// Global remote pointer movement speed multiplier (`0.25..=3.0`, default `1.0`).
+    #[arg(long)]
+    pub pointer_speed: Option<f32>,
     /// Clipboard synchronization direction (`off`, `bidirectional`, `send-only`, `receive-only`).
     #[arg(long, value_enum)]
     pub clipboard_mode: Option<CliClipboardMode>,
@@ -157,6 +160,7 @@ struct SafetyJsonPatch {
     shake_to_recall: Option<bool>,
     prevent_fullscreen_crossing: Option<bool>,
     normalize_pointer_speed: Option<bool>,
+    pointer_speed: Option<f32>,
     clipboard_mode: Option<ClipboardMode>,
     clipboard_max_mb: Option<u32>,
     sync_lock_keys: Option<bool>,
@@ -173,6 +177,7 @@ struct SafetyView {
     shake_to_recall: bool,
     prevent_fullscreen_crossing: bool,
     normalize_pointer_speed: bool,
+    pointer_speed: f32,
     clipboard_mode: ClipboardMode,
     clipboard_max_mb: u32,
     sync_lock_keys: bool,
@@ -192,6 +197,7 @@ impl From<&DaemonStatusSnapshot> for SafetyView {
             shake_to_recall: snap.shake_to_recall,
             prevent_fullscreen_crossing: snap.prevent_fullscreen_crossing,
             normalize_pointer_speed: snap.normalize_pointer_speed,
+            pointer_speed: snap.pointer_speed,
             clipboard_mode: snap.clipboard_mode,
             clipboard_max_mb: snap.clipboard_max_mb,
             sync_lock_keys: snap.sync_lock_keys,
@@ -347,6 +353,9 @@ pub(crate) fn build_safety_request(args: &SafetySetArgs) -> Result<IpcRequest, S
     if args.normalize_pointer_speed.is_some() {
         patch.normalize_pointer_speed = args.normalize_pointer_speed;
     }
+    if args.pointer_speed.is_some() {
+        patch.pointer_speed = args.pointer_speed;
+    }
     if let Some(mode) = args.clipboard_mode {
         patch.clipboard_mode = Some(mode.into());
     }
@@ -372,6 +381,7 @@ pub(crate) fn build_safety_request(args: &SafetySetArgs) -> Result<IpcRequest, S
         || patch.shake_to_recall.is_some()
         || patch.prevent_fullscreen_crossing.is_some()
         || patch.normalize_pointer_speed.is_some()
+        || patch.pointer_speed.is_some()
         || patch.clipboard_mode.is_some()
         || patch.clipboard_max_mb.is_some()
         || patch.sync_lock_keys.is_some()
@@ -393,6 +403,7 @@ pub(crate) fn build_safety_request(args: &SafetySetArgs) -> Result<IpcRequest, S
         shake_to_recall: patch.shake_to_recall,
         prevent_fullscreen_crossing: patch.prevent_fullscreen_crossing,
         normalize_pointer_speed: patch.normalize_pointer_speed,
+        pointer_speed: patch.pointer_speed,
         clipboard_mode: patch.clipboard_mode,
         clipboard_max_mb: patch.clipboard_max_mb,
         sync_lock_keys: patch.sync_lock_keys,
@@ -830,13 +841,14 @@ pub(crate) async fn run_ipc_safety(socket_path: &Path, action: SafetyCommands) {
                 );
             } else {
                 println!(
-                    "Crossing: edge_push={}px, dead_corner={}mm, modifier={:?}, fullscreen_guard={}, shake_to_recall={}, speed_norm={}",
+                    "Crossing: edge_push={}px, dead_corner={}mm, modifier={:?}, fullscreen_guard={}, shake_to_recall={}, speed_norm={}, pointer_speed={:.2}x",
                     view.edge_push_px,
                     view.dead_corner_mm,
                     view.crossing_modifier,
                     view.prevent_fullscreen_crossing,
                     view.shake_to_recall,
                     view.normalize_pointer_speed,
+                    view.pointer_speed,
                 );
                 println!(
                     "Clipboard: mode={:?}, max_mb={} MiB, history_enabled={}, max_entries={}, persist={}, auto_paste={}",
@@ -906,8 +918,9 @@ mod tests {
     fn safety_request_merges_json_patch_with_explicit_flags() {
         let args = SafetySetArgs {
             edge_push_px: Some(80.0),
+            pointer_speed: Some(0.75),
             json_patch: Some(
-                r#"{"edge_push_px": 200.0, "shake_to_recall": false, "clipboard_mode": "send-only"}"#
+                r#"{"edge_push_px": 200.0, "pointer_speed": 1.5, "shake_to_recall": false, "clipboard_mode": "send-only"}"#
                     .into(),
             ),
             ..Default::default()
@@ -916,12 +929,14 @@ mod tests {
         match req {
             IpcRequest::SetSafety {
                 edge_push_px,
+                pointer_speed,
                 shake_to_recall,
                 clipboard_mode,
                 ..
             } => {
                 // Explicit CLI flag overrides json_patch value.
                 assert_eq!(edge_push_px, Some(80.0));
+                assert_eq!(pointer_speed, Some(0.75));
                 assert_eq!(shake_to_recall, Some(false));
                 assert_eq!(clipboard_mode, Some(ClipboardMode::SendOnly));
             }

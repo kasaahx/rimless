@@ -79,6 +79,18 @@ fn default_clipboard_max_mb() -> u32 {
     16
 }
 
+/// Supported bounds for the global and per-device pointer speed multiplier.
+pub const POINTER_SPEED_MIN: f32 = 0.25;
+pub const POINTER_SPEED_MAX: f32 = 3.0;
+
+pub fn default_pointer_speed() -> f32 {
+    1.0
+}
+
+pub fn clamp_pointer_speed(v: f32) -> f32 {
+    v.clamp(POINTER_SPEED_MIN, POINTER_SPEED_MAX)
+}
+
 /// Optional modifier key that must be held while pushing a screen edge to cross.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -244,10 +256,14 @@ pub struct SafetyConfig {
     /// Optional modifier key required to be held when pushing across a screen edge.
     #[serde(default)]
     pub crossing_modifier: CrossingModifier,
-    /// Automatically scale relative pointer deltas by `target_px_per_mm / source_px_per_mm`
-    /// so equal physical hand motion travels equal physical millimeters on mixed-size monitors.
+    /// Automatically scale relative pointer deltas across OS coordinate spaces and DPI scaling
+    /// factors so equal hand motion traverses equal UI logical units (buttons / text width).
     #[serde(default = "default_true")]
     pub normalize_pointer_speed: bool,
+    /// Global pointer movement speed multiplier (`0.25..=3.0`, default `1.0`) applied when
+    /// sending cursor motion to remote hosts (stacks with `normalize_pointer_speed`).
+    #[serde(default = "default_pointer_speed")]
+    pub pointer_speed: f32,
     /// Game Mode: suppress automatic edge crossing while a foreground app or game is fullscreen
     /// (manual `Ctrl+Option+Tab` instant switch continues to work).
     #[serde(default)]
@@ -287,6 +303,7 @@ impl Default for SafetyConfig {
             edge_push_px: default_edge_push_px(),
             crossing_modifier: CrossingModifier::None,
             normalize_pointer_speed: true,
+            pointer_speed: default_pointer_speed(),
             prevent_fullscreen_crossing: false,
             paused: false,
             clipboard_mode: ClipboardMode::Bidirectional,
@@ -337,6 +354,8 @@ pub struct PeerInputOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_rules: Option<KeyRuleConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_wheel_scroll: Option<ScrollProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_scroll: Option<ScrollProfile>,
@@ -349,6 +368,7 @@ pub struct PeerInputOverride {
 impl PeerInputOverride {
     pub fn is_empty(&self) -> bool {
         self.key_rules.is_none()
+            && self.pointer_speed.is_none()
             && self.mouse_wheel_scroll.is_none()
             && self.trackpad_scroll.is_none()
             && self.gesture_mode.is_none()

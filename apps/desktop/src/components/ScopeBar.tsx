@@ -32,7 +32,8 @@ export function hasKeyboardOverride(ov?: PeerInputOverride | null): boolean {
 
 export function hasPointerOverride(ov?: PeerInputOverride | null): boolean {
   return Boolean(
-    ov?.mouse_wheel_scroll ||
+    ov?.pointer_speed != null ||
+      ov?.mouse_wheel_scroll ||
       ov?.trackpad_scroll ||
       ov?.gesture_mode != null ||
       ov?.gesture_rules
@@ -42,6 +43,7 @@ export function hasPointerOverride(ov?: PeerInputOverride | null): boolean {
 export function pruneEmptyOverride(ov: PeerInputOverride): PeerInputOverride | null {
   if (
     !ov.key_rules &&
+    ov.pointer_speed == null &&
     !ov.mouse_wheel_scroll &&
     !ov.trackpad_scroll &&
     ov.gesture_mode == null &&

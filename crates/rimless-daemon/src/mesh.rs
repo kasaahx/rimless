@@ -1137,6 +1137,7 @@ pub async fn run_peer_hub(
     );
     engine.set_prevent_fullscreen_crossing(opts.safety.prevent_fullscreen_crossing);
     engine.set_crossing_modifier(opts.safety.crossing_modifier);
+    engine.set_pointer_speed(opts.safety.pointer_speed);
     engine.set_gesture_rules(cfg.gesture_rules.clone());
     engine.set_hotkeys(cfg.hotkeys.clone());
     engine.set_paused(cfg.safety.paused, monotonic_now_ms());
@@ -2260,6 +2261,7 @@ pub async fn run_peer_hub(
                             gesture_mode: eng.gesture_mode(),
                             edge_push_px: eng.edge_push_px(),
                             normalize_pointer_speed: eng.normalize_pointer_speed(),
+                            pointer_speed: eng.pointer_speed(),
                             udp_datagrams_sent: total_sent,
                             udp_datagrams_received: total_recv,
                             udp_replay_drops: total_replays,
@@ -2843,8 +2845,8 @@ pub async fn run_peer_hub(
                             host_id,
                             input_override,
                         } => {
-                            let cleaned = input_override.filter(|ov| !ov.is_empty());
-                            if let Some(ref ov) = cleaned {
+                            let mut cleaned = input_override.filter(|ov| !ov.is_empty());
+                            if let Some(ref mut ov) = cleaned {
                                 let bad_scroll = ov
                                     .mouse_wheel_scroll
                                     .is_some_and(|s| !scroll_profile_is_finite(&s))
@@ -2856,6 +2858,16 @@ pub async fn run_peer_hub(
                                         message: "scroll profile values must be finite numbers".into(),
                                     });
                                     continue;
+                                }
+                                if let Some(speed) = ov.pointer_speed {
+                                    if !speed.is_finite() {
+                                        let _ = cmd.reply.send(IpcResponse::Error {
+                                            message: "pointer_speed must be a finite number".into(),
+                                        });
+                                        continue;
+                                    }
+                                    ov.pointer_speed =
+                                        Some(crate::config::clamp_pointer_speed(speed));
                                 }
                             }
                             let mut next = cfg.clone();
@@ -3210,6 +3222,7 @@ pub async fn run_peer_hub(
                             shake_to_recall,
                             prevent_fullscreen_crossing,
                             normalize_pointer_speed,
+                            pointer_speed,
                             clipboard_mode,
                             clipboard_max_mb,
                             sync_lock_keys,
@@ -3219,6 +3232,7 @@ pub async fn run_peer_hub(
                         } => {
                             if edge_push_px.is_some_and(|v| !v.is_finite())
                                 || dead_corner_mm.is_some_and(|v| !v.is_finite())
+                                || pointer_speed.is_some_and(|v| !v.is_finite())
                             {
                                 let _ = cmd.reply.send(IpcResponse::Error {
                                     message: "safety thresholds must be finite numbers".into(),
@@ -3243,6 +3257,10 @@ pub async fn run_peer_hub(
                             }
                             if let Some(norm) = normalize_pointer_speed {
                                 next.safety.normalize_pointer_speed = norm;
+                            }
+                            if let Some(speed) = pointer_speed {
+                                next.safety.pointer_speed =
+                                    crate::config::clamp_pointer_speed(speed);
                             }
                             if let Some(mode) = clipboard_mode {
                                 next.safety.clipboard_mode = mode;
@@ -3304,6 +3322,9 @@ pub async fn run_peer_hub(
                                 engine.set_normalize_pointer_speed(
                                     cfg.safety.normalize_pointer_speed,
                                 );
+                            }
+                            if pointer_speed.is_some() {
+                                engine.set_pointer_speed(cfg.safety.pointer_speed);
                             }
                             if let Some(mode) = clipboard_mode {
                                 clip_send_flag.store(
@@ -6448,6 +6469,7 @@ mod tests {
                         shake_to_recall: None,
                         prevent_fullscreen_crossing: None,
                         normalize_pointer_speed: None,
+                        pointer_speed: None,
                         clipboard_mode: None,
                         clipboard_max_mb: None,
                         sync_lock_keys: None,

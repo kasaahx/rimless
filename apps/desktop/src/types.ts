@@ -30,6 +30,7 @@ export interface GestureRuleConfig {
 
 export interface PeerInputOverride {
   key_rules?: KeyRuleConfig | null;
+  pointer_speed?: number | null;
   mouse_wheel_scroll?: ScrollProfile | null;
   trackpad_scroll?: ScrollProfile | null;
   gesture_mode?: GestureMode | null;
@@ -324,6 +325,7 @@ export interface DaemonStatusSnapshot {
   gesture_rules?: GestureRuleConfig;
   edge_push_px: number;
   normalize_pointer_speed: boolean;
+  pointer_speed?: number;
   last_heartbeat_rtt_us?: number | null;
   udp_datagrams_sent: number;
   udp_datagrams_received: number;

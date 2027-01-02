@@ -291,6 +291,8 @@ pub struct DaemonStatusSnapshot {
     pub ui: UiPrefs,
     pub edge_push_px: f32,
     pub normalize_pointer_speed: bool,
+    #[serde(default = "crate::config::default_pointer_speed")]
+    pub pointer_speed: f32,
     pub last_heartbeat_rtt_us: Option<u64>,
     pub udp_datagrams_sent: u64,
     pub udp_datagrams_received: u64,
@@ -454,6 +456,8 @@ pub enum IpcRequest {
         prevent_fullscreen_crossing: Option<bool>,
         #[serde(default)]
         normalize_pointer_speed: Option<bool>,
+        #[serde(default)]
+        pointer_speed: Option<f32>,
         #[serde(default)]
         clipboard_mode: Option<ClipboardMode>,
         #[serde(default)]
