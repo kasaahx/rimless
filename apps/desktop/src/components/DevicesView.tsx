@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
+  Camera,
   Check,
   Copy,
   Edit3,
@@ -65,10 +66,13 @@ interface DevicesViewProps {
   onRejectPeer: (hostId: string) => void;
   onRevokePeer: (hostId: string) => void;
   onPickAndSendFile: (targetHostId: string) => Promise<void> | void;
+  onPullRemoteContext: (targetHostId: string) => Promise<void> | void;
   onAcceptIncomingFile: (peerHostId: string, transferId: number) => void;
   onRejectIncomingFile: (peerHostId: string, transferId: number) => void;
   onSetFileSharing: (hostId: string | null, enabled: boolean) => void;
   onSetIncomingFileSharing: (hostId: string, enabled: boolean) => void;
+  onSetContextPullPermission: (hostId: string, enabled: boolean) => void;
+  onOpenScreenCapture: () => void;
   onSetPeerDirection: (hostId: string, direction: PeerDirection) => void;
   onSetPeerDisabled: (hostId: string, disabled: boolean) => void;
   onSetDeviceName: (hostId: string | null, displayName: string) => void;
@@ -120,10 +124,13 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onRejectPeer,
   onRevokePeer,
   onPickAndSendFile,
+  onPullRemoteContext,
   onAcceptIncomingFile,
   onRejectIncomingFile,
   onSetFileSharing,
   onSetIncomingFileSharing,
+  onSetContextPullPermission,
+  onOpenScreenCapture,
   onSetPeerDirection,
   onSetPeerDisabled,
   onSetDeviceName,
@@ -193,6 +200,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const autoFileIn = useMemo(
     () => new Set(snapshot.auto_accept_file_peers ?? []),
     [snapshot.auto_accept_file_peers]
+  );
+  const contextPullAllowed = useMemo(
+    () => new Set(snapshot.context_pull_peers ?? []),
+    [snapshot.context_pull_peers]
   );
 
   // Unified ordered device list: Pending -> Active/Connected -> Connecting/Available -> Offline -> Incompatible
@@ -310,6 +321,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
+  const [grabbingFrom, setGrabbingFrom] = useState<string | null>(null);
 
   const peerNameMap = useMemo(
     () => buildHostNameMap(snapshot, snapshot.host_name || "Local"),
@@ -1213,6 +1225,26 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={snapshot.paused || grabbingFrom === selectedPeer.host_id}
+                    onClick={() => {
+                      setGrabbingFrom(selectedPeer.host_id);
+                      Promise.resolve(onPullRemoteContext(selectedPeer.host_id)).finally(() =>
+                        setGrabbingFrom((cur) => (cur === selectedPeer.host_id ? null : cur))
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-40"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                    {grabbingFrom === selectedPeer.host_id
+                      ? zh
+                        ? "抓取中…"
+                        : "Grabbing…"
+                      : zh
+                      ? "抓窗口"
+                      : "Grab Window"}
+                  </button>
+                  <button
+                    type="button"
                     disabled={snapshot.paused || selectedPeer.direction === "incoming-only"}
                     onClick={() => onSwitchHost(selectedPeer.host_id)}
                     className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer"
@@ -1328,6 +1360,39 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               <AppleSwitch
                 checked={autoFileIn.has(selectedPeer.host_id)}
                 onChange={(v) => onSetIncomingFileSharing(selectedPeer.host_id, v)}
+              />
+            }
+          />
+
+          <SettingsRow
+            icon={<Camera className="w-4 h-4" />}
+            title={zh ? "允许它按需抓取本机窗口画面" : "Allow on-demand window grab from this device"}
+            description={
+              <div className="space-y-1">
+                <div>
+                  {zh
+                    ? "默认关闭。开启后，对方可按需抓取本机当前前台窗口单帧截图（锁屏、密码框与隐私忽略应用会自动拦截）。"
+                    : "Off by default. Lets this peer pull a single-frame PNG of your active window on demand (blocked on lock screen, Secure Input, and ignored apps)."}
+                </div>
+                {snapshot.os === "MacOS" &&
+                  contextPullAllowed.has(selectedPeer.host_id) &&
+                  !snapshot.screen_capture_trusted && (
+                    <button
+                      type="button"
+                      onClick={onOpenScreenCapture}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      {zh
+                        ? "尚未授予 macOS 录屏权限 · 点击前往授权"
+                        : "macOS Screen Recording not granted yet · Authorize"}
+                    </button>
+                  )}
+              </div>
+            }
+            right={
+              <AppleSwitch
+                checked={contextPullAllowed.has(selectedPeer.host_id)}
+                onChange={(v) => onSetContextPullPermission(selectedPeer.host_id, v)}
               />
             }
           />

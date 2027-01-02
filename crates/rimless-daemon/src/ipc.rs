@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use rimless_pipeline::{GestureRuleConfig, KeyRuleConfig, ScrollProfile};
-use rimless_proto::OsKind;
+use rimless_proto::{ContextScope, LogicalRect, OsKind};
 pub use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -191,6 +191,33 @@ pub struct ManualDialIssue {
     pub needs_pair_code: bool,
 }
 
+/// Structured result returned by [`IpcRequest::PullRemoteContext`] (`rimless grab --json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextPullResult {
+    pub peer_host_id: String,
+    pub peer_host_name: String,
+    pub peer_os: OsKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_rect: Option<LogicalRect>,
+    pub dpi_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub byte_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_dims: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    pub copied_to_clipboard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_entry_id: Option<u64>,
+}
+
 /// Live snapshot of the running `rimless-daemon` returned by `IpcRequest::Status`.
 ///
 /// Designed as the stable contract consumed by CLI commands (`rimless status`),
@@ -212,6 +239,8 @@ pub struct DaemonStatusSnapshot {
     pub accessibility_trusted: bool,
     #[serde(default)]
     pub input_monitoring_trusted: bool,
+    #[serde(default)]
+    pub screen_capture_trusted: bool,
     #[serde(default)]
     pub capture_active: bool,
     #[serde(default)]
@@ -248,6 +277,9 @@ pub struct DaemonStatusSnapshot {
     pub auto_file_peers: Vec<String>,
     #[serde(default)]
     pub auto_accept_file_peers: Vec<String>,
+    /// Peer `host_id`s explicitly authorized to pull on-demand single-frame window context from this host.
+    #[serde(default)]
+    pub context_pull_peers: Vec<String>,
     #[serde(default)]
     pub pending_incoming_files: Vec<FileTransferSummary>,
     pub gesture_mode: GestureMode,
@@ -555,6 +587,24 @@ pub enum IpcRequest {
     SetClipboardHistoryConfig {
         config: ClipboardHistoryConfig,
     },
+    /// Enable or disable on-demand remote window/display context pulls from a trusted peer.
+    SetContextPullPermission {
+        host_id: String,
+        enabled: bool,
+    },
+    /// Request an on-demand foreground window/display metadata or single-frame PNG pull from a
+    /// connected peer over encrypted TCP, optionally saving it to disk and copying to local clipboard.
+    PullRemoteContext {
+        #[serde(default)]
+        target_host_id: Option<String>,
+        scope: ContextScope,
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        copy_to_clipboard: bool,
+        #[serde(default)]
+        save_path: Option<String>,
+    },
     /// Gracefully shut down the running daemon.
     Shutdown,
 }
@@ -578,6 +628,8 @@ pub enum IpcResponse {
         clipboard_history: Option<Vec<ClipboardEntrySummary>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_entry: Option<Box<ClipboardEntryDetail>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_pull: Option<Box<ContextPullResult>>,
     },
     Error {
         message: String,
@@ -594,6 +646,7 @@ impl IpcResponse {
             diagnostics: None,
             clipboard_history: None,
             clipboard_entry: None,
+            context_pull: None,
         }
     }
 }
@@ -687,6 +740,14 @@ impl Drop for IpcServer {
 }
 
 const IPC_BUDGET_MS: u64 = 1800;
+const IPC_CONTEXT_PULL_BUDGET_MS: u64 = 10_000;
+
+fn request_budget_ms(req: &IpcRequest) -> u64 {
+    match req {
+        IpcRequest::PullRemoteContext { .. } => IPC_CONTEXT_PULL_BUDGET_MS,
+        _ => IPC_BUDGET_MS,
+    }
+}
 
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -699,7 +760,7 @@ fn unix_ms() -> u64 {
 // without a deadline still get a bounded budget upon receipt.
 fn encode_request(req: &IpcRequest) -> std::io::Result<String> {
     let mut value = serde_json::to_value(req).map_err(std::io::Error::other)?;
-    value["deadline_ms"] = serde_json::Value::from(unix_ms() + IPC_BUDGET_MS);
+    value["deadline_ms"] = serde_json::Value::from(unix_ms() + request_budget_ms(req));
     Ok(value.to_string())
 }
 
@@ -709,13 +770,16 @@ async fn handle_ipc_line(line: &str, tx: &mpsc::Sender<IpcCommand>) -> IpcRespon
             message: "invalid IPC request JSON".into(),
         };
     };
+    let max_budget = if value.get("cmd").and_then(|v| v.as_str()) == Some("pull_remote_context") {
+        IPC_CONTEXT_PULL_BUDGET_MS
+    } else {
+        IPC_BUDGET_MS
+    };
     let budget = value
         .as_object_mut()
         .and_then(|map| map.remove("deadline_ms"))
         .and_then(|d| d.as_u64())
-        .map_or(IPC_BUDGET_MS, |d| {
-            d.saturating_sub(unix_ms()).min(IPC_BUDGET_MS)
-        });
+        .map_or(max_budget, |d| d.saturating_sub(unix_ms()).min(max_budget));
     if budget == 0 {
         return IpcResponse::Error {
             message: "expired IPC request".into(),
@@ -845,7 +909,8 @@ where
 
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+    let read_timeout = Duration::from_millis(request_budget_ms(req) + 500);
+    let n = tokio::time::timeout(read_timeout, reader.read_line(&mut line))
         .await
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC response timed out")
@@ -1030,6 +1095,7 @@ mod tests {
                             diagnostics: None,
                             clipboard_history: None,
                             clipboard_entry: None,
+                            context_pull: None,
                         });
                     }
                     IpcRequest::Shutdown => {
@@ -1041,6 +1107,7 @@ mod tests {
                             diagnostics: None,
                             clipboard_history: None,
                             clipboard_entry: None,
+                            context_pull: None,
                         });
                         break;
                     }
@@ -1066,6 +1133,7 @@ mod tests {
                 diagnostics: None,
                 clipboard_history: None,
                 clipboard_entry: None,
+                context_pull: None,
             }
         );
 
@@ -1082,6 +1150,7 @@ mod tests {
                 diagnostics: None,
                 clipboard_history: None,
                 clipboard_entry: None,
+                context_pull: None,
             }
         );
 

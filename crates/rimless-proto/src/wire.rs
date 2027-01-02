@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::event::InputEvent;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"RMLS";
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -77,6 +77,21 @@ pub struct SyncedDisplayOrigin {
     pub display_id: String,
     pub origin_x_mm: f32,
     pub origin_y_mm: f32,
+}
+
+/// Scope requested by [`ControlFrame::ContextPullRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextScope {
+    /// Foreground application identifier, window title, and bounds only (no pixels, no Screen Recording permission).
+    MetadataOnly,
+    /// Single-frame PNG of the remote host's current foreground window (falls back to display if unavailable).
+    ActiveWindow,
+    /// Single-frame PNG of a specific display (`display_id: None` selects the primary or cursor display).
+    Display {
+        #[serde(default)]
+        display_id: Option<String>,
+    },
 }
 
 /// Coalesced batch of input events transmitted over UDP.
@@ -236,6 +251,40 @@ pub enum ControlFrame {
     /// Sent by a responder right after approving a pending pairing request so the initiator
     /// exits its "awaiting approval" state and activates KVM/topology immediately.
     PairingApproved,
+    /// Requests an on-demand context snapshot (foreground metadata or single-frame PNG) from
+    /// a connected peer over encrypted TCP. Peers deny by default unless explicitly authorized.
+    ContextPullRequest {
+        request_id: u64,
+        scope: ContextScope,
+        /// Optional maximum output width in pixels (e.g. `1920`) to bound latency and bandwidth.
+        max_width: Option<u32>,
+    },
+    /// Announces an accepted context pull response followed by `total_chunks` [`Self::ContextPullChunk`]
+    /// frames carrying the PNG payload (`total_chunks == 0` for `MetadataOnly`).
+    ContextPullMeta {
+        request_id: u64,
+        app_id: Option<String>,
+        window_title: Option<String>,
+        display_id: Option<String>,
+        logical_rect: Option<LogicalRect>,
+        dpi_scale: f32,
+        mime: String,
+        total_bytes: u64,
+        total_chunks: u32,
+        sha256: [u8; 32],
+    },
+    /// Carries one chunk of an accepted context pull PNG payload (<= 48 KiB per chunk).
+    ContextPullChunk {
+        request_id: u64,
+        chunk_index: u32,
+        data: Vec<u8>,
+    },
+    /// Explicit denial of a [`Self::ContextPullRequest`] (`"unauthorized"`, `"screen_locked"`,
+    /// `"secure_input"`, `"ignored_app"`, `"permission_missing"`, `"paused"`, `"capture_failed"`).
+    ContextPullDenied {
+        request_id: u64,
+        reason: String,
+    },
 }
 
 impl ControlFrame {
@@ -481,6 +530,37 @@ mod tests {
             ControlFrame::FileTransferReject {
                 transfer_id: 42,
                 reason: "declined".into(),
+            },
+            ControlFrame::ContextPullRequest {
+                request_id: 7,
+                scope: ContextScope::ActiveWindow,
+                max_width: Some(1920),
+            },
+            ControlFrame::ContextPullMeta {
+                request_id: 7,
+                app_id: Some("Code.exe".into()),
+                window_title: Some("rimless — Visual Studio Code".into()),
+                display_id: Some("win-1".into()),
+                logical_rect: Some(LogicalRect {
+                    x: 100,
+                    y: 50,
+                    width: 1440,
+                    height: 900,
+                }),
+                dpi_scale: 1.5,
+                mime: "image/png".into(),
+                total_bytes: 4,
+                total_chunks: 1,
+                sha256: [0xCD; 32],
+            },
+            ControlFrame::ContextPullChunk {
+                request_id: 7,
+                chunk_index: 0,
+                data: vec![0x89, 0x50, 0x4E, 0x47],
+            },
+            ControlFrame::ContextPullDenied {
+                request_id: 7,
+                reason: "unauthorized".into(),
             },
         ] {
             let encoded = frame.encode().unwrap();

@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod cursor;
 pub mod display;
 pub mod gesture;

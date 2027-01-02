@@ -100,5 +100,6 @@ pub(crate) fn export(s: &DaemonStatusSnapshot) -> IpcResponse {
         ),
         clipboard_history: None,
         clipboard_entry: None,
+        context_pull: None,
     }
 }

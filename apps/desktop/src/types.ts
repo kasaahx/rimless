@@ -254,6 +254,23 @@ export interface ClipboardEntryDetail {
   has_html: boolean;
 }
 
+export interface ContextPullResult {
+  peer_host_id: string;
+  peer_host_name: string;
+  peer_os: OsKind;
+  app_id?: string | null;
+  window_title?: string | null;
+  display_id?: string | null;
+  logical_rect?: LogicalRect | null;
+  dpi_scale: number;
+  mime?: string | null;
+  byte_size: number;
+  image_dims?: [number, number] | null;
+  saved_path?: string | null;
+  copied_to_clipboard: boolean;
+  clipboard_entry_id?: number | null;
+}
+
 export interface ScrollProfile {
   invert_vertical: boolean;
   invert_horizontal: boolean;
@@ -279,6 +296,7 @@ export interface DaemonStatusSnapshot {
   fingerprint: string;
   accessibility_trusted: boolean;
   input_monitoring_trusted?: boolean;
+  screen_capture_trusted?: boolean;
   capture_active?: boolean;
   secure_input_active?: boolean;
   elevated?: boolean;
@@ -298,6 +316,7 @@ export interface DaemonStatusSnapshot {
   paused?: boolean;
   auto_file_peers?: string[];
   auto_accept_file_peers?: string[];
+  context_pull_peers?: string[];
   pending_incoming_files?: FileTransferSummary[];
   gesture_mode: GestureMode;
   gesture_rules?: GestureRuleConfig;
@@ -345,5 +364,6 @@ export interface CommandReply {
   diagnostics?: string | null;
   clipboard_history?: ClipboardEntrySummary[] | null;
   clipboard_entry?: ClipboardEntryDetail | null;
+  context_pull?: ContextPullResult | null;
   cancelled?: boolean;
 }

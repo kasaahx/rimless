@@ -19,7 +19,7 @@
 
 ## Protocol Versioning & Encryption
 
-- Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` protocol version (`PROTOCOL_VERSION = 5`).
+- Every TCP control frame begins with a 4-byte magic prefix (`b"RMLS"`) and a big-endian `u16` protocol version (`PROTOCOL_VERSION = 6`).
 - LAN and AWDL discovery advertise `ver`. An incompatible advertisement is shown in the device list and skipped by automatic discovery dialers. On a mismatched TCP preamble a current listener sends a terminal version notice (`00 00`, `RMLS`, its big-endian `u16` version) and closes. This unauthenticated notice is only a UI hint. No fallback or trust decision uses it. Older listeners can close silently.
 - **Session encryption & mesh auth**: Default mesh sessions use `Noise_XX_25519_ChaChaPoly_SHA256` (`PairingAuth::MeshPairCode`, binding `RMLS || PROTOCOL_VERSION` as prologue) so already-trusted peers reconnect automatically by pinned X25519 static key even if pairing codes rotate, while untrusted peers prove knowledge of the pairing code via `Hello.pair_proof` bound to the Noise handshake hash (or receive `PairingCodeRequired` on mismatch). TCP control chunks use nonces `0 .. (1 << 62) - 1` (transparently chunked at `<= 65,500` plaintext bytes per Noise message), while UDP input datagrams use domain-separated nonces `(1 << 62) | seq` with wire header `[u32 be session_id][u64 be seq][ciphertext]`. No cloud accounts or external PKI required.
 - **UDP anti-replay**: Every `InputDatagram` carries a 64-bit monotonic `seq` validated against a 64-packet sliding replay window (`ReplayWindow`) so minor Wi-Fi packet reordering does not drop valid pointer movement. Receivers check `ReplayWindow::would_accept(seq)` before AEAD verification and commit `ReplayWindow::check_and_accept(seq)` only after ChaCha20-Poly1305 authentication succeeds, preventing spoofed sequence numbers from advancing the window.
@@ -61,3 +61,7 @@
   - `FileTransferComplete { transfer_id }`
   - `FileTransferSaved { transfer_id }`
   - `FileTransferAbort { transfer_id, reason }`
+  - `ContextPullRequest { request_id, scope, max_width }` *(on-demand remote window/display metadata or single-frame PNG pull; denied unless peer-authorized)*
+  - `ContextPullMeta { request_id, app_id, window_title, display_id, logical_rect, dpi_scale, mime, total_bytes, total_chunks, sha256 }`
+  - `ContextPullChunk { request_id, chunk_index, data }` *(chunked PNG payload <= 48 KiB/chunk)*
+  - `ContextPullDenied { request_id, reason }`

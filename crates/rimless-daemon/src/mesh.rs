@@ -83,6 +83,10 @@ struct PeerOutput {
 }
 
 impl PeerOutput {
+    fn control_sender(&self) -> mpsc::Sender<ControlFrame> {
+        self.control.clone()
+    }
+
     fn send_control(&self, frame: ControlFrame) -> bool {
         if self.control.try_send(frame).is_err() {
             self.stalled.notify_one();
@@ -714,6 +718,127 @@ fn cancel_peer_transfers(
     dispatch_transfer_frames(peers, file_transfers.cancel(peer, reason));
 }
 
+fn spawn_finalize_context_pull(
+    done: crate::context_pull::CompletedContextPull,
+    grabs_dir: PathBuf,
+    clipboard: Clipboard,
+    clipboard_sync: Arc<Mutex<ClipboardSync>>,
+    clipboard_history: Arc<Mutex<ClipboardHistoryStore>>,
+    history_enabled: Arc<AtomicBool>,
+    suppress_history_hash: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
+) {
+    tokio::spawn(async move {
+        let mut saved_path: Option<String> = None;
+        let mut image_dims: Option<(u32, u32)> = None;
+        let mut byte_size = 0usize;
+        let mut copied = false;
+        let mut clipboard_entry_id: Option<u64> = None;
+
+        if let Some(png) = done.png_bytes {
+            byte_size = png.len();
+            image_dims = crate::clipboard_history::parse_png_dimensions(&png);
+
+            let dir_clone = grabs_dir.clone();
+            let explicit = done.save_path.clone();
+            let peer_name = done.peer_host_name.clone();
+            let png_for_disk = png.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::context_pull::save_grab_png(
+                    &dir_clone,
+                    explicit.as_deref(),
+                    &peer_name,
+                    &png_for_disk,
+                )
+            })
+            .await
+            {
+                Ok(Ok(path)) => {
+                    saved_path = Some(path.display().to_string());
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "failed to save remote context pull PNG");
+                }
+                Err(_) => {}
+            }
+
+            if done.copy_to_clipboard {
+                let digest = ClipboardHistoryStore::digest_image_png(&png);
+                clipboard_sync.lock().await.seed_initial_image(&png);
+                *suppress_history_hash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+
+                let png_for_clip = png.clone();
+                let board = clipboard.clone();
+                let write_ok =
+                    tokio::task::spawn_blocking(move || board.set_image_png(&png_for_clip))
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                if write_ok {
+                    copied = true;
+                    if history_enabled.load(Ordering::Acquire) {
+                        clipboard_entry_id = clipboard_history.lock().await.record_image_png(
+                            &png,
+                            ClipboardSource {
+                                host_id: done.peer_host_id.clone(),
+                                host_name: done.peer_host_name.clone(),
+                                os: done.peer_os,
+                                app: done.app_id.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let summary_msg = if copied {
+            format!(
+                "Captured {} from {} ({} KB) and copied to clipboard",
+                done.app_id.as_deref().unwrap_or("window"),
+                done.peer_host_name,
+                byte_size.div_ceil(1024),
+            )
+        } else if byte_size > 0 {
+            format!(
+                "Captured {} from {} ({} KB)",
+                done.app_id.as_deref().unwrap_or("window"),
+                done.peer_host_name,
+                byte_size.div_ceil(1024),
+            )
+        } else {
+            format!("Fetched metadata from {}", done.peer_host_name)
+        };
+
+        let result = crate::ipc::ContextPullResult {
+            peer_host_id: done.peer_host_id,
+            peer_host_name: done.peer_host_name,
+            peer_os: done.peer_os,
+            app_id: done.app_id,
+            window_title: done.window_title,
+            display_id: done.display_id,
+            logical_rect: done.logical_rect,
+            dpi_scale: done.dpi_scale,
+            mime: done.mime,
+            byte_size,
+            image_dims,
+            saved_path,
+            copied_to_clipboard: copied,
+            clipboard_entry_id,
+        };
+
+        let _ = done.reply.send(IpcResponse::Ok {
+            snapshot: None,
+            message: Some(summary_msg),
+            logs: None,
+            activity: None,
+            diagnostics: None,
+            clipboard_history: None,
+            clipboard_entry: None,
+            context_pull: Some(Box::new(result)),
+        });
+    });
+}
+
 /// Applies a remote file-transfer control signal while keeping sender->receiver
 /// (`FileTransferAbort`) and receiver->sender (`FileTransferAccept`/`Reject`/`Saved`)
 /// transfer ID namespaces strictly isolated.
@@ -975,6 +1100,8 @@ pub async fn run_peer_hub(
     }
     let has_connected_peers = Arc::new(AtomicBool::new(false));
     let mut file_transfers = FileTransferManager::new(cfg.safety.resolved_file_save_dir());
+    let mut context_pulls = crate::context_pull::ContextPullManager::default();
+    let grabs_dir = crate::config::context_grabs_dir_for(&opts.config_path);
     let (transfer_status_tx, mut transfer_status_rx) = mpsc::channel::<FileTransferSummary>(64);
     let mut next_conn_gen: u64 = 0;
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<PeerInbound>(1024);
@@ -2022,6 +2149,7 @@ pub async fn run_peer_hub(
                             fingerprint: opts.key_fingerprint.clone(),
                             accessibility_trusted: rimless_driver::is_accessibility_trusted(),
                             input_monitoring_trusted: rimless_driver::is_input_monitoring_trusted(),
+                            screen_capture_trusted: rimless_driver::is_screen_capture_trusted(),
                             capture_active,
                             secure_input_active: rimless_driver::is_secure_input_enabled(),
                             elevated: rimless_driver::is_process_elevated(),
@@ -2042,6 +2170,7 @@ pub async fn run_peer_hub(
                             paused: eng.paused(),
                             auto_file_peers: cfg_ref.automatic_file_destinations(),
                             auto_accept_file_peers: cfg_ref.automatic_incoming_file_peers(),
+                            context_pull_peers: cfg_ref.context_pull_peers(),
                             pending_incoming_files: transfers.pending_summaries(),
                             gesture_mode: eng.gesture_mode(),
                             edge_push_px: eng.edge_push_px(),
@@ -2258,6 +2387,78 @@ pub async fn run_peer_hub(
                             cfg = next;
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                             let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), None));
+                        }
+                        IpcRequest::SetContextPullPermission { host_id, enabled } => {
+                            let mut next = cfg.clone();
+                            let Some(trusted) = next.trusted_peers.get_mut(&host_id) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: "Unknown device".into(),
+                                });
+                                continue;
+                            };
+                            trusted.allow_context_pull = enabled;
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some(format!("allow_context_pull={enabled}")),
+                            ));
+                        }
+                        IpcRequest::PullRemoteContext {
+                            target_host_id,
+                            scope,
+                            max_width,
+                            copy_to_clipboard,
+                            save_path,
+                        } => {
+                            let resolved_id = match target_host_id {
+                                Some(id) if !id.trim().is_empty() => id,
+                                _ => engine
+                                    .active_target_host_id()
+                                    .map(str::to_owned)
+                                    .or_else(|| peers.keys().next().cloned())
+                                    .unwrap_or_default(),
+                            };
+                            let Some(target_peer) = peers.get(&resolved_id) else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: if resolved_id.is_empty() {
+                                        "no connected peer available for remote context pull".into()
+                                    } else {
+                                        format!("peer '{resolved_id}' is not connected")
+                                    },
+                                });
+                                continue;
+                            };
+                            let peer_name = cfg
+                                .effective_peer_name(&resolved_id, &target_peer.remote_info.host_name)
+                                .to_owned();
+                            let peer_os = target_peer.remote_info.os;
+                            let explicit_path = save_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(std::path::PathBuf::from);
+                            let request_id = context_pulls.start(
+                                resolved_id.clone(),
+                                peer_name,
+                                peer_os,
+                                copy_to_clipboard,
+                                explicit_path,
+                                cmd.reply,
+                            );
+                            if !target_peer.output.send_control(ControlFrame::ContextPullRequest {
+                                request_id,
+                                scope,
+                                max_width,
+                            }) {
+                                context_pulls.fail_peer(&resolved_id, "control channel full");
+                            }
                         }
                         IpcRequest::AcceptIncomingFile { peer_host_id, transfer_id } => {
                             let Some((file_name, total_bytes, sha256)) =
@@ -3627,6 +3828,7 @@ pub async fn run_peer_hub(
                                 Some(&host_id),
                                 "revoked",
                             );
+                            context_pulls.fail_peer(&host_id, "revoked");
                             let mut disconnected = false;
                             if let Some(mut old) = peers.remove(&host_id) {
                                 let _ = old.tcp_tx.try_send(ControlFrame::PeerRevoked);
@@ -3752,6 +3954,7 @@ pub async fn run_peer_hub(
                                 diagnostics: None,
                                 clipboard_history: None,
                                 clipboard_entry: None,
+                                context_pull: None,
                             });
                         }
                         IpcRequest::ClearLogs => {
@@ -3778,6 +3981,7 @@ pub async fn run_peer_hub(
                                 diagnostics: None,
                                 clipboard_history: None,
                                 clipboard_entry: None,
+                                context_pull: None,
                             });
                         }
                         IpcRequest::GetClipboardHistory {
@@ -3820,6 +4024,7 @@ pub async fn run_peer_hub(
                                 diagnostics: None,
                                 clipboard_history: Some(items),
                                 clipboard_entry: None,
+                                context_pull: None,
                             });
                         }
                         IpcRequest::GetClipboardEntry { id } => {
@@ -3833,6 +4038,7 @@ pub async fn run_peer_hub(
                                         diagnostics: None,
                                         clipboard_history: None,
                                         clipboard_entry: Some(Box::new(detail)),
+                                        context_pull: None,
                                     });
                                 }
                                 None => {
@@ -3991,6 +4197,7 @@ pub async fn run_peer_hub(
             _ = safety_ticker.tick() => {
                 let now = monotonic_now_ms();
                 safety_ticks = safety_ticks.wrapping_add(1);
+                context_pulls.expire_timed_out();
                 if config_save_retry.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
                     config_save_retry = cfg.save(&opts.config_path).err().map(|_| Instant::now());
                 }
@@ -4434,6 +4641,7 @@ pub async fn run_peer_hub(
                                 Some(&host_id),
                                 "revoked",
                             );
+                            context_pulls.fail_peer(&host_id, "revoked");
                             if let Some(mut old) = peers.remove(&host_id) {
                                 clip_generation.fetch_add(1, Ordering::AcqRel);
                                 old.abort_tasks();
@@ -4671,6 +4879,209 @@ pub async fn run_peer_hub(
                                 "[Mesh] Updated display geometry for '{host_id}' ({count} display(s))"
                             );
                         }
+                        ControlFrame::ContextPullRequest {
+                            request_id,
+                            scope,
+                            max_width,
+                        } => {
+                            let deny = |reason: &str| {
+                                peer.output.send_control(ControlFrame::ContextPullDenied {
+                                    request_id,
+                                    reason: reason.to_owned(),
+                                });
+                            };
+                            if !cfg.allows_context_pull_from(&host_id) {
+                                deny("unauthorized");
+                            } else if engine.paused() {
+                                deny("paused");
+                            } else if rimless_driver::is_screen_locked() {
+                                deny("screen_locked");
+                            } else if rimless_driver::is_secure_input_enabled() {
+                                deny("secure_input");
+                            } else if crate::context_pull::is_ignored_foreground_app(
+                                engine.active_foreground_app(),
+                                &cfg.clipboard_history.ignored_apps,
+                            ) {
+                                deny("ignored_app");
+                            } else if !matches!(scope, rimless_proto::ContextScope::MetadataOnly)
+                                && !rimless_driver::is_screen_capture_trusted()
+                            {
+                                deny("permission_missing");
+                            } else {
+                                let control_tx = peer.output.control_sender();
+                                let ignored_apps = cfg.clipboard_history.ignored_apps.clone();
+                                let requester_id = host_id.clone();
+                                tokio::spawn(async move {
+                                    let captured = tokio::task::spawn_blocking(move || {
+                                        rimless_driver::capture_context(&scope, max_width)
+                                    })
+                                    .await;
+                                    let ctx = match captured {
+                                        Ok(Ok(ctx)) => ctx,
+                                        Ok(Err(rimless_driver::DriverError::PermissionDenied)) => {
+                                            let _ = control_tx
+                                                .send(ControlFrame::ContextPullDenied {
+                                                    request_id,
+                                                    reason: "permission_missing".into(),
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(peer = %requester_id, %err, "remote context pull capture failed");
+                                            let _ = control_tx
+                                                .send(ControlFrame::ContextPullDenied {
+                                                    request_id,
+                                                    reason: "capture_failed".into(),
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            let _ = control_tx
+                                                .send(ControlFrame::ContextPullDenied {
+                                                    request_id,
+                                                    reason: "capture_failed".into(),
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    if crate::context_pull::is_ignored_foreground_app(
+                                        ctx.app_id.as_deref(),
+                                        &ignored_apps,
+                                    ) {
+                                        let _ = control_tx
+                                            .send(ControlFrame::ContextPullDenied {
+                                                request_id,
+                                                reason: "ignored_app".into(),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    if let Some(png) = ctx.png_bytes {
+                                        if png.len() > crate::context_pull::MAX_CONTEXT_PULL_BYTES {
+                                            let _ = control_tx
+                                                .send(ControlFrame::ContextPullDenied {
+                                                    request_id,
+                                                    reason: "payload_too_large".into(),
+                                                })
+                                                .await;
+                                            return;
+                                        }
+                                        let sha256 = crate::context_pull::sha256_bytes(&png);
+                                        let chunk_sz = crate::context_pull::CONTEXT_PULL_CHUNK_BYTES;
+                                        let total_chunks = png.len().div_ceil(chunk_sz) as u32;
+                                        if control_tx
+                                            .send(ControlFrame::ContextPullMeta {
+                                                request_id,
+                                                app_id: ctx.app_id,
+                                                window_title: ctx.window_title,
+                                                display_id: ctx.display_id,
+                                                logical_rect: ctx.logical_rect,
+                                                dpi_scale: ctx.dpi_scale,
+                                                mime: "image/png".into(),
+                                                total_bytes: png.len() as u64,
+                                                total_chunks,
+                                                sha256,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        for (idx, chunk) in png.chunks(chunk_sz).enumerate() {
+                                            if control_tx
+                                                .send(ControlFrame::ContextPullChunk {
+                                                    request_id,
+                                                    chunk_index: idx as u32,
+                                                    data: chunk.to_vec(),
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        let _ = control_tx
+                                            .send(ControlFrame::ContextPullMeta {
+                                                request_id,
+                                                app_id: ctx.app_id,
+                                                window_title: ctx.window_title,
+                                                display_id: ctx.display_id,
+                                                logical_rect: ctx.logical_rect,
+                                                dpi_scale: ctx.dpi_scale,
+                                                mime: String::new(),
+                                                total_bytes: 0,
+                                                total_chunks: 0,
+                                                sha256: [0u8; 32],
+                                            })
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                        ControlFrame::ContextPullDenied { request_id, reason } => {
+                            context_pulls.on_denied(&host_id, request_id, reason);
+                        }
+                        ControlFrame::ContextPullMeta {
+                            request_id,
+                            app_id,
+                            window_title,
+                            display_id,
+                            logical_rect,
+                            dpi_scale,
+                            mime,
+                            total_bytes,
+                            total_chunks,
+                            sha256,
+                        } => {
+                            if let Some(done) = context_pulls.on_meta(
+                                &host_id,
+                                request_id,
+                                crate::context_pull::PendingContextMeta {
+                                    app_id,
+                                    window_title,
+                                    display_id,
+                                    logical_rect,
+                                    dpi_scale,
+                                    mime,
+                                    total_bytes,
+                                    total_chunks,
+                                    sha256,
+                                },
+                            ) {
+                                spawn_finalize_context_pull(
+                                    done,
+                                    grabs_dir.clone(),
+                                    clipboard.clone(),
+                                    Arc::clone(&clipboard_sync),
+                                    Arc::clone(&clipboard_history),
+                                    Arc::clone(&history_enabled_flag),
+                                    Arc::clone(&suppress_history_hash),
+                                );
+                            }
+                        }
+                        ControlFrame::ContextPullChunk {
+                            request_id,
+                            chunk_index,
+                            data,
+                        } => {
+                            if let Some(done) =
+                                context_pulls.on_chunk(&host_id, request_id, chunk_index, data)
+                            {
+                                spawn_finalize_context_pull(
+                                    done,
+                                    grabs_dir.clone(),
+                                    clipboard.clone(),
+                                    Arc::clone(&clipboard_sync),
+                                    Arc::clone(&clipboard_history),
+                                    Arc::clone(&history_enabled_flag),
+                                    Arc::clone(&suppress_history_hash),
+                                );
+                            }
+                        }
                         kvm_frame => {
                             if let ControlFrame::ForegroundAppChanged { ref app_id } = kvm_frame {
                                 let trimmed = app_id.trim();
@@ -4799,6 +5210,7 @@ pub async fn run_peer_hub(
                             Some(&host_id),
                             "disconnected",
                         );
+                        context_pulls.fail_peer(&host_id, "disconnected");
                         if let Some(mut old) = peers.remove(&host_id) {
                             clip_generation.fetch_add(1, Ordering::AcqRel);
                             old.abort_tasks();

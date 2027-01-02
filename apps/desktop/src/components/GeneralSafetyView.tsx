@@ -37,6 +37,7 @@ interface GeneralSafetyViewProps {
   onUpdateSafety: (opts: SafetyPatch) => void;
   onRequestAccessibility: () => void;
   onOpenInputMonitoring: () => void;
+  onOpenScreenCapture: () => void;
   onStartDaemon: () => void | Promise<void>;
   onStopDaemon: () => void | Promise<void>;
   onRestartElevated: () => void | Promise<void>;
@@ -63,6 +64,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   onUpdateSafety,
   onRequestAccessibility,
   onOpenInputMonitoring,
+  onOpenScreenCapture,
   onStartDaemon,
   onStopDaemon,
   onRestartElevated,
@@ -245,6 +247,36 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
                       >
                         {t.general.openSettings}
                       </button>
+                    )}
+                  </div>
+                }
+              />
+
+              <SettingsRow
+                icon={<Shield className="w-4 h-4" />}
+                title={zh ? "录屏权限 (可选 · 按需抓窗)" : "Screen Recording (Optional · Window Grab)"}
+                description={
+                  zh
+                    ? "普通键鼠跨屏无需此权限；仅在允许其他设备按需抓取本机窗口时开启。"
+                    : "Not required for KVM; only needed if you allow peers to grab your active window."
+                }
+                right={
+                  <div className="flex items-center gap-2">
+                    {snapshot.screen_capture_trusted ? (
+                      statusPill(true, t.general.granted, t.general.missing)
+                    ) : (
+                      <>
+                        <span className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium bg-[var(--bg-input)] text-[var(--text-secondary)]">
+                          {zh ? "未开启" : "Off"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onOpenScreenCapture}
+                          className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
+                        >
+                          {t.general.openSettings}
+                        </button>
+                      </>
                     )}
                   </div>
                 }

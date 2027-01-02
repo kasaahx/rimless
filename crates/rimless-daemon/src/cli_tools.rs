@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use rimless_pipeline::KeyRuleConfig;
+use rimless_proto::ContextScope;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ClipboardHistoryConfig, ClipboardMode, CrossingModifier, PeerInputOverride};
@@ -199,6 +200,112 @@ impl From<&DaemonStatusSnapshot> for SafetyView {
             file_save_dir: snap.file_save_dir.clone(),
             file_save_dir_custom: snap.file_save_dir_custom,
             clipboard_history: snap.clipboard_history.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliContextScope {
+    /// Capture foreground window pixels + app/title metadata (default).
+    ActiveWindow,
+    /// Capture an entire remote display (`--display-id` optional).
+    Display,
+    /// Fetch foreground app/title/bounds metadata only (zero pixels, no Screen Recording permission).
+    Metadata,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct GrabArgs {
+    /// Optional target peer `host_id` (omit to grab from the active or first connected peer).
+    #[arg(long)]
+    pub target: Option<String>,
+    /// What to capture (`active-window`, `display`, or `metadata`).
+    #[arg(long, value_enum, default_value_t = CliContextScope::ActiveWindow)]
+    pub scope: CliContextScope,
+    /// Optional display ID when `--scope display` is selected.
+    #[arg(long)]
+    pub display_id: Option<String>,
+    /// Maximum output width in pixels (`0` = native full resolution; default `1920`).
+    #[arg(long, default_value_t = 1920)]
+    pub max_width: u32,
+    /// Save PNG to an explicit path instead of `~/.config/rimless/context-grabs/`.
+    #[arg(long)]
+    pub save: Option<PathBuf>,
+    /// Do not write the captured PNG into the local OS clipboard or clipboard history.
+    #[arg(long)]
+    pub no_copy: bool,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(crate) async fn run_ipc_grab(socket_path: &Path, args: GrabArgs) {
+    let scope = match args.scope {
+        CliContextScope::Metadata => ContextScope::MetadataOnly,
+        CliContextScope::ActiveWindow => ContextScope::ActiveWindow,
+        CliContextScope::Display => ContextScope::Display {
+            display_id: args.display_id,
+        },
+    };
+    let copy_to_clipboard = !args.no_copy && !matches!(scope, ContextScope::MetadataOnly);
+    let request = IpcRequest::PullRemoteContext {
+        target_host_id: args.target,
+        scope,
+        max_width: (args.max_width > 0).then_some(args.max_width),
+        copy_to_clipboard,
+        save_path: args.save.map(|p| p.display().to_string()),
+    };
+
+    match send_ipc_request(socket_path, &request).await {
+        Ok(IpcResponse::Ok {
+            context_pull: Some(res),
+            ..
+        }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).expect("serialize context_pull")
+                );
+            } else {
+                println!(
+                    "Peer      : {} [{}] ({:?})",
+                    res.peer_host_name, res.peer_host_id, res.peer_os
+                );
+                if let Some(app) = &res.app_id {
+                    println!("App       : {app}");
+                }
+                if let Some(title) = &res.window_title {
+                    println!("Window    : {title}");
+                }
+                if let Some((w, h)) = res.image_dims {
+                    println!(
+                        "Image     : {w}x{h} ({} KB, scale {:.2}x)",
+                        res.byte_size.div_ceil(1024),
+                        res.dpi_scale
+                    );
+                }
+                if let Some(path) = &res.saved_path {
+                    println!("Saved     : {path}");
+                }
+                if res.copied_to_clipboard {
+                    println!("Clipboard : copied (entry #{:?})", res.clipboard_entry_id);
+                }
+            }
+        }
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("daemon error: {message}");
+            std::process::exit(1);
+        }
+        Ok(_) => {
+            eprintln!("daemon returned empty context pull reply");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!(
+                "No running Rimless daemon reachable at {} ({err})",
+                socket_path.display()
+            );
+            std::process::exit(1);
         }
     }
 }

@@ -73,6 +73,21 @@ Send a local file to a connected peer (encrypted TCP, SHA-256 verified, saved to
 rimless send-file /path/to/artifact.zip --target <peer_host_id>
 ```
 
+Pull an on-demand foreground window screenshot or metadata from a connected peer (requires the peer to explicitly allow context pulls via `rimless allow-grab <host_id>` or the Devices tab; automatically denied on lock screen, Secure Input, or ignored password managers):
+
+```bash
+# Grab the remote peer's active window PNG, save to ~/.config/rimless/context-grabs/, and copy to local clipboard
+rimless grab --json
+rimless grab --target <peer_host_id> --scope active-window --max-width 1920 --json
+
+# Grab metadata only (app_id, window_title, bounds — no pixels, no Screen Recording permission needed)
+rimless grab --scope metadata --json
+
+# Authorize or revoke a trusted peer's permission to grab this host's active window
+rimless allow-grab <peer_host_id>
+rimless allow-grab <peer_host_id> --off
+```
+
 ## 4. Live Input & Keymap Troubleshooting
 
 Capture live physical-to-remote input translation events (pointer motion, scroll, key remapping, matched chord rule, foreground app):

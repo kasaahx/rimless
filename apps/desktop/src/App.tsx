@@ -42,8 +42,10 @@ import {
   openReleases,
   releasePlatform,
   openInputMonitoringSettings,
+  openScreenCaptureSettings,
   pickAndSendFile,
   pickFileSaveDir,
+  pullRemoteContext,
   rejectIncomingFile,
   rejectPeer,
   removeDirectAddr,
@@ -56,6 +58,7 @@ import {
   type SafetyPatch,
   setAwdl,
   setClipboardHistoryConfig,
+  setContextPullPermission,
   setCursorLock,
   setDeviceName,
   setDisplayOrigins,
@@ -1035,6 +1038,75 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenScreenCapture = async () => {
+    if (!inTauri) return;
+    try {
+      showToast(await openScreenCaptureSettings());
+      window.setTimeout(() => void refresh(), 800);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleSetContextPullPermission = (hostId: string, enabled: boolean) =>
+    runDaemonAction(() => setContextPullPermission(hostId, enabled), {
+      demo: (prev) => {
+        const peers = new Set(prev.context_pull_peers ?? []);
+        if (enabled) peers.add(hostId);
+        else peers.delete(hostId);
+        return { ...prev, context_pull_peers: [...peers] };
+      },
+    });
+
+  const handlePullRemoteContext = async (targetHostId: string) => {
+    if (!inTauri) {
+      showToast(locale === "zh" ? "预览模式：已抓取对方窗口并写入剪贴板" : "Preview: grabbed remote window to clipboard");
+      return;
+    }
+    try {
+      const res = await pullRemoteContext(targetHostId, {
+        scope: "active-window",
+        maxWidth: 1920,
+        copyToClipboard: true,
+      });
+      const pull = res.context_pull;
+      if (pull) {
+        const label = pull.app_id || pull.peer_host_name;
+        const dims = pull.image_dims ? ` ${pull.image_dims[0]}×${pull.image_dims[1]}` : "";
+        showToast(
+          locale === "zh"
+            ? `已抓取 ${pull.peer_host_name}（${label}${dims}）并写入剪贴板`
+            : `Grabbed ${pull.peer_host_name} (${label}${dims}) to clipboard`
+        );
+      } else {
+        showToast(res.message || (locale === "zh" ? "已抓取对方窗口" : "Grabbed remote window"));
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("context_pull_denied:unauthorized")) {
+        showToast(
+          locale === "zh"
+            ? "对方尚未授权：请在对方「设备连接」中开启“允许按需抓取窗口”"
+            : "Not authorized: enable 'Allow on-demand window grab' on the remote device"
+        );
+      } else if (msg.includes("context_pull_denied:permission_missing")) {
+        showToast(
+          locale === "zh"
+            ? "对方未授予系统录屏权限（macOS 可在对方设置页按需授权）"
+            : "Remote macOS host has not granted Screen Recording permission"
+        );
+      } else if (msg.includes("context_pull_denied:screen_locked")) {
+        showToast(locale === "zh" ? "对方已锁屏，已自动拒绝抓窗" : "Remote device is locked");
+      } else if (msg.includes("context_pull_denied:secure_input")) {
+        showToast(locale === "zh" ? "对方正在密码安全输入，已自动拒绝抓窗" : "Blocked: remote Secure Input active");
+      } else if (msg.includes("context_pull_denied:ignored_app")) {
+        showToast(locale === "zh" ? "对方前台位于隐私忽略应用，已自动拒绝抓窗" : "Blocked: remote foreground app is ignored");
+      } else {
+        showToast(msg);
+      }
+    }
+  };
+
   const handleRestartElevated = async () => {
     if (!inTauri) {
       showToast(locale === "zh" ? "预览模式无法提权重启" : "Elevation unavailable in preview mode");
@@ -1832,10 +1904,13 @@ export const App: React.FC = () => {
               onRejectPeer={handleRejectPeer}
               onRevokePeer={handleRevokePeer}
               onPickAndSendFile={handlePickAndSendFile}
+              onPullRemoteContext={handlePullRemoteContext}
               onAcceptIncomingFile={handleAcceptIncomingFile}
               onRejectIncomingFile={handleRejectIncomingFile}
               onSetFileSharing={handleFileSharing}
               onSetIncomingFileSharing={handleIncomingFileSharing}
+              onSetContextPullPermission={handleSetContextPullPermission}
+              onOpenScreenCapture={handleOpenScreenCapture}
               onSetPeerDirection={handleSetPeerDirection}
               onSetPeerDisabled={handleSetPeerDisabled}
               onSetDeviceName={handleSetDeviceName}
@@ -1942,6 +2017,7 @@ export const App: React.FC = () => {
               onUpdateSafety={handleUpdateSafety}
               onRequestAccessibility={handleRequestAccessibility}
               onOpenInputMonitoring={handleOpenInputMonitoring}
+              onOpenScreenCapture={handleOpenScreenCapture}
               onStartDaemon={handleStartDaemon}
               onStopDaemon={handleStopDaemon}
               onRestartElevated={handleRestartElevated}

@@ -781,6 +781,72 @@ pub fn set_clipboard_files(paths: &[std::path::PathBuf]) -> Result<()> {
     }
 }
 
+/// Result of an on-demand foreground window or display capture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedContext {
+    pub app_id: Option<String>,
+    pub window_title: Option<String>,
+    pub display_id: Option<String>,
+    pub logical_rect: Option<LogicalRect>,
+    pub dpi_scale: f32,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+/// Non-prompting check for OS screen-recording permission (`CGPreflightScreenCaptureAccess`
+/// on macOS; always `true` on Windows interactive desktop sessions).
+pub fn is_screen_capture_trusted() -> bool {
+    #[cfg(native_macos)]
+    {
+        macos::capture::is_screen_capture_trusted()
+    }
+    #[cfg(native_windows)]
+    {
+        windows::capture::is_screen_capture_trusted()
+    }
+    #[cfg(not(any(native_macos, native_windows)))]
+    {
+        false
+    }
+}
+
+/// Explicitly requests OS screen-recording permission (macOS System Settings prompt).
+/// Never called automatically on daemon startup.
+pub fn prompt_screen_capture_permission() -> bool {
+    #[cfg(native_macos)]
+    {
+        macos::capture::prompt_screen_capture_permission()
+    }
+    #[cfg(native_windows)]
+    {
+        windows::capture::prompt_screen_capture_permission()
+    }
+    #[cfg(not(any(native_macos, native_windows)))]
+    {
+        false
+    }
+}
+
+/// Captures foreground window metadata and (for pixel scopes) a single-frame PNG.
+/// Always run inside a blocking worker thread (`tokio::task::spawn_blocking`).
+pub fn capture_context(
+    scope: &rimless_proto::ContextScope,
+    max_width: Option<u32>,
+) -> Result<CapturedContext> {
+    #[cfg(native_macos)]
+    {
+        macos::capture::capture_context(scope, max_width)
+    }
+    #[cfg(native_windows)]
+    {
+        windows::capture::capture_context(scope, max_width)
+    }
+    #[cfg(not(any(native_macos, native_windows)))]
+    {
+        let _ = (scope, max_width);
+        Err(DriverError::UnsupportedPlatform)
+    }
+}
+
 /// Returns `true` when macOS Secure Event Input is currently active (password field, Terminal
 /// Secure Keyboard Entry, or login window), which blocks global keyboard capture on macOS.
 pub fn is_secure_input_enabled() -> bool {

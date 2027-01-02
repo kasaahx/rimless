@@ -89,7 +89,7 @@ export function isTauriRuntime(): boolean {
 /** Realistic Mac + Windows desk preview used only when viewing the UI outside Tauri (`pnpm dev`). */
 export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   version,
-  protocol_version: 5,
+  protocol_version: 6,
   host_id: "laptop-00000001",
   host_name: "MacBook Pro",
   os: "MacOS",
@@ -463,6 +463,34 @@ export function requestAccessibility(): Promise<string> {
 
 export function openInputMonitoringSettings(): Promise<string> {
   return invoke<string>("open_input_monitoring_settings");
+}
+
+export function openScreenCaptureSettings(): Promise<string> {
+  return invoke<string>("open_screen_capture_settings");
+}
+
+export function setContextPullPermission(
+  hostId: string,
+  enabled: boolean
+): Promise<CommandReply> {
+  return daemonRpc("set_context_pull_permission", { host_id: hostId, enabled });
+}
+
+export function pullRemoteContext(
+  targetHostId?: string | null,
+  opts?: {
+    scope?: "active-window" | "metadata-only" | { display: { display_id: string | null } };
+    maxWidth?: number | null;
+    copyToClipboard?: boolean;
+  }
+): Promise<CommandReply> {
+  return daemonRpc("pull_remote_context", {
+    target_host_id: targetHostId ?? null,
+    scope: opts?.scope ?? "active-window",
+    max_width: opts?.maxWidth ?? 1920,
+    copy_to_clipboard: opts?.copyToClipboard ?? true,
+    save_path: null,
+  });
 }
 
 export function installAutostart(): Promise<string> {

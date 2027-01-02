@@ -372,6 +372,10 @@ pub struct TrustedPeerConfig {
     /// When `true`, incoming files from this trusted peer are written without a local prompt.
     #[serde(default)]
     pub allow_incoming_files: bool,
+    /// When `true`, this trusted peer may request on-demand single-frame window/display context
+    /// pulls over encrypted TCP (strictly `false` by default).
+    #[serde(default)]
+    pub allow_context_pull: bool,
     pub direction: PeerDirection,
     pub side: Option<Edge>,
     #[serde(default)]
@@ -650,6 +654,19 @@ pub fn clipboard_history_dir_for(config_path: &Path) -> PathBuf {
     }
 }
 
+/// Companion directory for saved on-demand remote context pull PNG captures (`0600`).
+pub fn context_grabs_dir_for(config_path: &Path) -> PathBuf {
+    if config_path.file_name().and_then(|n| n.to_str()) == Some("config.json") {
+        config_path.with_file_name("context-grabs")
+    } else {
+        let stem = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rimless");
+        config_path.with_file_name(format!("{stem}.context-grabs"))
+    }
+}
+
 fn backup_path_for(config_path: &Path, from_version: u32) -> PathBuf {
     let stem = config_path
         .file_stem()
@@ -800,6 +817,7 @@ impl DaemonConfig {
         for peer in cfg.trusted_peers.values_mut() {
             peer.allow_auto_files = false;
             peer.allow_incoming_files = false;
+            peer.allow_context_pull = false;
             peer.direction = PeerDirection::Bidirectional;
             peer.display_origins_mm.clear();
             peer.input_override = None;
@@ -825,6 +843,10 @@ impl DaemonConfig {
         let history_dir = clipboard_history_dir_for(path);
         if history_dir.exists() && fs::remove_dir_all(&history_dir).is_ok() {
             removed.push(history_dir);
+        }
+        let grabs_dir = context_grabs_dir_for(path);
+        if grabs_dir.exists() && fs::remove_dir_all(&grabs_dir).is_ok() {
+            removed.push(grabs_dir);
         }
 
         let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
@@ -1070,6 +1092,7 @@ impl DaemonConfig {
                 public_key_hex: new_pub_hex.clone(),
                 allow_auto_files: false,
                 allow_incoming_files: false,
+                allow_context_pull: false,
                 direction: PeerDirection::Bidirectional,
                 side: Some(side),
                 align,
@@ -1083,6 +1106,7 @@ impl DaemonConfig {
         if entry.public_key_hex != new_pub_hex {
             entry.allow_auto_files = false;
             entry.allow_incoming_files = false;
+            entry.allow_context_pull = false;
             tracing::warn!(
                 peer = peer_host_id,
                 old_key = %entry.public_key_hex,
@@ -1125,6 +1149,23 @@ impl DaemonConfig {
         self.trusted_peers
             .get(peer_host_id)
             .is_some_and(|peer| peer.allow_incoming_files)
+    }
+
+    pub fn allows_context_pull_from(&self, peer_host_id: &str) -> bool {
+        self.trusted_peers
+            .get(peer_host_id)
+            .is_some_and(|peer| peer.allow_context_pull && !peer.disabled)
+    }
+
+    pub fn context_pull_peers(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .trusted_peers
+            .iter()
+            .filter(|(_, peer)| peer.allow_context_pull)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Returns persisted millimeter origin overrides for local host displays.

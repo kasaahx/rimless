@@ -431,6 +431,39 @@ async fn open_input_monitoring_settings() -> Result<String, String> {
     }
 }
 
+/// Explicitly requests macOS Screen Recording permission for optional on-demand remote window
+/// grabs and opens System Settings -> Privacy & Security -> Screen & System Audio Recording.
+#[tauri::command]
+async fn open_screen_capture_settings() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let granted = tokio::task::spawn_blocking(rimless_driver::prompt_screen_capture_permission)
+            .await
+            .map_err(|err| format!("Failed to join screen capture check ({err})"))?;
+        if !granted {
+            if let Ok(mut child) = Command::new("open")
+                .arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                )
+                .spawn()
+            {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        }
+        Ok(if granted {
+            "Screen Recording permission already granted".into()
+        } else {
+            "Opened macOS Screen Recording settings".into()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("Screen Recording permission is only required on macOS".into())
+    }
+}
+
 #[cfg(windows)]
 fn set_login_ui(enabled: bool) -> Result<(), String> {
     // HKCU keeps WebView2 at normal integrity. Only the separate supervisor runs elevated.
@@ -2062,6 +2095,7 @@ fn main() {
             restart_daemon_elevated,
             request_accessibility,
             open_input_monitoring_settings,
+            open_screen_capture_settings,
             get_autostart_status,
             install_autostart,
             uninstall_autostart,

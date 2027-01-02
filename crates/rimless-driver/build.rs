@@ -29,7 +29,7 @@ fn main() {
     };
 
     let mut objects = Vec::new();
-    for name in ["cursor_shield", "pasteboard", "syskeys"] {
+    for name in ["cursor_shield", "pasteboard", "syskeys", "capture"] {
         let src = manifest_dir.join(format!("src/macos/{name}.m"));
         let obj = out_dir.join(format!("{name}.o"));
         println!("cargo:rerun-if-changed={}", src.display());
@@ -79,4 +79,5 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=IOKit");
+    println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
 }
