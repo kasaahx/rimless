@@ -3,11 +3,18 @@ set -euo pipefail
 
 # Only run rustfmt check when Rust files are staged.
 if git diff --cached --name-only --diff-filter=ACMR | grep -q '\.rs$'; then
-  echo "[pre-commit] Checking Rust formatting..."
+  echo "[pre-commit] Checking Rust formatting (root + Tauri)..."
+  failed=0
   if ! cargo fmt --all -- --check; then
+    failed=1
+  fi
+  if ! cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check; then
+    failed=1
+  fi
+  if ((failed != 0)); then
     echo ""
     echo "[pre-commit] Rust formatting check failed."
-    echo "Run 'cargo fmt --all', re-stage your changes, and commit again."
+    echo "Run 'cargo fmt --all && cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all', re-stage, and commit again."
     exit 1
   fi
 fi

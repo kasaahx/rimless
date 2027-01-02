@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "[pre-push] Running CI-equivalent workspace checks..."
+if [[ "${RIMLESS_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  echo "[pre-push] Skipped because RIMLESS_SKIP_PRE_PUSH=1."
+  exit 0
+fi
 
-echo "[pre-push] 1/3 cargo fmt --all -- --check"
-cargo fmt --all -- --check
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+MODE="${RIMLESS_PRE_PUSH_MODE:-fast}"
 
-echo "[pre-push] 2/3 cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
-
-echo "[pre-push] 3/3 cargo test --workspace"
-cargo test --workspace
-
-echo "[pre-push] All checks passed."
+exec "$REPO_ROOT/scripts/ci-local.sh" "--${MODE}"

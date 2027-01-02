@@ -3,11 +3,29 @@ name: macOS CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "README*.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE*"
+      - "docs/images/**"
+      - "docs/assets/**"
   pull_request:
+    paths-ignore:
+      - "README*.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE*"
+      - "docs/images/**"
+      - "docs/assets/**"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   platform:

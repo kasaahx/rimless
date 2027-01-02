@@ -9,3 +9,4 @@ apps/desktop/src-tauri/binaries/
 .vscode/
 dist/
 node_modules/
+AGENTS.local.md

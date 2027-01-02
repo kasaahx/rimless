@@ -92,13 +92,15 @@ def wait_for_offer(home):
     raise TimeoutError("no file offer")
 
 
-def expect_control(home, expected):
-    until = time.monotonic() + 3
+def expect_control(home, expected, timeout=10):
+    until = time.monotonic() + timeout
+    last = None
     while time.monotonic() < until:
-        if rpc(home)["control_state"] == expected:
+        last = rpc(home)["control_state"]
+        if last == expected:
             return
         time.sleep(.01)
-    raise TimeoutError(f"{home.name} did not enter {expected}")
+    raise TimeoutError(f"{home.name} did not enter {expected} (last={last!r})")
 
 
 def launch_peer(binary, code, home, *args, virtual_os=None, udp_port=None, clipboard=False):

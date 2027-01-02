@@ -19,10 +19,23 @@ jobs:
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
@@ -31,9 +44,6 @@ jobs:
         env:
           RIMLESS_TEST_STEPS: "10000"
         run: cargo test --locked --workspace --no-default-features --features virtual-driver
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Exercise two virtual daemons with synthetic input, network faults and clipboard
         timeout-minutes: 5
         shell: bash
@@ -60,21 +70,6 @@ jobs:
           binary=target/debug/rimless
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
           python tests/integration/reconnect.py "$binary"
-
-  desktop:
-    name: Desktop UI & Tauri (${{ inputs.runner }})
-    runs-on: ${{ inputs.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - name: Install & build React/TypeScript frontend
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile && pnpm build
