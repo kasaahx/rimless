@@ -99,6 +99,7 @@ function filterKey(f: FilterValue): string {
 
 export default function ClipboardPopup() {
   const [hostOs, setHostOs] = useState<OsKind | null>(null);
+  const [localHostId, setLocalHostId] = useState<string | null>(null);
   const [zh, setZh] = useState<boolean>(() =>
     typeof navigator !== "undefined" ? navigator.language.toLowerCase().startsWith("zh") : true
   );
@@ -157,17 +158,21 @@ export default function ClipboardPopup() {
     void showClipboardPreview(entry.id, rowTop);
   }, []);
 
-  // Build ordered tabs: 全部 -> 置顶 -> 图片 -> 各主机按名称排序
+  // Build ordered tabs: 全部 -> 置顶 -> 图片 -> 本机 -> 其他主机按名称排序
   const allTabs = useMemo<FilterValue[]>(() => {
     const base: FilterValue[] = [{ type: "all" }, { type: "pinned" }, { type: "image" }];
-    const sortedHosts = [...hosts].sort((a, b) =>
-      a.hostName.localeCompare(b.hostName, undefined, { sensitivity: "base" })
-    );
+    const sortedHosts = [...hosts].sort((a, b) => {
+      if (localHostId) {
+        if (a.hostId === localHostId && b.hostId !== localHostId) return -1;
+        if (b.hostId === localHostId && a.hostId !== localHostId) return 1;
+      }
+      return a.hostName.localeCompare(b.hostName, undefined, { sensitivity: "base" });
+    });
     for (const h of sortedHosts) {
       base.push({ type: "host", hostId: h.hostId, hostName: h.hostName });
     }
     return base;
-  }, [hosts]);
+  }, [hosts, localHostId]);
 
   const mergeHostsFromEntries = useCallback((entries: ClipboardEntrySummary[]) => {
     setHosts((prev) => {
@@ -191,6 +196,7 @@ export default function ClipboardPopup() {
     if (!isTauriRuntime()) {
       const dark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
       document.documentElement.classList.toggle("dark", Boolean(dark));
+      setLocalHostId("mac");
       setHosts([
         { hostId: "mac", hostName: "MacPro" },
         { hostId: "win", hostName: "CCPC" },
@@ -202,6 +208,7 @@ export default function ClipboardPopup() {
       const snap = reply.snapshot;
       if (!snap) return;
       setHostOs(snap.os);
+      if (snap.host_id) setLocalHostId(snap.host_id);
       if (snap.ui?.locale === "zh") setZh(true);
       else if (snap.ui?.locale === "en") setZh(false);
       const theme = snap.ui?.theme ?? "auto";
@@ -645,7 +652,11 @@ export default function ClipboardPopup() {
       case "image":
         return zh ? "图片" : "Images";
       case "host":
-        return t.hostName;
+        return localHostId && t.hostId === localHostId
+          ? zh
+            ? "本机"
+            : "Local"
+          : t.hostName;
     }
   };
 
@@ -847,7 +858,11 @@ export default function ClipboardPopup() {
                         : "bg-black/[0.06] text-[var(--text-tertiary)] dark:bg-white/[0.08]"
                     }`}
                   >
-                    {item.source_host_name}
+                    {localHostId && item.source_host_id === localHostId
+                      ? zh
+                        ? "本机"
+                        : "Local"
+                      : item.source_host_name}
                   </span>
                 )}
 
