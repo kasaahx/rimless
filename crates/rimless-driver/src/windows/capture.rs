@@ -191,16 +191,34 @@ fn encode_bgra_to_png(
         }
     } else {
         for y in 0..dst_h {
-            let sy =
-                (((y as u64) * (src_h as u64)) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
-            let row_off = sy * (src_w as usize) * 4;
+            let fy = ((y as f64) + 0.5) * (src_h as f64) / (dst_h as f64) - 0.5;
+            let y0 = (fy.floor().max(0.0) as usize).min((src_h - 1) as usize);
+            let y1 = (y0 + 1).min((src_h - 1) as usize);
+            let wy = (fy - (y0 as f64)).clamp(0.0, 1.0);
+            let row0 = y0 * (src_w as usize) * 4;
+            let row1 = y1 * (src_w as usize) * 4;
             for x in 0..dst_w {
-                let sx = (((x as u64) * (src_w as u64)) / (dst_w as u64)).min((src_w - 1) as u64)
-                    as usize;
-                let idx = row_off + sx * 4;
-                rgb.push(bgra[idx + 2]);
-                rgb.push(bgra[idx + 1]);
-                rgb.push(bgra[idx]);
+                let fx = ((x as f64) + 0.5) * (src_w as f64) / (dst_w as f64) - 0.5;
+                let x0 = (fx.floor().max(0.0) as usize).min((src_w - 1) as usize);
+                let x1 = (x0 + 1).min((src_w - 1) as usize);
+                let wx = (fx - (x0 as f64)).clamp(0.0, 1.0);
+
+                let i00 = row0 + x0 * 4;
+                let i10 = row0 + x1 * 4;
+                let i01 = row1 + x0 * 4;
+                let i11 = row1 + x1 * 4;
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+
+                for ch in [2usize, 1, 0] {
+                    let v = (bgra[i00 + ch] as f64) * w00
+                        + (bgra[i10 + ch] as f64) * w10
+                        + (bgra[i01 + ch] as f64) * w01
+                        + (bgra[i11 + ch] as f64) * w11;
+                    rgb.push(v.round().clamp(0.0, 255.0) as u8);
+                }
             }
         }
     }

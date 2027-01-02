@@ -1,4 +1,5 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CString};
+use std::path::Path;
 use std::sync::Mutex;
 
 use rimless_daemon::config::HotkeyBinding;
@@ -37,6 +38,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> bool;
     fn rimless_macos_unregister_clipboard_hotkey();
+    fn rimless_macos_quicklook_image(utf8_path: *const c_char, restore_pid: i32) -> bool;
 }
 
 static HOTKEY_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -163,6 +165,16 @@ pub fn unregister_clipboard_hotkey() {
     unsafe {
         rimless_macos_unregister_clipboard_hotkey();
     }
+}
+
+pub fn preview_image_quicklook(path: &Path, restore_token: Option<i64>) -> bool {
+    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    let pid = restore_token
+        .and_then(|t| i32::try_from(t).ok())
+        .unwrap_or(0);
+    unsafe { rimless_macos_quicklook_image(cpath.as_ptr(), pid) }
 }
 
 fn keycode_to_mac_vk(code: KeyCode) -> Option<u32> {

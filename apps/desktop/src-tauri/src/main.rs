@@ -1118,13 +1118,13 @@ fn hide_clipboard_popup_inner(app: &AppHandle, restore_focus: bool) {
         let _ = win.emit("clipboard-popup-hidden", ());
         native::hide_window(&win);
     }
-    let prev = app
-        .state::<PreviousFrontmostApp>()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
     if restore_focus {
+        let prev = app
+            .state::<PreviousFrontmostApp>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(token) = prev {
             native::restore_previous_frontmost_app(token);
         }
@@ -1246,7 +1246,7 @@ async fn read_clipboard_image_data_url(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_clipboard_image(path: String) -> Result<(), String> {
+fn open_clipboard_image(app: AppHandle, path: String) -> Result<(), String> {
     let cfg_path = DaemonConfig::default_path();
     let blobs_root = rimless_daemon::config::clipboard_history_dir_for(&cfg_path).join("blobs");
     let grabs_root = rimless_daemon::config::context_grabs_dir_for(&cfg_path);
@@ -1272,14 +1272,33 @@ fn open_clipboard_image(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open")
-            .arg(&canonical_target)
-            .spawn()
-            .map_err(|e| format!("Failed to open image in Preview ({e})"))?;
+        // Prefer native Quick Look (`QLPreviewPanel`) so Esc / Space closes immediately
+        // without launching full Preview.app, and restore the prior app if Settings isn't focused.
+        let settings_focused = app
+            .get_webview_window("settings")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        let restore_token = if settings_focused {
+            None
+        } else {
+            app.state::<PreviousFrontmostApp>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .or_else(native::capture_previous_frontmost_app)
+        };
+        let target = canonical_target.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !native::preview_image_quicklook(&target, restore_token) {
+                let _ = Command::new("/usr/bin/open").arg(&target).spawn();
+            }
+        });
         Ok(())
     }
     #[cfg(windows)]
     {
+        let _ = app;
         // Strip the Win32 verbatim `\\?\` prefix returned by `canonicalize` so Explorer / Photos
         // resolves the registered default image viewer cleanly.
         let raw = canonical_target.to_string_lossy();
@@ -1292,6 +1311,7 @@ fn open_clipboard_image(path: String) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
+        let _ = app;
         Command::new("xdg-open")
             .arg(&canonical_target)
             .spawn()
@@ -2313,7 +2333,7 @@ fn main() {
                             match call_daemon(IpcRequest::PullRemoteContext {
                                 target_host_id: Some(host_id),
                                 scope: rimless_proto::ContextScope::ActiveWindow,
-                                max_width: Some(1920),
+                                max_width: None,
                                 copy_to_clipboard: true,
                                 save_path: None,
                             })
@@ -2340,7 +2360,7 @@ fn main() {
                             match call_daemon(IpcRequest::PullRemoteContext {
                                 target_host_id: Some(host_id),
                                 scope: rimless_proto::ContextScope::Display { display_id: None },
-                                max_width: Some(1920),
+                                max_width: None,
                                 copy_to_clipboard: true,
                                 save_path: None,
                             })

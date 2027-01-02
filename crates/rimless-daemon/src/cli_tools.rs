@@ -231,8 +231,8 @@ pub(crate) struct GrabArgs {
     /// Optional display ID when `--scope display` is selected.
     #[arg(long)]
     pub display_id: Option<String>,
-    /// Maximum output width in pixels (`0` = native full resolution; default `1920`).
-    #[arg(long, default_value_t = 1920)]
+    /// Maximum output width in pixels (`0` = native full resolution, default `0`).
+    #[arg(long, default_value_t = 0)]
     pub max_width: u32,
     /// Save PNG to an explicit path instead of `~/.config/rimless/context-grabs/`.
     #[arg(long)]

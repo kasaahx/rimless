@@ -95,7 +95,7 @@ pub fn capture_context(scope: &ContextScope, max_width: Option<u32>) -> Result<C
         rimless_capture_context(
             scope_kind,
             target_did,
-            max_width.unwrap_or(1920),
+            max_width.unwrap_or(0),
             &mut raw as *mut _,
         )
     };

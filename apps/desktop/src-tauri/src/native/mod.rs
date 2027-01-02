@@ -131,3 +131,8 @@ pub fn unregister_clipboard_hotkey() {
     #[cfg(windows)]
     windows::unregister_clipboard_hotkey();
 }
+
+#[cfg(target_os = "macos")]
+pub fn preview_image_quicklook(path: &std::path::Path, restore_token: Option<i64>) -> bool {
+    macos::preview_image_quicklook(path, restore_token)
+}

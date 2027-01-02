@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <Quartz/Quartz.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -302,5 +303,161 @@ void rimless_macos_unregister_clipboard_hotkey(void) {
     if (g_clipboard_hotkey != NULL) {
         UnregisterEventHotKey(g_clipboard_hotkey);
         g_clipboard_hotkey = NULL;
+    }
+}
+
+// --- Native macOS Quick Look (QLPreviewPanel) image viewer (Esc / Space closes immediately) ---
+
+@interface RimlessQuickLookHostWindow : NSWindow
+@end
+
+@implementation RimlessQuickLookHostWindow
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+@end
+
+@interface RimlessQuickLookController : NSWindowController <QLPreviewPanelDataSource, QLPreviewPanelDelegate>
+@property (nonatomic, strong) NSURL *previewURL;
+@property (nonatomic, assign) pid_t restorePid;
+@property (nonatomic, strong) id keyMonitor;
+@end
+
+@implementation RimlessQuickLookController
+
+- (instancetype)init {
+    RimlessQuickLookHostWindow *win = [[RimlessQuickLookHostWindow alloc]
+        initWithContentRect:NSMakeRect(-10000, -10000, 1, 1)
+                  styleMask:NSWindowStyleMaskBorderless
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    [win setOpaque:NO];
+    [win setBackgroundColor:[NSColor clearColor]];
+    [win setIgnoresMouseEvents:YES];
+    [win setCollectionBehavior:
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |
+        NSWindowCollectionBehaviorTransient];
+    self = [super initWithWindow:win];
+    return self;
+}
+
+- (void)cleanupAndRestore {
+    if (self.keyMonitor) {
+        [NSEvent removeMonitor:self.keyMonitor];
+        self.keyMonitor = nil;
+    }
+    [self.window orderOut:nil];
+    pid_t pid = self.restorePid;
+    self.restorePid = 0;
+    if (pid > 0 && pid != getpid()) {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        }
+    }
+}
+
+- (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel {
+    (void)panel;
+    return YES;
+}
+
+- (void)beginPreviewPanelControl:(QLPreviewPanel *)panel {
+    panel.dataSource = self;
+    panel.delegate = self;
+}
+
+- (void)endPreviewPanelControl:(QLPreviewPanel *)panel {
+    panel.dataSource = nil;
+    panel.delegate = nil;
+    [self cleanupAndRestore];
+}
+
+- (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel {
+    (void)panel;
+    return self.previewURL ? 1 : 0;
+}
+
+- (id<QLPreviewItem>)previewPanel:(QLPreviewPanel *)panel previewItemAtIndex:(NSInteger)index {
+    (void)panel;
+    (void)index;
+    return self.previewURL;
+}
+
+- (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        // 53 = Escape, 49 = Space
+        if (event.keyCode == 53 || event.keyCode == 49) {
+            [panel orderOut:nil];
+            [self cleanupAndRestore];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)showURL:(NSURL *)url restorePid:(pid_t)pid {
+    self.previewURL = url;
+    self.restorePid = pid;
+
+    [self.window makeKeyAndOrderFront:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+
+    QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+    [panel setCollectionBehavior:
+        NSWindowCollectionBehaviorMoveToActiveSpace |
+        NSWindowCollectionBehaviorFullScreenAuxiliary];
+    panel.dataSource = self;
+    panel.delegate = self;
+    [panel updateController];
+    [panel reloadData];
+    [panel makeKeyAndOrderFront:nil];
+
+    if (self.keyMonitor) {
+        [NSEvent removeMonitor:self.keyMonitor];
+        self.keyMonitor = nil;
+    }
+    __weak RimlessQuickLookController *weakSelf = self;
+    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                            handler:^NSEvent *(NSEvent *event) {
+        QLPreviewPanel *activePanel = [QLPreviewPanel sharedPreviewPanelExists]
+            ? [QLPreviewPanel sharedPreviewPanel]
+            : nil;
+        if (activePanel && activePanel.isVisible) {
+            // 53 = Escape, 49 = Space, 13 = Cmd+W
+            BOOL isCmdW = (event.keyCode == 13 && (event.modifierFlags & NSEventModifierFlagCommand));
+            if (event.keyCode == 53 || event.keyCode == 49 || isCmdW) {
+                [activePanel orderOut:nil];
+                [weakSelf cleanupAndRestore];
+                return nil;
+            }
+        }
+        return event;
+    }];
+}
+
+@end
+
+static RimlessQuickLookController *g_ql_controller = NULL;
+
+bool rimless_macos_quicklook_image(const char *utf8_path, int32_t restore_pid) {
+    if (!utf8_path || utf8_path[0] == '\0') return false;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:utf8_path];
+        if (!nsPath || nsPath.length == 0) return false;
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) return false;
+        if (!g_ql_controller) {
+            g_ql_controller = [[RimlessQuickLookController alloc] init];
+        }
+        [g_ql_controller showURL:url restorePid:(pid_t)restore_pid];
+        return true;
     }
 }

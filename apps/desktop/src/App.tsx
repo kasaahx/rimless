@@ -1098,7 +1098,7 @@ export const App: React.FC = () => {
     try {
       const res = await pullRemoteContext(targetHostId, {
         scope: isDisplay ? { display: { display_id: null } } : "active-window",
-        maxWidth: 1920,
+        maxWidth: null,
         copyToClipboard: true,
       });
       const pull = res.context_pull;

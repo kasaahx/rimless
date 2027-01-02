@@ -491,7 +491,7 @@ export function pullRemoteContext(
   return daemonRpc("pull_remote_context", {
     target_host_id: targetHostId ?? null,
     scope: opts?.scope ?? "active-window",
-    max_width: opts?.maxWidth ?? 1920,
+    max_width: opts?.maxWidth ?? null,
     copy_to_clipboard: opts?.copyToClipboard ?? true,
     save_path: null,
   });

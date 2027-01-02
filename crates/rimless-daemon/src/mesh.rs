@@ -4692,7 +4692,7 @@ pub async fn run_peer_hub(
                                 ControlFrame::ContextPullRequest {
                                     request_id,
                                     scope: rimless_proto::ContextScope::ActiveWindow,
-                                    max_width: Some(1920),
+                                    max_width: None,
                                 },
                             ) {
                                 context_pulls.fail_peer(&resolved_id, "control channel full");
@@ -5109,8 +5109,22 @@ pub async fn run_peer_hub(
                                 let ignored_apps = cfg.clipboard_history.ignored_apps.clone();
                                 let requester_id = host_id.clone();
                                 tokio::spawn(async move {
+                                    let scope_retry = scope.clone();
                                     let captured = tokio::task::spawn_blocking(move || {
-                                        rimless_driver::capture_context(&scope, max_width)
+                                        let ctx = rimless_driver::capture_context(&scope, max_width)?;
+                                        // Default grabs keep native Retina/4K resolution; only fall back
+                                        // to 2560px if an unusually noisy full-res PNG exceeds 16 MiB.
+                                        if max_width.is_none()
+                                            && ctx.png_bytes.as_ref().is_some_and(|p| {
+                                                p.len() > crate::context_pull::MAX_CONTEXT_PULL_BYTES
+                                            })
+                                        {
+                                            return rimless_driver::capture_context(
+                                                &scope_retry,
+                                                Some(2560),
+                                            );
+                                        }
+                                        Ok(ctx)
                                     })
                                     .await;
                                     let ctx = match captured {

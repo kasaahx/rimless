@@ -53,6 +53,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=rmls_desktop_panel");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Carbon");
+        println!("cargo:rustc-link-lib=framework=Quartz");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
     }
 
