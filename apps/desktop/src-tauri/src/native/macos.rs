@@ -18,7 +18,7 @@ extern "C" {
     fn rimless_macos_show_popup_fast(ns_window_ptr: *mut c_void);
     fn rimless_macos_show_window_no_focus(ns_window_ptr: *mut c_void);
     fn rimless_macos_hide_window(ns_window_ptr: *mut c_void);
-    fn rimless_macos_position_popup_at_cursor(ns_window_ptr: *mut c_void);
+    fn rimless_macos_position_popup(ns_window_ptr: *mut c_void, centered: bool);
     fn rimless_macos_position_preview_beside(
         main_ns_window_ptr: *mut c_void,
         preview_ns_window_ptr: *mut c_void,
@@ -91,10 +91,10 @@ pub fn hide_window(win: &WebviewWindow) {
     }
 }
 
-pub fn position_popup_at_cursor(win: &WebviewWindow) {
+pub fn position_popup(win: &WebviewWindow, centered: bool) {
     if let Ok(ptr) = win.ns_window() {
         unsafe {
-            rimless_macos_position_popup_at_cursor(ptr);
+            rimless_macos_position_popup(ptr, centered);
         }
     }
 }

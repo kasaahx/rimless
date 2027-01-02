@@ -48,13 +48,16 @@ pub fn hide_window(win: &WebviewWindow) {
     let _ = win.hide();
 }
 
-pub fn position_popup_at_cursor(win: &WebviewWindow) {
+pub fn position_popup(win: &WebviewWindow, centered: bool) {
     #[cfg(target_os = "macos")]
-    macos::position_popup_at_cursor(win);
+    macos::position_popup(win, centered);
     #[cfg(windows)]
-    windows::position_popup_at_cursor(win);
+    windows::position_popup(win, centered);
     #[cfg(not(any(target_os = "macos", windows)))]
-    let _ = win.center();
+    {
+        let _ = centered;
+        let _ = win.center();
+    }
 }
 
 pub fn position_preview_beside_popup(

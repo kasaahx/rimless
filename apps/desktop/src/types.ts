@@ -219,12 +219,16 @@ export interface HotkeysConfig {
   clipboard_history?: HotkeyBinding;
 }
 
+export type ClipboardPopupPosition = "cursor" | "center";
+
 export interface ClipboardHistoryConfig {
   enabled: boolean;
   max_entries: number;
   max_blob_mb: number;
   persist: boolean;
   auto_paste: boolean;
+  popup_position?: ClipboardPopupPosition;
+  hover_preview?: boolean;
   ignored_apps: string[];
 }
 

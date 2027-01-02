@@ -1036,7 +1036,8 @@ fn toggle_clipboard_popup(app: &AppHandle) {
     let Some(win) = ensure_clipboard_popup_window(app) else {
         return;
     };
-    native::position_popup_at_cursor(&win);
+    let centered = CLIPBOARD_POPUP_CENTERED.load(std::sync::atomic::Ordering::Acquire);
+    native::position_popup(&win, centered);
     CLIPBOARD_POPUP_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
     native::show_popup_fast(&win);
     let _ = win.emit("clipboard-popup-opened", ());
@@ -1131,6 +1132,9 @@ fn hide_clipboard_popup_inner(app: &AppHandle, restore_focus: bool) {
     }
 }
 
+static CLIPBOARD_POPUP_CENTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn sync_clipboard_hotkey_from_disk(app: &AppHandle) {
     let cfg_path = DaemonConfig::default_path();
     let cfg = DaemonConfig::load_or_create(&cfg_path, None).ok();
@@ -1138,6 +1142,18 @@ fn sync_clipboard_hotkey_from_disk(app: &AppHandle) {
         .as_ref()
         .map(|c| c.clipboard_history.enabled)
         .unwrap_or(true);
+    let centered = cfg
+        .as_ref()
+        .map(|c| {
+            c.clipboard_history.popup_position
+                == rimless_daemon::config::ClipboardPopupPosition::Center
+        })
+        .unwrap_or(false);
+    let hover_preview = cfg
+        .as_ref()
+        .map(|c| c.clipboard_history.hover_preview)
+        .unwrap_or(true);
+    CLIPBOARD_POPUP_CENTERED.store(centered, std::sync::atomic::Ordering::Release);
     let binding = cfg
         .as_ref()
         .map(|c| c.hotkeys.clipboard_history.clone())
@@ -1145,7 +1161,12 @@ fn sync_clipboard_hotkey_from_disk(app: &AppHandle) {
 
     if enabled {
         let _ = native::register_clipboard_hotkey(app, &binding, toggle_clipboard_popup);
-        let _ = ensure_clipboard_popup_window(app);
+        if let Some(win) = ensure_clipboard_popup_window(app) {
+            let _ = win.emit(
+                "clipboard-config-updated",
+                serde_json::json!({ "hover_preview": hover_preview }),
+            );
+        }
     } else {
         native::unregister_clipboard_hotkey();
         if let Some(preview) = app.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {

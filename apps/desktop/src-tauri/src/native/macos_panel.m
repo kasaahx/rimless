@@ -132,9 +132,10 @@ void rimless_macos_hide_window(void *ns_window_ptr) {
 }
 
 /// Maccy-exact cursor placement (`PopupPosition.cursor`): reads `NSEvent.mouseLocation`
-/// directly in AppKit screen coordinates (<0.05ms, zero AX IPC) and constrains the popup
-/// cleanly inside the active monitor's `visibleFrame`.
-void rimless_macos_position_popup_at_cursor(void *ns_window_ptr) {
+/// Positions the popup either at the current mouse cursor or optically centered on the active
+/// monitor directly in AppKit screen coordinates (<0.05ms, zero AX IPC), constrained inside
+/// `visibleFrame`.
+void rimless_macos_position_popup(void *ns_window_ptr, bool centered) {
     if (!ns_window_ptr) return;
     @autoreleasepool {
         NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
@@ -155,6 +156,10 @@ void rimless_macos_position_popup_at_cursor(void *ns_window_ptr) {
         NSPoint origin = NSMakePoint(mouse.x, mouse.y - size.height);
         if (screen) {
             NSRect vf = screen.visibleFrame;
+            if (centered) {
+                origin.x = vf.origin.x + (vf.size.width - size.width) * 0.5;
+                origin.y = vf.origin.y + (vf.size.height - size.height) * 0.56;
+            }
             CGFloat minX = vf.origin.x;
             CGFloat maxX = NSMaxX(vf) - size.width;
             CGFloat minY = vf.origin.y;

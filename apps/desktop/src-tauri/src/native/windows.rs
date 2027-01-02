@@ -170,10 +170,10 @@ pub fn hide_window(win: &WebviewWindow) {
     }
 }
 
-/// Maccy-exact cursor placement in native Win32 physical pixels (<0.05ms):
-/// reads `GetCursorPos` + `MonitorFromPoint` + `rcWork` (taskbar-aware) and places the
-/// window top-left directly at the mouse cursor without DPI double-scaling or caret drift.
-pub fn position_popup_at_cursor(win: &WebviewWindow) {
+/// Native Win32 physical-pixel placement (<0.05ms): reads `GetCursorPos`, `MonitorFromPoint`,
+/// and `rcWork` (taskbar-aware) to place the window either at the cursor or optically centered
+/// on the monitor containing the cursor without DPI double-scaling or caret drift.
+pub fn position_popup(win: &WebviewWindow, centered: bool) {
     let Ok(hwnd) = win.hwnd() else {
         return;
     };
@@ -199,7 +199,13 @@ pub fn position_popup_at_cursor(win: &WebviewWindow) {
         let work = info.rc_work;
         let max_x = (work.right - w).max(work.left);
         let max_y = (work.bottom - h).max(work.top);
-        (pt.x.clamp(work.left, max_x), pt.y.clamp(work.top, max_y))
+        if centered {
+            let cx = work.left + ((work.right - work.left) - w) / 2;
+            let cy = work.top + (((work.bottom - work.top) - h) as f64 * 0.42) as i32;
+            (cx.clamp(work.left, max_x), cy.clamp(work.top, max_y))
+        } else {
+            (pt.x.clamp(work.left, max_x), pt.y.clamp(work.top, max_y))
+        }
     } else {
         (pt.x, pt.y)
     };

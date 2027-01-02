@@ -128,6 +128,7 @@ export default function ClipboardPopup() {
   const queryRef = useRef(query);
   const filterRef = useRef(filter);
   const previewVisibleRef = useRef(previewVisible);
+  const hoverPreviewEnabledRef = useRef(true);
   const fetchSeqRef = useRef(0);
 
   queryRef.current = query;
@@ -209,6 +210,7 @@ export default function ClipboardPopup() {
       if (!snap) return;
       setHostOs(snap.os);
       if (snap.host_id) setLocalHostId(snap.host_id);
+      hoverPreviewEnabledRef.current = snap.clipboard_history?.hover_preview ?? true;
       if (snap.ui?.locale === "zh") setZh(true);
       else if (snap.ui?.locale === "en") setZh(false);
       const theme = snap.ui?.theme ?? "auto";
@@ -357,6 +359,7 @@ export default function ClipboardPopup() {
 
     let unlistenOpened: (() => void) | undefined;
     let unlistenHidden: (() => void) | undefined;
+    let unlistenConfig: (() => void) | undefined;
     if (isTauriRuntime()) {
       void listen("clipboard-popup-opened", handlePopupOpened).then((fn) => {
         unlistenOpened = fn;
@@ -366,6 +369,14 @@ export default function ClipboardPopup() {
         setPreviewVisible(false);
       }).then((fn) => {
         unlistenHidden = fn;
+      });
+      void listen<{ hover_preview?: boolean }>("clipboard-config-updated", (event) => {
+        if (typeof event.payload?.hover_preview === "boolean") {
+          hoverPreviewEnabledRef.current = event.payload.hover_preview;
+          if (!event.payload.hover_preview) cancelHoverTimer();
+        }
+      }).then((fn) => {
+        unlistenConfig = fn;
       });
     }
 
@@ -379,6 +390,7 @@ export default function ClipboardPopup() {
       window.removeEventListener("blur", onWindowBlur);
       unlistenOpened?.();
       unlistenHidden?.();
+      unlistenConfig?.();
     };
   }, [applyThemeAndHosts, cancelHoverTimer, handlePopupOpened, loadHistory]);
 
@@ -496,6 +508,7 @@ export default function ClipboardPopup() {
         openPreviewForItem(entry);
         return;
       }
+      if (!hoverPreviewEnabledRef.current) return;
       hoverTimerRef.current = window.setTimeout(() => {
         openPreviewForItem(entry);
       }, HOVER_PREVIEW_DELAY_MS);

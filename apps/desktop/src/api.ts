@@ -34,6 +34,8 @@ export const DEFAULT_CLIPBOARD_HISTORY: ClipboardHistoryConfig = {
   max_blob_mb: 200,
   persist: true,
   auto_paste: true,
+  popup_position: "cursor",
+  hover_preview: true,
   ignored_apps: [...DEFAULT_IGNORED_CLIPBOARD_APPS],
 };
 

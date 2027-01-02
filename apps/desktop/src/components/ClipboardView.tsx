@@ -26,6 +26,7 @@ import { detectDesktopPlatform, formatShortcutCombo, platformShortcuts } from ".
 import type {
   ClipboardHistoryConfig,
   ClipboardMode,
+  ClipboardPopupPosition,
   DaemonStatusSnapshot,
   HotkeysConfig,
 } from "../types";
@@ -399,6 +400,41 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                   <AppleSwitch
                     checked={historyConfig.auto_paste}
                     onChange={(v) => patchHistory({ auto_paste: v })}
+                  />
+                }
+              />
+
+              <SettingsRow
+                title={zh ? "浮窗弹出位置" : "Popup Position"}
+                description={
+                  zh
+                    ? "设置呼出剪贴板历史浮窗时的位置（多屏下始终出现在当前鼠标所在屏幕）。"
+                    : "Choose where the clipboard popup opens (always on the monitor containing the cursor)."
+                }
+                right={
+                  <AppleSegmented<ClipboardPopupPosition>
+                    size="sm"
+                    value={historyConfig.popup_position ?? "cursor"}
+                    onChange={(v) => patchHistory({ popup_position: v })}
+                    options={[
+                      { value: "cursor", label: zh ? "跟随鼠标" : "At Cursor" },
+                      { value: "center", label: zh ? "屏幕居中" : "Screen Center" },
+                    ]}
+                  />
+                }
+              />
+
+              <SettingsRow
+                title={zh ? "悬停自动预览" : "Hover Auto-Preview"}
+                description={
+                  zh
+                    ? "开启后鼠标停留在条目上自动展开右侧预览；关闭后仅按键（→ / ⌘Y）或点击眼睛图标展开。"
+                    : "Automatically show the side preview popover on hover; turn off for manual toggle only (→ / eye button)."
+                }
+                right={
+                  <AppleSwitch
+                    checked={historyConfig.hover_preview ?? true}
+                    onChange={(v) => patchHistory({ hover_preview: v })}
                   />
                 }
               />

@@ -195,6 +195,17 @@ fn default_ignored_clipboard_apps() -> Vec<String> {
     ]
 }
 
+/// Where the floating clipboard history popup appears when summoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardPopupPosition {
+    /// Near the current mouse cursor on the active monitor (Maccy default).
+    #[default]
+    Cursor,
+    /// Optically centered on the monitor containing the mouse cursor.
+    Center,
+}
+
 /// Persistent cross-machine clipboard history preferences (Maccy-grade local + synced history).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardHistoryConfig {
@@ -213,6 +224,12 @@ pub struct ClipboardHistoryConfig {
     /// Automatically synthesize `Cmd+V` / `Ctrl+V` when pasting an entry from history.
     #[serde(default = "default_true")]
     pub auto_paste: bool,
+    /// Where the floating clipboard popup opens (`cursor` or `center`).
+    #[serde(default)]
+    pub popup_position: ClipboardPopupPosition,
+    /// Automatically open the side preview popover when hovering a clipboard row.
+    #[serde(default = "default_true")]
+    pub hover_preview: bool,
     /// Application identifiers / process names excluded from clipboard history & sync.
     #[serde(default = "default_ignored_clipboard_apps")]
     pub ignored_apps: Vec<String>,
@@ -226,6 +243,8 @@ impl Default for ClipboardHistoryConfig {
             max_blob_mb: default_clipboard_history_max_blob_mb(),
             persist: true,
             auto_paste: true,
+            popup_position: ClipboardPopupPosition::Cursor,
+            hover_preview: true,
             ignored_apps: default_ignored_clipboard_apps(),
         }
     }
