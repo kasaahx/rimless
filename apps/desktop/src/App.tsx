@@ -47,6 +47,7 @@ import {
   pickAndSendFile,
   pickFileSaveDir,
   pullRemoteContext,
+  refreshDiscovery,
   rejectIncomingFile,
   rejectPeer,
   removeDirectAddr,
@@ -936,6 +937,13 @@ export const App: React.FC = () => {
     runDaemonAction(() => setAwdl(enabled), {
       optimistic: (prev) => ({ ...prev, awdl_enabled: enabled }),
       ensureDaemon: true,
+    });
+
+  const handleRefreshDiscovery = () =>
+    runDaemonAction(() => refreshDiscovery(), {
+      ensureDaemon: true,
+      toast: locale === "zh" ? "正在重新扫描局域网设备…" : "Refreshing nearby devices…",
+      refreshAfterMs: 500,
     });
 
   const handleSavePairCode = (code: string) =>
@@ -1959,6 +1967,7 @@ export const App: React.FC = () => {
               onSwitchHost={handleSwitchHost}
               onSavePairCode={handleSavePairCode}
               onToggleAwdl={handleToggleAwdl}
+              onRefreshDiscovery={handleRefreshDiscovery}
               onConnectPeer={handleConnectPeer}
               onRemoveDirectAddr={handleRemoveDirectAddr}
               onApprovePeer={handleApprovePeer}

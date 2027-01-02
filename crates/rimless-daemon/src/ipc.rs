@@ -493,6 +493,8 @@ pub enum IpcRequest {
     SetAwdl {
         enabled: bool,
     },
+    /// Force a fresh LAN/AWDL peer discovery scan and reset reconnect backoff for offline peers.
+    RefreshDiscovery,
     /// Manually dial a peer IP address (`ip` or `ip:port`, defaulting to `:24820`) or a nearby
     /// discovered peer by `host_id` (e.g. macOS AWDL), optionally presenting a one-time remote
     /// `pair_code` when the peer uses a different code.

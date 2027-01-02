@@ -353,6 +353,10 @@ export function setAwdl(enabled: boolean): Promise<CommandReply> {
   return daemonRpc("set_awdl", { enabled });
 }
 
+export function refreshDiscovery(): Promise<CommandReply> {
+  return daemonRpc("refresh_discovery");
+}
+
 export function connectPeer(
   addr: string,
   pairCode?: string | null,

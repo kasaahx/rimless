@@ -1,8 +1,138 @@
 //! LAN, AWDL and direct-address discovery and connection workers.
 use super::*;
 
-/// Discovery wakes just the changed peer. A tick retries the whole cache after
-/// sleep or link loss, even if the browser has closed without a new Found event.
+/// Duration of the opt-in same-code discovery probe window opened when the user
+/// explicitly updates the local pairing code via `SetPairCode`.
+pub const SAME_CODE_PROBE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Shared runtime coordination for LAN/AWDL peer discovery, trust-gated auto-dialing,
+/// manual refresh, and live mDNS re-advertisement on rename.
+#[derive(Clone)]
+pub struct DiscoveryControl {
+    trusted_ids: Arc<std::sync::RwLock<HashSet<String>>>,
+    allow_untrusted_always: bool,
+    untrusted_probe_until: Arc<std::sync::Mutex<Option<Instant>>>,
+    wake: Arc<Notify>,
+    wake_gen: Arc<AtomicU64>,
+    refresh_gen: Arc<AtomicU64>,
+    mdns_advertiser: Arc<std::sync::Mutex<Option<(MdnsAdvertiser, u16)>>>,
+}
+
+impl DiscoveryControl {
+    pub fn new(initial_trusted: HashSet<String>, allow_untrusted_always: bool) -> Self {
+        Self {
+            trusted_ids: Arc::new(std::sync::RwLock::new(initial_trusted)),
+            allow_untrusted_always,
+            untrusted_probe_until: Arc::new(std::sync::Mutex::new(None)),
+            wake: Arc::new(Notify::new()),
+            wake_gen: Arc::new(AtomicU64::new(0)),
+            refresh_gen: Arc::new(AtomicU64::new(0)),
+            mdns_advertiser: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn sync_trusted_from_config(&self, cfg: &DaemonConfig) {
+        if let Ok(mut guard) = self.trusted_ids.write() {
+            *guard = cfg.trusted_peers.keys().cloned().collect();
+        }
+    }
+
+    pub fn is_trusted(&self, host_id: &str) -> bool {
+        self.trusted_ids
+            .read()
+            .is_ok_and(|guard| guard.contains(host_id))
+    }
+
+    /// Returns `true` when background LAN/AWDL discovery should automatically dial `host_id`.
+    ///
+    /// Trusted peers always auto-reconnect. Untrusted peers are only probed automatically when
+    /// running with an explicit CLI `--pair-code` / `--auto-approve` or during the temporary
+    /// same-code probe window opened after `SetPairCode`, avoiding unsolicited handshakes and
+    /// UI flicker against unrelated devices on shared networks.
+    pub fn should_auto_dial(&self, host_id: &str, now: Instant) -> bool {
+        if self.is_trusted(host_id) || self.allow_untrusted_always {
+            return true;
+        }
+        let Ok(mut guard) = self.untrusted_probe_until.lock() else {
+            return false;
+        };
+        match *guard {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Opens an opt-in window for probing discovered untrusted peers after the user edits
+    /// the pairing code, and wakes all discovery workers immediately.
+    pub fn open_same_code_probe_window(&self, duration: Duration) {
+        if let Ok(mut guard) = self.untrusted_probe_until.lock() {
+            *guard = Some(Instant::now() + duration);
+        }
+        self.wake_workers();
+    }
+
+    /// Requests a fresh LAN/AWDL discovery scan and resets reconnect backoff across workers.
+    pub fn request_refresh(&self) {
+        self.refresh_gen.fetch_add(1, Ordering::AcqRel);
+        self.wake_workers();
+    }
+
+    pub fn wake_workers(&self) {
+        self.wake_gen.fetch_add(1, Ordering::AcqRel);
+        self.wake.notify_waiters();
+    }
+
+    pub(super) fn wake_gen(&self) -> u64 {
+        self.wake_gen.load(Ordering::Acquire)
+    }
+
+    pub(super) fn refresh_gen(&self) -> u64 {
+        self.refresh_gen.load(Ordering::Acquire)
+    }
+
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
+    }
+
+    pub(super) fn set_mdns_advertiser(&self, advertiser: MdnsAdvertiser, tcp_port: u16) {
+        if let Ok(mut guard) = self.mdns_advertiser.lock() {
+            *guard = Some((advertiser, tcp_port));
+        }
+    }
+
+    /// Updates the live LAN mDNS advertisement metadata (e.g. after renaming the local device
+    /// or refreshing discovery) without restarting the daemon.
+    pub fn update_mdns_advertisement(&self, info: &PeerInfo) {
+        if let Ok(mut guard) = self.mdns_advertiser.lock() {
+            if let Some((ref mut adv, tcp_port)) = *guard {
+                let ad = PeerAdvertisement::new(&info.host_id, &info.host_name, info.os, tcp_port);
+                if let Err(err) = adv.update(&ad) {
+                    tracing::debug!(%err, "failed to update mDNS advertisement");
+                }
+            }
+        }
+    }
+
+    /// Unregisters and drops the active LAN mDNS advertiser on daemon shutdown.
+    pub fn clear_mdns_advertiser(&self) {
+        if let Ok(mut guard) = self.mdns_advertiser.lock() {
+            *guard = None;
+        }
+    }
+}
+
+enum ScheduleWake<T> {
+    Event(Option<T>),
+    Tick,
+    Notified,
+}
+
+/// Discovery wakes immediately on peer events or explicit wakeups (refresh / pair-code update).
+/// A periodic tick retries offline peers with backoff and self-heals a closed browser.
 struct DiscoverySchedule {
     retry: tokio::time::Interval,
     browsing: bool,
@@ -18,18 +148,38 @@ impl DiscoverySchedule {
         }
     }
 
+    fn reset_browsing(&mut self, active: bool) {
+        self.browsing = active;
+    }
+
+    #[cfg(test)]
     async fn next<T>(
         &mut self,
         discovery: impl std::future::Future<Output = Option<T>>,
     ) -> Option<T> {
+        let wake = Notify::new();
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        match self.next_or_wake(discovery, notified).await {
+            ScheduleWake::Event(ev) => ev,
+            ScheduleWake::Tick | ScheduleWake::Notified => None,
+        }
+    }
+
+    async fn next_or_wake<T>(
+        &mut self,
+        discovery: impl std::future::Future<Output = Option<T>>,
+        wake: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) -> ScheduleWake<T> {
         tokio::select! {
-            _ = self.retry.tick() => None,
+            _ = self.retry.tick() => ScheduleWake::Tick,
+            _ = wake => ScheduleWake::Notified,
             event = discovery, if self.browsing => {
                 if event.is_none() {
                     self.browsing = false;
                     self.retry.tick().await;
                 }
-                event
+                ScheduleWake::Event(event)
             }
         }
     }
@@ -74,7 +224,7 @@ pub fn should_replace_existing_peer(
 }
 
 /// Context enabling live on-demand manual IP peer dialing (`IpcRequest::ConnectPeer`),
-/// dynamic pair-code/name updates, and live direct-address list sync inside [`run_peer_hub`].
+/// dynamic pair-code/name updates, discovery refresh, and live direct-address list sync inside [`run_peer_hub`].
 #[derive(Clone)]
 pub struct ManualDialContext {
     pub feedback: ManualDialFeedback,
@@ -88,9 +238,11 @@ pub struct ManualDialContext {
     #[cfg_attr(not(all(target_os = "macos", feature = "awdl")), allow(dead_code))]
     pub awdl_generation: Arc<AtomicU64>,
     /// Untrusted peer IDs and addresses whose last outbound auto-dial had a mismatched
-    /// pairing code. Background 3s dialers skip these until `SetPairCode` or a successful
+    /// pairing code. Background dialers skip these until `SetPairCode` or a successful
     /// manual `ConnectPeer` clears them, preventing self-triggered anti-brute-force throttling.
     pub pair_code_mismatch: Arc<Mutex<HashSet<String>>>,
+    /// Shared discovery policy, trust gate, manual refresh, and live mDNS re-advertisement.
+    pub discovery: DiscoveryControl,
 }
 
 impl ManualDialContext {
@@ -205,7 +357,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
         }
     }
 
-    if let Ok(browser) = AwdlBrowser::start(Some(local_info.host_id.clone())).await {
+    {
         let tx = dial_ctx.session_tx.clone();
         let shared_info = Arc::clone(&dial_ctx.local_info);
         let kp = dial_ctx.keypair.clone();
@@ -217,96 +369,166 @@ pub(super) async fn spawn_awdl_mesh_workers(
         let dials = Arc::clone(&awdl_dials);
         let discovered_awdl = Arc::clone(discovered_peers);
         let pair_mismatch_b = Arc::clone(&dial_ctx.pair_code_mismatch);
+        let discovery_ctl = dial_ctx.discovery.clone();
+        let initial_browser = AwdlBrowser::start(Some(local_info.host_id.clone()))
+            .await
+            .ok();
         workers.push(tokio::spawn(async move {
+            let mut browser = initial_browser;
             let mut known_awdl = HashMap::<String, String>::new();
+            let retries: Arc<Mutex<HashMap<String, DirectRetry>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             let mut schedule = DiscoverySchedule::new();
+            schedule.reset_browsing(browser.is_some());
+            let mut last_wake_gen = discovery_ctl.wake_gen();
+            let mut last_refresh_gen = discovery_ctl.refresh_gen();
             loop {
-                let changed = if let Some(ev) = schedule.next(browser.next_event()).await {
-                    if !awdl_flag.load(Ordering::Acquire)
-                        || awdl_gen.load(Ordering::Acquire) != expected_gen
-                    {
-                        break;
-                    }
-                    let peer = match ev {
-                        AwdlDiscoveryEvent::Found(p) => p,
-                        AwdlDiscoveryEvent::Removed { service_name } => {
-                            let fallback_rid = extract_awdl_host_id(None, &service_name);
-                            known_awdl
-                                .retain(|rid, svc| svc != &service_name && rid != &fallback_rid);
-                            // Clear AWDL presence by exact `awdl_service` (handling Bonjour collision
-                            // suffixes like ` (2)`) or fallback host_id; preserve LAN records.
-                            let mut guard = discovered_awdl.lock().await;
-                            let mut to_remove = Vec::new();
-                            for (rid, rec) in guard.iter_mut() {
-                                if rec.awdl_service.as_deref() == Some(service_name.as_str())
-                                    || rid == &fallback_rid
-                                {
-                                    rec.awdl_service = None;
-                                    if rec.addresses.is_empty() {
-                                        to_remove.push(rid.clone());
-                                    }
-                                }
-                            }
-                            for rid in to_remove {
-                                guard.remove(&rid);
-                            }
-                            continue;
+                if !awdl_flag.load(Ordering::Acquire)
+                    || awdl_gen.load(Ordering::Acquire) != expected_gen
+                {
+                    break;
+                }
+                let notified = discovery_ctl.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let wake_kind = if discovery_ctl.wake_gen() != last_wake_gen {
+                    ScheduleWake::Notified
+                } else {
+                    let event_fut = async {
+                        match browser.as_ref() {
+                            Some(b) => b.next_event().await,
+                            None => std::future::pending().await,
                         }
                     };
-                    let remote_id =
-                        extract_awdl_host_id(peer.host_id.as_deref(), &peer.service_name);
-                    let local_host_id = read_live_info(&shared_info).host_id;
-                    if remote_id == local_host_id {
-                        continue;
-                    }
+                    schedule.next_or_wake(event_fut, notified).await
+                };
+                if !awdl_flag.load(Ordering::Acquire)
+                    || awdl_gen.load(Ordering::Acquire) != expected_gen
+                {
+                    break;
+                }
+                last_wake_gen = discovery_ctl.wake_gen();
+                let current_refresh = discovery_ctl.refresh_gen();
+                if current_refresh != last_refresh_gen {
+                    last_refresh_gen = current_refresh;
+                    retries.lock().await.clear();
+                    known_awdl.clear();
                     {
-                        // Merge without clobbering existing LAN mDNS addresses/port for dual-discovered peers.
                         let mut guard = discovered_awdl.lock().await;
-                        if let Some(existing) = guard.get_mut(&remote_id) {
-                            existing.awdl_service = Some(peer.service_name.clone());
-                            if existing.addresses.is_empty() {
-                                existing.protocol_version = peer.protocol_version;
-                                if let Some(name) = peer.host_name.clone() {
-                                    existing.host_name = name;
-                                }
-                                if let Some(os) = peer.os {
-                                    existing.os = os;
-                                }
-                                existing.fullname = peer.service_name.clone();
-                            }
-                        } else {
-                            guard.insert(
-                                remote_id.clone(),
-                                DiscoveredPeerRecord {
-                                    protocol_version: peer.protocol_version,
-                                    host_id: remote_id.clone(),
-                                    host_name: peer
-                                        .host_name
-                                        .clone()
-                                        .unwrap_or_else(|| remote_id.clone()),
-                                    os: peer.os.unwrap_or(rimless_proto::OsKind::MacOS),
-                                    addresses: Vec::new(),
-                                    tcp_port: 0,
-                                    fullname: peer.service_name.clone(),
-                                    awdl_service: Some(peer.service_name.clone()),
-                                },
-                            );
+                        for rec in guard.values_mut() {
+                            rec.awdl_service = None;
                         }
+                        guard.retain(|_, rec| !rec.addresses.is_empty());
                     }
-                    if peer
-                        .protocol_version
-                        .is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION)
-                    {
-                        known_awdl.remove(&remote_id);
-                        continue;
-                    }
+                    let local_host_id = read_live_info(&shared_info).host_id;
+                    browser = AwdlBrowser::start(Some(local_host_id)).await.ok();
+                    schedule.reset_browsing(browser.is_some());
+                    continue;
+                }
 
-                    known_awdl.insert(remote_id.clone(), peer.service_name);
-                    Some(remote_id)
-                } else {
-                    None
+                let changed = match wake_kind {
+                    ScheduleWake::Event(Some(ev)) => {
+                        let peer = match ev {
+                            AwdlDiscoveryEvent::Found(p) => p,
+                            AwdlDiscoveryEvent::Removed { service_name } => {
+                                let fallback_rid = extract_awdl_host_id(None, &service_name);
+                                known_awdl.retain(|rid, svc| {
+                                    svc != &service_name && rid != &fallback_rid
+                                });
+                                let mut guard = discovered_awdl.lock().await;
+                                let mut to_remove = Vec::new();
+                                for (rid, rec) in guard.iter_mut() {
+                                    if rec.awdl_service.as_deref() == Some(service_name.as_str())
+                                        || rid == &fallback_rid
+                                    {
+                                        rec.awdl_service = None;
+                                        if rec.addresses.is_empty() {
+                                            to_remove.push(rid.clone());
+                                        }
+                                    }
+                                }
+                                for rid in to_remove {
+                                    guard.remove(&rid);
+                                }
+                                continue;
+                            }
+                        };
+                        let remote_id =
+                            extract_awdl_host_id(peer.host_id.as_deref(), &peer.service_name);
+                        let local_host_id = read_live_info(&shared_info).host_id;
+                        if remote_id == local_host_id {
+                            continue;
+                        }
+                        {
+                            // Merge without clobbering existing LAN mDNS addresses/port for dual-discovered peers.
+                            let mut guard = discovered_awdl.lock().await;
+                            if let Some(existing) = guard.get_mut(&remote_id) {
+                                existing.awdl_service = Some(peer.service_name.clone());
+                                if existing.addresses.is_empty() {
+                                    existing.protocol_version = peer.protocol_version;
+                                    if let Some(name) = peer.host_name.clone() {
+                                        existing.host_name = name;
+                                    }
+                                    if let Some(os) = peer.os {
+                                        existing.os = os;
+                                    }
+                                    existing.fullname = peer.service_name.clone();
+                                }
+                            } else {
+                                guard.insert(
+                                    remote_id.clone(),
+                                    DiscoveredPeerRecord {
+                                        protocol_version: peer.protocol_version,
+                                        host_id: remote_id.clone(),
+                                        host_name: peer
+                                            .host_name
+                                            .clone()
+                                            .unwrap_or_else(|| remote_id.clone()),
+                                        os: peer.os.unwrap_or(rimless_proto::OsKind::MacOS),
+                                        addresses: Vec::new(),
+                                        tcp_port: 0,
+                                        fullname: peer.service_name.clone(),
+                                        awdl_service: Some(peer.service_name.clone()),
+                                    },
+                                );
+                            }
+                        }
+                        if peer
+                            .protocol_version
+                            .is_some_and(|v| v != rimless_proto::PROTOCOL_VERSION)
+                        {
+                            known_awdl.remove(&remote_id);
+                            continue;
+                        }
+
+                        let changed_service = known_awdl
+                            .get(&remote_id)
+                            .is_none_or(|old| old != &peer.service_name);
+                        if changed_service {
+                            retries.lock().await.remove(&remote_id);
+                        }
+                        known_awdl.insert(remote_id.clone(), peer.service_name);
+                        Some(remote_id)
+                    }
+                    ScheduleWake::Event(None) => {
+                        browser = None;
+                        None
+                    }
+                    ScheduleWake::Notified => {
+                        retries.lock().await.clear();
+                        None
+                    }
+                    ScheduleWake::Tick => {
+                        if browser.is_none() {
+                            let local_host_id = read_live_info(&shared_info).host_id;
+                            browser = AwdlBrowser::start(Some(local_host_id)).await.ok();
+                            schedule.reset_browsing(browser.is_some());
+                        }
+                        None
+                    }
                 };
                 let local_host_id = read_live_info(&shared_info).host_id;
+                let now = Instant::now();
                 for (id, service) in &known_awdl {
                     if changed.as_ref().is_some_and(|target| target != id) {
                         continue;
@@ -314,8 +536,18 @@ pub(super) async fn spawn_awdl_mesh_workers(
                     let remote_id = id.clone();
                     if !awdl_flag.load(Ordering::Acquire)
                         || awdl_gen.load(Ordering::Acquire) != expected_gen
-                        || conn_ids.lock().await.contains(&remote_id)
+                        || !discovery_ctl.should_auto_dial(&remote_id, now)
                         || pair_mismatch_b.lock().await.contains(&remote_id)
+                    {
+                        continue;
+                    }
+                    let online = conn_ids.lock().await.contains(&remote_id);
+                    if !retries
+                        .lock()
+                        .await
+                        .entry(remote_id.clone())
+                        .or_default()
+                        .ready(online, now)
                     {
                         continue;
                     }
@@ -327,7 +559,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
                         remote_id,
                         service.clone(),
                         primary_dialer,
-                        if changed.is_some() { 3 } else { 1 },
+                        if changed.is_some() { 2 } else { 1 },
                         expected_gen,
                         tx.clone(),
                         Arc::clone(&shared_info),
@@ -337,6 +569,7 @@ pub(super) async fn spawn_awdl_mesh_workers(
                         Arc::clone(&awdl_gen),
                         Arc::clone(&conn_ids),
                         Arc::clone(&dials),
+                        Arc::clone(&retries),
                     );
                 }
             }
@@ -362,6 +595,7 @@ fn spawn_awdl_peer_dial(
     awdl_gen: Arc<AtomicU64>,
     conn_ids: Arc<Mutex<HashSet<String>>>,
     dials: Arc<Mutex<HashSet<String>>>,
+    retries: Arc<Mutex<HashMap<String, DirectRetry>>>,
 ) {
     tokio::spawn(async move {
         let still_active = || {
@@ -374,20 +608,25 @@ fn spawn_awdl_peer_dial(
                 return;
             }
         }
+        let mut connected = false;
+        let mut attempted = false;
         for attempt in 1..=max_attempts.max(1) {
             if !still_active() || conn_ids.lock().await.contains(&remote_id) {
                 break;
             }
+            attempted = true;
             let info = read_live_info(&shared_info);
             let auth = read_live_auth(&shared_auth);
             match connect_peer_awdl_service(&svc, &kp, &auth, &TcpControlConfig::default(), info)
                 .await
             {
                 Ok(sess) => {
+                    connected = true;
+                    retries.lock().await.remove(&remote_id);
                     if still_active() && !conn_ids.lock().await.contains(&remote_id) {
                         let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
-                        // Brief cooldown prevents duplicate en0/awdl0 Found events from double-dialing.
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        // Brief cooldown inside worker-local `awdl_dials` prevents duplicate Found events from double-dialing.
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
                     }
                     break;
                 }
@@ -404,6 +643,15 @@ fn spawn_awdl_peer_dial(
                     }
                 }
             }
+        }
+        if attempted && !connected && still_active() && !conn_ids.lock().await.contains(&remote_id)
+        {
+            retries
+                .lock()
+                .await
+                .entry(remote_id.clone())
+                .or_default()
+                .failed(Instant::now());
         }
         dials.lock().await.remove(&remote_id);
     });
@@ -630,6 +878,7 @@ fn spawn_lan_peer_dial(
     auth_r: Arc<std::sync::RwLock<PairingAuth>>,
     conn_ids: Arc<Mutex<HashSet<String>>>,
     dials: Arc<Mutex<HashSet<String>>>,
+    retries: Arc<Mutex<HashMap<String, DirectRetry>>>,
 ) {
     tokio::spawn(async move {
         let delay_ms = match (prefer_awdl_delay, primary_dialer) {
@@ -651,16 +900,30 @@ fn spawn_lan_peer_dial(
         };
         let info = read_live_info(&info_r);
         let auth = read_live_auth(&auth_r);
+        let mut connected = false;
+        let mut attempted = false;
         for ip in addrs {
             if ip.is_loopback() || conn_ids.lock().await.contains(&pid) {
                 continue;
             }
+            attempted = true;
             let target = SocketAddr::new(ip, tcp_port);
             if let Ok(sess) = connect_peer(target, &kp, &auth, &dial_cfg, info.clone()).await {
+                connected = true;
+                retries.lock().await.remove(&pid);
                 let _ = tx.send(IncomingSession::auto_outbound(sess)).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Brief cooldown inside worker-local `lan_dials` avoids duplicate dials while hub admits.
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
                 break;
             }
+        }
+        if attempted && !connected && !conn_ids.lock().await.contains(&pid) {
+            retries
+                .lock()
+                .await
+                .entry(pid.clone())
+                .or_default()
+                .failed(Instant::now());
         }
         dials.lock().await.remove(&pid);
     });
@@ -682,8 +945,8 @@ pub async fn spawn_symmetric_mesh_workers(
     connected_ids: Arc<Mutex<HashSet<String>>>,
     session_tx: mpsc::Sender<IncomingSession>,
     discovered_peers: Arc<Mutex<HashMap<String, DiscoveredPeerRecord>>>,
-    in_flight_dials: Arc<Mutex<HashSet<String>>>,
     pair_code_mismatch: Arc<Mutex<HashSet<String>>>,
+    discovery: DiscoveryControl,
 ) -> rimless_net::Result<Vec<JoinHandle<()>>> {
     let mut workers = Vec::new();
     let initial_info = read_live_info(&shared_local_info);
@@ -729,25 +992,24 @@ pub async fn spawn_symmetric_mesh_workers(
                     initial_info.os,
                     local_addr.port(),
                 );
-                let advertiser = if loopback {
-                    None
+                let adv_label = if loopback {
+                    "disabled (loopback)".to_owned()
+                } else if let Ok(adv) = MdnsAdvertiser::register(&ad) {
+                    let fullname = adv.fullname().to_owned();
+                    discovery.set_mdns_advertiser(adv, local_addr.port());
+                    fullname
                 } else {
-                    MdnsAdvertiser::register(&ad).ok()
+                    "unavailable".to_owned()
                 };
                 println!(
                     "Mesh IP listener ready on {} (mDNS: {})",
-                    local_addr,
-                    advertiser
-                        .as_ref()
-                        .map(|a| a.fullname())
-                        .unwrap_or("unavailable")
+                    local_addr, adv_label
                 );
                 let tx = session_tx.clone();
                 let info_r = Arc::clone(&shared_local_info);
                 let auth_r = Arc::clone(&shared_auth);
                 let accept_slots = Arc::new(Semaphore::new(32));
                 workers.push(tokio::spawn(async move {
-                    let _keep_adv = advertiser;
                     loop {
                         let Ok(permit) = accept_slots.clone().acquire_owned().await else {
                             break;
@@ -785,109 +1047,195 @@ pub async fn spawn_symmetric_mesh_workers(
             }
         }
 
-        // Continuous LAN mDNS browser + post-sleep reconnect cache
-        let browser = if loopback {
-            None
-        } else {
-            MdnsBrowser::start(Some(initial_info.host_id.clone())).ok()
-        };
-        if let Some(browser) = browser {
+        // Continuous LAN mDNS browser + trust-gated reconnect cache with backoff & self-healing.
+        if !loopback {
             type KnownLanPeerEntry = (Vec<std::net::IpAddr>, u16, rimless_proto::OsKind, String);
             let tx = session_tx.clone();
             let info_r = Arc::clone(&shared_local_info);
             let kp = keypair.clone();
             let auth_r = Arc::clone(&shared_auth);
             let conn_ids = Arc::clone(&connected_ids);
-            let dials = Arc::clone(&in_flight_dials);
+            // Worker-local background dial set so periodic background probes never hijack UI
+            // `in_flight_dials` or cause "Connecting" / "Nearby" flicker.
+            let lan_dials: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
             let discovered_b = Arc::clone(&discovered_peers);
             let awdl_flag_b = Arc::clone(&awdl_enabled);
             let pair_mismatch_b = Arc::clone(&pair_code_mismatch);
+            let discovery_ctl = discovery.clone();
+            let initial_browser = MdnsBrowser::start(Some(initial_info.host_id.clone())).ok();
             workers.push(tokio::spawn(async move {
+                let mut browser = initial_browser;
                 let mut known_lan = HashMap::<String, KnownLanPeerEntry>::new();
+                let retries: Arc<Mutex<HashMap<String, DirectRetry>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
                 let mut schedule = DiscoverySchedule::new();
+                schedule.reset_browsing(browser.is_some());
+                let mut last_wake_gen = discovery_ctl.wake_gen();
+                let mut last_refresh_gen = discovery_ctl.refresh_gen();
                 loop {
-                    let changed = if let Some(ev) = schedule.next(browser.next_event()).await {
-                        let peer = match ev {
-                            DiscoveryEvent::Removed { fullname } => {
-                                let mut guard = discovered_b.lock().await;
-                                let mut to_remove = Vec::new();
-                                for (host_id, peer) in guard.iter_mut() {
-                                    if discovery_removal_matches(
-                                        &peer.fullname,
-                                        &peer.host_id,
-                                        &fullname,
-                                    ) {
-                                        peer.addresses.clear();
-                                        peer.tcp_port = 0;
-                                        if let Some(ref svc) = peer.awdl_service {
-                                            peer.fullname = svc.clone();
-                                        } else {
-                                            to_remove.push(host_id.clone());
-                                        }
-                                    }
-                                }
-                                for id in to_remove {
-                                    guard.remove(&id);
-                                }
-                                known_lan.retain(|host_id, (_, _, _, peer_fullname)| {
-                                    !discovery_removal_matches(peer_fullname, host_id, &fullname)
-                                });
-                                continue;
+                    let notified = discovery_ctl.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let wake_kind = if discovery_ctl.wake_gen() != last_wake_gen {
+                        ScheduleWake::Notified
+                    } else {
+                        let event_fut = async {
+                            match browser.as_ref() {
+                                Some(b) => b.next_event().await,
+                                None => std::future::pending().await,
                             }
-                            DiscoveryEvent::Found(peer) => peer,
                         };
-                        let local_host_id = read_live_info(&info_r).host_id;
-                        if peer.host_id == local_host_id {
-                            continue;
-                        }
+                        schedule.next_or_wake(event_fut, notified).await
+                    };
+                    last_wake_gen = discovery_ctl.wake_gen();
+                    let current_refresh = discovery_ctl.refresh_gen();
+                    if current_refresh != last_refresh_gen {
+                        last_refresh_gen = current_refresh;
+                        retries.lock().await.clear();
+                        known_lan.clear();
                         {
                             let mut guard = discovered_b.lock().await;
-                            let existing_awdl = guard
-                                .get(&peer.host_id)
-                                .and_then(|r| r.awdl_service.clone());
-                            guard.insert(
-                                peer.host_id.clone(),
-                                DiscoveredPeerRecord {
-                                    protocol_version: Some(peer.protocol_version),
-                                    host_id: peer.host_id.clone(),
-                                    host_name: peer.host_name.clone(),
-                                    os: peer.os,
-                                    addresses: peer
-                                        .addresses
-                                        .iter()
-                                        .map(ToString::to_string)
-                                        .collect(),
-                                    tcp_port: peer.tcp_port,
-                                    fullname: peer.fullname.clone(),
-                                    awdl_service: existing_awdl,
+                            let mut to_remove = Vec::new();
+                            for (host_id, peer) in guard.iter_mut() {
+                                peer.addresses.clear();
+                                peer.tcp_port = 0;
+                                if let Some(ref svc) = peer.awdl_service {
+                                    peer.fullname = svc.clone();
+                                } else {
+                                    to_remove.push(host_id.clone());
+                                }
+                            }
+                            for id in to_remove {
+                                guard.remove(&id);
+                            }
+                        }
+                        let local_host_id = read_live_info(&info_r).host_id;
+                        browser = MdnsBrowser::start(Some(local_host_id)).ok();
+                        schedule.reset_browsing(browser.is_some());
+                        continue;
+                    }
+
+                    let changed = match wake_kind {
+                        ScheduleWake::Event(Some(ev)) => {
+                            let peer = match ev {
+                                DiscoveryEvent::Removed { fullname } => {
+                                    let mut guard = discovered_b.lock().await;
+                                    let mut to_remove = Vec::new();
+                                    for (host_id, peer) in guard.iter_mut() {
+                                        if discovery_removal_matches(
+                                            &peer.fullname,
+                                            &peer.host_id,
+                                            &fullname,
+                                        ) {
+                                            peer.addresses.clear();
+                                            peer.tcp_port = 0;
+                                            if let Some(ref svc) = peer.awdl_service {
+                                                peer.fullname = svc.clone();
+                                            } else {
+                                                to_remove.push(host_id.clone());
+                                            }
+                                        }
+                                    }
+                                    for id in to_remove {
+                                        guard.remove(&id);
+                                    }
+                                    known_lan.retain(|host_id, (_, _, _, peer_fullname)| {
+                                        !discovery_removal_matches(
+                                            peer_fullname,
+                                            host_id,
+                                            &fullname,
+                                        )
+                                    });
+                                    continue;
+                                }
+                                DiscoveryEvent::Found(peer) => peer,
+                            };
+                            let local_host_id = read_live_info(&info_r).host_id;
+                            if peer.host_id == local_host_id {
+                                continue;
+                            }
+                            {
+                                let mut guard = discovered_b.lock().await;
+                                let existing_awdl = guard
+                                    .get(&peer.host_id)
+                                    .and_then(|r| r.awdl_service.clone());
+                                guard.insert(
+                                    peer.host_id.clone(),
+                                    DiscoveredPeerRecord {
+                                        protocol_version: Some(peer.protocol_version),
+                                        host_id: peer.host_id.clone(),
+                                        host_name: peer.host_name.clone(),
+                                        os: peer.os,
+                                        addresses: peer
+                                            .addresses
+                                            .iter()
+                                            .map(ToString::to_string)
+                                            .collect(),
+                                        tcp_port: peer.tcp_port,
+                                        fullname: peer.fullname.clone(),
+                                        awdl_service: existing_awdl,
+                                    },
+                                );
+                            }
+                            if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
+                                known_lan.remove(&peer.host_id);
+                                continue;
+                            }
+
+                            let changed_endpoint = known_lan.get(&peer.host_id).is_none_or(
+                                |(old_addrs, old_port, _, _)| {
+                                    old_addrs != &peer.addresses || *old_port != peer.tcp_port
                                 },
                             );
+                            if changed_endpoint {
+                                retries.lock().await.remove(&peer.host_id);
+                            }
+                            known_lan.insert(
+                                peer.host_id.clone(),
+                                (peer.addresses, peer.tcp_port, peer.os, peer.fullname),
+                            );
+                            Some(peer.host_id)
                         }
-                        if peer.protocol_version != rimless_proto::PROTOCOL_VERSION {
-                            known_lan.remove(&peer.host_id);
-                            continue;
+                        ScheduleWake::Event(None) => {
+                            browser = None;
+                            None
                         }
-
-                        known_lan.insert(
-                            peer.host_id.clone(),
-                            (peer.addresses, peer.tcp_port, peer.os, peer.fullname),
-                        );
-                        Some(peer.host_id)
-                    } else {
-                        None
+                        ScheduleWake::Notified => {
+                            retries.lock().await.clear();
+                            None
+                        }
+                        ScheduleWake::Tick => {
+                            if browser.is_none() {
+                                let local_host_id = read_live_info(&info_r).host_id;
+                                browser = MdnsBrowser::start(Some(local_host_id)).ok();
+                                schedule.reset_browsing(browser.is_some());
+                            }
+                            None
+                        }
                     };
                     let local_host_id = read_live_info(&info_r).host_id;
+                    let now = Instant::now();
                     for (id, (addrs, tcp_port, os, _)) in &known_lan {
                         if changed.as_ref().is_some_and(|target| target != id) {
                             continue;
                         }
                         let pid = id.clone();
-                        if conn_ids.lock().await.contains(&pid)
+                        if !discovery_ctl.should_auto_dial(&pid, now)
                             || pair_mismatch_b.lock().await.contains(&pid)
                         {
                             continue;
                         }
-                        if !dials.lock().await.insert(pid.clone()) {
+                        let online = conn_ids.lock().await.contains(&pid);
+                        if !retries
+                            .lock()
+                            .await
+                            .entry(pid.clone())
+                            .or_default()
+                            .ready(online, now)
+                        {
+                            continue;
+                        }
+                        if !lan_dials.lock().await.insert(pid.clone()) {
                             continue;
                         }
                         #[cfg(all(target_os = "macos", feature = "awdl"))]
@@ -910,7 +1258,8 @@ pub async fn spawn_symmetric_mesh_workers(
                             kp.clone(),
                             Arc::clone(&auth_r),
                             Arc::clone(&conn_ids),
-                            Arc::clone(&dials),
+                            Arc::clone(&lan_dials),
+                            Arc::clone(&retries),
                         );
                     }
                 }
@@ -931,6 +1280,7 @@ pub async fn spawn_symmetric_mesh_workers(
         let direct_r = Arc::clone(&shared_direct_addrs);
         let conn_ids = Arc::clone(&connected_ids);
         let pair_mismatch_d = Arc::clone(&pair_code_mismatch);
+        let discovery_d = discovery;
         workers.push(tokio::spawn(async move {
             let mut retries = HashMap::<String, DirectRetry>::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -939,8 +1289,24 @@ pub async fn spawn_symmetric_mesh_workers(
                 handshake_timeout: Duration::from_secs(4),
                 ..Default::default()
             };
+            let mut last_wake_gen = discovery_d.wake_gen();
+            let mut last_refresh_gen = discovery_d.refresh_gen();
             loop {
-                ticker.tick().await;
+                let notified = discovery_d.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if discovery_d.wake_gen() == last_wake_gen {
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        _ = notified => {}
+                    }
+                }
+                last_wake_gen = discovery_d.wake_gen();
+                let current_refresh = discovery_d.refresh_gen();
+                if current_refresh != last_refresh_gen {
+                    last_refresh_gen = current_refresh;
+                    retries.clear();
+                }
                 let current_addrs = direct_r.read().map(|g| g.clone()).unwrap_or_default();
                 if current_addrs.is_empty() {
                     retries.clear();
@@ -1025,6 +1391,32 @@ pub async fn spawn_symmetric_mesh_workers(
     }
 
     Ok(workers)
+}
+
+#[test]
+fn discovery_control_only_auto_dials_trusted_peers_unless_explicit_or_probe_window_open() {
+    let ctl = DiscoveryControl::new(HashSet::from(["trusted-mac".into()]), false);
+    let now = Instant::now();
+    assert!(ctl.should_auto_dial("trusted-mac", now));
+    assert!(!ctl.should_auto_dial("stranger-pc", now));
+
+    // Editing the pair code opens a bounded same-code probe window and wakes workers.
+    let wake_before = ctl.wake_gen();
+    ctl.open_same_code_probe_window(Duration::from_secs(30));
+    assert!(ctl.wake_gen() > wake_before);
+    assert!(ctl.should_auto_dial("stranger-pc", Instant::now()));
+    assert!(!ctl.should_auto_dial("stranger-pc", Instant::now() + Duration::from_secs(60)));
+
+    // Explicit CLI `--pair-code` / `--auto-approve` keeps untrusted auto-dial enabled.
+    let headless = DiscoveryControl::new(HashSet::new(), true);
+    assert!(headless.should_auto_dial("any-peer", Instant::now()));
+
+    // Manual refresh bumps both refresh_gen and wake_gen.
+    let ref_before = ctl.refresh_gen();
+    let wake_before = ctl.wake_gen();
+    ctl.request_refresh();
+    assert!(ctl.refresh_gen() > ref_before);
+    assert!(ctl.wake_gen() > wake_before);
 }
 
 #[tokio::test]

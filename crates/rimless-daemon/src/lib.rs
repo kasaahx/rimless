@@ -42,8 +42,8 @@ use crate::ipc::{
     default_socket_path, send_ipc_request, IpcCommand, IpcRequest, IpcResponse, IpcServer,
 };
 use crate::mesh::{
-    normalize_peer_addr, run_peer_hub, spawn_symmetric_mesh_workers, HubOptions, IncomingSession,
-    ManualDialContext,
+    normalize_peer_addr, run_peer_hub, spawn_symmetric_mesh_workers, DiscoveryControl, HubOptions,
+    IncomingSession, ManualDialContext,
 };
 use crate::peer::build_local_peer_info;
 
@@ -1271,6 +1271,10 @@ async fn run_start(
     let awdl_enabled = Arc::new(std::sync::atomic::AtomicBool::new(enable_awdl));
     let awdl_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let pair_code_mismatch = Arc::new(Mutex::new(HashSet::new()));
+    let discovery = DiscoveryControl::new(
+        cfg.trusted_peers.keys().cloned().collect(),
+        pair_code_override.is_some() || auto_approve,
+    );
     let dial_ctx = ManualDialContext {
         feedback: Default::default(),
         keypair: keypair.clone(),
@@ -1282,6 +1286,7 @@ async fn run_start(
         awdl_enabled: Arc::clone(&awdl_enabled),
         awdl_generation,
         pair_code_mismatch: Arc::clone(&pair_code_mismatch),
+        discovery: discovery.clone(),
     };
     let workers = spawn_symmetric_mesh_workers(
         shared_local_info,
@@ -1295,8 +1300,8 @@ async fn run_start(
         Arc::clone(&connected_ids),
         session_tx,
         Arc::clone(&discovered_peers),
-        Arc::clone(&in_flight_dials),
         pair_code_mismatch,
+        discovery,
     )
     .await?;
 

@@ -750,7 +750,6 @@ fn build_known_peers(
     ids.extend(peers.keys().cloned());
     ids.extend(pending.keys().cloned());
     ids.extend(discovered.keys().cloned());
-    ids.extend(connecting.iter().cloned());
     ids.extend(cfg.trusted_peers.keys().cloned());
 
     let mut out = Vec::new();
@@ -3114,6 +3113,7 @@ pub async fn run_peer_hub(
                                         if let Ok(mut guard) = ctx.local_info.write() {
                                             guard.host_name = resolved.clone();
                                         }
+                                        ctx.discovery.update_mdns_advertisement(&local_info);
                                     }
                                     let frame = ControlFrame::HostNameChanged {
                                         host_name: resolved,
@@ -3257,6 +3257,7 @@ pub async fn run_peer_hub(
                                 // Immediately nudge an outbound reconnect to discovered or remembered addrs.
                                 if !already_present {
                                 if let Some(ctx) = dial_ctx.clone() {
+                                    ctx.discovery.wake_workers();
                                     let (discovered_addr, awdl_svc) = discovered_peers
                                         .lock()
                                         .await
@@ -3618,10 +3619,29 @@ pub async fn run_peer_hub(
                                         *guard = PairingAuth::mesh_code(trimmed);
                                     }
                                     ctx.pair_code_mismatch.lock().await.clear();
+                                    ctx.discovery
+                                        .open_same_code_probe_window(SAME_CODE_PROBE_WINDOW);
                                 }
                                 let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
                                 let _ = cmd.reply.send(IpcResponse::ok(Some(Box::new(snap)), Some("pairing code updated".into())));
                             }
+                        }
+                        IpcRequest::RefreshDiscovery => {
+                            if let Some(ref ctx) = dial_ctx {
+                                ctx.discovery.update_mdns_advertisement(&local_info);
+                                ctx.discovery.request_refresh();
+                            }
+                            let snap = make_snapshot(
+                                &engine,
+                                &peers,
+                                &pending_peers,
+                                &file_transfers,
+                                &cfg,
+                            );
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some("refreshing peer discovery".into()),
+                            ));
                         }
                         IpcRequest::SetAwdl { enabled } => {
                             #[cfg(not(all(target_os = "macos", feature = "awdl")))]
@@ -4088,6 +4108,7 @@ pub async fn run_peer_hub(
                             let removed_trust = cfg.revoke_peer(&host_id);
                             if removed_trust {
                                 if let Some(ref ctx) = dial_ctx {
+                                    ctx.discovery.sync_trusted_from_config(&cfg);
                                     if let Ok(mut guard) = ctx.direct_addrs.write() {
                                         *guard = rebuild_live_direct_addrs(&cfg, &ctx.cli_direct_addrs);
                                     }
@@ -4655,6 +4676,13 @@ pub async fn run_peer_hub(
                             clip_generation.fetch_add(1, Ordering::AcqRel);
                             old.abort_tasks();
                             connected_ids.lock().await.remove(&stale_id);
+                            if old.awaiting_remote_approval {
+                                cfg.revoke_peer(&stale_id);
+                                if let Some(ref ctx) = dial_ctx {
+                                    ctx.discovery.sync_trusted_from_config(&cfg);
+                                }
+                                let _ = cfg.save(&opts.config_path);
+                            }
                             println!(
                                 "[Mesh] Peer timed out (stale link after sleep/network change): {stale_id}"
                             );
@@ -4986,6 +5014,7 @@ pub async fn run_peer_hub(
                             // half-trusted rows.
                             if cfg.revoke_peer(&host_id) {
                                 if let Some(ref ctx) = dial_ctx {
+                                    ctx.discovery.sync_trusted_from_config(&cfg);
                                     if let Ok(mut guard) = ctx.direct_addrs.write() {
                                         *guard = rebuild_live_direct_addrs(&cfg, &ctx.cli_direct_addrs);
                                     }
@@ -5612,6 +5641,9 @@ pub async fn run_peer_hub(
                             // before ever approving it, do not retain a half-paired trust entry.
                             if old.awaiting_remote_approval {
                                 cfg.revoke_peer(&host_id);
+                                if let Some(ref ctx) = dial_ctx {
+                                    ctx.discovery.sync_trusted_from_config(&cfg);
+                                }
                             } else {
                                 persist_graph_origins(&mut cfg, &engine);
                             }
@@ -5683,6 +5715,9 @@ pub async fn run_peer_hub(
     }
     for (_, mut p) in peers.drain() {
         p.abort_tasks();
+    }
+    if let Some(ref ctx) = dial_ctx {
+        ctx.discovery.clear_mdns_advertiser();
     }
 
     outcome
@@ -5855,6 +5890,7 @@ async fn admit_peer(
     persist_graph_origins(cfg, engine);
     let save_res = cfg.save(&opts.config_path).map_err(|e| e.to_string());
     if let Some(ctx) = dial_ctx {
+        ctx.discovery.sync_trusted_from_config(cfg);
         let peer_addr = (!session.peer_tcp_addr.ip().is_unspecified())
             .then(|| session.peer_tcp_addr.to_string());
         ctx.feedback
@@ -6510,6 +6546,18 @@ mod tests {
         );
         assert_eq!(known_trusted[0].presence, "offline");
         assert!(known_trusted[0].trusted);
+
+        // An orphan ID present only in `connecting` (neither discovered nor trusted) must not
+        // synthesize a bare host_id ghost entry in `known_peers`.
+        let ghost = build_known_peers(
+            &cfg,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::from(["orphan-id".into()]),
+            &HashSet::new(),
+        );
+        assert!(ghost.is_empty());
     }
 
     #[tokio::test]
@@ -7430,6 +7478,7 @@ async fn manual_discovered_connect_prompts_for_code_and_auto_admits_initiator_wi
         feedback: ManualDialFeedback::default(),
         awdl_enabled: Arc::new(AtomicBool::new(false)),
         awdl_generation: Arc::new(AtomicU64::new(0)),
+        discovery: DiscoveryControl::new(HashSet::new(), false),
     };
 
     let hub_opts = HubOptions {

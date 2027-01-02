@@ -216,6 +216,33 @@ impl MdnsAdvertiser {
         &self.fullname
     }
 
+    /// Re-registers the `_rimless._tcp.local.` record with updated metadata (e.g. after renaming
+    /// the local host) without restarting the daemon.
+    pub fn update(&mut self, ad: &PeerAdvertisement) -> Result<()> {
+        let instance_name = format!("rimless-{}", sanitize_mdns_label(&ad.host_id));
+        let host_label = mdns_host_label(&ad.host_id);
+        let props = build_txt_properties(ad);
+
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            &instance_name,
+            &host_label,
+            (),
+            ad.tcp_port,
+            props,
+        )
+        .map_err(|e| NetError::Mdns(e.to_string()))?
+        .enable_addr_auto();
+
+        let fullname = info.get_fullname().to_owned();
+        self.daemon
+            .register(info)
+            .map_err(|e| NetError::Mdns(e.to_string()))?;
+        self.fullname = fullname;
+        self.unregistered = false;
+        Ok(())
+    }
+
     /// Gracefully unregisters the mDNS service and shuts down the background daemon.
     pub fn shutdown(mut self) -> Result<()> {
         self.unregister_inner();

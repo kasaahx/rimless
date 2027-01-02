@@ -55,6 +55,7 @@ interface DevicesViewProps {
   onSwitchHost: (targetHostId: string) => void;
   onSavePairCode: (code: string) => Promise<boolean>;
   onToggleAwdl: (enabled: boolean) => void;
+  onRefreshDiscovery: () => Promise<boolean> | void;
   onConnectPeer: (
     addr: string,
     pairCode?: string | null,
@@ -121,6 +122,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onSwitchHost,
   onSavePairCode,
   onToggleAwdl,
+  onRefreshDiscovery,
   onConnectPeer,
   onRemoveDirectAddr,
   onApprovePeer,
@@ -209,16 +211,23 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     [snapshot.context_pull_peers]
   );
 
-  // Unified ordered device list: Pending -> Active/Connected -> Connecting/Available -> Offline -> Incompatible
-  const unifiedDevices = useMemo<UnifiedDevice[]>(() => {
-    const list: UnifiedDevice[] = [];
+  // Split into two distinct views:
+  // 1) `relationshipDevices`: paired/trusted computers + active pairing requests shown in the topology graph.
+  // 2) `nearbyDevices`: passively discovered untrusted LAN/AWDL devices shown in their own list below,
+  //    so transient discoveries or manual dials never pollute or jitter the connection graph.
+  const { relationshipDevices, nearbyDevices } = useMemo<{
+    relationshipDevices: UnifiedDevice[];
+    nearbyDevices: UnifiedDevice[];
+  }>(() => {
+    const relationship: UnifiedDevice[] = [];
+    const nearby: UnifiedDevice[] = [];
     const seen = new Set<string>();
     const overrides = snapshot.peer_overrides ?? {};
     const directions = snapshot.peer_directions ?? {};
 
     for (const p of pendingPeers) {
       seen.add(p.host_id);
-      list.push({
+      relationship.push({
         host_id: p.host_id,
         host_name: p.host_name,
         os: p.os,
@@ -243,7 +252,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         : isFocused
         ? "active"
         : "connected";
-      list.push({
+      relationship.push({
         host_id: peer.host_id,
         host_name: peer.host_name,
         os: peer.os,
@@ -259,27 +268,51 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     for (const k of knownPeers) {
       if (seen.has(k.host_id)) continue;
       seen.add(k.host_id);
-      let state: UnifiedDeviceState = "offline";
-      if (k.disabled || k.presence === "paused") state = "paused";
-      else if (k.remote_paused || k.presence === "remote_paused") state = "remote_paused";
-      else if (k.presence === "incompatible") state = "incompatible";
-      else if (k.presence === "connecting") state = "connecting";
-      else if (k.presence === "available") state = "available";
-      else state = "offline";
+      if (k.trusted) {
+        let state: UnifiedDeviceState = "offline";
+        if (k.disabled || k.presence === "paused") state = "paused";
+        else if (k.remote_paused || k.presence === "remote_paused") state = "remote_paused";
+        else if (k.presence === "incompatible") state = "incompatible";
+        else if (k.presence === "connecting") state = "connecting";
+        else state = "offline";
 
-      list.push({
-        host_id: k.host_id,
-        host_name: k.host_name,
-        os: k.os,
-        state,
-        direction: directions[k.host_id] ?? "bidirectional",
-        known: k,
-        hasOverride: Boolean(overrides[k.host_id]),
-        selectable: k.trusted,
-      });
+        relationship.push({
+          host_id: k.host_id,
+          host_name: k.host_name,
+          os: k.os,
+          state,
+          direction: directions[k.host_id] ?? "bidirectional",
+          known: k,
+          hasOverride: Boolean(overrides[k.host_id]),
+          selectable: true,
+        });
+      } else {
+        const state: UnifiedDeviceState =
+          k.presence === "incompatible"
+            ? "incompatible"
+            : k.presence === "connecting"
+            ? "connecting"
+            : "available";
+        nearby.push({
+          host_id: k.host_id,
+          host_name: k.host_name,
+          os: k.os,
+          state,
+          direction: "bidirectional",
+          known: k,
+          hasOverride: false,
+          selectable: false,
+        });
+      }
     }
 
-    return list;
+    // Keep nearby list order stable regardless of connecting/available transitions.
+    nearby.sort(
+      (a, b) =>
+        a.host_name.localeCompare(b.host_name) || a.host_id.localeCompare(b.host_id)
+    );
+
+    return { relationshipDevices: relationship, nearbyDevices: nearby };
   }, [
     pendingPeers,
     snapshot.peers,
@@ -291,9 +324,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   ]);
 
   const selectableDevices = useMemo(
-    () => unifiedDevices.filter((d) => d.selectable),
-    [unifiedDevices]
+    () => relationshipDevices.filter((d) => d.selectable),
+    [relationshipDevices]
   );
+
+  const nearbyHostIds = useMemo(
+    () => new Set(nearbyDevices.map((d) => d.host_id)),
+    [nearbyDevices]
+  );
+  const visibleNearbyDialError =
+    visibleDialError && visibleDialError.host_id && nearbyHostIds.has(visibleDialError.host_id)
+      ? visibleDialError
+      : null;
+  const visibleRelationshipDialError =
+    visibleDialError && visibleDialError.host_id && !nearbyHostIds.has(visibleDialError.host_id)
+      ? visibleDialError
+      : null;
 
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => snapshot.peers[0]?.host_id ?? null
@@ -325,6 +371,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [sendingFileTo, setSendingFileTo] = useState<string | null>(null);
   const [grabbingFrom, setGrabbingFrom] = useState<string | null>(null);
+  const [refreshingDiscovery, setRefreshingDiscovery] = useState(false);
 
   const peerNameMap = useMemo(
     () => buildHostNameMap(snapshot, snapshot.host_name || "Local"),
@@ -722,16 +769,16 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       </div>
 
-      {/* 2. Unified Device & Connection Graph */}
+      {/* 2. Connected & Trusted Device Connection Graph (never polluted by unpaired discoveries) */}
       <div id="setting-connected-devices" className={hl("setting-connected-devices")}>
         <SettingsGroup title={t.devices.topologyTitle} subtitle={t.devices.topologyHint}>
-          {visibleDialError && visibleDialError.host_id && (
+          {visibleRelationshipDialError && (
             <div
               role="alert"
               className="px-4 py-2 bg-[var(--amber-soft)] border-b border-[var(--amber)]/25 flex items-center justify-between gap-2 text-[11.5px] text-[var(--amber)]"
             >
               <span>
-                {visibleDialError.address} · {dialIssueMessage(visibleDialError)}
+                {visibleRelationshipDialError.address} · {dialIssueMessage(visibleRelationshipDialError)}
               </span>
               <button
                 type="button"
@@ -743,16 +790,20 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               </button>
             </div>
           )}
-          {unifiedDevices.length === 0 ? (
-            <div className="p-7 flex flex-col items-center text-center space-y-2">
+          {relationshipDevices.length === 0 ? (
+            <div className="p-6 flex flex-col items-center text-center space-y-2">
               <div className="w-9 h-9 rounded-full bg-[var(--bg-input)] flex items-center justify-center text-[var(--text-secondary)]">
-                <Radio className="w-4 h-4 animate-pulse" />
+                <Radio className="w-4 h-4" />
               </div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                 {t.devices.noDevicesTitle}
               </div>
-              <p className="text-[12px] text-[var(--text-secondary)] max-w-[420px]">
-                {t.devices.noDevicesDesc}
+              <p className="text-[12px] text-[var(--text-secondary)] max-w-[440px]">
+                {nearbyDevices.length > 0
+                  ? zh
+                    ? `已在下方「附近发现」找到 ${nearbyDevices.length} 台设备，点击「连接」即可配对。`
+                    : `Found ${nearbyDevices.length} nearby ${nearbyDevices.length === 1 ? "computer" : "computers"} below — click Connect to pair.`
+                  : t.devices.noDevicesDesc}
               </p>
             </div>
           ) : (
@@ -829,12 +880,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 {/* Stem leaving the exact vertical midpoint of the Local Host Card */}
                 <div className="hidden md:block w-5 h-[1px] bg-[var(--border-strong)] shrink-0" />
 
-                {/* All Peer Nodes connected via orthogonal rounded tree branches */}
+                {/* All Relationship Peer Nodes connected via orthogonal rounded tree branches */}
                 <div className="flex-1 min-w-0">
-                  {unifiedDevices.map((dev, idx) => {
+                  {relationshipDevices.map((dev, idx) => {
                     const isFirst = idx === 0;
-                    const isLast = idx === unifiedDevices.length - 1;
-                    const hasMultiple = unifiedDevices.length > 1;
+                    const isLast = idx === relationshipDevices.length - 1;
+                    const hasMultiple = relationshipDevices.length > 1;
                     const selected = dev.selectable && dev.host_id === effectiveSelectedId;
                     const rttMs =
                       dev.remote?.last_heartbeat_rtt_us != null
@@ -1039,7 +1090,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             </div>
                           </div>
 
-                          {/* Contextual inline actions for pending / available / selectable */}
+                          {/* Contextual inline actions for pending / selectable */}
                           <div className="flex items-center gap-1.5 shrink-0">
                             {dev.state === "pending" && (
                               <>
@@ -1067,28 +1118,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                 </button>
                               </>
                             )}
-                            {dev.state === "available" &&
-                              !dev.known?.trusted &&
-                              (dev.known?.last_addr || dev.known?.awdl_available) && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setRemoteCodeRetryError(false);
-                                    setDismissedDialKey(null);
-                                    void onConnectPeer("", null, dev.host_id, dev.host_name);
-                                  }}
-                                  className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer transition"
-                                >
-                                  {t.devices.connectKnownBtn}
-                                </button>
-                              )}
-                              {dev.selectable && (
-                                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                                  {selected ? (zh ? "已选中" : "Selected") : zh ? "详情" : "Details"}
-                                </span>
-                              )}
-                            </div>
+                            {dev.selectable && (
+                              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                {selected ? (zh ? "已选中" : "Selected") : zh ? "详情" : "Details"}
+                              </span>
+                            )}
+                          </div>
                           </div>
                         </div>
                       </div>
@@ -1116,6 +1151,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     ? zh
                       ? "已暂停"
                       : "Paused"
+                    : selectedPeer.state === "connecting"
+                    ? t.devices.statusConnecting
                     : selectedPeer.remote
                     ? selectedPeer.remote.transport.toLowerCase().includes("awdl")
                       ? zh
@@ -1500,7 +1537,140 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </SettingsGroup>
       )}
 
-      {/* 4. Pending & Recent File Transfers */}
+      {/* 4. Passively Discovered Nearby Unpaired Devices (separate from connection topology) */}
+      <SettingsGroup
+        title={t.devices.nearbyTitle}
+        subtitle={t.devices.nearbyHint}
+        action={
+          <button
+            type="button"
+            disabled={refreshingDiscovery}
+            onClick={() => {
+              setRefreshingDiscovery(true);
+              Promise.resolve(onRefreshDiscovery()).finally(() => {
+                window.setTimeout(() => setRefreshingDiscovery(false), 600);
+              });
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[var(--text-primary)] px-2.5 py-1 text-[11.5px] font-medium transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3 h-3 text-[var(--text-secondary)] ${
+                refreshingDiscovery ? "animate-spin" : ""
+              }`}
+            />
+            {t.devices.nearbyRefreshBtn}
+          </button>
+        }
+      >
+        {visibleNearbyDialError && (
+          <div
+            role="alert"
+            className="px-4 py-2 bg-[var(--amber-soft)] border-b border-[var(--amber)]/25 flex items-center justify-between gap-2 text-[11.5px] text-[var(--amber)]"
+          >
+            <span>
+              {visibleNearbyDialError.address} · {dialIssueMessage(visibleNearbyDialError)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setDismissedErrorKey(dialErrorKey)}
+              className="p-0.5 rounded hover:bg-[var(--amber)]/15 text-[var(--amber)] cursor-pointer shrink-0"
+              title={zh ? "关闭提示" : "Dismiss"}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+        {nearbyDevices.length === 0 ? (
+          <div className="px-4 py-3 text-[12px] text-[var(--text-tertiary)]">
+            {t.devices.nearbyEmpty}
+          </div>
+        ) : (
+          nearbyDevices.map((dev) => {
+            const canConnect =
+              dev.state !== "incompatible" &&
+              Boolean(dev.known?.last_addr || dev.known?.awdl_available);
+            const transportHint =
+              dev.known?.awdl_available && dev.known?.last_addr
+                ? `${t.devices.linkLan} / ${t.devices.linkAwdl}`
+                : dev.known?.awdl_available
+                ? t.devices.linkAwdl
+                : t.devices.linkLan;
+            return (
+              <div
+                key={dev.host_id}
+                className="px-4 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[var(--bg-input)] border border-[var(--border-hairline)] flex items-center justify-center text-[var(--text-primary)] shrink-0">
+                    {dev.state === "incompatible" ? (
+                      <AlertTriangle className="w-4 h-4 text-[var(--red)]" />
+                    ) : dev.os === "MacOS" ? (
+                      <Laptop className="w-4 h-4" />
+                    ) : (
+                      <Monitor className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                        {dev.host_name}
+                      </span>
+                      {stateBadge(dev)}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] mt-0.5">
+                      <span>{dev.os === "MacOS" ? "macOS" : dev.os}</span>
+                      <span>·</span>
+                      <span className="font-mono">{transportHint}</span>
+                      {dev.state === "incompatible" && (
+                        <>
+                          <span>·</span>
+                          <span className="text-[var(--red)]">
+                            {zh
+                              ? `对方协议 v${dev.known?.protocol_version ?? "?"}，本机 v${
+                                  snapshot.protocol_version ?? "?"
+                                }`
+                              : `Remote v${dev.known?.protocol_version ?? "?"}, local v${
+                                  snapshot.protocol_version ?? "?"
+                                }`}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {dev.state === "connecting" ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)]/70 text-white text-[11.5px] font-medium px-3 py-1 cursor-wait"
+                    >
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                      {zh ? "连接中…" : "Connecting…"}
+                    </button>
+                  ) : (
+                    canConnect && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRemoteCodeRetryError(false);
+                          setDismissedDialKey(null);
+                          void onConnectPeer("", null, dev.host_id, dev.host_name);
+                        }}
+                        className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11.5px] font-medium px-3 py-1 cursor-pointer transition"
+                      >
+                        {t.devices.connectKnownBtn}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </SettingsGroup>
+
+      {/* 5. Pending & Recent File Transfers */}
       {pendingIncoming.length > 0 && (
         <SettingsGroup title={t.devices.pendingIncomingTitle}>
           {pendingIncoming.map((xf) => (
