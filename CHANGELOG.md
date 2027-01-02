@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-beta.6 — protocol 6
+
+### Upgrading from 0.2.0-beta.5 or earlier
+
+- **Protocol 6 requires upgrading both computers together.** Protocol 6 introduces extensible TLV+CBOR control framing and capability negotiation so future additive features can roll out cleanly without breaking older clients. Existing trusted peers, pairing codes, desk layouts, and preferences carry over automatically—no re-pairing is needed.
+
+### Highlights
+
+- **Cross-machine clipboard history & native popup:** Adds privacy-filtered (`ConcealedType` / `ExcludeClipboardContentFromMonitorProcessing` / secure-input / configurable ignored-app list) persistent clipboard history that works offline and syncs source host + app provenance across Mac and Windows. Includes a fast native-shell popup (`Shift+Cmd+V` / `Ctrl+Shift+V`) with floating preview popover, adaptive window height, pinned items, instant auto-paste, third-party clipboard echo guard, and a dedicated **Clipboard** settings tab (side navigation organized into 3 clear groups).
+- **On-demand remote window context pull (Protocol 6):** Press **Ctrl+Alt+G** (customizable), click **Grab window** in **Devices & Links** or the tray submenu, or run `rimless grab --json` to pull a single active-window PNG + metadata from an explicitly authorized peer straight into your local clipboard and history. Disabled by default per peer, guarded by 6 privacy gates (peer authorization, pause state, lock screen, secure input, ignored apps, and lazy screen-capture permission with zero startup prompts).
+- **Pointer speed multiplier & cross-OS scaling:** Adds configurable global and per-peer `pointer_speed` multiplier alongside normalized cross-OS / mixed-DPI pointer scaling in **Pointer & Trackpad**.
+- **AI-friendly CLI & built-in Skill:** Expands the multi-call `rimless` CLI with structured `--json` subcommands for `clipboard`, `grab`, `allow-grab`, `activity`, `keymap`, `safety`, and `skill print` (shipping `docs/skills/rimless/SKILL.md`), plus one-click elevated restart on Windows.
+
 ## 0.2.0-beta.5 — protocol 5
 
 ### Upgrading from 0.2.0-beta.4
