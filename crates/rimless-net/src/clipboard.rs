@@ -152,7 +152,7 @@ impl ClipboardSync {
     /// Seeds the initial local clipboard PNG image without emitting sync frames.
     pub fn seed_initial_image(&mut self, png: &[u8]) {
         if !png.is_empty() && png.len() <= self.max_image_bytes {
-            self.last_image_digest = Some(digest_bytes(png));
+            self.last_image_digest = Some(canonical_image_png_digest(png));
         }
     }
 
@@ -263,7 +263,7 @@ impl ClipboardSync {
             self.suppressed_count += 1;
             return None;
         }
-        let digest = digest_bytes(png);
+        let digest = canonical_image_png_digest(png);
         if self.last_image_digest == Some(digest) {
             self.suppressed_count += 1;
             return None;
@@ -357,7 +357,7 @@ impl ClipboardSync {
         if png.is_empty() || png.len() > self.max_image_bytes {
             return None;
         }
-        let digest = digest_bytes(&png);
+        let digest = canonical_image_png_digest(&png);
         if self.last_image_digest == Some(digest) {
             self.suppressed_count += 1;
             return None;
@@ -373,6 +373,87 @@ impl ClipboardSync {
 
 fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+/// Computes a container-independent SHA-256 fingerprint over a PNG's decoded canonical RGBA pixels
+/// (streaming row-by-row with minimal memory).
+///
+/// OS pasteboards (macOS `NSPasteboard`, Windows `CF_DIB`) and third-party clipboard tools
+/// frequently re-encode identical screenshots with different zlib levels, `RGB` vs opaque `RGBA`,
+/// or added `sRGB`/`gAMA`/`pHYs` chunks. Hashing canonical `(r, g, b, a)` pixels guarantees that
+/// any lossless re-encoding of the exact same visual image produces the exact same 32-byte digest
+/// across both network echo suppression (`ClipboardSync`) and clipboard history deduplication.
+pub fn canonical_image_png_digest(png: &[u8]) -> [u8; 32] {
+    const MAX_DIM: u32 = 16_384;
+    const MAX_PIXELS: u64 = 64_000_000;
+
+    let try_pixel_hash = || -> Option<[u8; 32]> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let (width, height, color_type) = {
+            let info = reader.info();
+            (info.width, info.height, reader.output_color_type().0)
+        };
+        if width == 0
+            || height == 0
+            || width > MAX_DIM
+            || height > MAX_DIM
+            || (u64::from(width) * u64::from(height)) > MAX_PIXELS
+        {
+            return None;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"rimless-png-pixels-v1:");
+        hasher.update(width.to_be_bytes());
+        hasher.update(height.to_be_bytes());
+
+        let mut scratch = Vec::with_capacity((width as usize) * 4);
+        let mut rows_seen = 0u32;
+        while let Some(row) = reader.next_row().ok()? {
+            let data = row.data();
+            match color_type {
+                png::ColorType::Rgba => {
+                    hasher.update(data);
+                }
+                png::ColorType::Rgb => {
+                    scratch.clear();
+                    for px in data.chunks_exact(3) {
+                        scratch.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                    hasher.update(&scratch);
+                }
+                png::ColorType::Grayscale => {
+                    scratch.clear();
+                    for &g in data {
+                        scratch.extend_from_slice(&[g, g, g, 255]);
+                    }
+                    hasher.update(&scratch);
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    scratch.clear();
+                    for px in data.chunks_exact(2) {
+                        scratch.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                    }
+                    hasher.update(&scratch);
+                }
+                png::ColorType::Indexed => return None,
+            }
+            rows_seen += 1;
+        }
+        if rows_seen != height {
+            return None;
+        }
+        Some(hasher.finalize().into())
+    };
+
+    try_pixel_hash().unwrap_or_else(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(b"rimless-png-raw:");
+        hasher.update(png);
+        hasher.finalize().into()
+    })
 }
 
 #[cfg(test)]
@@ -510,6 +591,57 @@ mod tests {
         // Shrinking the image cap below DEFAULT_MAX_CLIPBOARD_HTML_BYTES caps HTML accordingly.
         sync.set_limits(DEFAULT_MAX_CLIPBOARD_BYTES, 1024 * 1024);
         assert_eq!(sync.max_html_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn canonical_png_digest_matches_across_rgba_rgb_and_compression_levels() {
+        let encode = |color: png::ColorType, comp: png::Compression, data: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 4, 2);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(comp);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(data).unwrap();
+            drop(w);
+            out
+        };
+
+        let rgba_pixels: Vec<u8> = (0u8..8)
+            .flat_map(|i| [i.wrapping_mul(30), i.wrapping_mul(17), 200 - i * 10, 255])
+            .collect();
+        let rgb_pixels: Vec<u8> = (0u8..8)
+            .flat_map(|i| [i.wrapping_mul(30), i.wrapping_mul(17), 200 - i * 10])
+            .collect();
+        let mut altered_rgb = rgb_pixels.clone();
+        altered_rgb[0] ^= 1;
+
+        let png_rgba = encode(png::ColorType::Rgba, png::Compression::Fast, &rgba_pixels);
+        let png_rgb = encode(png::ColorType::Rgb, png::Compression::Best, &rgb_pixels);
+        let png_altered = encode(png::ColorType::Rgb, png::Compression::Best, &altered_rgb);
+
+        assert_ne!(png_rgba, png_rgb, "encoded container bytes must differ");
+        assert_eq!(
+            canonical_image_png_digest(&png_rgba),
+            canonical_image_png_digest(&png_rgb),
+            "identical opaque pixels in RGBA vs RGB must produce identical canonical digest"
+        );
+        assert_ne!(
+            canonical_image_png_digest(&png_rgba),
+            canonical_image_png_digest(&png_altered),
+            "even a 1-bit pixel change must produce a different digest"
+        );
+
+        let mut host_b = ClipboardSync::default();
+        host_b.seed_initial_image(&png_rgba);
+        assert!(
+            host_b.on_local_image_png(&png_rgb).is_none(),
+            "re-encoded identical image must be suppressed as echo"
+        );
+        assert!(
+            host_b.on_local_image_png(&png_altered).is_some(),
+            "distinct image must sync normally"
+        );
     }
 }
 

@@ -21,7 +21,7 @@ pub use bench::{run_awdl_bench_client, run_awdl_bench_server, run_awdl_loopback_
 pub use bench::{
     run_bench_client, run_bench_server, run_loopback_bench, BenchConfig, BenchReport, LatencyStats,
 };
-pub use clipboard::{ClipboardSync, DEFAULT_MAX_CLIPBOARD_BYTES};
+pub use clipboard::{canonical_image_png_digest, ClipboardSync, DEFAULT_MAX_CLIPBOARD_BYTES};
 pub use coalesce::{CoalesceConfig, CoalesceStats, InputCoalescer};
 pub use crypto::{
     compute_pair_proof, derive_pairing_psk, verify_pair_proof, NoiseSession, PairingAuth,

@@ -13,6 +13,7 @@ test-relay = []
 
 [dependencies]
 mdns-sd.workspace = true
+png = "0.17"
 rimless-proto.workspace = true
 serde.workspace = true
 sha2.workspace = true

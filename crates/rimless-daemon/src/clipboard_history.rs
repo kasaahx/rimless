@@ -743,7 +743,7 @@ impl ClipboardHistoryStore {
     }
 
     pub fn digest_image_png(png: &[u8]) -> [u8; 32] {
-        hash_payload(b"png", png)
+        rimless_net::canonical_image_png_digest(png)
     }
 
     pub fn digest_files(paths: &[PathBuf]) -> [u8; 32] {

@@ -1004,6 +1004,7 @@ name = "rimless-net"
 version = "0.2.0-beta.6"
 dependencies = [
  "mdns-sd",
+ "png",
  "rimless-proto",
  "serde",
  "sha2",

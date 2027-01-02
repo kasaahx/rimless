@@ -626,17 +626,27 @@ fn read_png_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
 /// after Rimless.
 #[derive(Debug, Default)]
 struct RecentClipboardGuard {
-    suppressed: Option<([u8; 32], Instant)>,
+    suppressed: Vec<([u8; 32], Instant)>,
     last_local: Option<([u8; 32], Instant)>,
 }
 
 impl RecentClipboardGuard {
+    fn prune_suppressed(&mut self, now: Instant) {
+        self.suppressed
+            .retain(|(_, at)| now.saturating_duration_since(*at) < REMOTE_CLIPBOARD_ECHO_WINDOW);
+    }
+
     fn mark_suppressed(&mut self, digest: [u8; 32]) {
         self.mark_suppressed_at(digest, Instant::now());
     }
 
     fn mark_suppressed_at(&mut self, digest: [u8; 32], now: Instant) {
-        self.suppressed = Some((digest, now));
+        self.prune_suppressed(now);
+        self.suppressed.retain(|(d, _)| *d != digest);
+        if self.suppressed.len() >= 8 {
+            self.suppressed.remove(0);
+        }
+        self.suppressed.push((digest, now));
         self.last_local = None;
     }
 
@@ -653,12 +663,10 @@ impl RecentClipboardGuard {
     }
 
     fn is_recent_echo_at(&self, digest: [u8; 32], now: Instant) -> bool {
-        if let Some((sup_digest, at)) = self.suppressed {
-            if sup_digest == digest
-                && now.saturating_duration_since(at) < REMOTE_CLIPBOARD_ECHO_WINDOW
-            {
-                return true;
-            }
+        if self.suppressed.iter().any(|(d, at)| {
+            *d == digest && now.saturating_duration_since(*at) < REMOTE_CLIPBOARD_ECHO_WINDOW
+        }) {
+            return true;
         }
         if let Some((local_digest, at)) = self.last_local {
             if local_digest == digest
@@ -671,17 +679,9 @@ impl RecentClipboardGuard {
     }
 
     fn observe_local_at(&mut self, digest: [u8; 32], now: Instant) -> ClipboardObservation {
-        if let Some((sup_digest, at)) = self.suppressed {
-            if sup_digest == digest
-                && now.saturating_duration_since(at) < REMOTE_CLIPBOARD_ECHO_WINDOW
-            {
-                return ClipboardObservation::SuppressAll;
-            }
-            if sup_digest != digest
-                || now.saturating_duration_since(at) >= REMOTE_CLIPBOARD_ECHO_WINDOW
-            {
-                self.suppressed = None;
-            }
+        self.prune_suppressed(now);
+        if self.suppressed.iter().any(|(d, _)| *d == digest) {
+            return ClipboardObservation::SuppressAll;
         }
         if let Some((local_digest, at)) = self.last_local {
             if local_digest == digest
