@@ -559,11 +559,19 @@ fn is_image_extension(path: &Path) -> bool {
         })
 }
 
+fn is_rimless_internal_path(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.contains("/clipboard-history/blobs/") || norm.contains("/context-grabs/")
+}
+
 /// Returns `true` when `path` lies inside an OS-level temporary/cache directory or Rimless's own
 /// internal image directories — strictly by generic OS path semantics with zero third-party app
 /// names hardcoded.
 fn is_ephemeral_cache_path(path: &Path) -> bool {
-    if path.starts_with(std::env::temp_dir()) {
+    if is_rimless_internal_path(path) || path.starts_with(std::env::temp_dir()) {
         return true;
     }
     let norm = path
@@ -576,8 +584,6 @@ fn is_ephemeral_cache_path(path: &Path) -> bool {
         || norm.contains("/library/caches/")
         || norm.contains("/appdata/local/temp/")
         || norm.contains("/appdata/locallow/")
-        || norm.contains("/clipboard-history/blobs/")
-        || norm.contains("/context-grabs/")
     {
         return true;
     }
@@ -1468,7 +1474,10 @@ pub async fn run_peer_hub(
                 if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
                         let single_image_file = files.len() == 1 && is_image_extension(&files[0]);
-                        let all_ephemeral = files.iter().all(|p| is_ephemeral_cache_path(p));
+                        let is_ephemeral_image =
+                            single_image_file && is_ephemeral_cache_path(&files[0]);
+                        let all_rimless_internal =
+                            files.iter().all(|p| is_rimless_internal_path(p));
 
                         if single_image_file {
                             // Layer 1: bitmap pixels alongside a single image file -> image copy.
@@ -1493,14 +1502,14 @@ pub async fn run_peer_hub(
                                         poll.published();
                                         continue;
                                     }
-                                    if all_ephemeral {
+                                    if is_ephemeral_image {
                                         promoted_cache_png = Some(png);
                                     }
-                                } else if all_ephemeral {
+                                } else if is_ephemeral_image {
                                     suppressed_ephemeral = true;
                                 }
                             }
-                        } else if all_ephemeral {
+                        } else if all_rimless_internal {
                             suppressed_ephemeral = true;
                         }
 
