@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -548,6 +548,78 @@ enum ClipboardObservation {
     SuppressAll,
 }
 
+fn is_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+}
+
+/// Returns `true` when `path` lies inside an OS-level temporary/cache directory or Rimless's own
+/// internal image directories — strictly by generic OS path semantics with zero third-party app
+/// names hardcoded.
+fn is_ephemeral_cache_path(path: &Path) -> bool {
+    if path.starts_with(std::env::temp_dir()) {
+        return true;
+    }
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if norm.starts_with("/tmp/")
+        || norm.starts_with("/private/tmp/")
+        || norm.starts_with("/var/folders/")
+        || norm.contains("/library/caches/")
+        || norm.contains("/appdata/local/temp/")
+        || norm.contains("/appdata/locallow/")
+        || norm.contains("/clipboard-history/blobs/")
+        || norm.contains("/context-grabs/")
+    {
+        return true;
+    }
+    // Check parent directory segments only (never the filename itself, so e.g. `Desktop/temp.png`
+    // is still treated as a genuine user file).
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 2 {
+        for seg in &segments[..segments.len() - 1] {
+            if matches!(
+                *seg,
+                "temp"
+                    | "tmp"
+                    | "cache"
+                    | "caches"
+                    | "clipboardtmp"
+                    | "clipboard_tmp"
+                    | "clipboard-tmp"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_png_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !ext_ok {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || (meta.len() as usize) > max_bytes {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    bytes.starts_with(PNG_MAGIC).then_some(bytes)
+}
+
 /// Time-windowed clipboard echo guard preventing third-party clipboard sync tools (e.g. WeType /
 /// Apple Universal Clipboard) from clobbering remote host provenance, double-counting `copy_count`,
 /// or bouncing identical content back over the mesh when they rewrite the OS clipboard seconds
@@ -570,6 +642,32 @@ impl RecentClipboardGuard {
 
     fn observe_local(&mut self, digest: [u8; 32]) -> ClipboardObservation {
         self.observe_local_at(digest, Instant::now())
+    }
+
+    /// Read-only check returning `true` when `digest` matches an image/text we just copied,
+    /// synced from a remote peer, or captured within the active echo suppression window.
+    /// Used for cross-format deduplication when third-party sync tools materialize a recent
+    /// bitmap onto disk and republish it as `CF_HDROP`.
+    fn is_recent_echo(&self, digest: [u8; 32]) -> bool {
+        self.is_recent_echo_at(digest, Instant::now())
+    }
+
+    fn is_recent_echo_at(&self, digest: [u8; 32], now: Instant) -> bool {
+        if let Some((sup_digest, at)) = self.suppressed {
+            if sup_digest == digest
+                && now.saturating_duration_since(at) < REMOTE_CLIPBOARD_ECHO_WINDOW
+            {
+                return true;
+            }
+        }
+        if let Some((local_digest, at)) = self.last_local {
+            if local_digest == digest
+                && now.saturating_duration_since(at) < LOCAL_CLIPBOARD_DEDUP_WINDOW
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn observe_local_at(&mut self, digest: [u8; 32], now: Instant) -> ClipboardObservation {
@@ -1352,49 +1450,108 @@ pub async fn run_peer_hub(
 
                 // Check copied files first (up to configured clipboard_max_mb) so Cmd/Ctrl+C on
                 // a small file in Finder/Explorer automatically streams to connected peers.
+                //
+                // Three general, app-agnostic safeguards prevent third-party IMEs / chat / screenshot
+                // tools from polluting file history with temp image echoes:
+                //   1. Format priority: if the clipboard carries BOTH bitmap pixels (`image_png`)
+                //      and a single image file path, treat it as an image (Finder/Explorer never
+                //      publish bitmap pixels on file copy).
+                //   2. Cross-format content hash: if `files` is a single PNG whose SHA-256 matches
+                //      a recently copied/synced/grabbed image, suppress it as an echo regardless of
+                //      which folder the third-party tool wrote it to.
+                //   3. OS ephemeral/cache path: files inside OS temp/cache dirs are never archived
+                //      as user files; single PNGs there are promoted to proper image entries.
+                let mut pre_probed_png: Option<Vec<u8>> = None;
+                let mut promoted_cache_png: Option<Vec<u8>> = None;
+                let mut suppressed_ephemeral = false;
+
                 if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
-                        poll.published();
-                        let digest = ClipboardHistoryStore::digest_files(&files);
-                        let obs = observe_digest(digest);
-                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
-                            history_store
-                                .lock()
-                                .await
-                                .record_files(&files, current_local_source());
-                        }
-                        if obs == ClipboardObservation::SuppressAll {
-                            continue;
-                        }
-                        // A file URL may also expose a text fallback. Never forward that path.
-                        if !peers_online.load(Ordering::Acquire)
-                            || !files_on.load(Ordering::Acquire)
-                        {
-                            continue;
-                        }
-                        let max_b = clip_cap.load(Ordering::Acquire) as u64;
-                        let already_received = {
-                            let guard = last_recv_file.lock().await;
-                            guard
-                                .as_ref()
-                                .is_some_and(|p| files.len() == 1 && &files[0] == p)
-                        };
-                        if !already_received {
-                            let eligible: Vec<PathBuf> = files
-                                .into_iter()
-                                .filter(|p| {
-                                    std::fs::metadata(p)
-                                        .map(|m| m.is_file() && m.len() <= max_b)
-                                        .unwrap_or(false)
+                        let single_image_file = files.len() == 1 && is_image_extension(&files[0]);
+                        let all_ephemeral = files.iter().all(|p| is_ephemeral_cache_path(p));
+
+                        if single_image_file {
+                            // Layer 1: bitmap pixels alongside a single image file -> image copy.
+                            if let Ok(Ok(Some(png))) = clipboard.read(Clipboard::image_png).await {
+                                pre_probed_png = Some(png);
+                            } else {
+                                // Layer 2: read single PNG bytes for cross-format echo check (any dir)
+                                // and ephemeral-cache promotion.
+                                let path_clone = files[0].clone();
+                                let max_b = clip_cap.load(Ordering::Acquire);
+                                if let Ok(Some(png)) = tokio::task::spawn_blocking(move || {
+                                    read_png_file_bounded(&path_clone, max_b)
                                 })
-                                .take(5)
-                                .collect();
-                            if !eligible.is_empty() {
-                                let _ = clip_files_tx.try_send((epoch, eligible));
+                                .await
+                                {
+                                    let img_digest = ClipboardHistoryStore::digest_image_png(&png);
+                                    let is_echo = suppress_hash
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .is_recent_echo(img_digest);
+                                    if is_echo {
+                                        poll.published();
+                                        continue;
+                                    }
+                                    if all_ephemeral {
+                                        promoted_cache_png = Some(png);
+                                    }
+                                } else if all_ephemeral {
+                                    suppressed_ephemeral = true;
+                                }
+                            }
+                        } else if all_ephemeral {
+                            suppressed_ephemeral = true;
+                        }
+
+                        if suppressed_ephemeral {
+                            poll.published();
+                            continue;
+                        }
+
+                        if pre_probed_png.is_none() && promoted_cache_png.is_none() {
+                            poll.published();
+                            let digest = ClipboardHistoryStore::digest_files(&files);
+                            let obs = observe_digest(digest);
+                            if record_history && obs == ClipboardObservation::RecordAndBroadcast {
+                                history_store
+                                    .lock()
+                                    .await
+                                    .record_files(&files, current_local_source());
+                            }
+                            if obs == ClipboardObservation::SuppressAll {
                                 continue;
                             }
+                            // A file URL may also expose a text fallback. Never forward that path.
+                            if !peers_online.load(Ordering::Acquire)
+                                || !files_on.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                            let max_b = clip_cap.load(Ordering::Acquire) as u64;
+                            let already_received = {
+                                let guard = last_recv_file.lock().await;
+                                guard
+                                    .as_ref()
+                                    .is_some_and(|p| files.len() == 1 && &files[0] == p)
+                            };
+                            if !already_received {
+                                let eligible: Vec<PathBuf> = files
+                                    .into_iter()
+                                    .filter(|p| {
+                                        std::fs::metadata(p)
+                                            .map(|m| m.is_file() && m.len() <= max_b)
+                                            .unwrap_or(false)
+                                    })
+                                    .take(5)
+                                    .collect();
+                                if !eligible.is_empty() {
+                                    let _ = clip_files_tx.try_send((epoch, eligible));
+                                    continue;
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 let broadcast_clip =
@@ -1405,42 +1562,48 @@ pub async fn run_peer_hub(
 
                 // Check image formats first so copying an image from browsers/WeChat (which also
                 // places fallback URL/alt-text on the clipboard) syncs the actual image.
-                match clipboard.read(Clipboard::image_png).await {
-                    Ok(Ok(Some(png))) => {
-                        poll.published();
-                        let digest = ClipboardHistoryStore::digest_image_png(&png);
-                        let obs = observe_digest(digest);
-                        if record_history && obs == ClipboardObservation::RecordAndBroadcast {
-                            history_store
-                                .lock()
-                                .await
-                                .record_image_png(&png, current_local_source());
+                let probed_png = if let Some(png) = pre_probed_png.or(promoted_cache_png) {
+                    Some(png)
+                } else {
+                    match clipboard.read(Clipboard::image_png).await {
+                        Ok(Ok(Some(png))) => Some(png),
+                        Ok(Err(err)) => {
+                            tracing::debug!(%err, "local clipboard PNG probe failed");
+                            None
                         }
-                        if broadcast_clip && obs != ClipboardObservation::SuppressAll {
-                            let prepared = {
-                                let mut guard = clip_state.lock().await;
-                                guard.sync_epoch(epoch);
-                                guard.on_local_image_png(&png)
-                            };
-                            if let Some(frames) = prepared {
-                                tracing::debug!(
-                                    bytes = png.len(),
-                                    chunks = frames.len(),
-                                    "sending local clipboard PNG"
-                                );
-                                for frame in frames {
-                                    if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
-                                        return;
-                                    }
+                        _ => None,
+                    }
+                };
+                if let Some(png) = probed_png {
+                    poll.published();
+                    let digest = ClipboardHistoryStore::digest_image_png(&png);
+                    let obs = observe_digest(digest);
+                    if record_history && obs == ClipboardObservation::RecordAndBroadcast {
+                        history_store
+                            .lock()
+                            .await
+                            .record_image_png(&png, current_local_source());
+                    }
+                    if broadcast_clip && obs != ClipboardObservation::SuppressAll {
+                        let prepared = {
+                            let mut guard = clip_state.lock().await;
+                            guard.sync_epoch(epoch);
+                            guard.on_local_image_png(&png)
+                        };
+                        if let Some(frames) = prepared {
+                            tracing::debug!(
+                                bytes = png.len(),
+                                chunks = frames.len(),
+                                "sending local clipboard PNG"
+                            );
+                            for frame in frames {
+                                if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
+                                    return;
                                 }
                             }
                         }
-                        continue;
                     }
-                    Ok(Err(err)) => {
-                        tracing::debug!(%err, "local clipboard PNG probe failed");
-                    }
-                    _ => {}
+                    continue;
                 }
                 match clipboard.read(Clipboard::html).await {
                     Ok(Ok(Some(html))) => {
@@ -5108,6 +5271,7 @@ pub async fn run_peer_hub(
                                 let control_tx = peer.output.control_sender();
                                 let ignored_apps = cfg.clipboard_history.ignored_apps.clone();
                                 let requester_id = host_id.clone();
+                                let suppress_echo = Arc::clone(&suppress_history_hash);
                                 tokio::spawn(async move {
                                     let scope_retry = scope.clone();
                                     let captured = tokio::task::spawn_blocking(move || {
@@ -5181,6 +5345,14 @@ pub async fn run_peer_hub(
                                             return;
                                         }
                                         let sha256 = crate::context_pull::sha256_bytes(&png);
+                                        // Suppress third-party clipboard sync (e.g. WeType) from
+                                        // bouncing our own grabbed window back onto this host.
+                                        suppress_echo
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .mark_suppressed(
+                                                ClipboardHistoryStore::digest_image_png(&png),
+                                            );
                                         let chunk_sz = crate::context_pull::CONTEXT_PULL_CHUNK_BYTES;
                                         let total_chunks = png.len().div_ceil(chunk_sz) as u32;
                                         if control_tx
@@ -7848,4 +8020,59 @@ fn recent_clipboard_guard_suppresses_third_party_echoes_within_window() {
         guard.observe_local_at(d2, t0 + Duration::from_secs(10) + Duration::from_millis(50)),
         ClipboardObservation::RecordAndBroadcast
     );
+}
+
+#[test]
+fn ephemeral_cache_paths_are_app_agnostic_and_preserve_user_files() {
+    // Generic OS cache/temp locations match regardless of third-party app name.
+    assert!(is_ephemeral_cache_path(Path::new(
+        r"C:\Users\Cheng\AppData\LocalLow\AnyVendor\AnyApp\ClipboardTmp\1798869352369_d.png"
+    )));
+    assert!(is_ephemeral_cache_path(Path::new(
+        r"C:\Users\Cheng\AppData\Local\Temp\shot_01.png"
+    )));
+    assert!(is_ephemeral_cache_path(Path::new(
+        "/Users/cheng/Library/Caches/com.example.tool/capture.png"
+    )));
+    assert!(is_ephemeral_cache_path(Path::new(
+        "/var/folders/ab/cd/T/clipboard.png"
+    )));
+    assert!(is_ephemeral_cache_path(Path::new(
+        "/Users/cheng/.config/rimless/clipboard-history/blobs/abc.png"
+    )));
+    assert!(is_ephemeral_cache_path(Path::new(
+        r"C:\Users\Cheng\AppData\Roaming\rimless\context-grabs\grab-mac-1.png"
+    )));
+    // Genuine user files (even when the filename contains `temp` or `cache`) are preserved.
+    assert!(!is_ephemeral_cache_path(Path::new(
+        r"C:\Users\Cheng\Desktop\temp_screenshot.png"
+    )));
+    assert!(!is_ephemeral_cache_path(Path::new(
+        "/Users/cheng/Downloads/cache_diagram.png"
+    )));
+    assert!(!is_ephemeral_cache_path(Path::new(
+        "/Users/cheng/Documents/report.pdf"
+    )));
+}
+
+#[test]
+fn recent_clipboard_guard_detects_cross_format_image_echoes() {
+    let mut guard = RecentClipboardGuard::default();
+    let img_digest = ClipboardHistoryStore::digest_image_png(b"\x89PNG\r\n\x1a\nfake-png");
+    let other_digest = ClipboardHistoryStore::digest_image_png(b"\x89PNG\r\n\x1a\nother-png");
+    let t0 = Instant::now();
+
+    // Local image copy is recognized as a recent echo within 3s even when re-published as CF_HDROP.
+    assert_eq!(
+        guard.observe_local_at(img_digest, t0),
+        ClipboardObservation::RecordAndBroadcast
+    );
+    assert!(guard.is_recent_echo_at(img_digest, t0 + Duration::from_secs(2)));
+    assert!(!guard.is_recent_echo_at(other_digest, t0 + Duration::from_secs(2)));
+    assert!(!guard.is_recent_echo_at(img_digest, t0 + Duration::from_secs(4)));
+
+    // Remote/grabbed image is recognized as a recent echo for 5s.
+    guard.mark_suppressed_at(img_digest, t0 + Duration::from_secs(10));
+    assert!(guard.is_recent_echo_at(img_digest, t0 + Duration::from_secs(14)));
+    assert!(!guard.is_recent_echo_at(img_digest, t0 + Duration::from_secs(16)));
 }
