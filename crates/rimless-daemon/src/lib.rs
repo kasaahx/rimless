@@ -1,3 +1,4 @@
+pub mod clipboard_history;
 pub mod config;
 mod config_migrate;
 mod diagnostics;
@@ -291,6 +292,11 @@ enum Commands {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Search, inspect, pin, and paste local & cross-machine clipboard history.
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardCommands,
+    },
     /// View recent live daemon log entries from the in-memory ring buffer.
     Logs {
         /// Maximum number of recent entries to print.
@@ -406,6 +412,74 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ClipboardCommands {
+    /// List and search local & cross-machine clipboard history (supports `@win`, `@mac`, `@local`, `@remote`).
+    History {
+        /// Optional fuzzy search query (e.g. `@win error 502`).
+        #[arg(short, long)]
+        query: Option<String>,
+        /// Filter by entry kind (`text`, `html`, `image`, or `files`).
+        #[arg(short, long)]
+        kind: Option<String>,
+        /// Filter by source host ID, name, or OS alias (`local`, `remote`, `mac`, `win`).
+        #[arg(short, long)]
+        source: Option<String>,
+        /// Show pinned entries only.
+        #[arg(long)]
+        pinned: bool,
+        /// Maximum entries to return.
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect full text and metadata for one clipboard history entry.
+    Get {
+        /// Entry ID shown by `rimless clipboard history`.
+        id: u64,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an entry to the OS clipboard and trigger paste (`Cmd+V` / `Ctrl+V`).
+    Paste {
+        /// Entry ID shown by `rimless clipboard history`.
+        id: u64,
+        /// Strip formatting and paste plain text only.
+        #[arg(long)]
+        plain: bool,
+        /// Copy to OS clipboard without synthesizing a paste shortcut.
+        #[arg(long)]
+        copy_only: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin (or unpin with `--off`) a clipboard history entry so it never expires.
+    Pin {
+        /// Entry ID to pin or unpin.
+        id: u64,
+        /// Unpin the entry instead of pinning it.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Delete a single clipboard history entry.
+    Delete {
+        /// Entry ID to delete.
+        id: u64,
+    },
+    /// Clear clipboard history (preserves pinned entries unless `--all` is passed).
+    Clear {
+        /// Also delete pinned entries.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Toggle the floating clipboard history popup window in the running desktop app.
+    Popup,
+}
+
 /// Returns `true` if `arg` is a recognized Rimless daemon/CLI subcommand or standard help/version
 /// flag, allowing a single multicall desktop binary (`Rimless` / `rimless-desktop`) to dispatch
 /// CLI/daemon invocations without starting the Tauri UI or triggering the UI single-instance lock.
@@ -425,6 +499,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "reject"
             | "revoke"
             | "send-file"
+            | "clipboard"
             | "accept-file"
             | "reject-file"
             | "logs"
@@ -645,6 +720,7 @@ async fn async_main(cli: Cli, config_path: PathBuf, socket_path: PathBuf) -> i32
             )
             .await;
         }
+        Commands::Clipboard { action } => run_ipc_clipboard(&socket_path, action).await,
         Commands::Logs { limit, json } => run_ipc_logs(&socket_path, limit, json).await,
         Commands::Diagnostics => run_ipc_diagnostics(&socket_path).await,
         Commands::ServiceSupervisor { args } => {
@@ -1196,6 +1272,196 @@ async fn run_start(
         w.abort();
     }
     Ok(())
+}
+
+async fn run_ipc_clipboard(socket_path: &Path, action: ClipboardCommands) {
+    match action {
+        ClipboardCommands::History {
+            query,
+            kind,
+            source,
+            pinned,
+            limit,
+            json,
+        } => {
+            match send_ipc_request(
+                socket_path,
+                &IpcRequest::GetClipboardHistory {
+                    query,
+                    kind,
+                    source_host_id: source,
+                    pinned_only: pinned,
+                    limit,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok {
+                    clipboard_history: Some(items),
+                    ..
+                }) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else if items.is_empty() {
+                        println!("No clipboard history entries.");
+                    } else {
+                        for item in items {
+                            let pin = match (item.pinned, item.pin_slot) {
+                                (true, Some(slot)) => format!("[PIN:{slot}] "),
+                                (true, None) => "[PIN] ".into(),
+                                (false, _) => String::new(),
+                            };
+                            let app = item
+                                .source_app
+                                .as_deref()
+                                .map(|a| format!(" · {a}"))
+                                .unwrap_or_default();
+                            println!(
+                                "#{:<4} {}{:<5} | {} ({:?}{}) | {}",
+                                item.id,
+                                pin,
+                                format!("{:?}", item.kind).to_ascii_lowercase(),
+                                item.source_host_name,
+                                item.source_os,
+                                app,
+                                item.preview,
+                            );
+                        }
+                    }
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    eprintln!("daemon error: {message}");
+                    std::process::exit(1);
+                }
+                Ok(_) => println!("No clipboard history returned."),
+                Err(err) => {
+                    eprintln!(
+                        "Failed to contact Rimless daemon at {} ({err})",
+                        socket_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        ClipboardCommands::Get { id, json } => {
+            match send_ipc_request(socket_path, &IpcRequest::GetClipboardEntry { id }).await {
+                Ok(IpcResponse::Ok {
+                    clipboard_entry: Some(detail),
+                    ..
+                }) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&detail).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!(
+                            "#{} ({:?}) from {} ({:?})",
+                            detail.summary.id,
+                            detail.summary.kind,
+                            detail.summary.source_host_name,
+                            detail.summary.source_os
+                        );
+                        if let Some(path) = detail.summary.blob_path {
+                            println!("Blob: {path}");
+                        }
+                        if !detail.summary.file_paths.is_empty() {
+                            for path in detail.summary.file_paths {
+                                println!("File: {path}");
+                            }
+                        }
+                        if let Some(text) = detail.text {
+                            println!("{text}");
+                        }
+                    }
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    eprintln!("daemon error: {message}");
+                    std::process::exit(1);
+                }
+                Ok(_) => println!("Entry not found."),
+                Err(err) => {
+                    eprintln!(
+                        "Failed to contact Rimless daemon at {} ({err})",
+                        socket_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        ClipboardCommands::Paste {
+            id,
+            plain,
+            copy_only,
+            json,
+        } => {
+            let trigger_paste = if copy_only { Some(false) } else { None };
+            match send_ipc_request(
+                socket_path,
+                &IpcRequest::PasteClipboardEntry {
+                    id,
+                    plain_text_only: plain,
+                    trigger_paste,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok { message, .. }) => {
+                    let msg = message.unwrap_or_else(|| "ok".into());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "id": id, "message": msg })
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    eprintln!("daemon error: {message}");
+                    std::process::exit(1);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to contact Rimless daemon at {} ({err})",
+                        socket_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        ClipboardCommands::Pin { id, off } => {
+            run_ipc_simple(
+                socket_path,
+                IpcRequest::PinClipboardEntry {
+                    id,
+                    pinned: if off { Some(false) } else { Some(true) },
+                },
+            )
+            .await;
+        }
+        ClipboardCommands::Delete { id } => {
+            run_ipc_simple(socket_path, IpcRequest::DeleteClipboardEntry { id }).await;
+        }
+        ClipboardCommands::Clear { all } => {
+            run_ipc_simple(
+                socket_path,
+                IpcRequest::ClearClipboardHistory {
+                    include_pinned: all,
+                },
+            )
+            .await;
+        }
+        ClipboardCommands::Popup => {
+            if !crate::ipc::notify_desktop_ui(socket_path, "CLIPBOARD") {
+                eprintln!("Rimless desktop app is not running.");
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 async fn run_ipc_logs(socket_path: &Path, limit: usize, json: bool) {

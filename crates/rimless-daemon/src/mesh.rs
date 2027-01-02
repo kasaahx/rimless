@@ -31,6 +31,10 @@ use rimless_topology::SeamAlign;
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+use crate::clipboard_history::{
+    ClipboardEntryKind, ClipboardEntryPayload, ClipboardHistoryQuery, ClipboardHistoryStore,
+    ClipboardSource,
+};
 use crate::config::{DaemonConfig, GestureMode, PeerDirection, SafetyConfig};
 use crate::ipc::{
     discovery_removal_matches, DaemonStatusSnapshot, DiscoveredPeerRecord, FileTransferSummary,
@@ -1013,6 +1017,34 @@ pub async fn run_peer_hub(
     let (clip_broadcast_tx, mut clip_broadcast_rx) = mpsc::channel::<(u64, ControlFrame)>(128);
     let (clip_files_tx, mut clip_files_rx) = mpsc::channel::<(u64, Vec<PathBuf>)>(8);
     let last_applied_clip_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let clipboard_history = Arc::new(Mutex::new(ClipboardHistoryStore::open(
+        crate::config::clipboard_history_dir_for(&opts.config_path),
+        cfg.clipboard_history.clone(),
+    )));
+    let history_enabled_flag = Arc::new(AtomicBool::new(
+        opts.enable_clipboard && cfg.clipboard_history.enabled,
+    ));
+    let local_fg_app_shared: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let local_host_name_shared: Arc<std::sync::Mutex<String>> =
+        Arc::new(std::sync::Mutex::new(cfg.host_name.clone()));
+    let peer_meta_shared: Arc<std::sync::Mutex<HashMap<String, (String, rimless_proto::OsKind)>>> = {
+        let mut initial = HashMap::new();
+        for (id, peer) in &cfg.trusted_peers {
+            let name = peer
+                .display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| peer.host_name.clone());
+            let os = peer.last_os.unwrap_or(rimless_proto::OsKind::MacOS);
+            initial.insert(id.clone(), (name, os));
+        }
+        Arc::new(std::sync::Mutex::new(initial))
+    };
+    let peer_fg_app_shared: Arc<std::sync::Mutex<HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let suppress_history_hash: Arc<std::sync::Mutex<Option<[u8; 32]>>> =
+        Arc::new(std::sync::Mutex::new(None));
     if opts.enable_clipboard {
         if let Ok(Ok(Some(initial))) = clipboard.read(Clipboard::text).await {
             clipboard_sync.lock().await.seed_initial(&initial);
@@ -1031,6 +1063,13 @@ pub async fn run_peer_hub(
         let clip_on = Arc::clone(&clip_send_flag);
         let files_on = Arc::clone(&files_enabled);
         let peers_online = Arc::clone(&has_connected_peers);
+        let history_on = Arc::clone(&history_enabled_flag);
+        let history_store = Arc::clone(&clipboard_history);
+        let local_fg_app = Arc::clone(&local_fg_app_shared);
+        let local_host_name = Arc::clone(&local_host_name_shared);
+        let local_host_id = local_info.host_id.clone();
+        let local_os = local_info.os;
+        let suppress_hash = Arc::clone(&suppress_history_hash);
         let generation = Arc::clone(&clip_generation);
         let mut previous = generation.load(Ordering::Acquire);
         let clip_cap = Arc::clone(&clip_max_bytes_limit);
@@ -1039,6 +1078,27 @@ pub async fn run_peer_hub(
         Some(tokio::spawn(async move {
             let mut poll = ClipboardPoll::baseline(clipboard.change_count());
             let mut ticker = tokio::time::interval(interval);
+            let take_suppressed = |digest: [u8; 32]| -> bool {
+                let mut guard = suppress_hash.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard == Some(digest) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            let current_local_source = || ClipboardSource {
+                host_id: local_host_id.clone(),
+                host_name: local_host_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                os: local_os,
+                app: local_fg_app
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            };
             loop {
                 ticker.tick().await;
                 let epoch = generation.load(Ordering::Acquire);
@@ -1054,9 +1114,10 @@ pub async fn run_peer_hub(
                         continue;
                     }
                 }
-                if !peers_online.load(Ordering::Acquire)
-                    || !(clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire))
-                {
+                let can_broadcast = peers_online.load(Ordering::Acquire)
+                    && (clip_on.load(Ordering::Acquire) || files_on.load(Ordering::Acquire));
+                let record_history = history_on.load(Ordering::Acquire);
+                if !can_broadcast && !record_history {
                     poll = ClipboardPoll::baseline(clipboard.change_count());
                     continue;
                 }
@@ -1068,13 +1129,48 @@ pub async fn run_peer_hub(
                 tracing::debug!(prev = ?last_cc, cur = ?cur_cc, "local clipboard change detected");
                 let new_revision = last_cc.is_some() && cur_cc.is_some();
 
+                // Privacy gate: never record or forward concealed/transient password-manager items,
+                // copies made under macOS Secure Event Input, or copies from ignored apps.
+                let concealed = {
+                    let board = clipboard.clone();
+                    tokio::task::spawn_blocking(move || board.is_concealed())
+                        .await
+                        .unwrap_or(false)
+                };
+                if concealed || rimless_driver::is_secure_input_enabled() {
+                    poll.published();
+                    tracing::debug!(
+                        concealed,
+                        "skipped concealed or secure-input clipboard update"
+                    );
+                    continue;
+                }
+                let fg_app = local_fg_app
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if history_store.lock().await.is_ignored_app(fg_app.as_deref()) {
+                    poll.published();
+                    tracing::debug!(app = ?fg_app, "skipped clipboard update from ignored app");
+                    continue;
+                }
+
                 // Check copied files first (up to configured clipboard_max_mb) so Cmd/Ctrl+C on
                 // a small file in Finder/Explorer automatically streams to connected peers.
                 if let Ok(Ok(files)) = clipboard.read(Clipboard::files).await {
                     if !files.is_empty() {
                         poll.published();
+                        let digest = ClipboardHistoryStore::digest_files(&files);
+                        if record_history && !take_suppressed(digest) {
+                            history_store
+                                .lock()
+                                .await
+                                .record_files(&files, current_local_source());
+                        }
                         // A file URL may also expose a text fallback. Never forward that path.
-                        if !files_on.load(Ordering::Acquire) {
+                        if !peers_online.load(Ordering::Acquire)
+                            || !files_on.load(Ordering::Acquire)
+                        {
                             continue;
                         }
                         let max_b = clip_cap.load(Ordering::Acquire) as u64;
@@ -1102,7 +1198,9 @@ pub async fn run_peer_hub(
                         continue;
                     }
                 }
-                if !clip_on.load(Ordering::Acquire) {
+                let broadcast_clip =
+                    peers_online.load(Ordering::Acquire) && clip_on.load(Ordering::Acquire);
+                if !broadcast_clip && !record_history {
                     continue;
                 }
 
@@ -1111,24 +1209,33 @@ pub async fn run_peer_hub(
                 match clipboard.read(Clipboard::image_png).await {
                     Ok(Ok(Some(png))) => {
                         poll.published();
-                        let prepared = {
-                            let mut guard = clip_state.lock().await;
-                            guard.sync_epoch(epoch);
-                            guard.on_local_image_png(&png)
-                        };
-                        if let Some(frames) = prepared {
-                            tracing::debug!(
-                                bytes = png.len(),
-                                chunks = frames.len(),
-                                "sending local clipboard PNG"
-                            );
-                            for frame in frames {
-                                if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
-                                    return;
+                        let digest = ClipboardHistoryStore::digest_image_png(&png);
+                        if record_history && !take_suppressed(digest) {
+                            history_store
+                                .lock()
+                                .await
+                                .record_image_png(&png, current_local_source());
+                        }
+                        if broadcast_clip {
+                            let prepared = {
+                                let mut guard = clip_state.lock().await;
+                                guard.sync_epoch(epoch);
+                                guard.on_local_image_png(&png)
+                            };
+                            if let Some(frames) = prepared {
+                                tracing::debug!(
+                                    bytes = png.len(),
+                                    chunks = frames.len(),
+                                    "sending local clipboard PNG"
+                                );
+                                for frame in frames {
+                                    if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
+                                        return;
+                                    }
                                 }
                             }
-                            continue;
                         }
+                        continue;
                     }
                     Ok(Err(err)) => {
                         tracing::debug!(%err, "local clipboard PNG probe failed");
@@ -1144,22 +1251,32 @@ pub async fn run_peer_hub(
                             .ok()
                             .and_then(|r| r.ok())
                             .flatten();
-                        let prepared = {
-                            let mut guard = clip_state.lock().await;
-                            guard.sync_epoch(epoch);
-                            guard.on_local_html(&html, plain.as_deref())
-                        };
-                        if let Some(frame) = prepared {
-                            tracing::debug!(
-                                html_bytes = html.len(),
-                                has_plain = plain.is_some(),
-                                "sending local clipboard HTML"
+                        let digest = ClipboardHistoryStore::digest_html(&html);
+                        if record_history && !take_suppressed(digest) {
+                            history_store.lock().await.record_html(
+                                &html,
+                                plain.as_deref(),
+                                current_local_source(),
                             );
-                            if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
-                                break;
-                            }
-                            continue;
                         }
+                        if broadcast_clip {
+                            let prepared = {
+                                let mut guard = clip_state.lock().await;
+                                guard.sync_epoch(epoch);
+                                guard.on_local_html(&html, plain.as_deref())
+                            };
+                            if let Some(frame) = prepared {
+                                tracing::debug!(
+                                    html_bytes = html.len(),
+                                    has_plain = plain.is_some(),
+                                    "sending local clipboard HTML"
+                                );
+                                if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     Ok(Err(err)) => {
                         tracing::debug!(%err, "local clipboard HTML probe failed");
@@ -1169,15 +1286,24 @@ pub async fn run_peer_hub(
                 match clipboard.read(Clipboard::text).await {
                     Ok(Ok(Some(text))) => {
                         poll.published();
-                        let prepared = {
-                            let mut guard = clip_state.lock().await;
-                            guard.sync_epoch(epoch);
-                            guard.on_text_observed(&text, new_revision)
-                        };
-                        if let Some(frame) = prepared {
-                            tracing::debug!(bytes = text.len(), "sending local clipboard text");
-                            if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
-                                break;
+                        let digest = ClipboardHistoryStore::digest_text(&text);
+                        if record_history && !take_suppressed(digest) {
+                            history_store
+                                .lock()
+                                .await
+                                .record_text(&text, current_local_source());
+                        }
+                        if broadcast_clip {
+                            let prepared = {
+                                let mut guard = clip_state.lock().await;
+                                guard.sync_epoch(epoch);
+                                guard.on_text_observed(&text, new_revision)
+                            };
+                            if let Some(frame) = prepared {
+                                tracing::debug!(bytes = text.len(), "sending local clipboard text");
+                                if clip_broadcast_tx.send((epoch, frame)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1203,7 +1329,31 @@ pub async fn run_peer_hub(
         let clip_on = Arc::clone(&clip_recv_flag);
         let clip_state = Arc::clone(&clipboard_sync);
         let last_recv_file = Arc::clone(&last_applied_clip_file);
+        let history_on = Arc::clone(&history_enabled_flag);
+        let history_store = Arc::clone(&clipboard_history);
+        let peer_meta = Arc::clone(&peer_meta_shared);
+        let peer_fg_app = Arc::clone(&peer_fg_app_shared);
+        let suppress_hash = Arc::clone(&suppress_history_hash);
         Some(tokio::spawn(async move {
+            let remote_source = |host_id: &str| -> ClipboardSource {
+                let (host_name, os) = peer_meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(host_id)
+                    .cloned()
+                    .unwrap_or_else(|| (host_id.to_owned(), rimless_proto::OsKind::MacOS));
+                let app = peer_fg_app
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(host_id)
+                    .cloned();
+                ClipboardSource {
+                    host_id: host_id.to_owned(),
+                    host_name,
+                    os,
+                    app,
+                }
+            };
             while let Some((epoch, job)) =
                 next_clipboard_job(&mut clip_apply_rx, &generation, &clip_on, &clip_state).await
             {
@@ -1215,6 +1365,9 @@ pub async fn run_peer_hub(
                             *last_recv_file.lock().await = Some(first.clone());
                         }
                         let count = paths.len();
+                        let digest = ClipboardHistoryStore::digest_files(&paths);
+                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        let paths_for_history = paths.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
@@ -1224,6 +1377,12 @@ pub async fn run_peer_hub(
                         .await
                         {
                             Ok(Ok(true)) => {
+                                if history_on.load(Ordering::Acquire) {
+                                    history_store
+                                        .lock()
+                                        .await
+                                        .record_files(&paths_for_history, remote_source(&host_id));
+                                }
                                 logbuf::push_log(
                                     "INFO",
                                     "rimless::transfer",
@@ -1239,6 +1398,9 @@ pub async fn run_peer_hub(
                     }
                     ClipboardApplyJob::Text { host_id, text } => {
                         let len = text.len();
+                        let digest = ClipboardHistoryStore::digest_text(&text);
+                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        let text_for_history = text.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
@@ -1248,6 +1410,12 @@ pub async fn run_peer_hub(
                         .await
                         {
                             Ok(Ok(true)) => {
+                                if history_on.load(Ordering::Acquire) {
+                                    history_store
+                                        .lock()
+                                        .await
+                                        .record_text(&text_for_history, remote_source(&host_id));
+                                }
                                 tracing::debug!(peer = %host_id, bytes = len, "applied clipboard text");
                             }
                             Ok(Ok(false)) => {
@@ -1268,6 +1436,10 @@ pub async fn run_peer_hub(
                         plain_text,
                     } => {
                         let len = html.len();
+                        let digest = ClipboardHistoryStore::digest_html(&html);
+                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        let html_for_history = html.clone();
+                        let plain_for_history = plain_text.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
@@ -1279,6 +1451,13 @@ pub async fn run_peer_hub(
                         .await
                         {
                             Ok(Ok(true)) => {
+                                if history_on.load(Ordering::Acquire) {
+                                    history_store.lock().await.record_html(
+                                        &html_for_history,
+                                        plain_for_history.as_deref(),
+                                        remote_source(&host_id),
+                                    );
+                                }
                                 tracing::debug!(peer = %host_id, bytes = len, "applied clipboard HTML");
                             }
                             Ok(Ok(false)) => {
@@ -1296,6 +1475,9 @@ pub async fn run_peer_hub(
                     ClipboardApplyJob::ImagePng { host_id, png } => {
                         let bytes = png.len();
                         let kb = bytes.div_ceil(1024);
+                        let digest = ClipboardHistoryStore::digest_image_png(&png);
+                        *suppress_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(digest);
+                        let png_for_history = png.clone();
                         match tokio::task::spawn_blocking(move || {
                             if epoch != current.load(Ordering::Acquire) {
                                 return Ok(false);
@@ -1305,6 +1487,12 @@ pub async fn run_peer_hub(
                         .await
                         {
                             Ok(Ok(true)) => {
+                                if history_on.load(Ordering::Acquire) {
+                                    history_store.lock().await.record_image_png(
+                                        &png_for_history,
+                                        remote_source(&host_id),
+                                    );
+                                }
                                 println!("[Mesh] Applied clipboard PNG from {host_id} ({kb} KB)");
                             }
                             Ok(Ok(false)) => {
@@ -1897,6 +2085,7 @@ pub async fn run_peer_hub(
                                 crate::config::ClipboardMode::Off
                             },
                             clipboard_max_mb: cfg_ref.safety.clipboard_max_mb,
+                            clipboard_history: cfg_ref.clipboard_history.clone(),
                             sync_lock_keys: cfg_ref.safety.sync_lock_keys,
                             sync_screen_lock: cfg_ref.safety.sync_screen_lock,
                             start_minimized: cfg_ref.safety.start_minimized,
@@ -2436,6 +2625,9 @@ pub async fn run_peer_hub(
                                     }
                                     cfg = next;
                                     local_info.host_name = resolved.clone();
+                                    *local_host_name_shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = resolved.clone();
                                     if let Some(ref ctx) = dial_ctx {
                                         if let Ok(mut guard) = ctx.local_info.write() {
                                             guard.host_name = resolved.clone();
@@ -2457,12 +2649,25 @@ pub async fn run_peer_hub(
                                     };
                                     trusted.display_name =
                                         (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                                    let resolved_peer_name = trusted
+                                        .display_name
+                                        .clone()
+                                        .unwrap_or_else(|| trusted.host_name.clone());
+                                    let peer_os = peers
+                                        .get(&id)
+                                        .map(|p| p.remote_info.os)
+                                        .or(trusted.last_os)
+                                        .unwrap_or(rimless_proto::OsKind::MacOS);
                                     if let Err(err) = next.save(&opts.config_path) {
                                         let _ = cmd.reply.send(IpcResponse::Error {
                                             message: err.to_string(),
                                         });
                                         continue;
                                     }
+                                    peer_meta_shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(id.clone(), (resolved_peer_name, peer_os));
                                     cfg = next;
                                 }
                             }
@@ -3545,6 +3750,8 @@ pub async fn run_peer_hub(
                                 logs: Some(logs),
                                 activity: None,
                                 diagnostics: None,
+                                clipboard_history: None,
+                                clipboard_entry: None,
                             });
                         }
                         IpcRequest::ClearLogs => {
@@ -3569,7 +3776,205 @@ pub async fn run_peer_hub(
                                 logs: None,
                                 activity: Some(activity),
                                 diagnostics: None,
+                                clipboard_history: None,
+                                clipboard_entry: None,
                             });
+                        }
+                        IpcRequest::GetClipboardHistory {
+                            query,
+                            kind,
+                            source_host_id,
+                            pinned_only,
+                            limit,
+                        } => {
+                            let parsed_kind = match kind.as_deref() {
+                                Some(raw) if !raw.trim().is_empty() => {
+                                    match ClipboardEntryKind::parse(raw) {
+                                        Some(k) => Some(k),
+                                        None => {
+                                            let _ = cmd.reply.send(IpcResponse::Error {
+                                                message: format!(
+                                                    "invalid clipboard kind '{raw}' (expected text, html, image, or files)"
+                                                ),
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let filter = ClipboardHistoryQuery {
+                                query,
+                                kind: parsed_kind,
+                                source_host_id,
+                                local_host_id: Some(local_info.host_id.clone()),
+                                pinned_only,
+                                limit,
+                            };
+                            let items = clipboard_history.lock().await.query(&filter);
+                            let _ = cmd.reply.send(IpcResponse::Ok {
+                                snapshot: None,
+                                message: None,
+                                logs: None,
+                                activity: None,
+                                diagnostics: None,
+                                clipboard_history: Some(items),
+                                clipboard_entry: None,
+                            });
+                        }
+                        IpcRequest::GetClipboardEntry { id } => {
+                            match clipboard_history.lock().await.get_detail(id) {
+                                Some(detail) => {
+                                    let _ = cmd.reply.send(IpcResponse::Ok {
+                                        snapshot: None,
+                                        message: None,
+                                        logs: None,
+                                        activity: None,
+                                        diagnostics: None,
+                                        clipboard_history: None,
+                                        clipboard_entry: Some(Box::new(detail)),
+                                    });
+                                }
+                                None => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: format!("clipboard entry {id} not found"),
+                                    });
+                                }
+                            }
+                        }
+                        IpcRequest::PasteClipboardEntry {
+                            id,
+                            plain_text_only,
+                            trigger_paste,
+                        } => {
+                            let payload = {
+                                let mut store = clipboard_history.lock().await;
+                                let payload = store.get_payload(id, plain_text_only);
+                                if payload.is_some() {
+                                    store.touch(id);
+                                }
+                                payload
+                            };
+                            let Some(payload) = payload else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("clipboard entry {id} not found or payload missing"),
+                                });
+                                continue;
+                            };
+
+                            let digest = match &payload {
+                                ClipboardEntryPayload::Text(t) => ClipboardHistoryStore::digest_text(t),
+                                ClipboardEntryPayload::Html { html, .. } => ClipboardHistoryStore::digest_html(html),
+                                ClipboardEntryPayload::ImagePng(png) => ClipboardHistoryStore::digest_image_png(png),
+                                ClipboardEntryPayload::Files(paths) => ClipboardHistoryStore::digest_files(paths),
+                            };
+                            *suppress_history_hash
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+
+                            let board = clipboard.clone();
+                            let write_res = tokio::task::spawn_blocking(move || match payload {
+                                ClipboardEntryPayload::Text(text) => board.set_text(&text),
+                                ClipboardEntryPayload::Html { html, plain_text } => {
+                                    board.set_html(&html, plain_text.as_deref())
+                                }
+                                ClipboardEntryPayload::ImagePng(png) => board.set_image_png(&png),
+                                ClipboardEntryPayload::Files(paths) => board.set_files(&paths),
+                            })
+                            .await;
+
+                            match write_res {
+                                Ok(Ok(())) => {
+                                    let should_paste =
+                                        trigger_paste.unwrap_or(cfg.clipboard_history.auto_paste);
+                                    if should_paste && opts.enable_kvm {
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                            let _ = tokio::task::spawn_blocking(
+                                                rimless_driver::trigger_paste,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                    let _ = cmd.reply.send(IpcResponse::ok(
+                                        None,
+                                        Some(if should_paste {
+                                            format!("pasted clipboard entry {id}")
+                                        } else {
+                                            format!("copied clipboard entry {id} to clipboard")
+                                        }),
+                                    ));
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: format!("failed to write clipboard entry {id}: {err}"),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: format!("clipboard paste task failed: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                        IpcRequest::PinClipboardEntry { id, pinned } => {
+                            match clipboard_history.lock().await.set_pinned(id, pinned) {
+                                Some(now_pinned) => {
+                                    let _ = cmd.reply.send(IpcResponse::ok(
+                                        None,
+                                        Some(format!(
+                                            "clipboard entry {id} {}",
+                                            if now_pinned { "pinned" } else { "unpinned" }
+                                        )),
+                                    ));
+                                }
+                                None => {
+                                    let _ = cmd.reply.send(IpcResponse::Error {
+                                        message: format!("clipboard entry {id} not found"),
+                                    });
+                                }
+                            }
+                        }
+                        IpcRequest::DeleteClipboardEntry { id } => {
+                            if clipboard_history.lock().await.delete(id) {
+                                let _ = cmd.reply.send(IpcResponse::ok(
+                                    None,
+                                    Some(format!("deleted clipboard entry {id}")),
+                                ));
+                            } else {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: format!("clipboard entry {id} not found"),
+                                });
+                            }
+                        }
+                        IpcRequest::ClearClipboardHistory { include_pinned } => {
+                            let removed = clipboard_history.lock().await.clear(include_pinned);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                None,
+                                Some(format!("cleared {removed} clipboard history entry(ies)")),
+                            ));
+                        }
+                        IpcRequest::SetClipboardHistoryConfig { config } => {
+                            let sanitized = config.sanitized();
+                            let mut next = cfg.clone();
+                            next.clipboard_history = sanitized.clone();
+                            if let Err(err) = next.save(&opts.config_path) {
+                                let _ = cmd.reply.send(IpcResponse::Error {
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                            cfg = next;
+                            history_enabled_flag.store(
+                                opts.enable_clipboard && sanitized.enabled,
+                                Ordering::Release,
+                            );
+                            clipboard_history.lock().await.update_config(sanitized);
+                            let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
+                            let _ = cmd.reply.send(IpcResponse::ok(
+                                Some(Box::new(snap)),
+                                Some("updated clipboard history settings".into()),
+                            ));
                         }
                         IpcRequest::ExportDiagnostics => {
                             let snap = make_snapshot(&engine, &peers, &pending_peers, &file_transfers, &cfg);
@@ -3817,6 +4222,9 @@ pub async fn run_peer_hub(
                     engine.set_fullscreen_active(is_fs);
                     if let Some(maybe_app_id) = app_changed {
                         last_foreground_app = maybe_app_id.clone();
+                        *local_fg_app_shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = maybe_app_id.clone();
                         if !engine.paused() {
                             if let Some(app_id) = maybe_app_id {
                                 for peer in peers.values() {
@@ -4061,6 +4469,17 @@ pub async fn run_peer_hub(
                             let trimmed = host_name.trim();
                             if !trimmed.is_empty() {
                                 peer.remote_info.host_name = trimmed.to_owned();
+                                let peer_os = peer.remote_info.os;
+                                let display_name = cfg
+                                    .trusted_peers
+                                    .get(&host_id)
+                                    .and_then(|t| t.display_name.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| trimmed.to_owned());
+                                peer_meta_shared
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(host_id.clone(), (display_name, peer_os));
                                 if let Some(trusted) = cfg.trusted_peers.get_mut(&host_id) {
                                     trusted.host_name = trimmed.to_owned();
                                     let _ = cfg.save(&opts.config_path);
@@ -4093,6 +4512,16 @@ pub async fn run_peer_hub(
                         }
                         frame @ (ControlFrame::ClipboardText(_) | ControlFrame::ClipboardImageChunk { .. } | ControlFrame::ClipboardHtml { .. }) => {
                             if !clip_recv_flag.load(Ordering::Acquire) { continue; }
+                            let peer_name = cfg
+                                .trusted_peers
+                                .get(&host_id)
+                                .and_then(|t| t.display_name.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| peer.remote_info.host_name.clone());
+                            peer_meta_shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(host_id.clone(), (peer_name, peer.remote_info.os));
                             enqueue_clipboard(&clip_apply_tx, &clipboard_sync, clip_generation.load(Ordering::Acquire), conn_gen, host_id, frame).await;
                         }
                         ControlFrame::LockKeyState {
@@ -4243,6 +4672,15 @@ pub async fn run_peer_hub(
                             );
                         }
                         kvm_frame => {
+                            if let ControlFrame::ForegroundAppChanged { ref app_id } = kvm_frame {
+                                let trimmed = app_id.trim();
+                                if !trimmed.is_empty() {
+                                    peer_fg_app_shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(host_id.clone(), trimmed.to_owned());
+                                }
+                            }
                             let sender_os = engine.active_receiving_os();
                             let actions = engine.on_remote_control(&host_id, kvm_frame, now);
                             let sender_os = sender_os.or_else(|| engine.active_receiving_os());

@@ -12,6 +12,7 @@ use std::{
 
 extern "C" {
     fn rimless_pb_count() -> i64;
+    fn rimless_pb_is_concealed() -> bool;
     fn rimless_pb_read(format: CFStringRef) -> CFDataRef;
     fn rimless_pb_write(
         format: CFStringRef,
@@ -26,6 +27,10 @@ extern "C" {
 pub fn clipboard_change_count() -> Option<i64> {
     let count = unsafe { rimless_pb_count() };
     (count >= 0).then_some(count)
+}
+
+pub fn is_clipboard_concealed() -> bool {
+    unsafe { rimless_pb_is_concealed() }
 }
 
 fn read(format: &str) -> Option<CFData> {
@@ -116,6 +121,7 @@ mod tests {
     #[test]
     fn pasteboard_change_count_and_png_probe_do_not_crash() {
         let _ = clipboard_change_count();
+        let _ = is_clipboard_concealed();
         let _ = get_clipboard_image_png();
         let _ = get_clipboard_html();
         let _ = get_clipboard_files();

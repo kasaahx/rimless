@@ -3108,6 +3108,7 @@ mod tests {
                 super_key: false,
                 key: KeyCode::ScrollLock,
             },
+            ..HotkeysConfig::default()
         });
 
         let key_ev = |code: KeyCode, pressed: bool| CapturedEvent {

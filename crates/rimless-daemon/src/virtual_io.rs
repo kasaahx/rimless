@@ -113,6 +113,7 @@ enum CopyRequest {
     Clear,
     PublishText(String),
     Text(String),
+    ConcealedText(String),
     Html(String, Option<String>),
     Png(Vec<u8>),
     File,
@@ -121,6 +122,7 @@ enum CopyRequest {
 #[derive(Default)]
 struct Contents {
     text: Option<String>,
+    concealed: bool,
     html: Option<String>,
     png: Option<Vec<u8>>,
     files: Vec<PathBuf>,
@@ -143,6 +145,10 @@ impl Board {
                 return;
             }
             CopyRequest::Text(t) => value.text = Some(t),
+            CopyRequest::ConcealedText(t) => {
+                value.text = Some(t);
+                value.concealed = true;
+            }
             CopyRequest::Html(h, t) => {
                 value.html = Some(h);
                 value.text = t;
@@ -179,6 +185,9 @@ impl Board {
 
     pub fn change_count(&self) -> Option<i64> {
         Some(self.0.lock().unwrap().0)
+    }
+    pub fn is_concealed(&self) -> bool {
+        self.0.lock().unwrap().1.concealed
     }
     pub fn text(&self) -> Result<Option<String>> {
         Ok(self.0.lock().unwrap().1.text.clone())

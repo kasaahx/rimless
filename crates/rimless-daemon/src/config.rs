@@ -163,6 +163,71 @@ struct IdentityFile {
     public_key_hex: String,
 }
 
+fn default_clipboard_history_max_entries() -> usize {
+    200
+}
+
+fn default_clipboard_history_max_blob_mb() -> u32 {
+    200
+}
+
+fn default_ignored_clipboard_apps() -> Vec<String> {
+    vec![
+        "1password".into(),
+        "keepass".into(),
+        "bitwarden".into(),
+        "keychain".into(),
+        "enpass".into(),
+        "dashlane".into(),
+        "lastpass".into(),
+    ]
+}
+
+/// Persistent cross-machine clipboard history preferences (Maccy-grade local + synced history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardHistoryConfig {
+    /// Enable local & cross-machine clipboard history recording (runs even when offline).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum unpinned entries retained (10..=2000; pinned items never expire).
+    #[serde(default = "default_clipboard_history_max_entries")]
+    pub max_entries: usize,
+    /// Maximum total storage for image and large text blobs in MiB (16..=2048).
+    #[serde(default = "default_clipboard_history_max_blob_mb")]
+    pub max_blob_mb: u32,
+    /// Persist clipboard history across daemon restarts (`0600` local files).
+    #[serde(default = "default_true")]
+    pub persist: bool,
+    /// Automatically synthesize `Cmd+V` / `Ctrl+V` when pasting an entry from history.
+    #[serde(default = "default_true")]
+    pub auto_paste: bool,
+    /// Application identifiers / process names excluded from clipboard history & sync.
+    #[serde(default = "default_ignored_clipboard_apps")]
+    pub ignored_apps: Vec<String>,
+}
+
+impl Default for ClipboardHistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: default_clipboard_history_max_entries(),
+            max_blob_mb: default_clipboard_history_max_blob_mb(),
+            persist: true,
+            auto_paste: true,
+            ignored_apps: default_ignored_clipboard_apps(),
+        }
+    }
+}
+
+impl ClipboardHistoryConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.max_entries = self.max_entries.clamp(10, 2_000);
+        self.max_blob_mb = self.max_blob_mb.clamp(16, 2_048);
+        self.ignored_apps.retain(|s| !s.trim().is_empty());
+        self
+    }
+}
+
 /// Safety and ergonomics tuning parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
@@ -371,6 +436,30 @@ impl HotkeyBinding {
         }
     }
 
+    /// Default clipboard history popup shortcut (`Shift+Cmd+V` on macOS, `Ctrl+Shift+V` on Windows).
+    pub fn default_clipboard_history() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                super_key: true,
+                key: KeyCode::KeyV,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                super_key: false,
+                key: KeyCode::KeyV,
+            }
+        }
+    }
+
     /// Returns `true` when this global hotkey has at least one modifier key or uses a
     /// dedicated function key (`F1`..=`F24`) so normal typing keys cannot be hijacked.
     pub fn is_valid_global(&self) -> bool {
@@ -447,26 +536,31 @@ pub struct HotkeysConfig {
     pub cursor_lock: HotkeyBinding,
     #[serde(default = "HotkeyBinding::default_pause")]
     pub pause: HotkeyBinding,
+    #[serde(default = "HotkeyBinding::default_clipboard_history")]
+    pub clipboard_history: HotkeyBinding,
 }
 
 impl HotkeysConfig {
     pub fn validate(&self) -> std::result::Result<(), String> {
-        for (name, binding) in [
+        let bindings = [
             ("switch_host", &self.switch_host),
             ("cursor_lock", &self.cursor_lock),
             ("pause", &self.pause),
-        ] {
+            ("clipboard_history", &self.clipboard_history),
+        ];
+        for (name, binding) in bindings {
             if !binding.is_valid_global() {
                 return Err(format!(
                     "hotkey '{name}' must include at least one modifier key (or use a function key)"
                 ));
             }
         }
-        if self.switch_host == self.cursor_lock
-            || self.switch_host == self.pause
-            || self.cursor_lock == self.pause
-        {
-            return Err("global hotkeys cannot share the same key combination".into());
+        for i in 0..bindings.len() {
+            for j in (i + 1)..bindings.len() {
+                if bindings[i].1 == bindings[j].1 {
+                    return Err("global hotkeys cannot share the same key combination".into());
+                }
+            }
         }
         Ok(())
     }
@@ -478,6 +572,7 @@ impl Default for HotkeysConfig {
             switch_host: HotkeyBinding::default_switch_host(),
             cursor_lock: HotkeyBinding::default_cursor_lock(),
             pause: HotkeyBinding::default_pause(),
+            clipboard_history: HotkeyBinding::default_clipboard_history(),
         }
     }
 }
@@ -509,6 +604,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub safety: SafetyConfig,
     #[serde(default)]
+    pub clipboard_history: ClipboardHistoryConfig,
+    #[serde(default)]
     pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub mouse_wheel_scroll: ScrollProfile,
@@ -536,6 +633,20 @@ pub fn identity_path_for(config_path: &Path) -> PathBuf {
             .and_then(|s| s.to_str())
             .unwrap_or("rimless");
         config_path.with_file_name(format!("{stem}.identity.json"))
+    }
+}
+
+/// Companion clipboard history directory for a given `config_path` so tests using custom
+/// temp config files stay completely isolated from the user's real history.
+pub fn clipboard_history_dir_for(config_path: &Path) -> PathBuf {
+    if config_path.file_name().and_then(|n| n.to_str()) == Some("config.json") {
+        config_path.with_file_name("clipboard-history")
+    } else {
+        let stem = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rimless");
+        config_path.with_file_name(format!("{stem}.clipboard-history"))
     }
 }
 
@@ -679,6 +790,7 @@ impl DaemonConfig {
         cfg.gesture_mode = GestureMode::Off;
         cfg.transport = TransportPolicy::default();
         cfg.safety = SafetyConfig::default();
+        cfg.clipboard_history = ClipboardHistoryConfig::default();
         cfg.hotkeys = HotkeysConfig::default();
         cfg.mouse_wheel_scroll = ScrollProfile::default();
         cfg.trackpad_scroll = ScrollProfile::default();
@@ -709,6 +821,10 @@ impl DaemonConfig {
                 fs::remove_file(&target)?;
                 removed.push(target);
             }
+        }
+        let history_dir = clipboard_history_dir_for(path);
+        if history_dir.exists() && fs::remove_dir_all(&history_dir).is_ok() {
+            removed.push(history_dir);
         }
 
         let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
@@ -847,6 +963,7 @@ impl DaemonConfig {
             gesture_mode: GestureMode::Off,
             transport: TransportPolicy::default(),
             safety: SafetyConfig::default(),
+            clipboard_history: ClipboardHistoryConfig::default(),
             hotkeys: HotkeysConfig::default(),
             mouse_wheel_scroll: ScrollProfile::default(),
             trackpad_scroll: ScrollProfile::default(),

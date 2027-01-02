@@ -8,11 +8,14 @@ pub use rimless_topology::{CanvasPointMm, DisplayNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+pub use crate::clipboard_history::{
+    ClipboardEntryDetail, ClipboardEntryKind, ClipboardEntrySummary,
+};
 #[cfg(not(windows))]
 use crate::config::DaemonConfig;
 use crate::config::{
-    ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig, PeerDirection, PeerInputOverride,
-    UiPrefs,
+    ClipboardHistoryConfig, ClipboardMode, CrossingModifier, GestureMode, HotkeysConfig,
+    PeerDirection, PeerInputOverride, UiPrefs,
 };
 
 /// Summary of a connected remote peer exposed over local IPC (supports 1..N mesh peers).
@@ -293,6 +296,8 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub clipboard_max_mb: u32,
     #[serde(default)]
+    pub clipboard_history: ClipboardHistoryConfig,
+    #[serde(default)]
     pub sync_lock_keys: bool,
     #[serde(default)]
     pub sync_screen_lock: bool,
@@ -506,6 +511,50 @@ pub enum IpcRequest {
     ExportDiagnostics,
     /// Reset all display millimeter origins to clean default side-snapped positions and sync peers.
     ResetLayout,
+    /// Query persistent local + cross-machine clipboard history with optional fuzzy search & filters.
+    GetClipboardHistory {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        source_host_id: Option<String>,
+        #[serde(default)]
+        pinned_only: bool,
+        #[serde(default)]
+        limit: usize,
+    },
+    /// Fetch full text & metadata for a single clipboard history entry by `id`.
+    GetClipboardEntry {
+        id: u64,
+    },
+    /// Write a clipboard history entry back to the OS clipboard and optionally trigger `Cmd+V` / `Ctrl+V`.
+    PasteClipboardEntry {
+        id: u64,
+        #[serde(default)]
+        plain_text_only: bool,
+        #[serde(default)]
+        trigger_paste: Option<bool>,
+    },
+    /// Pin, unpin, or toggle (`pinned: None`) a clipboard history entry.
+    PinClipboardEntry {
+        id: u64,
+        #[serde(default)]
+        pinned: Option<bool>,
+    },
+    /// Delete a single clipboard history entry by `id`.
+    DeleteClipboardEntry {
+        id: u64,
+    },
+    /// Clear clipboard history (`include_pinned: false` preserves pinned items).
+    ClearClipboardHistory {
+        #[serde(default)]
+        include_pinned: bool,
+    },
+    /// Update persistent clipboard history settings and persist to `config.json`.
+    SetClipboardHistoryConfig {
+        config: ClipboardHistoryConfig,
+    },
     /// Gracefully shut down the running daemon.
     Shutdown,
 }
@@ -525,6 +574,10 @@ pub enum IpcResponse {
         activity: Option<Vec<InputActivitySummary>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnostics: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_history: Option<Vec<ClipboardEntrySummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_entry: Option<Box<ClipboardEntryDetail>>,
     },
     Error {
         message: String,
@@ -539,6 +592,8 @@ impl IpcResponse {
             logs: None,
             activity: None,
             diagnostics: None,
+            clipboard_history: None,
+            clipboard_entry: None,
         }
     }
 }
@@ -563,6 +618,42 @@ pub fn default_socket_path() -> PathBuf {
             .parent()
             .map(|p| p.join("rimless.sock"))
             .unwrap_or_else(|| PathBuf::from("rimless.sock"))
+    }
+}
+
+/// Sends a lightweight one-line wake command (e.g. `"FOCUS"` or `"CLIPBOARD"`) to the
+/// running `rimless-desktop` single-instance socket/named pipe.
+pub fn notify_desktop_ui(socket_path: &Path, command: &str) -> bool {
+    let payload = format!("{command}\n");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let ui_sock = socket_path
+            .parent()
+            .map(|p| p.join("desktop-ui.sock"))
+            .unwrap_or_else(|| PathBuf::from("desktop-ui.sock"));
+        if let Ok(mut stream) = UnixStream::connect(&ui_sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            return stream.write_all(payload.as_bytes()).is_ok();
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let _ = socket_path;
+        let user = std::env::var("USERNAME")
+            .unwrap_or_else(|_| "user".into())
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>();
+        let pipe_name = format!(r"\\.\pipe\rimless-desktop-ui-{user}");
+        if let Ok(mut pipe) = OpenOptions::new().write(true).open(&pipe_name) {
+            return pipe.write_all(payload.as_bytes()).is_ok();
+        }
+        false
     }
 }
 
@@ -937,6 +1028,8 @@ mod tests {
                             logs: None,
                             activity: None,
                             diagnostics: None,
+                            clipboard_history: None,
+                            clipboard_entry: None,
                         });
                     }
                     IpcRequest::Shutdown => {
@@ -946,6 +1039,8 @@ mod tests {
                             logs: None,
                             activity: None,
                             diagnostics: None,
+                            clipboard_history: None,
+                            clipboard_entry: None,
                         });
                         break;
                     }
@@ -969,6 +1064,8 @@ mod tests {
                 logs: None,
                 activity: None,
                 diagnostics: None,
+                clipboard_history: None,
+                clipboard_entry: None,
             }
         );
 
@@ -983,6 +1080,8 @@ mod tests {
                 logs: None,
                 activity: None,
                 diagnostics: None,
+                clipboard_history: None,
+                clipboard_entry: None,
             }
         );
 

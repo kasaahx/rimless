@@ -26,6 +26,9 @@ impl Clipboard {
     pub(super) fn change_count(&self) -> Option<i64> {
         rimless_driver::clipboard_change_count()
     }
+    pub(super) fn is_concealed(&self) -> bool {
+        rimless_driver::is_clipboard_concealed()
+    }
     pub(super) fn text(&self) -> Result<Option<String>> {
         rimless_driver::get_clipboard_text()
     }

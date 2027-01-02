@@ -37,6 +37,43 @@ fn html_clipboard_format() -> Option<u32> {
     (fmt != 0).then_some(fmt)
 }
 
+fn exclude_monitor_clipboard_format() -> Option<u32> {
+    let fmt =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    (fmt != 0).then_some(fmt)
+}
+
+fn can_include_in_history_clipboard_format() -> Option<u32> {
+    let fmt = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+    (fmt != 0).then_some(fmt)
+}
+
+/// Returns `true` when the active Windows clipboard carries standard password-manager
+/// exclusion markers (`ExcludeClipboardContentFromMonitorProcessing` or
+/// `CanIncludeInClipboardHistory == 0`).
+pub fn is_clipboard_concealed() -> bool {
+    if let Some(fmt) = exclude_monitor_clipboard_format() {
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_ok() {
+            return true;
+        }
+    }
+    if let Some(fmt) = can_include_in_history_clipboard_format() {
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_ok() {
+            if let Ok(_guard) = ClipboardGuard::open() {
+                if let Ok(Some(bytes)) = read_clipboard_format_bytes(fmt) {
+                    if bytes.len() >= 4 {
+                        let allowed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        if allowed == 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
