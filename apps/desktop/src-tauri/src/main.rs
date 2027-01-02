@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod native;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -82,9 +84,13 @@ async fn fetch_daemon_snapshot() -> Option<Box<DaemonStatusSnapshot>> {
 }
 
 #[tauri::command]
-async fn daemon_rpc(request: IpcRequest) -> Result<IpcResponse, String> {
+async fn daemon_rpc(app: AppHandle, request: IpcRequest) -> Result<IpcResponse, String> {
+    let should_sync_hotkey = matches!(
+        request,
+        IpcRequest::SetHotkeys { .. } | IpcRequest::SetClipboardHistoryConfig { .. }
+    );
     // File paths and shutdown must go through their dedicated native commands.
-    match &request {
+    let res = match &request {
         IpcRequest::SendFile { .. } | IpcRequest::Shutdown => {
             Err("Use the dedicated desktop command".into())
         }
@@ -102,7 +108,14 @@ async fn daemon_rpc(request: IpcRequest) -> Result<IpcResponse, String> {
             Ok(reply)
         }
         _ => call_daemon(request).await,
+    };
+    if should_sync_hotkey && res.is_ok() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            sync_clipboard_hotkey_from_disk(&handle);
+        });
     }
+    res
 }
 
 #[tauri::command]
@@ -238,6 +251,91 @@ async fn start_daemon() -> Result<String, String> {
         return Ok("Rimless started".into());
     }
     Err("Timed out starting Rimless".into())
+}
+
+/// Restarts the background `rimless-daemon` with Windows Administrator privileges (UAC)
+/// so UIPI-protected windows (Task Manager, elevated terminals, installers) can be controlled
+/// immediately without logging out or restarting the desktop WebView2 UI.
+#[tauri::command]
+async fn restart_daemon_elevated() -> Result<String, String> {
+    #[cfg(not(windows))]
+    {
+        Err("Administrator restart is only supported on Windows".into())
+    }
+
+    #[cfg(windows)]
+    {
+        let _guard = DAEMON_ACTION.lock().await;
+        if fetch_daemon_snapshot().await.is_some_and(|s| s.elevated) {
+            return Ok("Rimless engine is already running with Administrator privileges".into());
+        }
+
+        stop_daemon_unlocked().await;
+
+        // If the elevated Task Scheduler logon task is already installed, run it directly
+        // without prompting UAC again.
+        let ran_task = tokio::task::spawn_blocking(|| {
+            let mut q = Command::new("schtasks.exe");
+            q.creation_flags(CREATE_NO_WINDOW)
+                .args(["/Query", "/TN", "RimlessMeshDaemon"]);
+            if !q.output().is_ok_and(|o| o.status.success()) {
+                return false;
+            }
+            let mut run = Command::new("schtasks.exe");
+            run.creation_flags(CREATE_NO_WINDOW)
+                .args(["/Run", "/TN", "RimlessMeshDaemon"]);
+            run.output().is_ok_and(|o| o.status.success())
+        })
+        .await
+        .unwrap_or(false);
+
+        if ran_task
+            && wait_for_daemon(Duration::from_secs(5), Duration::from_millis(75)).await
+            && fetch_daemon_snapshot().await.is_some_and(|s| s.elevated)
+        {
+            return Ok("Restarted Rimless engine with Administrator privileges".into());
+        }
+
+        // Otherwise prompt Windows UAC (`-Verb RunAs`) for the background daemon only,
+        // keeping the desktop WebView2 tray at standard integrity.
+        let bin = resolve_daemon_binary();
+        let exe_escaped = bin.display().to_string().replace('\'', "''");
+        let ps_cmd = format!(
+            "Start-Process -FilePath '{exe_escaped}' -ArgumentList '--daemon','start' -Verb RunAs -WindowStyle Hidden"
+        );
+        let uac_ok = tokio::task::spawn_blocking(move || {
+            let mut ps = Command::new("powershell.exe");
+            ps.creation_flags(CREATE_NO_WINDOW).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_cmd,
+            ]);
+            ps.output().is_ok_and(|o| o.status.success())
+        })
+        .await
+        .unwrap_or(false);
+
+        if !uac_ok {
+            let _ = start_daemon_unlocked().await;
+            return Err("Administrator elevation was cancelled; resumed standard engine".into());
+        }
+
+        if wait_for_daemon(Duration::from_secs(8), Duration::from_millis(100)).await {
+            if fetch_daemon_snapshot().await.is_some_and(|s| s.elevated) {
+                return Ok("Restarted Rimless engine with Administrator privileges".into());
+            }
+            return Err(
+                "Rimless engine restarted, but Windows did not grant Administrator privileges"
+                    .into(),
+            );
+        }
+
+        let _ = start_daemon_unlocked().await;
+        Err("Timed out waiting for elevated Rimless engine to start".into())
+    }
 }
 
 /// Triggers the native macOS Accessibility prompt in-process (so TCC registers `Rimless.app`)
@@ -699,10 +797,25 @@ fn spawn_single_instance_listener(app: AppHandle) {
             if let Ok(meta) = std::fs::metadata(&sock) {
                 OWNED_UI_SOCKET_INODE.store(meta.ino(), std::sync::atomic::Ordering::Release);
             }
-            while let Ok((_stream, _)) = listener.accept().await {
+            while let Ok((stream, _)) = listener.accept().await {
                 let handle = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    open_or_focus_settings(&handle);
+                tauri::async_runtime::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(150),
+                        reader.read_line(&mut line),
+                    )
+                    .await;
+                    let cmd = line.trim().to_owned();
+                    let _ = handle.run_on_main_thread({
+                        let h = handle.clone();
+                        move || match cmd.as_str() {
+                            "CLIPBOARD" => toggle_clipboard_popup(&h),
+                            _ => open_or_focus_settings(&h),
+                        }
+                    });
                 });
             }
         });
@@ -710,6 +823,7 @@ fn spawn_single_instance_listener(app: AppHandle) {
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
             use tokio::net::windows::named_pipe::ServerOptions;
             let pipe_name = single_instance_pipe_name();
             let mut opts = ServerOptions::new();
@@ -725,9 +839,18 @@ fn spawn_single_instance_listener(app: AppHandle) {
             };
             loop {
                 if server.connect().await.is_ok() {
+                    let mut reader = BufReader::new(server);
+                    let mut line = String::new();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(150),
+                        reader.read_line(&mut line),
+                    )
+                    .await;
+                    let cmd = line.trim().to_owned();
                     let handle = app.clone();
-                    let _ = app.run_on_main_thread(move || {
-                        open_or_focus_settings(&handle);
+                    let _ = app.run_on_main_thread(move || match cmd.as_str() {
+                        "CLIPBOARD" => toggle_clipboard_popup(&handle),
+                        _ => open_or_focus_settings(&handle),
                     });
                 }
                 loop {
@@ -744,6 +867,316 @@ fn spawn_single_instance_listener(app: AppHandle) {
             }
         });
     }
+}
+
+const CLIPBOARD_POPUP_LABEL: &str = "clipboard-popup";
+const CLIPBOARD_PREVIEW_LABEL: &str = "clipboard-preview";
+const CLIPBOARD_POPUP_WIDTH: f64 = 344.0;
+const CLIPBOARD_POPUP_HEIGHT: f64 = 468.0;
+const CLIPBOARD_PREVIEW_WIDTH: f64 = 320.0;
+const CLIPBOARD_PREVIEW_HEIGHT: f64 = 360.0;
+
+static CLIPBOARD_POPUP_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct PreviousFrontmostApp(std::sync::Mutex<Option<i64>>);
+
+fn schedule_clipboard_focus_dismiss(handle: AppHandle) {
+    // Defer briefly so focus transitions between `clipboard-popup` and `clipboard-preview`
+    // settle without dismissing both; if neither window holds focus afterward, hide both.
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let h2 = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let main_focused = h2
+                .get_webview_window(CLIPBOARD_POPUP_LABEL)
+                .and_then(|w| w.is_focused().ok())
+                .unwrap_or(false);
+            let preview_focused = h2
+                .get_webview_window(CLIPBOARD_PREVIEW_LABEL)
+                .and_then(|w| w.is_focused().ok())
+                .unwrap_or(false);
+            if !main_focused && !preview_focused {
+                hide_clipboard_popup_inner(&h2, false);
+            }
+        });
+    });
+}
+
+fn ensure_clipboard_preview_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+        return Some(win);
+    }
+    let builder = WebviewWindowBuilder::new(
+        app,
+        CLIPBOARD_PREVIEW_LABEL,
+        WebviewUrl::App("index.html?view=clipboard-preview".into()),
+    )
+    .title("Rimless Preview")
+    .inner_size(CLIPBOARD_PREVIEW_WIDTH, CLIPBOARD_PREVIEW_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .skip_taskbar(true)
+    .always_on_top(true)
+    .visible(false);
+    #[cfg(windows)]
+    let builder = builder.transparent(true);
+
+    let win = builder.build().ok()?;
+    native::configure_popup_window(&win);
+
+    let handle = app.clone();
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            schedule_clipboard_focus_dismiss(handle.clone());
+        }
+    });
+    Some(win)
+}
+
+fn ensure_clipboard_popup_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window(CLIPBOARD_POPUP_LABEL) {
+        return Some(win);
+    }
+    let builder = WebviewWindowBuilder::new(
+        app,
+        CLIPBOARD_POPUP_LABEL,
+        WebviewUrl::App("index.html?view=clipboard-popup".into()),
+    )
+    .title("Rimless Clipboard")
+    .inner_size(CLIPBOARD_POPUP_WIDTH, CLIPBOARD_POPUP_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .skip_taskbar(true)
+    .always_on_top(true)
+    .visible(false);
+    #[cfg(windows)]
+    let builder = builder.transparent(true);
+
+    let win = builder.build().ok()?;
+    native::configure_popup_window(&win);
+
+    let handle = app.clone();
+    win.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(false) => {
+            schedule_clipboard_focus_dismiss(handle.clone());
+        }
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+            CLIPBOARD_POPUP_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(preview) = handle.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+                native::hide_window(&preview);
+            }
+        }
+        _ => {}
+    });
+    let _ = ensure_clipboard_preview_window(app);
+    Some(win)
+}
+
+fn toggle_clipboard_popup(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(CLIPBOARD_POPUP_LABEL) {
+        if CLIPBOARD_POPUP_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+            || win.is_visible().unwrap_or(false)
+        {
+            hide_clipboard_popup_inner(app, true);
+            return;
+        }
+    }
+
+    let prev = native::capture_previous_frontmost_app();
+    if let Some(prev_token) = prev {
+        *app.state::<PreviousFrontmostApp>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(prev_token);
+    }
+
+    if let Some(preview) = app.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+        native::hide_window(&preview);
+    }
+
+    let Some(win) = ensure_clipboard_popup_window(app) else {
+        return;
+    };
+    native::position_popup_at_cursor(&win);
+    CLIPBOARD_POPUP_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    native::show_popup_fast(&win);
+    let _ = win.emit("clipboard-popup-opened", ());
+}
+
+#[tauri::command]
+fn show_clipboard_preview(app: AppHandle, entry_id: u64, row_top: f64) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(main_win) = handle.get_webview_window(CLIPBOARD_POPUP_LABEL) else {
+            return;
+        };
+        let main_open = CLIPBOARD_POPUP_OPEN.load(std::sync::atomic::Ordering::SeqCst)
+            && main_win.is_visible().unwrap_or(false);
+        let main_focused = main_win.is_focused().unwrap_or(false);
+        let preview_focused = handle
+            .get_webview_window(CLIPBOARD_PREVIEW_LABEL)
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        if !main_open || (!main_focused && !preview_focused) {
+            if let Some(preview_win) = handle.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+                native::hide_window(&preview_win);
+            }
+            return;
+        }
+        let Some(preview_win) = ensure_clipboard_preview_window(&handle) else {
+            return;
+        };
+        native::position_preview_beside_popup(&main_win, &preview_win, row_top);
+        let _ = preview_win.emit("clipboard-preview-entry", entry_id);
+        native::show_window_no_focus(&preview_win);
+    });
+}
+
+#[tauri::command]
+fn hide_clipboard_preview(app: AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(preview_win) = handle.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+            native::hide_window(&preview_win);
+        }
+    });
+}
+
+fn hide_clipboard_popup_inner(app: &AppHandle, restore_focus: bool) {
+    CLIPBOARD_POPUP_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Some(preview) = app.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+        native::hide_window(&preview);
+    }
+    if let Some(win) = app.get_webview_window(CLIPBOARD_POPUP_LABEL) {
+        let _ = win.emit("clipboard-popup-hidden", ());
+        native::hide_window(&win);
+    }
+    let prev = app
+        .state::<PreviousFrontmostApp>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if restore_focus {
+        if let Some(token) = prev {
+            native::restore_previous_frontmost_app(token);
+        }
+    }
+}
+
+fn sync_clipboard_hotkey_from_disk(app: &AppHandle) {
+    let cfg_path = DaemonConfig::default_path();
+    let cfg = DaemonConfig::load_or_create(&cfg_path, None).ok();
+    let enabled = cfg
+        .as_ref()
+        .map(|c| c.clipboard_history.enabled)
+        .unwrap_or(true);
+    let binding = cfg
+        .as_ref()
+        .map(|c| c.hotkeys.clipboard_history.clone())
+        .unwrap_or_else(rimless_daemon::config::HotkeyBinding::default_clipboard_history);
+
+    if enabled {
+        let _ = native::register_clipboard_hotkey(app, &binding, toggle_clipboard_popup);
+        let _ = ensure_clipboard_popup_window(app);
+    } else {
+        native::unregister_clipboard_hotkey();
+        if let Some(preview) = app.get_webview_window(CLIPBOARD_PREVIEW_LABEL) {
+            let _ = preview.close();
+        }
+        if let Some(win) = app.get_webview_window(CLIPBOARD_POPUP_LABEL) {
+            let _ = win.close();
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_clipboard_popup(app: AppHandle, restore_focus: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        hide_clipboard_popup_inner(&handle, restore_focus);
+    });
+}
+
+#[tauri::command]
+fn open_clipboard_popup(app: AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        toggle_clipboard_popup(&handle);
+    });
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn read_clipboard_image_data_url(path: String) -> Result<String, String> {
+    static IMAGE_DATA_URL_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+
+    let cache = IMAGE_DATA_URL_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+
+    let key = path.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let blobs_root =
+            rimless_daemon::config::clipboard_history_dir_for(&DaemonConfig::default_path())
+                .join("blobs");
+        let canonical_root = std::fs::canonicalize(&blobs_root)
+            .map_err(|_| "clipboard image directory unavailable".to_owned())?;
+        let canonical_target = std::fs::canonicalize(&path)
+            .map_err(|_| "clipboard image file not found".to_owned())?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err("access denied outside clipboard blob directory".into());
+        }
+        let meta = std::fs::metadata(&canonical_target)
+            .map_err(|e| format!("failed to inspect clipboard image: {e}"))?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err("clipboard image too large for inline preview".into());
+        }
+        let bytes = std::fs::read(&canonical_target)
+            .map_err(|e| format!("failed to read clipboard image: {e}"))?;
+        Ok::<String, String>(format!("data:image/png;base64,{}", encode_base64(&bytes)))
+    })
+    .await
+    .map_err(|e| format!("clipboard image task failed: {e}"))??;
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 32 {
+        guard.clear();
+    }
+    guard.insert(key, encoded.clone());
+    Ok(encoded)
 }
 
 /// Opens (or focuses) the on-demand React/SVG settings & 2D desk layout WebView window.
@@ -1041,6 +1474,11 @@ fn tray_menu(
         )?)?;
     }
     menu.append(&item("open", "打开设置", "Open settings")?)?;
+    menu.append(&item(
+        "clipboard_history",
+        "剪贴板历史…",
+        "Clipboard history…",
+    )?)?;
 
     if !snap.pair_code.is_empty() && state != SharingStatus::Stopped {
         let code_disp = format_pair_code_display(&snap.pair_code);
@@ -1605,6 +2043,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
             set_tray_locale,
+            hide_clipboard_popup,
+            open_clipboard_popup,
+            show_clipboard_preview,
+            hide_clipboard_preview,
+            read_clipboard_image_data_url,
             pick_and_send_file,
             pick_file_save_dir,
             reveal_in_folder,
@@ -1616,6 +2059,7 @@ fn main() {
             release_platform,
             start_daemon,
             stop_daemon,
+            restart_daemon_elevated,
             request_accessibility,
             open_input_monitoring_settings,
             get_autostart_status,
@@ -1631,6 +2075,7 @@ fn main() {
             };
             app.manage(TrayEnglish(std::sync::atomic::AtomicBool::new(english)));
             app.manage(TrayQuitFailed(std::sync::atomic::AtomicBool::new(false)));
+            app.manage(PreviousFrontmostApp(std::sync::Mutex::new(None)));
             let initial = TraySnapshot::default();
             app.manage(std::sync::Mutex::new(initial.clone()));
             let menu = tray_menu(app.handle(), english, false, &initial)?;
@@ -1713,6 +2158,7 @@ fn main() {
                     }
                     match id {
                         "open" => open_or_focus_settings(app),
+                        "clipboard_history" => toggle_clipboard_popup(app),
                         "open_pending" => {
                             open_or_focus_settings(app);
                             if let Some(win) = app.get_webview_window("settings") {
@@ -1786,6 +2232,8 @@ fn main() {
             watch_tray_status(app.handle().clone());
             // Listen for secondary launches so double-clicking focuses this existing instance.
             spawn_single_instance_listener(app.handle().clone());
+            // Register OS-swallowing clipboard history shortcut and pre-warm hidden popup window.
+            sync_clipboard_hotkey_from_disk(app.handle());
             // Open the settings window once on launch unless start-minimized / `--minimized` is set;
             // closing it destroys the WebView while keeping the pure Rust tray resident.
             if !should_start_minimized() {
@@ -1804,6 +2252,7 @@ fn main() {
             }
         }
         RunEvent::Exit => {
+            native::unregister_clipboard_hotkey();
             #[cfg(unix)]
             remove_owned_single_instance_socket();
         }

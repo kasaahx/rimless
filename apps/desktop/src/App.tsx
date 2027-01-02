@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Check,
+  Clipboard,
   FileDown,
   Keyboard,
   LayoutGrid,
@@ -24,6 +25,7 @@ import {
 import {
   acceptIncomingFile,
   approvePeer,
+  clearClipboardHistory,
   clearDataAndUninstall,
   clearLogs,
   connectPeer,
@@ -49,9 +51,11 @@ import {
   resetLayout,
   resetLocalData,
   resetSettings,
+  restartDaemonElevated,
   revokePeer,
   type SafetyPatch,
   setAwdl,
+  setClipboardHistoryConfig,
   setCursorLock,
   setDeviceName,
   setDisplayOrigins,
@@ -78,6 +82,7 @@ import {
 import { ActivityLogsView } from "./components/ActivityLogsView";
 import { PageHeader } from "./components/AppleControls";
 import { BrandMark } from "./components/BrandMark";
+import { ClipboardView } from "./components/ClipboardView";
 import { CrossingSyncView } from "./components/CrossingSyncView";
 import { DevicesView } from "./components/DevicesView";
 import { DisplayCanvas } from "./components/DisplayCanvas";
@@ -89,6 +94,7 @@ import { failedPoll, type DaemonStatus } from "./daemonLink";
 import { COPY, detectInitialLocale, type Locale } from "./i18n";
 import { formatBytes, formatPairCode } from "./utils/format";
 import type {
+  ClipboardHistoryConfig,
   CommandReply,
   DaemonStatusSnapshot,
   GestureMode,
@@ -105,6 +111,7 @@ type NavSection =
   | "devices"
   | "displays"
   | "crossing"
+  | "clipboard"
   | "keyboard"
   | "pointer"
   | "logs"
@@ -170,11 +177,32 @@ const SEARCH_INDEX: SearchableSetting[] = [
     keywords: "死角 角落 corner dead",
   },
   {
-    id: "setting-clipboard",
-    section: "crossing",
-    zhLabel: "剪贴板同步与大小上限",
+    id: "setting-clipboard-sync",
+    section: "clipboard",
+    zhLabel: "剪贴板跨机同步与大小上限",
     enLabel: "Clipboard Sync & Size Limit",
-    keywords: "剪贴板 复制 粘贴 clipboard size",
+    keywords: "剪贴板 复制 粘贴 同步 clipboard sync size",
+  },
+  {
+    id: "setting-clipboard-history",
+    section: "clipboard",
+    zhLabel: "剪贴板历史、自动粘贴与清理",
+    enLabel: "Clipboard History, Auto-Paste & Storage",
+    keywords: "剪贴板 历史 记录 自动粘贴 保留 清空 clipboard history paste persist clear",
+  },
+  {
+    id: "setting-clipboard-hotkey",
+    section: "clipboard",
+    zhLabel: "呼出剪贴板历史快捷键",
+    enLabel: "Clipboard History Shortcut",
+    keywords: "剪贴板 快捷键 热键 浮窗 clipboard hotkey shortcut popup",
+  },
+  {
+    id: "setting-clipboard-privacy",
+    section: "clipboard",
+    zhLabel: "剪贴板隐私保护与忽略应用",
+    enLabel: "Clipboard Privacy & Ignored Apps",
+    keywords: "剪贴板 隐私 密码 忽略 应用 1password bitwarden clipboard privacy ignore",
   },
   {
     id: "setting-file-save-dir",
@@ -833,6 +861,29 @@ export const App: React.FC = () => {
     [runDaemonAction]
   );
 
+  const handleUpdateClipboardHistoryConfig = useCallback(
+    (next: ClipboardHistoryConfig) => {
+      void runDaemonAction(() => setClipboardHistoryConfig(next), {
+        optimistic: (prev) => ({ ...prev, clipboard_history: next }),
+      });
+    },
+    [runDaemonAction]
+  );
+
+  const handleClearClipboardHistory = useCallback(
+    (includePinned: boolean): Promise<boolean> =>
+      runDaemonAction(() => clearClipboardHistory(includePinned), {
+        toast: includePinned
+          ? locale === "zh"
+            ? "已清空全部剪贴板历史"
+            : "Cleared all clipboard history"
+          : locale === "zh"
+          ? "已清空非置顶剪贴板历史"
+          : "Cleared unpinned clipboard history",
+      }),
+    [locale, runDaemonAction]
+  );
+
   const handleUpdateScroll = (mouseWheel: ScrollProfile, trackpad: ScrollProfile) =>
     runDaemonAction(() => setScrollProfiles(mouseWheel, trackpad), {
       optimistic: (prev) => ({
@@ -981,6 +1032,29 @@ export const App: React.FC = () => {
       showToast(await openInputMonitoringSettings());
     } catch (err) {
       showToast(String(err));
+    }
+  };
+
+  const handleRestartElevated = async () => {
+    if (!inTauri) {
+      showToast(locale === "zh" ? "预览模式无法提权重启" : "Elevation unavailable in preview mode");
+      return;
+    }
+    setAutostartBusy(true);
+    try {
+      const msg = await restartDaemonElevated();
+      showToast(
+        msg ||
+          (locale === "zh"
+            ? "已以管理员权限重启引擎"
+            : "Restarted engine with Administrator privileges")
+      );
+      window.setTimeout(refresh, 800);
+    } catch (err) {
+      showToast(String(err));
+      window.setTimeout(refresh, 800);
+    } finally {
+      setAutostartBusy(false);
     }
   };
 
@@ -1237,38 +1311,58 @@ export const App: React.FC = () => {
   const pendingIncomingFiles = snapshot.pending_incoming_files ?? [];
   const devicesAttentionCount = pendingPeers.length + pendingIncomingFiles.length;
 
-  const navItems: Array<{
+  type NavItemDef = {
     id: NavSection;
     label: string;
     icon: React.ReactNode;
     badge?: string;
     badgeTone?: "amber" | "default";
-  }> = [
+  };
+
+  const navGroups: Array<{ label: string; items: NavItemDef[] }> = [
     {
-      id: "devices",
-      label: t.nav.devices,
-      icon: <Network className="w-4 h-4" />,
-      badge:
-        devicesAttentionCount > 0
-          ? `${devicesAttentionCount}!`
-          : snapshot.peers.length > 0
-          ? String(snapshot.peers.length)
-          : undefined,
-      badgeTone: devicesAttentionCount > 0 ? "amber" : "default",
+      label: t.nav.groupSpace,
+      items: [
+        {
+          id: "devices",
+          label: t.nav.devices,
+          icon: <Network className="w-4 h-4" />,
+          badge:
+            devicesAttentionCount > 0
+              ? `${devicesAttentionCount}!`
+              : snapshot.peers.length > 0
+              ? String(snapshot.peers.length)
+              : undefined,
+          badgeTone: devicesAttentionCount > 0 ? "amber" : "default",
+        },
+        { id: "displays", label: t.nav.displays, icon: <LayoutGrid className="w-4 h-4" /> },
+        { id: "crossing", label: t.nav.crossing, icon: <ArrowLeftRight className="w-4 h-4" /> },
+      ],
     },
-    { id: "displays", label: t.nav.displays, icon: <LayoutGrid className="w-4 h-4" /> },
-    { id: "crossing", label: t.nav.crossing, icon: <ArrowLeftRight className="w-4 h-4" /> },
-    { id: "keyboard", label: t.nav.keyboard, icon: <Keyboard className="w-4 h-4" /> },
-    { id: "pointer", label: t.nav.pointer, icon: <MousePointer2 className="w-4 h-4" /> },
-    { id: "logs", label: t.nav.logs, icon: <Activity className="w-4 h-4" /> },
     {
-      id: "general",
-      label: t.nav.general,
-      icon: <Settings2 className="w-4 h-4" />,
-      badge: inTauri && daemonOnline && !permissionsOk ? "!" : undefined,
-      badgeTone: inTauri && daemonOnline && !permissionsOk ? "amber" : "default",
+      label: t.nav.groupInput,
+      items: [
+        { id: "clipboard", label: t.nav.clipboard, icon: <Clipboard className="w-4 h-4" /> },
+        { id: "keyboard", label: t.nav.keyboard, icon: <Keyboard className="w-4 h-4" /> },
+        { id: "pointer", label: t.nav.pointer, icon: <MousePointer2 className="w-4 h-4" /> },
+      ],
+    },
+    {
+      label: t.nav.groupSystem,
+      items: [
+        { id: "logs", label: t.nav.logs, icon: <Activity className="w-4 h-4" /> },
+        {
+          id: "general",
+          label: t.nav.general,
+          icon: <Settings2 className="w-4 h-4" />,
+          badge: inTauri && daemonOnline && !permissionsOk ? "!" : undefined,
+          badgeTone: inTauri && daemonOnline && !permissionsOk ? "amber" : "default",
+        },
+      ],
     },
   ];
+
+  const navItems: NavItemDef[] = navGroups.flatMap((g) => g.items);
 
   const sectionLabel = (s: NavSection) => navItems.find((n) => n.id === s)?.label ?? "";
 
@@ -1410,41 +1504,52 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          {/* 6 Focused Navigation Items */}
-          <nav className="space-y-0.5">
-            {navItems.map((item) => {
-              const active = section === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSection(item.id)}
-                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
-                    active
-                      ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/4 dark:hover:bg-white/4 border border-transparent"
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <span className={active ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"}>
-                      {item.icon}
-                    </span>
-                    {item.label}
-                  </span>
-                  {item.badge && (
-                    <span
-                      className={`text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full ${
-                        item.badgeTone === "amber"
-                          ? "bg-[var(--amber-soft)] text-[var(--amber)]"
-                          : "bg-[var(--bg-input)] text-[var(--text-secondary)]"
+          {/* 3-Group Navigation */}
+          <nav className="space-y-3">
+            {navGroups.map((group) => (
+              <div key={group.label} className="space-y-0.5">
+                <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold tracking-wide text-[var(--text-tertiary)]">
+                  {group.label}
+                </div>
+                {group.items.map((item) => {
+                  const active = section === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSection(item.id)}
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
+                        active
+                          ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/4 dark:hover:bg-white/4 border border-transparent"
                       }`}
                     >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+                      <span className="flex items-center gap-2.5">
+                        <span
+                          className={
+                            active ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"
+                          }
+                        >
+                          {item.icon}
+                        </span>
+                        {item.label}
+                      </span>
+                      {item.badge && (
+                        <span
+                          className={`text-[10.5px] font-semibold px-1.5 py-0.2 rounded-full ${
+                            item.badgeTone === "amber"
+                              ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                              : "bg-[var(--bg-input)] text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </div>
 
@@ -1754,6 +1859,19 @@ export const App: React.FC = () => {
             />
           )}
 
+          {section === "clipboard" && (
+            <ClipboardView
+              locale={locale}
+              snapshot={snapshot}
+              hotkeys={snapshot.hotkeys ?? DEFAULT_HOTKEYS}
+              highlightId={highlightId}
+              onUpdateSafety={handleUpdateSafety}
+              onUpdateHistoryConfig={handleUpdateClipboardHistoryConfig}
+              onUpdateHotkeys={handleUpdateHotkeys}
+              onClearHistory={handleClearClipboardHistory}
+            />
+          )}
+
           {section === "keyboard" && (
             <KeyboardScrollView
               locale={locale}
@@ -1765,6 +1883,7 @@ export const App: React.FC = () => {
               onUpdateKeyRules={handleKeyRulesUpdate}
               onUpdateHotkeys={handleUpdateHotkeys}
               onSetPeerInputOverride={handleSetPeerInputOverride}
+              onGoToClipboard={() => jumpToSetting("clipboard", "setting-clipboard-hotkey")}
             />
           )}
 
@@ -1825,6 +1944,7 @@ export const App: React.FC = () => {
               onOpenInputMonitoring={handleOpenInputMonitoring}
               onStartDaemon={handleStartDaemon}
               onStopDaemon={handleStopDaemon}
+              onRestartElevated={handleRestartElevated}
               onToggleAutostart={handleToggleAutostart}
               onInstallAutostart={handleInstallAutostart}
               onExportDiagnostics={handleExportDiagnostics}

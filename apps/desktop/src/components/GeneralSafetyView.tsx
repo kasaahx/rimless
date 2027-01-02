@@ -39,6 +39,7 @@ interface GeneralSafetyViewProps {
   onOpenInputMonitoring: () => void;
   onStartDaemon: () => void | Promise<void>;
   onStopDaemon: () => void | Promise<void>;
+  onRestartElevated: () => void | Promise<void>;
   onToggleAutostart: (enabled: boolean) => void | Promise<void>;
   onInstallAutostart: () => void | Promise<void>;
   onExportDiagnostics: () => Promise<void>;
@@ -64,6 +65,7 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
   onOpenInputMonitoring,
   onStartDaemon,
   onStopDaemon,
+  onRestartElevated,
   onToggleAutostart,
   onInstallAutostart,
   onExportDiagnostics,
@@ -257,8 +259,8 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
               description={
                 !snapshot.elevated
                   ? zh
-                    ? "控制管理员权限应用（如任务管理器）需安装提权自启任务并在下次登录生效。"
-                    : "Controlling elevated apps requires enabling elevated login startup (takes effect on next sign-in)."
+                    ? "控制管理员权限应用（如任务管理器）需要以管理员权限运行引擎，可立即提权重启或开启高权限自启。"
+                    : "Controlling elevated apps (e.g. Task Manager) requires an elevated engine. Restart as Admin now or enable elevated startup."
                   : undefined
               }
               right={
@@ -269,14 +271,24 @@ export const GeneralSafetyView: React.FC<GeneralSafetyViewProps> = ({
                     t.general.elevatedStandard
                   )}
                   {!snapshot.elevated && (
-                    <button
-                      type="button"
-                      disabled={autostartBusy}
-                      onClick={onInstallAutostart}
-                      className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
-                    >
-                      {t.general.enableElevatedBtn}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={autostartBusy}
+                        onClick={onRestartElevated}
+                        className="rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
+                      >
+                        {t.general.restartElevatedBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={autostartBusy}
+                        onClick={onInstallAutostart}
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] disabled:opacity-50 text-[var(--text-primary)] text-[11.5px] font-medium px-2.5 py-1 transition cursor-pointer"
+                      >
+                        {t.general.enableElevatedBtn}
+                      </button>
+                    </>
                   )}
                 </div>
               }

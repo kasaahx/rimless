@@ -2,23 +2,53 @@ import { version } from "../package.json";
 import { orderedWrites } from "./daemonLink";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ClipboardHistoryConfig,
   ClipboardMode,
   CommandReply,
   CrossingModifier,
   DaemonStatusSnapshot,
   GestureMode,
   GestureRuleConfig,
+  HotkeyBinding,
   HotkeysConfig,
   KeyRuleConfig,
+  OsKind,
   PeerDirection,
   PeerInputOverride,
   ScrollProfile,
 } from "./types";
 
+export const DEFAULT_IGNORED_CLIPBOARD_APPS: string[] = [
+  "1password",
+  "keepass",
+  "bitwarden",
+  "keychain",
+  "enpass",
+  "dashlane",
+  "lastpass",
+];
+
+export const DEFAULT_CLIPBOARD_HISTORY: ClipboardHistoryConfig = {
+  enabled: true,
+  max_entries: 200,
+  max_blob_mb: 200,
+  persist: true,
+  auto_paste: true,
+  ignored_apps: [...DEFAULT_IGNORED_CLIPBOARD_APPS],
+};
+
+export function defaultClipboardHotkey(os: OsKind): HotkeyBinding {
+  if (os === "MacOS") {
+    return { ctrl: false, alt: false, shift: true, super_key: true, key: "KeyV" };
+  }
+  return { ctrl: true, alt: false, shift: true, super_key: false, key: "KeyV" };
+}
+
 export const DEFAULT_HOTKEYS: HotkeysConfig = {
   pause: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyP" },
   switch_host: { ctrl: true, alt: true, shift: false, super_key: false, key: "Tab" },
   cursor_lock: { ctrl: true, alt: true, shift: false, super_key: false, key: "KeyL" },
+  clipboard_history: { ctrl: false, alt: false, shift: true, super_key: true, key: "KeyV" },
 };
 
 export const DEFAULT_KEY_RULES: KeyRuleConfig = {
@@ -98,6 +128,7 @@ export const DEMO_SNAPSHOT: DaemonStatusSnapshot = {
   trackpad_scroll: { ...DEFAULT_SCROLL_PROFILE },
   clipboard_mode: "bidirectional",
   clipboard_max_mb: 16,
+  clipboard_history: DEFAULT_CLIPBOARD_HISTORY,
   ui: { locale: null, theme: "auto", check_updates: false },
   awdl_enabled: false,
   manual_peers: [],
@@ -422,6 +453,10 @@ export function stopMeshDaemon(): Promise<CommandReply | null> {
   return invoke<CommandReply | null>("stop_daemon");
 }
 
+export function restartDaemonElevated(): Promise<string> {
+  return invoke<string>("restart_daemon_elevated");
+}
+
 export function requestAccessibility(): Promise<string> {
   return invoke<string>("request_accessibility");
 }
@@ -452,4 +487,78 @@ export function resetLocalData(): Promise<string> {
 
 export function clearDataAndUninstall(): Promise<string> {
   return invoke<string>("clear_data_and_uninstall");
+}
+
+export function getClipboardHistory(params?: {
+  query?: string | null;
+  kind?: string | null;
+  sourceHostId?: string | null;
+  pinnedOnly?: boolean;
+  limit?: number;
+}): Promise<CommandReply> {
+  return daemonRpc("get_clipboard_history", {
+    query: params?.query ?? null,
+    kind: params?.kind ?? null,
+    source_host_id: params?.sourceHostId ?? null,
+    pinned_only: params?.pinnedOnly ?? false,
+    limit: params?.limit ?? 80,
+  });
+}
+
+export function getClipboardEntry(id: number): Promise<CommandReply> {
+  return daemonRpc("get_clipboard_entry", { id });
+}
+
+export function pasteClipboardEntry(
+  id: number,
+  options?: { plainTextOnly?: boolean; triggerPaste?: boolean | null }
+): Promise<CommandReply> {
+  return daemonRpc("paste_clipboard_entry", {
+    id,
+    plain_text_only: options?.plainTextOnly ?? false,
+    trigger_paste: options?.triggerPaste ?? null,
+  });
+}
+
+export function pinClipboardEntry(id: number, pinned?: boolean | null): Promise<CommandReply> {
+  return daemonRpc("pin_clipboard_entry", {
+    id,
+    pinned: pinned ?? null,
+  });
+}
+
+export function deleteClipboardEntry(id: number): Promise<CommandReply> {
+  return daemonRpc("delete_clipboard_entry", { id });
+}
+
+export function clearClipboardHistory(includePinned = false): Promise<CommandReply> {
+  return daemonRpc("clear_clipboard_history", { include_pinned: includePinned });
+}
+
+export function setClipboardHistoryConfig(config: ClipboardHistoryConfig): Promise<CommandReply> {
+  return daemonRpc("set_clipboard_history_config", { config });
+}
+
+export function hideClipboardPopup(restoreFocus = true): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("hide_clipboard_popup", { restoreFocus });
+}
+
+export function openClipboardPopup(): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("open_clipboard_popup");
+}
+
+export function showClipboardPreview(entryId: number, rowTop: number): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("show_clipboard_preview", { entryId, rowTop });
+}
+
+export function hideClipboardPreview(): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve();
+  return invoke<void>("hide_clipboard_preview");
+}
+
+export function readClipboardImageDataUrl(path: string): Promise<string> {
+  return invoke<string>("read_clipboard_image_data_url", { path });
 }

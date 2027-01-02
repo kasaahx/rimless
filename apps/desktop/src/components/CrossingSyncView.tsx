@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import {
   Check,
-  ClipboardCopy,
   Command,
   FolderOpen,
   Gamepad2,
@@ -11,11 +10,10 @@ import {
 } from "lucide-react";
 import { COPY, type Locale } from "../i18n";
 import type { SafetyPatch } from "../api";
-import type { ClipboardMode, CrossingModifier, DaemonStatusSnapshot } from "../types";
+import type { CrossingModifier, DaemonStatusSnapshot } from "../types";
 import {
   AppleSegmented,
   AppleSwitch,
-  DebouncedSlider,
   PageHeader,
   SettingsGroup,
   SettingsRow,
@@ -45,7 +43,6 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const t = COPY[locale];
   const zh = locale === "zh";
 
-  const [maxMbPreview, setMaxMbPreview] = useState<number | null>(null);
   const [pickingDir, setPickingDir] = useState(false);
 
   const crossingMod: CrossingModifier = snapshot.crossing_modifier ?? "none";
@@ -69,10 +66,7 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
   const deadCornerBucket =
     deadCornerMm <= 0 ? "0" : deadCornerMm <= 4 ? "4" : deadCornerMm <= 12 ? "8" : "20";
 
-  const clipboardMode: ClipboardMode = snapshot.clipboard_mode ?? "bidirectional";
-
   const autoFilePeerCount = (snapshot.auto_file_peers ?? []).length;
-  const displayedMaxMb = maxMbPreview ?? (snapshot.clipboard_max_mb ?? 16);
 
   const hl = (id: string) => (highlightId === id ? "setting-highlight" : "");
 
@@ -240,137 +234,90 @@ export const CrossingSyncView: React.FC<CrossingSyncViewProps> = ({
         </SettingsGroup>
       </div>
 
-      {/* 3. Clipboard, Files & Lock Sync */}
-      <div id="setting-clipboard" className={hl("setting-clipboard")}>
-        <SettingsGroup title={t.crossing.syncTitle}>
+      {/* 3. Files & Lock Sync */}
+      <SettingsGroup title={t.crossing.syncTitle}>
+        <div id="setting-file-save-dir" className={hl("setting-file-save-dir")}>
           <SettingsRow
-            icon={<ClipboardCopy className="w-4 h-4" />}
-            title={t.crossing.clipboardEnabledLabel}
-            right={
-              <AppleSegmented<ClipboardMode>
-                size="sm"
-                value={clipboardMode}
-                onChange={(mode) => onUpdateSafety({ clipboardMode: mode })}
-                options={[
-                  { value: "off", label: t.crossing.clipboardModeOff },
-                  { value: "bidirectional", label: t.crossing.clipboardModeBidirectional },
-                  { value: "send-only", label: t.crossing.clipboardModeSendOnly },
-                  { value: "receive-only", label: t.crossing.clipboardModeReceiveOnly },
-                ]}
-              />
-            }
-          />
-
-          {(clipboardMode !== "off" || autoFilePeerCount > 0) && (
-            <div className="px-4 py-3 space-y-1.5 bg-[var(--bg-card-subtle)]">
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  {t.crossing.clipboardMaxMbLabel}
-                </span>
-                <span className="font-mono text-[12px] text-[var(--accent)]">
-                  {displayedMaxMb} MiB
-                </span>
-              </div>
-              <DebouncedSlider
-                min={1}
-                max={64}
-                step={1}
-                value={snapshot.clipboard_max_mb ?? 16}
-                onDraftChange={setMaxMbPreview}
-                onCommit={(v) => onUpdateSafety({ clipboardMaxMb: v })}
-                className="apple-slider w-full"
-              />
-              <p className="text-[11px] text-[var(--text-tertiary)]">
-                {zh
-                  ? "控制图片剪贴板与复制文件自动发送的单文件大小上限（手动发送文件上限为 256 MiB）。"
-                  : "Applies to clipboard images and auto-sent copied files (manual file send supports up to 256 MiB)."}
-              </p>
-            </div>
-          )}
-
-          <div id="setting-file-save-dir" className={hl("setting-file-save-dir")}>
-            <SettingsRow
-              icon={<FolderOpen className="w-4 h-4" />}
-              title={zh ? "接收文件默认保存目录（全局）" : "Incoming File Save Folder (Global)"}
-              description={
-                <div className="space-y-0.5">
-                  <div className="font-mono text-[11px]">
-                    {snapshot.file_save_dir || "~/Downloads/Rimless"}
-                  </div>
-                  {autoFilePeerCount > 0 && onGoToDevices && (
-                    <button
-                      type="button"
-                      onClick={onGoToDevices}
-                      className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      {zh
-                        ? `已为 ${autoFilePeerCount} 台设备开启自动发文件 · 前往管理`
-                        : `Auto-send enabled for ${autoFilePeerCount} device(s) · Manage`}
-                    </button>
-                  )}
+            icon={<FolderOpen className="w-4 h-4" />}
+            title={zh ? "接收文件默认保存目录（全局）" : "Incoming File Save Folder (Global)"}
+            description={
+              <div className="space-y-0.5">
+                <div className="font-mono text-[11px]">
+                  {snapshot.file_save_dir || "~/Downloads/Rimless"}
                 </div>
-              }
-              right={
-                <div className="flex items-center gap-1.5">
-                  {snapshot.file_save_dir_custom && (
-                    <button
-                      type="button"
-                      onClick={onResetFileSaveDir}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-secondary)] px-2 py-1 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      {zh ? "恢复默认" : "Default"}
-                    </button>
-                  )}
+                {autoFilePeerCount > 0 && onGoToDevices && (
                   <button
                     type="button"
-                    disabled={pickingDir}
-                    onClick={() => {
-                      setPickingDir(true);
-                      Promise.resolve(onPickFileSaveDir()).finally(() => setPickingDir(false));
-                    }}
-                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] disabled:opacity-50 text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                    onClick={onGoToDevices}
+                    className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                   >
-                    {zh ? "选择目录" : "Choose Folder"}
+                    {zh
+                      ? `已为 ${autoFilePeerCount} 台设备开启自动发文件 · 前往管理`
+                      : `Auto-send enabled for ${autoFilePeerCount} device(s) · Manage`}
                   </button>
-                </div>
-              }
-            />
-          </div>
+                )}
+              </div>
+            }
+            right={
+              <div className="flex items-center gap-1.5">
+                {snapshot.file_save_dir_custom && (
+                  <button
+                    type="button"
+                    onClick={onResetFileSaveDir}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11.5px] font-medium text-[var(--text-secondary)] px-2 py-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {zh ? "恢复默认" : "Default"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={pickingDir}
+                  onClick={() => {
+                    setPickingDir(true);
+                    Promise.resolve(onPickFileSaveDir()).finally(() => setPickingDir(false));
+                  }}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] disabled:opacity-50 text-[11.5px] font-medium text-[var(--text-primary)] px-2.5 py-1 cursor-pointer"
+                >
+                  {zh ? "选择目录" : "Choose Folder"}
+                </button>
+              </div>
+            }
+          />
+        </div>
 
-          <div id="setting-screen-lock" className={hl("setting-screen-lock")}>
-            <SettingsRow
-              title={t.crossing.syncScreenLockLabel}
-              description={
-                zh
-                  ? "本机锁屏时通知已连接设备一起锁屏（需两端都开启此开关）。"
-                  : "Notify connected devices to lock when this computer locks (must be enabled on both computers)."
-              }
-              right={
-                <AppleSwitch
-                  checked={Boolean(snapshot.sync_screen_lock)}
-                  onChange={(v) => onUpdateSafety({ syncScreenLock: v })}
-                />
-              }
-            />
-          </div>
-
+        <div id="setting-screen-lock" className={hl("setting-screen-lock")}>
           <SettingsRow
-            title={t.crossing.syncLockKeysLabel}
+            title={t.crossing.syncScreenLockLabel}
             description={
               zh
-                ? "跨屏时同步 CapsLock 状态（Windows 间同步 NumLock，Mac 跨入 Windows 不会关闭小键盘）。"
-                : "Sync CapsLock across hosts (Windows↔Windows also syncs NumLock; Mac→Windows preserves Windows NumLock)."
+                ? "本机锁屏时通知已连接设备一起锁屏（需两端都开启此开关）。"
+                : "Notify connected devices to lock when this computer locks (must be enabled on both computers)."
             }
             right={
               <AppleSwitch
-                checked={snapshot.sync_lock_keys ?? true}
-                onChange={(v) => onUpdateSafety({ syncLockKeys: v })}
+                checked={Boolean(snapshot.sync_screen_lock)}
+                onChange={(v) => onUpdateSafety({ syncScreenLock: v })}
               />
             }
           />
-        </SettingsGroup>
-      </div>
+        </div>
+
+        <SettingsRow
+          title={t.crossing.syncLockKeysLabel}
+          description={
+            zh
+              ? "跨屏时同步 CapsLock 状态（Windows 间同步 NumLock，Mac 跨入 Windows 不会关闭小键盘）。"
+              : "Sync CapsLock across hosts (Windows↔Windows also syncs NumLock; Mac→Windows preserves Windows NumLock)."
+          }
+          right={
+            <AppleSwitch
+              checked={snapshot.sync_lock_keys ?? true}
+              onChange={(v) => onUpdateSafety({ syncLockKeys: v })}
+            />
+          }
+        />
+      </SettingsGroup>
     </div>
   );
 };

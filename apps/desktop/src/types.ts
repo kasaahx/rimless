@@ -212,6 +212,46 @@ export interface HotkeysConfig {
   switch_host: HotkeyBinding;
   cursor_lock: HotkeyBinding;
   pause: HotkeyBinding;
+  clipboard_history?: HotkeyBinding;
+}
+
+export interface ClipboardHistoryConfig {
+  enabled: boolean;
+  max_entries: number;
+  max_blob_mb: number;
+  persist: boolean;
+  auto_paste: boolean;
+  ignored_apps: string[];
+}
+
+export type ClipboardEntryKind = "text" | "html" | "image" | "files";
+
+export interface ClipboardEntrySummary {
+  id: number;
+  kind: ClipboardEntryKind;
+  preview: string;
+  char_count?: number | null;
+  line_count?: number | null;
+  color_hex?: string | null;
+  image_dims?: [number, number] | null;
+  blob_path?: string | null;
+  file_paths?: string[];
+  byte_size: number;
+  source_host_id: string;
+  source_host_name: string;
+  source_os: OsKind;
+  source_app?: string | null;
+  pinned: boolean;
+  pin_slot?: number | null;
+  copy_count?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ClipboardEntryDetail {
+  summary: ClipboardEntrySummary;
+  text?: string | null;
+  has_html: boolean;
 }
 
 export interface ScrollProfile {
@@ -285,6 +325,7 @@ export interface DaemonStatusSnapshot {
   crossing_modifier?: CrossingModifier;
   clipboard_mode?: ClipboardMode;
   clipboard_max_mb?: number;
+  clipboard_history?: ClipboardHistoryConfig;
   sync_lock_keys?: boolean;
   sync_screen_lock?: boolean;
   start_minimized?: boolean;
@@ -302,5 +343,7 @@ export interface CommandReply {
   logs?: LogEntrySummary[] | null;
   activity?: InputActivitySummary[] | null;
   diagnostics?: string | null;
+  clipboard_history?: ClipboardEntrySummary[] | null;
+  clipboard_entry?: ClipboardEntryDetail | null;
   cancelled?: boolean;
 }

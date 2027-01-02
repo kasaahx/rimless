@@ -2826,6 +2826,7 @@ version = "0.2.0-beta.5"
 dependencies = [
  "rimless-daemon",
  "rimless-driver",
+ "rimless-proto",
  "serde",
  "serde_json",
  "sys-locale",

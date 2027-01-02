@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Radio, RotateCcw } from "lucide-react";
-import { DEFAULT_HOTKEYS, DEFAULT_KEY_RULES } from "../api";
+import { ArrowRight, ChevronDown, ChevronRight, Radio, RotateCcw } from "lucide-react";
+import { DEFAULT_HOTKEYS, DEFAULT_KEY_RULES, defaultClipboardHotkey } from "../api";
 import { COPY, type Locale } from "../i18n";
 import type {
   ChordRule,
@@ -41,6 +41,7 @@ interface KeyboardScrollViewProps {
   onUpdateKeyRules: (next: KeyRuleConfig, toastMsg?: string) => void;
   onUpdateHotkeys: (patch: Partial<HotkeysConfig>) => void;
   onSetPeerInputOverride: (hostId: string, override: PeerInputOverride | null) => void;
+  onGoToClipboard?: () => void;
 }
 
 interface QuickRuleDef {
@@ -133,6 +134,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
   onUpdateKeyRules,
   onUpdateHotkeys,
   onSetPeerInputOverride,
+  onGoToClipboard,
 }) => {
   const t = COPY[locale];
   const zh = locale === "zh";
@@ -149,7 +151,9 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
 
   const [quickRulesOpen, setQuickRulesOpen] = useState<boolean | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [recordingHotkey, setRecordingHotkey] = useState<keyof HotkeysConfig | null>(null);
+  const [recordingHotkey, setRecordingHotkey] = useState<
+    "switch_host" | "cursor_lock" | "pause" | null
+  >(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -212,10 +216,13 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
         );
         return;
       }
-      const otherKeys = (["switch_host", "cursor_lock", "pause"] as const).filter(
-        (k) => k !== recordingHotkey
-      );
-      if (otherKeys.some((k) => hotkeys[k] && hotkeysEqual(hotkeys[k], candidate))) {
+      const otherBindings = [
+        recordingHotkey !== "switch_host" ? hotkeys.switch_host : null,
+        recordingHotkey !== "cursor_lock" ? hotkeys.cursor_lock : null,
+        recordingHotkey !== "pause" ? hotkeys.pause : null,
+        hotkeys.clipboard_history ?? defaultClipboardHotkey(localOs),
+      ];
+      if (otherBindings.some((b) => b && hotkeysEqual(b, candidate))) {
         setHotkeyError(
           zh ? "该组合键已被其他全局热键占用" : "That shortcut is already assigned to another hotkey"
         );
@@ -225,7 +232,7 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
       onUpdateHotkeys({ [recordingHotkey]: candidate });
       setRecordingHotkey(null);
     },
-    [recordingHotkey, hotkeys, onUpdateHotkeys, zh]
+    [recordingHotkey, hotkeys, localOs, onUpdateHotkeys, zh]
   );
 
   const handleHotkeyCancel = useCallback(() => {
@@ -405,7 +412,11 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
                 onClick={() => {
                   setHotkeyError(null);
                   setRecordingHotkey(null);
-                  onUpdateHotkeys(DEFAULT_HOTKEYS);
+                  onUpdateHotkeys({
+                    switch_host: DEFAULT_HOTKEYS.switch_host,
+                    cursor_lock: DEFAULT_HOTKEYS.cursor_lock,
+                    pause: DEFAULT_HOTKEYS.pause,
+                  });
                 }}
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] hover:bg-[var(--bg-input)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-2 py-0.5 cursor-pointer"
               >
@@ -470,6 +481,34 @@ export const KeyboardScrollView: React.FC<KeyboardScrollViewProps> = ({
               title={t.keyboard.scEscape}
               right={<Kbd>{t.keyboard.scEscapeKeys}</Kbd>}
             />
+            {onGoToClipboard && (
+              <SettingsRow
+                title={zh ? "呼出剪贴板历史" : "Open clipboard history"}
+                description={
+                  zh
+                    ? "该快捷键归属「剪贴板」页面，可前往修改并测试浮窗。"
+                    : "Configured in the Clipboard tab."
+                }
+                right={
+                  <div className="flex items-center gap-2">
+                    <Kbd>
+                      {formatHotkey(
+                        hotkeys.clipboard_history ?? defaultClipboardHotkey(localOs),
+                        localOs
+                      )}
+                    </Kbd>
+                    <button
+                      type="button"
+                      onClick={onGoToClipboard}
+                      className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      {zh ? "前往设置" : "Edit"}
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                }
+              />
+            )}
           </SettingsGroup>
         </div>
       )}

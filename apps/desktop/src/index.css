@@ -1,5 +1,12 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, "Cascadia Mono", Consolas, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", monospace;
+}
+
 :root {
   color-scheme: light;
   --bg-window: #f7f7f8;
@@ -69,6 +76,12 @@ html.dark {
   input,
   textarea {
     user-select: text;
+  }
+
+  html.popup-transparent,
+  html.popup-transparent body,
+  html.popup-transparent #root {
+    background-color: transparent !important;
   }
 }
 
